@@ -4,7 +4,7 @@ use super::{
     account::Scope,
     enum_serial::{live as serial_word, DeviceSerials, Lookup, BUSY, LOCAL, MISMATCH},
     native_scope, BoundService, BoundUdp, ServiceId, ServiceScope,
-    udp_gate::{try_table, Direction, Ports, Scratch},
+    udp_gate::{device_close, try_table, Direction, Ports, Scratch},
 };
 use crate::{
     https::Visit,
@@ -341,6 +341,7 @@ unsafe fn open_device(
     };
     let Ok(permit) = REGISTRY.io_owner(bound) else { return fail(107) as i32 };
     let Ok(mut state) = STATE.try_lock() else { return fail(11) as i32 };
+    forget_retired(&mut state);
     let Some(device) = state.devices.iter().position(Option::is_none) else {
         return fail(24) as i32;
     };
@@ -650,40 +651,54 @@ pub(in crate::runtime) unsafe fn shared_close(
     Some(unsafe { close_device(retail.close, original, fd, native) })
 }
 
+// Drop a closed device's row, its mirror entry and its relay slot.
+fn forget(state: &mut State, index: usize, fd: i32) {
+    state.devices[index] = None;
+    SERIALS.clear(index);
+    if let Some(slot) = state.descriptor(fd) {
+        if let Some(owner) = state.slots[slot] {
+            crate::net_state::ARRIVALS.closed(slot, owner.port);
+        }
+        state.slots[slot] = None;
+        PORTS.set(slot, 0, 0);
+    }
+}
+
+// Rows whose Close was made while another thread held this table. Every
+// holder that can enroll or close a device clears them first, so a reused
+// number never meets its predecessor's row.
+fn forget_retired(state: &mut State) {
+    for index in 0..state.devices.len() {
+        let Some(device) = state.devices[index] else { continue };
+        if let (true, Handle::Fd(fd)) = (REGISTRY.retired_by_game(device.ticket), device.ticket.handle()) {
+            forget(state, index, fd);
+        }
+    }
+}
+
 unsafe fn close_device(close: Close, original: usize, fd: i32, native: usize) -> usize {
     if original != close as usize { return fail(107) as usize; }
     if fd < 0 { return unsafe { close(fd) } as usize; }
-    let Ok(mut state) = STATE.try_lock() else {
-        // The game clears the fd even when Close fails. A retained ticket
-        // keeps the visit unresolved if this close cannot be qualified.
-        crate::net_state::ARRIVALS.close_kept(0);
-        return fail(11) as usize;
-    };
-    let Some(index) = state.device(fd, native) else {
-        crate::net_state::ARRIVALS.close_kept(1);
-        return fail(107) as usize;
-    };
-    let device = state.devices[index].unwrap();
-    let Ok(operation) = REGISTRY.begin_close(device.ticket) else {
-        REGISTRY.uncertain(device.ticket.owner());
-        crate::net_state::ARRIVALS.close_kept(2);
-        return fail(11) as usize;
+    // The game clears the fd even when Close fails, so contention must never
+    // keep it open: a held table or registry, or I/O on another thread.
+    let mut state = STATE.try_lock().ok();
+    if let Some(state) = state.as_deref_mut() { forget_retired(state); }
+    let row = state.as_deref().map(|state| state.device(fd, native));
+    let ticket = |index: usize| state.as_deref().and_then(|state| state.devices[index]).map(|d| d.ticket);
+    let operation = match device_close(&REGISTRY, row.map(|row| row.and_then(ticket)), || SERIALS.lookup(native, fd)) {
+        Ok(operation) => operation,
+        Err(kept) => {
+            if let Some(owner) = kept.fault { REGISTRY.uncertain(owner); }
+            crate::net_state::ARRIVALS.close_kept(kept.reason);
+            return fail(kept.errno) as usize;
+        }
     };
     let result = unsafe { close(fd) };
     operation.finish(result == 0);
-    if result == 0 {
-        state.devices[index] = None;
-        SERIALS.clear(index);
-        if let Some(slot) = state.descriptor(fd) {
-            if let Some(owner) = state.slots[slot] {
-                crate::net_state::ARRIVALS.closed(slot, owner.port);
-            }
-            state.slots[slot] = None;
-            PORTS.set(slot, 0, 0);
-        }
-    } else {
-        REGISTRY.uncertain(device.ticket.owner());
+    if result != 0 {
         crate::net_state::ARRIVALS.close_kept(3);
+    } else if let (Some(state), Some(Some(index))) = (state.as_deref_mut(), row) {
+        forget(state, index, fd);
     }
     result as usize
 }

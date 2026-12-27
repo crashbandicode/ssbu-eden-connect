@@ -4,6 +4,8 @@
 //! Before this the hooks held the table across the native socket call, the forwarder
 //! met that lock, and about one datagram in a hundred was given up.
 use crate::datagram::Tag;
+use crate::relay::park_transport::{GameClose, ParkOwner, Registry, Ticket};
+use super::enum_serial::Lookup;
 use std::{
     cell::UnsafeCell,
     sync::{
@@ -132,9 +134,84 @@ pub(super) fn admit(ready: bool, destination: Option<Tag>, queue: impl FnOnce(Ta
     }
 }
 
+/// A Close `close_device` keeps without the native call: the `close.kept`
+/// reason counted in events.log, the errno, and the owner it faults.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Kept {
+    pub(super) reason: usize,
+    pub(super) errno: i32,
+    pub(super) fault: Option<ParkOwner>,
+}
+
+/// The game's Close of a retail device. `row` is the device table's answer,
+/// or None while another thread holds that table; `mirror` is then the
+/// lock-free serial mirror's answer for the same device and fd.
+pub(super) fn device_close<'a>(
+    registry: &'a Registry,
+    row: Option<Option<Ticket>>,
+    mirror: impl FnOnce() -> Lookup,
+) -> Result<GameClose<'a>, Kept> {
+    let missing = Kept { reason: 1, errno: 107, fault: None };
+    match row {
+        None => match mirror() {
+            Lookup::Serial(serial) => registry
+                .close_serial_by_game(serial)
+                .ok_or(Kept { reason: 2, errno: 107, fault: None }),
+            // A mirror slot mid-write: its writer holds the table this instant.
+            Lookup::Busy => Err(Kept { reason: 0, errno: 11, fault: None }),
+            Lookup::Absent | Lookup::Mismatch => Err(missing),
+        },
+        Some(None) => Err(missing),
+        Some(Some(ticket)) => registry
+            .close_by_game(ticket, None)
+            .map_err(|err| Kept {
+                reason: 2, errno: 11,
+                fault: (err != crate::relay::park_transport::Error::Stale).then_some(ticket.owner()),
+            }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_games_close_of_a_device_is_made_beside_io_and_beside_a_held_device_table() {
+        use crate::relay::{park_transport::{Error, Handle}, quickplay::service::ServiceId};
+        use super::super::enum_serial::DeviceSerials;
+        let registry = Registry::new();
+        let stock = ParkOwner { service: ServiceId::Nintendo, generation: 1.try_into().unwrap() };
+        registry.activate(stock).unwrap();
+        let open = |fd| registry.derive(&registry.io_owner(stock).unwrap(), Handle::Fd(fd)).unwrap();
+        let (receiving, unlisted) = (open(5), open(6));
+        let serials = DeviceSerials::new();
+        let native = 0x8000_1000;
+        serials.publish(3, native, 6, unlisted.serial());
+        // Pia's receive thread is inside RecvFrom on the device the game closes.
+        let in_flight = registry.io(receiving).unwrap();
+        device_close(&registry, Some(Some(receiving)), || unreachable!())
+            .expect("close beside I/O is made")
+            .finish(true);
+        // Another hook holds the device table: the mirror names the incarnation.
+        device_close(&registry, None, || serials.lookup(native, 6))
+            .expect("close beside the device table is made")
+            .finish(true);
+        // Later device-table holders clear exactly these rows.
+        assert!(registry.retired_by_game(receiving) && registry.retired_by_game(unlisted));
+        assert!(registry.allows(stock), "no fault");
+        assert!(registry.io_owner(stock).is_ok());
+        assert!(matches!(registry.io(receiving), Err(Error::Stale)));
+        assert!(matches!(registry.io(unlisted), Err(Error::Stale)));
+        drop(in_flight);
+        assert_eq!(registry.inventory(stock).unwrap().sockets, 0);
+        // A device this table never enrolled stays the game's own error.
+        let missing = Kept { reason: 1, errno: 107, fault: None };
+        assert_eq!(device_close(&registry, Some(None), || unreachable!()).err(), Some(missing));
+        assert_eq!(device_close(&registry, None, || Lookup::Absent).err().map(|k| k.reason), Some(1));
+        registry.seal(stock).unwrap();
+        assert!(registry.drained(stock).unwrap());
+        registry.retire(stock).unwrap();
+    }
 
     #[test]
     fn a_datagram_for_a_port_no_socket_holds_is_never_queued() {

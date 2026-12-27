@@ -696,7 +696,8 @@ pub(super) fn close_fd(fd: i32, caller: usize, frame: usize, call: impl FnOnce()
         unclosed(false, UNOWNED);
         return fail(107);
     };
-    let close = match REGISTRY.begin_close_child(ticket, parent) {
+    // Another thread's I/O or a held table never keeps the close from being made.
+    let close = match REGISTRY.close_by_game(ticket, Some(parent)) {
         Ok(close) => close,
         Err(refused) => {
             unclosed_by(false, refused);
@@ -705,9 +706,6 @@ pub(super) fn close_fd(fd: i32, caller: usize, frame: usize, call: impl FnOnce()
     };
     let result = call();
     close.finish(result == 0);
-    if result != 0 {
-        REGISTRY.uncertain(ticket.owner());
-    }
     result
 }
 
@@ -742,14 +740,13 @@ fn destroy(
                 unclosed(true, UNOWNED);
                 return SSL_ERROR;
             };
-            let close = match REGISTRY.begin_close_child(ticket, parent) {
-                Ok(close) => close,
+            match REGISTRY.close_by_game(ticket, Some(parent)) {
+                Ok(close) => Some(close),
                 Err(refused) => {
                     unclosed_by(true, refused);
                     return SSL_ERROR;
                 }
-            };
-            Some((ticket, close))
+            }
         }
         Err(refused) => {
             unclosed_by(true, refused);
@@ -757,11 +754,8 @@ fn destroy(
         }
     };
     let result = unsafe { fixed_tls::destroy(call, ptr, resource) };
-    if let Some((ticket, close)) = reservation {
+    if let Some(close) = reservation {
         close.finish(result == 0);
-        if result != 0 {
-            REGISTRY.uncertain(ticket.owner());
-        }
     }
     result
 }
