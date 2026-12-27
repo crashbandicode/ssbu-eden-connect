@@ -1651,6 +1651,24 @@ mod tests {
 
     // Switch events.log 60228788: `close.kept[registry=1]` after a quickplay match.
     #[test]
+    fn sw1_close_in_progress_cannot_fall_through_to_untracked_native_io() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        for handle in [Handle::Fd(7), Handle::TlsConnection(8)] {
+            let ticket = r.register(stock, handle).unwrap();
+            let lock = r.lock().unwrap();
+            let close = r.close_by_game(ticket, None).unwrap();
+            drop(lock);
+            // Ok(None) authorizes the SDK passthrough, including a second native close.
+            assert_eq!(r.lookup(handle), Err(Error::Busy));
+            assert!(!r.unowned_tls_bind(8, 7));
+            close.finish(true);
+            assert_eq!(r.lookup(handle), Ok(None));
+        }
+    }
+
+    #[test]
     fn sw1_busy_registry_still_checks_the_parent_of_a_child() {
         let r = Registry::new();
         let stock = visit(ServiceId::Nintendo, 1);
