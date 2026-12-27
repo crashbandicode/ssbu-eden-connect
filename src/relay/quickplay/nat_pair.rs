@@ -140,14 +140,33 @@ mod tests {
     }
 
     #[test]
-    fn without_the_checker_or_outside_a_quiet_moment_only_the_kept_pair_is_cleared() {
+    fn without_the_checker_only_the_kept_pair_is_cleared() {
         let mut fake = Fake::after_a_search(false);
         assert_eq!(on_change(&mut fake, BASE, ServiceId::Nintendo, ServiceId::Pando, true), Reset::NoQueue);
         assert!(fake.asks_again());
-        let mut fake = Fake::after_a_search(true);
-        assert_eq!(on_change(&mut fake, BASE, ServiceId::Nintendo, ServiceId::Pando, false), Reset::Held);
-        assert!(fake.asks_again());
-        assert_eq!(fake.count(), 4, "the queue is left when a NAT step could run");
+    }
+
+    /// A full queue beside a cleared pair would give the new service's first NAT step the old
+    /// service's servers. So outside a quiet moment nothing at all is written, and the caller
+    /// ends the change: the route stays on the old service, whose pair and queue still agree.
+    #[test]
+    fn outside_a_quiet_moment_nothing_is_written_and_the_change_ends() {
+        for checker in [true, false] {
+            let mut fake = Fake::after_a_search(checker);
+            let before = fake.clone();
+            assert_eq!(on_change(&mut fake, BASE, ServiceId::Nintendo, ServiceId::Pando, false), Reset::Held);
+            assert_eq!(fake, before, "no write while a NAT step could run");
+        }
+        let switch = include_str!("../../runtime/quickplay/switch.rs");
+        let advance = &switch[switch.find("pub(in crate::runtime) fn advance(").unwrap()..switch.find("fn park_timeout_line(").unwrap()];
+        let held = advance.find("if !super::nat_pair::after_retire(self.old.service, self.target, quiet) {")
+            .expect("a held reset ends the change");
+        let ended = &advance[held..];
+        let ended = &ended[..ended.find('}').unwrap()];
+        assert!(ended.contains("return Err("), "the route stays on the old service");
+        for later in ["super::park::activate(", "PRIVATE_ROUTE.swap(", "reserve_selection("] {
+            assert!(held < advance.find(later).unwrap(), "{later}");
+        }
     }
 
     #[test]
