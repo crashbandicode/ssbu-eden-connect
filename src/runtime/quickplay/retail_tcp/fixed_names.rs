@@ -126,15 +126,12 @@ unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
     // P2 C20b: every table check that closes the handoff has its own counted class.
     let note = match (found, recorded) {
         (Ok((_, form, _)), Ok(_)) if pando_login() == Some(bound) => form,
-        (Ok(_), recorded) => {
-            // A late login loss revokes what was recorded; a miss revokes again (a no-op unless
-            // the table was busy). The class names the check, or the lost login.
-            let _ = account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0);
-            match recorded {
-                Err(miss) if pando_login() == Some(bound) => StreamNote::handoff_miss(miss),
-                _ => StreamNote::SecureOwner,
-            }
+        (Ok(_), Ok(generation)) => {
+            account::pando_revoke_handoff(bound, generation);
+            StreamNote::SecureOwner
         }
+        (Ok(_), Err(miss)) if pando_login() == Some(bound) => StreamNote::handoff_miss(miss),
+        (Ok(_), Err(_)) => StreamNote::SecureOwner,
         (Err(note), _) => note,
     };
     // Only a recorded form is a taken station; every other note is a close.
@@ -244,28 +241,17 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
     let native = (ctx.registers[0].x() as u32 == 1)
         .then(|| Ipv4Addr::from((ctx.registers[8].x() as u32).to_ne_bytes()));
     if let Some(visit) = pando {
-        // The table only recognizes admitted routes. Keeping another literal
-        // for native parsing below cannot enroll it as a peer.
         if let Some(ip) = native {
+            // Snapshot the station at parse time. A delayed callback cannot move a
+            // literal across a handoff or turn a pre-station literal into a peer.
+            let generation = account::pando_secure(visit).map(|s| s.generation);
             if !matches!(account::pando_convert(visit, ip), Conversion::Route(_)) {
-                // P2 C17: the login's own StationURLs (the Secure station before its handoff
-                // records it) are parsed here too. A global-unicast literal during this visit's
-                // live login keeps the native conversion, as EdenNso keeps every literal; it is
-                // not a route: the WebSocket, curl and datagram gates still admit only what the
-                // table holds. Anything else stops the parser.
-                // P2 C18: a local unicast literal is kept the same way (counted apart). The
-                // Secure Register reply carries the seat's own local station; EdenNso stopped
-                // with 2618-0201 when its parser was stopped there (72872e8, operator decision
-                // 2026-12-18). A kept literal opens nothing.
-                // P2 C20 (operator 2026-12-27): a kept literal is an address the game itself
-                // obtained during the live, authenticated visit; it becomes a peer of the
-                // current Secure station generation (bounded table, class counted only).
                 if crate::relay::quickplay::pando::global_unicast(ip) && pando_login() == Some(visit) {
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKept);
-                    pando_station_note(account::pando_admit_peer(visit, ip));
+                    pando_station_note(account::pando_admit_peer(visit, ip, generation));
                 } else if crate::relay::quickplay::pando::routes::local(ip) && pando_login() == Some(visit) {
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKeptLocal);
-                    pando_station_note(account::pando_admit_peer(visit, ip));
+                    pando_station_note(account::pando_admit_peer(visit, ip, generation));
                 } else {
                     ctx.registers[0].set_x(0);
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationLiteral);

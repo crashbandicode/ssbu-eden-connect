@@ -242,12 +242,20 @@ pub struct RouteSet {
     pub auth: Ipv4Addr,
     /// Primary, then secondary NAT host. Unspecified means unknown, and the routes then admit nothing there.
     pub nat: [Ipv4Addr; 2],
+    // Retail-only answers exclude peers. They never supply a destination.
+    retail_only: [Option<Ipv4Addr>; MAX_ADDRESSES],
+}
+
+impl RouteSet {
+    #[cfg(test)]
+    pub(crate) const fn fixture(auth: Ipv4Addr, nat: [Ipv4Addr; 2]) -> Self {
+        Self { auth, nat, retail_only: [None; MAX_ADDRESSES] }
+    }
 }
 
 /// C14a (provisional, operator ruling pending): the routes of a visit, built only from SSC's
 /// own answer for Pando's host. Auth and the primary NAT host are its first address (the one
-/// the SDK connects to first). The secondary NAT host stays unspecified, so the routes admit
-/// nothing there, until D2 rules where it comes from. None when Pando's answer is not
+/// the SDK connects to first). None when Pando's answer is not
 /// `public`, or when `retail` (the game's resolver) shows a redirect outside Pando's set.
 ///
 /// P2 C20d (fence rule: the fence is against Nintendo, not other servers): the secondary NAT
@@ -257,7 +265,13 @@ pub fn visit_routes(retail: &Addresses, pando: &Addresses) -> Option<RouteSet> {
     if !public(pando) || redirected_elsewhere(retail, pando) { return None; }
     let auth = pando.first()?;
     let secondary = pando.iter().find(|address| *address != auth).unwrap_or(auth);
-    Some(RouteSet { auth, nat: [auth, secondary] })
+    // Mixed answers were rejected above. A redirect wholly to Pando is not a retail exclusion.
+    let retail_only = if retail.first().is_some_and(|ip| !pando.contains(ip)) {
+        retail.list
+    } else {
+        [None; MAX_ADDRESSES]
+    };
+    Some(RouteSet { auth, nat: [auth, secondary], retail_only })
 }
 
 /// The class of the Secure station address the auth server hands the title. Only the class is
@@ -552,11 +566,12 @@ mod tests {
     #[test]
     fn routes_are_built_without_any_game_resolver_redirect() {
         let pando = set(&[[203, 0, 114, 1], [203, 0, 114, 2]]);
-        let expected = Some(RouteSet { auth: Ipv4Addr::new(203, 0, 114, 1), nat: [Ipv4Addr::new(203, 0, 114, 1), Ipv4Addr::new(203, 0, 114, 2)] });
+        let expected = [Ipv4Addr::new(203, 0, 114, 1), Ipv4Addr::new(203, 0, 114, 2)];
         // The game's resolver answered nothing (Eden refuses Nintendo's names), answered the
         // retail servers (no redirect, hardware), or redirected to Pando (eden-nx): the same routes.
         for retail in [Addresses::default(), set(&[[198, 51, 101, 9]]), set(&[[203, 0, 114, 2]])] {
-            assert_eq!(visit_routes(&retail, &pando), expected, "{retail:?}");
+            let routes = visit_routes(&retail, &pando).unwrap();
+            assert_eq!((routes.auth, routes.nat), (expected[0], expected), "{retail:?}");
         }
         // The routes are always Pando's own: none of the retail answer is ever taken.
         let routes = visit_routes(&set(&[[203, 0, 114, 2]]), &pando).unwrap();
@@ -779,6 +794,7 @@ mod tests {
             auth: Ipv4Addr::new(203, 0, 114, 3),
             // P2 C20d: the secondary is Pando's next distinct address in its own answer.
             nat: [Ipv4Addr::new(203, 0, 114, 3), Ipv4Addr::new(203, 0, 114, 1)],
+            retail_only: [None; MAX_ADDRESSES],
         }));
         // One Pando address: the secondary is that same Pando host, never unspecified and never
         // an address from the game's resolver (retail) answer.

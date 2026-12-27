@@ -533,6 +533,13 @@ pub(in crate::runtime::quickplay) fn pando_record_mapped_secure(
     PROVIDER.routes.record_mapped_handoff_checked(bound.key(), guest, port)
 }
 
+/// A late loss of login can undo only this callback's own publication.
+pub(in crate::runtime::quickplay) fn pando_revoke_handoff(
+    bound: crate::relay::quickplay::service::BoundService, generation: u32,
+) {
+    PROVIDER.routes.revoke_handoff(bound.key(), generation);
+}
+
 /// A declined fixed datagram's class (P2 C18): the Secure station's tuple, else a peer. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_declined_secure(
     bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,
@@ -550,9 +557,9 @@ pub(in crate::runtime::quickplay) fn pando_secure_target(
 /// `station_ip` hook, P2 C20: a literal the game kept during this visit's live login becomes a
 /// peer of the current Secure station generation. Lock-free, no allocation.
 pub(in crate::runtime::quickplay) fn pando_admit_peer(
-    bound: crate::relay::quickplay::service::BoundService, literal: std::net::Ipv4Addr,
+    bound: crate::relay::quickplay::service::BoundService, literal: std::net::Ipv4Addr, generation: Option<u32>,
 ) -> crate::relay::quickplay::pando::visit::StreamNote {
-    PROVIDER.routes.peer_from_station(bound.key(), literal)
+    PROVIDER.routes.peer_from_station(bound.key(), literal, generation)
 }
 
 /// `station_ip` hook: a converted literal routes only through this visit's table. Lock-free.

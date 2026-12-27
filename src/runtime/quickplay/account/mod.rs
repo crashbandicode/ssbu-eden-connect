@@ -254,12 +254,12 @@ impl Provider {
     /// Publishes the Pando visit's auth and NAT addresses for the hooks. Editor thread, at
     /// visit entry. `current` is checked under the publication lock, which withdrawal also
     /// takes after clearing the routes, so a publication racing withdrawal cannot outlive it.
-    pub(super) fn publish_pando_routes(&self, bound: BoundService, auth: std::net::Ipv4Addr,
-                                       nat: [std::net::Ipv4Addr; 2], current: impl Fn() -> bool) -> io::Result<()> {
+    pub(super) fn publish_pando_routes(&self, bound: BoundService, routes: crate::relay::quickplay::pando::RouteSet,
+                                       current: impl Fn() -> bool) -> io::Result<()> {
         if bound.service != ServiceId::Pando { return Err(io::ErrorKind::InvalidInput.into()); }
         let _active = self.fixture.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
         if !current() { return Err(io::ErrorKind::Interrupted.into()); }
-        if !self.routes.publish(bound.key(), auth, nat) { return Err(io::ErrorKind::AlreadyExists.into()); }
+        if !self.routes.publish_visit(bound.key(), routes) { return Err(io::ErrorKind::AlreadyExists.into()); }
         Ok(())
     }
 
@@ -272,7 +272,7 @@ impl Provider {
         if bound.service != ServiceId::Pando { return Err(io::ErrorKind::InvalidInput.into()); }
         let key = u64::from(bound.generation.get());
         let live = || attempt.is(key) && current();
-        let result = self.publish_pando_routes(bound, routes.auth, routes.nat, live).and_then(|()|
+        let result = self.publish_pando_routes(bound, routes, live).and_then(|()|
             self.publish_pando(bound, fresh.account, fresh.country, fresh.envelope.bytes(), expires_at, live));
         if result.is_err() {
             crate::relay::quickplay::pando::visit::retire(attempt, key, || self.withdraw(Owner::Service(bound)));
@@ -518,7 +518,7 @@ mod hooks;
 mod stock;
 #[cfg(target_os = "switch")]
 pub(super) use hooks::{convert_station, with_companion, install, publish, publish_companion, publish_pando,
-    publish_pando_visit, pando_admit_peer, pando_clears_verification, pando_convert, pando_datagram, pando_login_live, pando_nat, pando_record_secure, pando_record_mapped_secure, pando_declined_secure, pando_secure_target, pando_secure, pando_station_name, pando_stream, pando_stream_check, revoke_pando_login, warm,
+    publish_pando_visit, pando_admit_peer, pando_revoke_handoff, pando_clears_verification, pando_convert, pando_datagram, pando_login_live, pando_nat, pando_record_secure, pando_record_mapped_secure, pando_declined_secure, pando_secure_target, pando_secure, pando_station_name, pando_stream, pando_stream_check, revoke_pando_login, warm,
     withdraw};
 
 #[cfg(test)]
@@ -1021,8 +1021,9 @@ mod tests {
             let bound = pando(5);
             let scope = Scope::Internal(Owner::Service(bound));
             let mut renewal = Renewal::new(40, 100);
-            provider.publish_pando_routes(bound, Ipv4Addr::new(203, 0, 113, 10),
-                [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED], || true).unwrap();
+            let routes = crate::relay::quickplay::pando::RouteSet::fixture(Ipv4Addr::new(203, 0, 113, 10),
+                [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED]);
+            provider.publish_pando_routes(bound, routes, || true).unwrap();
             provider.publish_pando(bound, 1, *b"US", b"env", 100, || true).unwrap();
             let pending = provider.pando_login(scope, 40).unwrap();
             let (_, borrowed) = pending.credentials(40).unwrap();
@@ -1044,15 +1045,16 @@ mod tests {
         use std::net::Ipv4Addr;
         const AUTH: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
         const NAT: [Ipv4Addr; 2] = [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED];
+        const ROUTES: crate::relay::quickplay::pando::RouteSet = crate::relay::quickplay::pando::RouteSet::fixture(AUTH, NAT);
         let provider = Provider::new();
         let bound = pando(5);
         let key = bound.key();
         let live = Scope::Internal(Owner::Service(bound));
-        assert_eq!(provider.publish_pando_routes(bound, AUTH, NAT, || false).unwrap_err().kind(), io::ErrorKind::Interrupted);
-        assert_eq!(provider.publish_pando_routes(visit_bound(5), AUTH, NAT, || true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(provider.publish_pando_routes(bound, ROUTES, || false).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(provider.publish_pando_routes(visit_bound(5), ROUTES, || true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(provider.routes.auth(key), None);
-        provider.publish_pando_routes(bound, AUTH, NAT, || true).unwrap();
-        assert_eq!(provider.publish_pando_routes(pando(6), AUTH, NAT, || true).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        provider.publish_pando_routes(bound, ROUTES, || true).unwrap();
+        assert_eq!(provider.publish_pando_routes(pando(6), ROUTES, || true).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         provider.publish_pando(bound, 1, *b"US", b"env", 100, || true).unwrap();
         assert_eq!((provider.routes.auth(key), provider.routes.nat(key, 0), provider.routes.nat(key, 1)),
                    (Some(AUTH), Some(NAT[0]), None));
@@ -1068,10 +1070,10 @@ mod tests {
         assert!(provider.pando_login(live, 10).is_none());
         assert_eq!(provider.utility_country(Owner::Service(bound)), Route::Closed);
         // Routes published without an envelope are withdrawn too, and the next visit can publish.
-        provider.publish_pando_routes(pando(6), AUTH, NAT, || true).unwrap();
+        provider.publish_pando_routes(pando(6), ROUTES, || true).unwrap();
         provider.withdraw(Owner::Service(pando(6)));
         assert!(!provider.routes.owner_is(pando(6).key()));
-        provider.publish_pando_routes(pando(7), AUTH, NAT, || true).unwrap();
+        provider.publish_pando_routes(pando(7), ROUTES, || true).unwrap();
         assert!(provider.routes.owner_is(pando(7).key()));
     }
 
@@ -1097,11 +1099,11 @@ mod tests {
         provider.publish_pando_visit(visit, routes, &fresh, 100, &attempt, || true).unwrap();
         assert!(provider.routes.record_mapped_handoff(key, Ipv4Addr::LOCALHOST, 60002).is_some());
         for ip in retail_ips {
-            assert_eq!(provider.routes.peer_from_station(key, ip), StreamNote::PeerTable);
+            assert_eq!(provider.routes.peer_from_station(key, ip, Some(1)), StreamNote::PeerTable);
             assert_eq!(provider.routes.datagram(key, SocketAddrV4::new(ip, 4000)), None);
         }
         let opponent = Ipv4Addr::new(198, 51, 101, 11);
-        assert_eq!(provider.routes.peer_from_station(key, opponent), StreamNote::PeerAdmitted);
+        assert_eq!(provider.routes.peer_from_station(key, opponent, Some(1)), StreamNote::PeerAdmitted);
         assert!(provider.routes.datagram(key, SocketAddrV4::new(opponent, 4000)).is_some());
     }
 
@@ -1109,8 +1111,8 @@ mod tests {
     fn a_pando_visit_publication_unwinds_on_error_and_is_tried_once() {
         use crate::relay::quickplay::pando::{visit::{AttemptCell, retire}, RouteSet};
         use std::{cell::Cell, net::Ipv4Addr};
-        const ROUTES: RouteSet = RouteSet { auth: Ipv4Addr::new(203, 0, 113, 10),
-                                            nat: [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED] };
+        const ROUTES: RouteSet = RouteSet::fixture(Ipv4Addr::new(203, 0, 113, 10),
+            [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED]);
         let fresh = crate::https::pando::live::Fresh { account: 1, country: *b"US", requested_at: 0,
             envelope: crate::https::Scratch::concat(&[&b"env"[..]]), lifetime: 3600 };
         let live = |bound: BoundService| Scope::Internal(Owner::Service(bound));

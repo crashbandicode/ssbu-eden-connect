@@ -570,7 +570,7 @@ mod tests {
         let record = body.find("account::pando_record_secure(bound, ip, port)").unwrap();
         let after = body.find("(Ok((_, form, _)), Ok(_)) if pando_login() == Some(bound) => form,").unwrap();
         assert!(record < after);
-        assert!(body[after..].contains("account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0)"));
+        assert!(body[after..].contains("account::pando_revoke_handoff(bound, generation)"));
         // Either form goes through the one pure classifier; every outcome is counted once.
         assert!(body.contains("pando::secure_endpoint(cache, text)"));
         assert_eq!(body.matches("pando_station_note(").count(), 3);
@@ -585,10 +585,9 @@ mod tests {
         assert!(!body.contains("pando_secure(") && !body.contains(".auth("), "the hook never picks an address");
         // P2 C20b: a declined handoff takes the class of the table check that closed it while
         // the login is live, else the lost login; the class comes after the revoke.
-        let declined = body.find("let _ = account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0);").unwrap();
-        let class = body.find("Err(miss) if pando_login() == Some(bound) => StreamNote::handoff_miss(miss),").unwrap();
-        assert!(declined < class);
-        assert!(body.contains("_ => StreamNote::SecureOwner,"));
+        assert!(body.contains("(Ok(_), Err(miss)) if pando_login() == Some(bound) => StreamNote::handoff_miss(miss),"));
+        assert_eq!(body.matches("account::pando_record_secure(").count(), 1);
+        assert!(body.contains("(Ok(_), Err(_)) => StreamNote::SecureOwner,"));
         assert!(!body.contains("pando_is_visit_host") && !body.contains("SecurePort }"));
         // The text read is bounded and in place: no lock, allocation, lookup or log text.
         for banned in ["lock(", "Vec", "String", "format!", "Box", "resolve", "event(", "CStr::from_ptr", "with_companion"] {
@@ -604,6 +603,7 @@ mod tests {
         assert!(hook.contains("station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Secure)"));
         // A literal the table does not route is counted at the station parser.
         let parser = &names[names.find("unsafe fn station_ip(").unwrap()..names.find("// Both callers of the numeric parser").unwrap()];
+        assert!(parser.find("account::pando_secure(visit)").unwrap() < parser.find("account::pando_convert(visit, ip)").unwrap());
         let literal = &parser[parser.find("account::pando_convert(visit, ip)").unwrap()..parser.find("// A name (P2 C16)").unwrap()];
         assert!(literal.contains("StreamNote::StationLiteral"));
         // A literal the table does not route keeps its native conversion only when it is global
@@ -614,7 +614,7 @@ mod tests {
         assert!(!literal.contains("record_"));
         // P2 C20: only a kept literal (live login) is offered as a peer, once per kept class;
         // a stopped literal and a name never are.
-        assert_eq!(literal.matches("account::pando_admit_peer(visit, ip)").count(), 2);
+        assert_eq!(literal.matches("account::pando_admit_peer(visit, ip, generation)").count(), 2);
         let stopped = literal.find("StreamNote::StationLiteral").unwrap();
         assert!(literal.rfind("account::pando_admit_peer(").unwrap() < stopped);
         let name = &parser[parser.find("// A name (P2 C16)").unwrap()..];
@@ -747,8 +747,8 @@ mod tests {
         assert!(arm.contains("fixed_stream(bound, object as *mut u8, Some(target)) }) else { return fail(13) }"));
     }
 
-    const ROUTES: RouteSet = RouteSet { auth: Ipv4Addr::new(203, 0, 113, 1),
-                                        nat: [Ipv4Addr::new(203, 0, 113, 2), Ipv4Addr::UNSPECIFIED] };
+    const ROUTES: RouteSet = RouteSet::fixture(Ipv4Addr::new(203, 0, 113, 1),
+        [Ipv4Addr::new(203, 0, 113, 2), Ipv4Addr::UNSPECIFIED]);
 
     #[test]
     fn carried_routes_reach_the_open_once() {
@@ -910,10 +910,10 @@ mod tests {
         // Pando's routes have one writer, for a Pando bound only: under NSO or OpenSmash their
         // owner stays 0 and every Pando hook arm refuses.
         let account = include_str!("../../../runtime/quickplay/account/mod.rs");
-        assert_eq!(account.matches("self.routes.publish(").count(), 1);
+        assert_eq!(account.matches("self.routes.publish_visit(").count(), 1);
         let writer = &account[account.find("fn publish_pando_routes(").unwrap()..account.find("fn publish_pando_visit(").unwrap()];
         assert!(writer.contains("if bound.service != ServiceId::Pando { return Err("));
-        assert!(writer.find("bound.service != ServiceId::Pando").unwrap() < writer.find("self.routes.publish(").unwrap());
+        assert!(writer.find("bound.service != ServiceId::Pando").unwrap() < writer.find("self.routes.publish_visit(").unwrap());
 
         // The live visit is a routed private visit, not Nintendo's native route.
         let mode = include_str!("../../../runtime/mode_provider.rs");
