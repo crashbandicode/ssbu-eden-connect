@@ -12,10 +12,11 @@
 //! At a change of service, after the old one is parked, drained and retired and before the new
 //! route opens, SSC zeroes the address bytes and the port of both static objects, so the next NAT
 //! step asks both names again through the new service's own answer. The queue count is zeroed
-//! too, only while the checker and its member both exist and every condition that excludes a
-//! running NAT step holds at that very place (`quiet`). Otherwise only the static objects are
-//! zeroed: static storage is never freed, so that write is safe under any timing. A boot that
-//! never changes service never writes there. No hook.
+//! too while the checker and its member both exist. Both writes happen only while every
+//! condition that excludes a running NAT step holds at that very place (`quiet`). Otherwise
+//! nothing is written and the change ends there: a cleared pair beside a full queue would give
+//! the new service's first NAT step the old service's servers. A boot that never changes
+//! service never writes there. No hook.
 use super::service::ServiceId;
 
 /// The two kept NAT server address objects (Main offsets).
@@ -47,7 +48,8 @@ pub enum Reset {
     Queue,
     /// Both static objects were zeroed; the checker or its member does not exist.
     NoQueue,
-    /// Both static objects were zeroed; a condition of `quiet` did not hold, so the queue was left.
+    /// A condition of `quiet` did not hold: nothing was written, and the caller ends the change
+    /// (the route stays on the old service, whose pair and queue still agree).
     Held,
 }
 
@@ -55,11 +57,13 @@ pub enum Reset {
 /// is not busy, no native entry, ready or selected visit, and the scene is the main menu.
 pub fn on_change(memory: &mut impl Memory, base: usize, old: ServiceId, target: ServiceId, quiet: bool) -> Reset {
     if old == target { return Reset::Unchanged; }
+    // Not quiet: a NAT step could run, and a cleared pair beside a full queue would hand the new
+    // service the old service's servers. Nothing is written; the caller ends the change.
+    if !quiet { return Reset::Held; }
     for kept in KEPT {
         memory.zero(base + kept + ADDRESS, ADDRESS_LEN);
         memory.zero(base + kept + PORT, 2);
     }
-    if !quiet { return Reset::Held; }
     let checker = memory.pointer(base + CHECKER);
     let entries = if checker == 0 { 0 } else { memory.pointer(checker + ENTRIES) };
     if entries == 0 { return Reset::NoQueue; }

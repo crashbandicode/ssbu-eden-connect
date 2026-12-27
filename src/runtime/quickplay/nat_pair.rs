@@ -21,16 +21,20 @@ impl Memory for Main {
     }
 }
 
-pub(super) fn after_retire(old: ServiceId, target: ServiceId, quiet: bool) {
-    if old == target { return; }
+/// False only when the reset was held (not quiet): nothing was written, and the caller must end
+/// the change so the route stays on the old service.
+pub(super) fn after_retire(old: ServiceId, target: ServiceId, quiet: bool) -> bool {
+    if old == target { return true; }
     let Some(base) = super::teardown_native::verified_base() else {
         super::super::event("NAT pair reset skipped: Main not verified");
-        return;
+        return true;
     };
-    super::super::event(match nat_pair::on_change(&mut Main, base, old, target, quiet) {
-        Reset::Unchanged => return,
+    let reset = nat_pair::on_change(&mut Main, base, old, target, quiet);
+    super::super::event(match reset {
+        Reset::Unchanged => return true,
         Reset::Queue => "NAT pair reset: kept pair and queue",
         Reset::NoQueue => "NAT pair reset: kept pair, no queue",
-        Reset::Held => "NAT pair reset: kept pair, queue held (not quiet)",
+        Reset::Held => "NAT pair reset held (not quiet): nothing written, change ended",
     });
+    reset != Reset::Held
 }

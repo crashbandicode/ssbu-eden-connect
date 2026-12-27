@@ -362,11 +362,12 @@ impl Change {
         // its service; the editor then gives that service a new owner.
         self.retired = true;
         // F1 (Ruling 949 B): the game kept the old service's NAT server pair; the next NAT step
-        // must ask both names again. The queue is touched only while every condition that
-        // excludes a running NAT step holds here and now; otherwise only the static pair.
+        // must ask both names again. The pair and the queue are written only while every condition
+        // that excludes a running NAT step holds here and now. Otherwise nothing is written and
+        // the change ends: the route stays on the old service, never on a new one with old servers.
         let quiet = teardown::park_left(self.id) && NATIVE.load(Acquire) == 0 && READY.load(Acquire) == 0
             && SELECTED.load(Acquire) == 0 && !TEARDOWN.busy() && !save_view::busy() && local_scene::main_menu();
-        super::nat_pair::after_retire(self.old.service, self.target, quiet);
+        if !super::nat_pair::after_retire(self.old.service, self.target, quiet) { return Err("Online menu changed"); }
         if self.target == ServiceId::Nintendo {
             if !CLOCK.finish(super::super::dashboard::tick()) { return Err(CLOSED); }
             let generation = self.id.checked_add(1).and_then(std::num::NonZeroU32::new).ok_or(CLOSED)?;
