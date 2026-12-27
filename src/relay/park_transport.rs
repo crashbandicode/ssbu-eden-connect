@@ -545,11 +545,19 @@ impl Registry {
         let Some(owner) = self.owner() else {
             return Ok(None);
         };
-        Ok(s.entries
-            .iter()
-            .enumerate()
-            .position(|(i, e)| e.handle == handle && !self.gone(&s, i))
-            .map(|i| self.token(&s, owner, i)))
+        // None permits untracked SDK I/O, including Close. Prefer a replacement
+        // if one exists, but never give that permission during the native call.
+        let mut missing = Ok(None);
+        for (i, entry) in s.entries.iter().enumerate() {
+            if entry.handle != handle { continue; }
+            if !self.gone(&s, i) { return Ok(Some(self.token(&s, owner, i))); }
+            if self.closing_by_game(i, entry.serial) { missing = Err(Error::Busy); }
+        }
+        missing
+    }
+
+    fn closing_by_game(&self, i: usize, serial: u32) -> bool {
+        self.retired[i].load(SeqCst) == serial && self.finished[i].load(SeqCst) != serial
     }
 
     // The SDK can bind an untracked connection only to an untracked fd.
@@ -557,7 +565,7 @@ impl Registry {
     pub(crate) fn unowned_tls_bind(&self, connection: usize, fd: i32) -> bool {
         let Ok(s) = self.lock() else { return false };
         !s.entries.iter().enumerate().any(|(i, entry)|
-            !self.gone(&s, i)
+            (!self.gone(&s, i) || self.closing_by_game(i, entry.serial))
                 && (entry.handle == Handle::TlsConnection(connection) || entry.handle == Handle::Fd(fd)))
     }
 
