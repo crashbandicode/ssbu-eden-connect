@@ -51,10 +51,15 @@ pub struct Secure {
 /// destination is the visit's auth route address (P2 C18).
 const MAPPED: u64 = 1 << 16;
 
-/// A private, loopback or link-local literal may name a server behind NAT.
-/// This class alone does not authorize a destination.
+/// A unicast literal that is not global unicast names no public host: private, loopback,
+/// link-local, shared, benchmark, documentation, reserved or "this network". It may name a
+/// server behind NAT. This class alone does not authorize a destination: a mapped station's
+/// destination is always the visit's pinned auth address.
+///
+/// P2 C20a: the C19 traced row's Secure literal was such a special-use literal (the row's
+/// reducer counts these as local), not RFC 1918, so the narrower rule closed the handoff.
 pub fn local(ip: Ipv4Addr) -> bool {
-    ip.is_private() || ip.is_loopback() || ip.is_link_local()
+    !super::global_unicast(ip) && StationClass::of(ip) != StationClass::Unusable
 }
 
 /// The station of the auth route's stream; Secure generations start at 1.
@@ -258,7 +263,7 @@ impl PandoRoutes {
         // taken there; the auth port is never a Secure port.
         let auth = self.auth.load(Acquire);
         let usable = port != 0 && port != AUTH_PORT && auth != 0
-            && if mapped { local(ip) } else { !local(ip) && ip.to_bits() == auth };
+            && if mapped { local(ip) && ip.to_bits() != auth } else { ip.to_bits() == auth };
         let generation = previous.checked_add(1).filter(|_| usable);
         let next = self.begin_station(old, generation.unwrap_or(previous))?;
         let Some(generation) = generation else {
@@ -466,7 +471,9 @@ mod tests {
         assert!(routes.secure_target(OWNER, SocketAddrV4::new(guest, 60001)));
         assert!(!routes.secure_target(OWNER, SocketAddrV4::new(AUTH, 60001)));
         // Only a local literal maps; a global or unusable literal, or port 0, does not.
-        for (bad, port) in [(Ipv4Addr::new(203, 0, 114, 7), 60001), (Ipv4Addr::new(100, 64, 0, 1), 60001),
+        // P2 C20a: a shared-space literal is local (non-global unicast) and maps.
+        assert!(routes.record_mapped_handoff(OWNER, Ipv4Addr::new(100, 64, 0, 1), 60001).is_some());
+        for (bad, port) in [(Ipv4Addr::new(203, 0, 114, 7), 60001), (Ipv4Addr::new(224, 0, 0, 1), 60001),
                             (Ipv4Addr::UNSPECIFIED, 60001), (guest, 0)] {
             assert_eq!(routes.record_mapped_handoff(OWNER, bad, port), None, "{bad}:{port}");
             assert_eq!(routes.secure(OWNER), None, "a failed handoff revokes the station");

@@ -162,7 +162,6 @@ pub fn secure_endpoint(
         if port == 0 { return Err(N::SecurePortZero); }
         let handoff = if global_unicast(ip) { Handoff::Direct }
             else if routes::local(ip) { Handoff::Mapped }
-            else if port != routes::SECURE_PORT { return Err(N::SecurePort) }
             else { return Err(N::SecureUnusable) };
         Ok((std::net::SocketAddrV4::new(ip, port), form, handoff))
     };
@@ -698,21 +697,74 @@ mod tests {
                 let station = format!("prudps:/address={literal};port={other}");
                 assert_eq!(secure_endpoint(None, Some(station.as_bytes())), Ok((at, N::SecureText, handoff)));
             }
-            // An unusable literal on another port keeps the existing `port` class.
-            let station = format!("prudps:/address=100.64.0.1;port={other}");
-            assert_eq!(secure_endpoint(None, Some(station.as_bytes())), Err(N::SecurePort));
         }
-        // Anything else that is not global unicast (as C14b's routes) stays unusable, in either form.
-        for bad in [[100, 64, 0, 1],
-                    [192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1], [198, 18, 0, 1], [224, 0, 0, 1],
-                    [240, 0, 0, 1], [255, 255, 255, 255], [0, 1, 2, 3]] {
+        // P2 C20a: every other unicast literal that is not global unicast (shared, benchmark,
+        // documentation, reserved, "this network") is a mapped endpoint too, on any non-zero
+        // port; only a non-unicast literal stays unusable, on any port.
+        for special in SPECIAL_USE {
+            let special = Ipv4Addr::from(special);
+            assert!(!global_unicast(special) && routes::local(special), "{special}");
+            for port in [1, 60001, 60002, u16::MAX] {
+                let at = SocketAddrV4::new(special, port);
+                assert_eq!(secure_endpoint(Some((special, port)), None), Ok((at, N::SecureCache, Handoff::Mapped)));
+                let text = format!("prudps:/address={special};port={port}");
+                assert_eq!(secure_endpoint(None, Some(text.as_bytes())), Ok((at, N::SecureText, Handoff::Mapped)));
+            }
+        }
+        for bad in [[224, 0, 0, 1], [239, 255, 255, 250], [255, 255, 255, 255], [0, 0, 0, 0]] {
             let bad = Ipv4Addr::from(bad);
-            assert!(!global_unicast(bad), "{bad}");
-            assert_eq!(secure_endpoint(Some((bad, 60001)), None), Err(N::SecureUnusable), "{bad}");
-            let text = format!("prudps:/address={bad};port=60001");
-            assert_eq!(secure_endpoint(None, Some(text.as_bytes())), Err(N::SecureUnusable), "{bad}");
+            assert!(!global_unicast(bad) && !routes::local(bad), "{bad}");
+            for port in [1, 60001, 60002] {
+                let text = format!("prudps:/address={bad};port={port}");
+                assert_eq!(secure_endpoint(None, Some(text.as_bytes())), Err(N::SecureUnusable), "{bad}");
+            }
+            if !bad.is_unspecified() {
+                assert_eq!(secure_endpoint(Some((bad, 60001)), None), Err(N::SecureUnusable), "{bad}");
+            }
         }
         assert!(global_unicast(ip));
+    }
+
+    /// Unicast literals that are neither global unicast nor RFC 1918, loopback or link-local:
+    /// the ranges the C19 row's reducer counts as `local` beyond those, plus shared space.
+    pub(super) const SPECIAL_USE: [[u8; 4]; 9] = [[100, 64, 0, 1], [192, 0, 0, 1], [192, 0, 2, 1],
+        [198, 18, 0, 1], [198, 19, 255, 254], [198, 51, 100, 1], [203, 0, 113, 1], [240, 0, 0, 1], [0, 1, 2, 3]];
+
+    /// P2 C20a, the C19 traced row's real order: the visit publishes its routes at entry (option
+    /// B: primary NAT is the auth host), the auth stream runs, and the Secure handoff arrives with
+    /// an incomplete numeric cache (zero address, zero port) and a text literal of a special-use
+    /// range on a port that differs from the native one. C19's tests used only RFC 1918 literals;
+    /// the row's literal was outside them, so `secure_endpoint` closed it as `port` before the
+    /// table was asked. Now it maps to the pinned host on the reply's port, and nothing else.
+    #[test]
+    fn the_c19_rows_special_use_literal_maps_to_the_pinned_host_on_the_replys_port() {
+        use routes::{PandoRoutes, Stream, SECURE_PORT};
+        use std::net::SocketAddrV4;
+        const OWNER: u64 = 0x5a5a_c019;
+        let host = Ipv4Addr::new(203, 0, 114, 20);
+        let routes = PandoRoutes::new();
+        assert!(routes.publish(OWNER, host, [host, Ipv4Addr::UNSPECIFIED]));
+        assert_eq!(routes.station_name(OWNER, super::AUTH_NAME.to_bytes()), Some(host), "the auth leg ran first");
+        let mut generation = 0;
+        for special in SPECIAL_USE {
+            let literal = Ipv4Addr::from(special);
+            let port = SECURE_PORT + 7;
+            let text = format!("prudps:/address={literal};port={port};CID=1;PID=2;sid=1;stream=10;type=2");
+            let (address, form, handoff) = secure_endpoint(Some((Ipv4Addr::UNSPECIFIED, 0)), Some(text.as_bytes())).unwrap();
+            assert_eq!((address, form, handoff), (SocketAddrV4::new(literal, port), visit::StreamNote::SecureText, Handoff::Mapped));
+            generation += 1;
+            assert_eq!(routes.record_mapped_handoff(OWNER, literal, port), Some(generation), "{literal}");
+            let url = format!("https://{literal}:{port}/");
+            assert_eq!(routes.stream_url(OWNER, &url), Some(Stream { address: SocketAddrV4::new(host, port), station: generation }));
+            assert_eq!(routes.convert(OWNER, literal), crate::relay::quickplay::eden_nso::Conversion::Route(literal));
+            assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)), "verification stays on");
+            assert_eq!(routes.datagram(OWNER, SocketAddrV4::new(host, port)), None, "Secure stays stream-only");
+            assert_eq!(routes.datagram(OWNER, SocketAddrV4::new(literal, port)), None);
+            // The literal never becomes a direct destination.
+            assert_eq!(routes.record_handoff(OWNER, literal, port), None);
+            assert!(routes.record_mapped_handoff(OWNER, literal, port).is_some());
+            generation += 1;
+        }
     }
 
     #[test]
