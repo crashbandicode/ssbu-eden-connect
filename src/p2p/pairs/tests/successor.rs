@@ -34,6 +34,9 @@ fn sever(room: &mut Room, a: usize, b: usize) {
     assert!(room.send(a, &packet));
     room.now += ACK_WAIT_MS;
     room.pass();
+    // Ruling 1003 B2: the second strike needs a packet that went only straight.
+    let packet = room.packet(a, b, b"lost, straight");
+    assert!(room.send(a, &packet));
     room.now += ACK_WAIT_MS;
     room.pass();
     assert!(!direct(room, a, b) && !direct(room, b, a), "the pair fell back");

@@ -1,5 +1,5 @@
 //! Planned transition of surviving pair links to room-scoped ownership.
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, atomic::{AtomicBool, Ordering}};
 
 use sha2::{Digest, Sha256};
 
@@ -37,6 +37,7 @@ pub struct RetainedPairs {
     chair_stays: bool,
     candidate_slot: u8,
     retired: bool,
+    retirement: Option<Arc<AtomicBool>>,
 }
 
 impl RetainedPairs {
@@ -64,6 +65,7 @@ impl RetainedPairs {
             chair_stays: survivors.contains(&Some(snapshot.planned_chair?)),
             candidate_slot: survivors.iter().position(|id| *id == Some(plan.candidate))? as u8,
             retired: false,
+            retirement: Some(Arc::new(AtomicBool::new(false))),
         })
     }
 
@@ -143,7 +145,7 @@ impl RetainedPairs {
         {
             return false;
         }
-        self.retired = true;
+        self.record_retirement();
         true
     }
 
@@ -151,14 +153,26 @@ impl RetainedPairs {
         if self.retired || retirement.as_bytes()[32..64] != self.transfer.digest {
             return false;
         }
-        self.retired = true;
+        self.record_retirement();
         true
+    }
+
+    fn record_retirement(&mut self) {
+        self.retired = true;
+        if let Some(witness) = &self.retirement {
+            witness.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn retirement_witness(&self) -> Weak<AtomicBool> {
+        self.retirement.as_ref().map_or_else(Weak::new, Arc::downgrade)
     }
 
     pub fn remove(&mut self, member: MemberId) {
         if let Some(slot) = self.survivors.iter_mut().find(|slot| **slot == Some(member)) {
             *slot = None;
             self.boundary_life = Weak::new();
+            self.retirement = None;
             self.links.retain(|link| !link.identity.members.contains(&member));
         }
     }

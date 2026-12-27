@@ -25,6 +25,11 @@ impl Budget {
         self.0.peak.fetch_max(old+charge,Relaxed);
         Some(Packet::reliable(Box::new(Retained{data:data.into(),totals:self.0.clone(),charge})))
     }
+    /// Ruling 1005 B: whether `count` more packets of `len` bytes, charged as `packet`
+    /// charges them, keep the live charge at or below half of the limit.
+    pub fn half_holds(&self,count:usize,len:usize)->bool {
+        count.checked_mul(len.max(128)).and_then(|n| self.0.live.load(Relaxed).checked_add(n)).is_some_and(|n| n<=LIMIT/2)
+    }
     pub fn stats(&self)->(usize,usize){(self.0.peak.load(Relaxed),self.0.refused.load(Relaxed))}
 }
 #[cfg(test)]
@@ -37,5 +42,15 @@ mod tests {
         let transport=packet.clone();drop(packet);
         assert!(b.packet(&[1]).is_none());drop(transport);
         assert!(b.packet(&[1]).is_some());assert_eq!(b.stats(),(LIMIT,1));
+    }
+    #[test]
+    fn half_holds_counts_each_packet_as_charged_up_to_half_the_limit(){
+        let b=Budget::default();
+        assert!(b.half_holds(LIMIT/2/128,1) && !b.half_holds(LIMIT/2/128+1,1));
+        let held=b.packet(&vec![0;LIMIT/2-1000]).unwrap();
+        assert!(b.half_holds(2,500) && !b.half_holds(3,500));
+        assert!(!b.half_holds(usize::MAX,2));
+        drop(held);
+        assert!(b.half_holds(3,500));
     }
 }

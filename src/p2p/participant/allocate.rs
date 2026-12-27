@@ -57,7 +57,7 @@ use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_GRANT_BYTES},
     pair_session::{PairSession, PAIR_OVERHEAD},
     reachability::{Collection, Reports, CONTEXT_BYTES, REPORT_BYTES},
-    relay::{Consent, ReleaseReceipt, RouteOption, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES},
+    relay::{Consent, RelayHubRtt, ReleaseReceipt, RouteOption, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES},
     wire_view::{self, FrameView, MemberKind, PairKind},
 };
 
@@ -259,6 +259,15 @@ pub(crate) struct Routes {
     pub(super) notices: [Option<(ReleaseReceipt, u8)>; 3],
     /// Releases that found every notice place taken: its two members were not told.
     pub(crate) untold: u32,
+    /// Ruling 1007 4: the creator's ENet round trip to each seated member, this pass (0:
+    /// no sample). The core's hub-RTT bound reads the two endpoints' figures.
+    hub_rtt: [(Id, u16); MEMBERS],
+    /// Pairs left on the hub because every measured candidate was slower than the creator by
+    /// more than the bound, and the last such pair's sums (refused, selected; 0 = none).
+    pub(crate) rtt_refused: u32,
+    pub(crate) rtt_sums: (u32, u32),
+    /// The sums last written to the log (Ruling 1011 C3).
+    rtt_shown: (u32, u32),
 }
 
 /// The open reachability collection (Ruling 814): the core's reports for it, and which
@@ -276,7 +285,7 @@ impl Routes {
         Self {
             evidence: Evidence::default(), fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
             reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, opened: None, asking: None, collections: 0, asked: 0, reached: 0,
-            released: 0, unreleased: 0, notices: [None, None, None], untold: 0,
+            released: 0, unreleased: 0, notices: [None, None, None], untold: 0, hub_rtt: [([0; 16], 0); MEMBERS], rtt_refused: 0, rtt_sums: (0, 0), rtt_shown: (0, 0),
         }
     }
 
@@ -499,7 +508,9 @@ impl consent::Coordinator {
     /// admitted, current seats) without one. Never an endpoint, never the coordinator, never
     /// a non-consenting or half-proved member. How many allocations it made.
     #[inline(never)]
-    pub(crate) fn select(&mut self, seated: &[Id], entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> u32 {
+    pub(crate) fn select(&mut self, seated: &[Id], hub_rtt: &[(Id, u16)], entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> u32 {
+        self.routes.hub_rtt = [([0; 16], 0); MEMBERS];
+        for (slot, entry) in self.routes.hub_rtt.iter_mut().zip(hub_rtt) { *slot = *entry; }
         let roster = self.roster;
         let consent = self.pool.consent();
         let members = roster.members();
@@ -556,10 +567,17 @@ impl consent::Coordinator {
                     candidates[count] = Some(*relay);
                     count += 1;
                 }
-                let chosen = (count > 0).then(|| self.pool.allocate_reported([*first, *second], &options[..count], None, now, &mut fill)).flatten();
+                // Ruling 1007 4: not slower than the creator by more than one frame one way.
+                let rtt_of = |id: &Id| self.routes.hub_rtt.iter().find(|(member, _)| member == id).map_or(0, |(_, ms)| *ms);
+                let mut rtt = RelayHubRtt { hub_rtt_ms: [rtt_of(first), rtt_of(second)], ..RelayHubRtt::default() };
+                let chosen = (count > 0).then(|| self.pool.allocate_reported_with_hub_rtt([*first, *second], &options[..count], None, now, &mut rtt, &mut fill)).flatten();
                 let Some(slot) = chosen else {
                     // The pair stays on the creator hub, exactly as without relaying.
                     self.routes.hub = self.routes.hub.saturating_add(1);
+                    if rtt.rejected_sum_ms != 0 {
+                        self.routes.rtt_refused = self.routes.rtt_refused.saturating_add(1);
+                        self.routes.rtt_sums = (rtt.rejected_sum_ms, rtt.selected_sum_ms);
+                    }
                     continue;
                 };
                 // The serial is read before any grant goes out.
@@ -614,11 +632,19 @@ impl consent::Coordinator {
 
     /// The allocation slots in use (at most the pool's own three).
     pub(crate) fn allocations(&self) -> usize { self.routes.granted.len() }
+
+    /// Ruling 1011 C3: the sums (lowest candidate sum the bound excluded, chosen sum) of the
+    /// last pair the round-trip bound left on the creator's path, once per new pair of sums.
+    pub(crate) fn hub_rtt_kept(&mut self) -> Option<(u32, u32)> {
+        let sums = self.routes.rtt_sums;
+        (sums != (0, 0) && sums != self.routes.rtt_shown).then(|| { self.routes.rtt_shown = sums; sums })
+    }
 }
 
 #[cfg(test)]
 impl consent::Coordinator {
     pub(crate) fn routes(&self) -> &Routes { &self.routes }
+    pub(crate) fn routes_mut(&mut self) -> &mut Routes { &mut self.routes }
     /// Fix the pool clock at `now` (report pacing is the core's, on this clock).
     pub(crate) fn at(&mut self, now: u64) { self.routes.fixed = Some(now); }
 }

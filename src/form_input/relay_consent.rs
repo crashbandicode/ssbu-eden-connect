@@ -6,8 +6,10 @@
 //! it only on a toggle: all on the room worker, never from a game hook. The frame sees the
 //! value only through the editor's labels, read with `try_lock`.
 //!
-//! In this step the row only records and shows consent: nothing forwards yet, and no other
-//! code reads the value.
+//! The room worker hands the value to the guest's links on every pass (`Links::relay_consent`,
+//! steps S3-S5). With it On and a grant from the room's coordinator, this console forwards one
+//! other pair's frames: their one-to-one packets and, since Ruling 1006 (G7), their gameplay
+//! stream.
 //!
 //! The two player-facing texts are the approved ones, word for word; SSC's wording is the
 //! reference for Eden's. Ruling 803 approves the state suffix and passing status.

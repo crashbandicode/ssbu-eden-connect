@@ -3,15 +3,16 @@
 use std::{ffi::c_void, ptr, slice};
 
 use super::{Endpoint, INVALID, NO_RESULT, OK, RandomFill, random};
-use super::multi_pair::RosterInfo;
+use super::multi_pair::{PairResult, RosterInfo};
 use crate::secure::{
     authority::AuthorityRoster,
     member_control::{MemberControl, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES, RELAY_INTENT_BYTES},
     reachability::Reports,
     roster_limits::MAX_ROOM_MEMBERS,
-    pair_session::PairSession,
+    pair_session::{PairSession, PAIR_PAYLOAD_MAX, STREAM_PAYLOAD_MAX},
     relay::{self, AllocationPool, Consent, EndpointPath, FrameClass, MAX_FRAME, MAX_INNER,
-        RelayForwarder, RouteOption, Standby, StandbyAssignment, FeedbackStats, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, ReleaseReceipt},
+        RelayForwarder, RouteOption, Standby, StandbyAssignment, FeedbackStats,
+        RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, RelayHubRtt, ReleaseReceipt, StreamForwardStats},
 };
 
 fn result(value: bool) -> u32 {
@@ -149,14 +150,82 @@ pub unsafe extern "C" fn eden_room_m3b_relay_allocate_reported(
     options: *const RouteOption, count: usize, standby: *const Standby, now: u64,
     entropy: Option<RandomFill>, context: *mut c_void, out: *mut RelayChoice,
 ) -> u32 {
+    unsafe {
+        allocate_reported(pool, members, options, count, standby, now, entropy, context,
+            &mut RelayHubRtt::default(), out)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_allocate_reported_with_hub_rtt(
+    pool: *mut AllocationPool, members: *const [[u8; 16]; 2],
+    options: *const RouteOption, count: usize, standby: *const Standby, now: u64,
+    entropy: Option<RandomFill>, context: *mut c_void, rtt: *mut RelayHubRtt, out: *mut RelayChoice,
+) -> u32 {
+    if !out.is_null() {
+        unsafe { out.write(RelayChoice { slot: 0, serial: 0 }) };
+    }
+    if rtt.is_null() {
+        return INVALID;
+    }
+    // Callers initialize only the input legs. Write the result fields
+    // through raw pointers before any validation can fail.
+    let mut measured = RelayHubRtt {
+        hub_rtt_ms: unsafe { ptr::addr_of!((*rtt).hub_rtt_ms).read() },
+        ..RelayHubRtt::default()
+    };
+    unsafe {
+        ptr::addr_of_mut!((*rtt).rejected_sum_ms).write(0);
+        ptr::addr_of_mut!((*rtt).selected_sum_ms).write(0);
+    }
+    let status = unsafe {
+        allocate_reported(pool, members, options, count, standby, now, entropy, context, &mut measured, out)
+    };
+    unsafe {
+        ptr::addr_of_mut!((*rtt).rejected_sum_ms).write(measured.rejected_sum_ms);
+        ptr::addr_of_mut!((*rtt).selected_sum_ms).write(measured.selected_sum_ms);
+    }
+    status
+}
+
+#[cfg(test)]
+#[test]
+fn relay_hub_rtt_ffi_clears_uninitialized_outputs_on_invalid_arguments() {
+    use std::mem::MaybeUninit;
+
+    let mut rtt = MaybeUninit::<RelayHubRtt>::uninit();
+    let rtt_ptr = rtt.as_mut_ptr();
+    let mut choice = MaybeUninit::<RelayChoice>::uninit();
+    let result = unsafe {
+        ptr::addr_of_mut!((*rtt_ptr).hub_rtt_ms).write([22, 16]);
+        eden_room_m3b_relay_allocate_reported_with_hub_rtt(
+            ptr::null_mut(), ptr::null(), ptr::null(), 0, ptr::null(), 0, None,
+            ptr::null_mut(), rtt_ptr, choice.as_mut_ptr(),
+        )
+    };
+    assert_eq!(result, INVALID);
+    let rtt = unsafe { rtt.assume_init() };
+    let choice = unsafe { choice.assume_init() };
+    assert_eq!(rtt.hub_rtt_ms, [22, 16]);
+    assert_eq!((rtt.rejected_sum_ms, rtt.selected_sum_ms), (0, 0));
+    assert_eq!((choice.slot, choice.serial), (0, 0));
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn allocate_reported(
+    pool: *mut AllocationPool, members: *const [[u8; 16]; 2],
+    options: *const RouteOption, count: usize, standby: *const Standby, now: u64,
+    entropy: Option<RandomFill>, context: *mut c_void, rtt: &mut RelayHubRtt, out: *mut RelayChoice,
+) -> u32 {
     let (Some(pool), Some(members), Some(entropy)) = (
         unsafe { pool.as_mut() }, unsafe { members.as_ref() }, entropy,
     ) else { return INVALID; };
     if count == 0 || count > MAX_ROOM_MEMBERS || options.is_null() || out.is_null() { return INVALID; }
     let options = unsafe { slice::from_raw_parts(options, count) };
     let standby = unsafe { standby.as_ref() };
-    let Some(slot) = pool.allocate_reported(*members, options, standby, now, &mut random(entropy, context))
-        else { return NO_RESULT; };
+    let Some(slot) = pool.allocate_reported_with_hub_rtt(
+        *members, options, standby, now, rtt, &mut random(entropy, context),
+    ) else { return NO_RESULT; };
     let serial = if standby.is_some() { pool.standby_serial(slot) } else { pool.allocation_serial(slot) };
     let Some(serial) = serial else { return NO_RESULT; };
     unsafe { out.write(RelayChoice { slot: u32::from(slot), serial }) };
@@ -367,6 +436,7 @@ impl RelayState {
 }
 
 #[repr(C)]
+#[derive(Default)]
 pub struct RelayOutput {
     endpoint: Endpoint,
     size: u32,
@@ -460,6 +530,83 @@ pub unsafe extern "C" fn eden_room_m3b_relay_open(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_stream_seal(
+    path: *mut EndpointPath, pair: *mut PairSession, leg: *mut PairSession,
+    state: *const RelayState, input: *const u8, count: usize, now: u64,
+    frame: *mut [u8; MAX_FRAME], out: *mut RelayOutput,
+) -> u32 {
+    if input.is_null() || !(1..=STREAM_PAYLOAD_MAX).contains(&count) {
+        if !out.is_null() { unsafe { out.write(RelayOutput::default()); } }
+        return INVALID;
+    }
+    let packet = unsafe { slice::from_raw_parts(input, count) };
+    unsafe { relay_stream_send(path, pair, leg, state, Some(packet), now, frame, out) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_stream_ack(
+    path: *mut EndpointPath, pair: *mut PairSession, leg: *mut PairSession,
+    state: *const RelayState, now: u64, frame: *mut [u8; MAX_FRAME], out: *mut RelayOutput,
+) -> u32 {
+    unsafe { relay_stream_send(path, pair, leg, state, None, now, frame, out) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn relay_stream_send(
+    path: *mut EndpointPath, pair: *mut PairSession, leg: *mut PairSession,
+    state: *const RelayState, packet: Option<&[u8]>, now: u64, frame: *mut [u8; MAX_FRAME],
+    out: *mut RelayOutput,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(RelayOutput::default()); }
+    if pair == leg { return INVALID; }
+    let (Some(path), Some(pair), Some(leg), Some(state), Some(frame)) = (
+        unsafe { path.as_mut() }, unsafe { pair.as_mut() }, unsafe { leg.as_mut() },
+        unsafe { state.as_ref().and_then(|state| state.open()) }, unsafe { frame.as_mut() },
+    ) else { return INVALID; };
+    let Some(leg) = leg.relay_leg() else { return NO_RESULT; };
+    let state = (&state.0, state.1);
+    let sealed = match packet {
+        Some(packet) => path.seal_stream(pair, state, leg, packet, now, frame),
+        None => path.stream_ack(pair, state, leg, now, frame),
+    };
+    let Some((endpoint, size)) = sealed else { return NO_RESULT; };
+    unsafe { out.write(RelayOutput { endpoint: endpoint.into(), size: size as u32, class: FrameClass::Stream as u32 }); }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_stream_open(
+    path: *mut EndpointPath, pair: *mut PairSession, leg: *mut PairSession,
+    state: *const RelayState, source: Endpoint, input: *const u8, count: usize, now: u64,
+    inner: *mut [u8; MAX_INNER], plaintext: *mut u8, capacity: usize, out: *mut PairResult,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(PairResult::default()); }
+    if pair == leg || input.is_null() || count > MAX_FRAME || plaintext.is_null()
+        || capacity > PAIR_PAYLOAD_MAX
+    {
+        return INVALID;
+    }
+    let (Some(path), Some(pair), Some(leg), Some(state), Some(inner)) = (
+        unsafe { path.as_mut() }, unsafe { pair.as_mut() }, unsafe { leg.as_mut() },
+        unsafe { state.as_ref().and_then(|state| state.open()) }, unsafe { inner.as_mut() },
+    ) else { return INVALID; };
+    let Some(leg) = leg.relay_leg() else { return NO_RESULT; };
+    let wire = unsafe { slice::from_raw_parts(input, count) };
+    let plaintext = unsafe { slice::from_raw_parts_mut(plaintext, capacity) };
+    let Some(size) = path.open_stream(pair, (&state.0, state.1), leg, (source.into(), wire, now), (inner, plaintext))
+        else { return NO_RESULT; };
+    unsafe { out.write(PairResult::stream(inner, size)); }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_stream_budget_dropped(path: *const EndpointPath) -> u64 {
+    unsafe { path.as_ref() }.map_or(0, EndpointPath::stream_budget_dropped)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_stage(
     pair: *mut PairSession, input: *const u8, count: usize, sequence: *mut u64,
 ) -> u32 {
@@ -543,6 +690,34 @@ pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_receive(
 }
 
 type RelaySubmit = unsafe extern "C" fn(*mut c_void, Endpoint, *const u8, usize) -> u32;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_stream(
+    relay: *mut RelayForwarder, leg_a: *mut PairSession, leg_b: *mut PairSession, state: *const RelayState,
+    source: Endpoint, wire: *const u8, bytes: usize, now: u64, frame: *mut [u8; MAX_FRAME],
+    submit: Option<RelaySubmit>, context: *mut c_void,
+) -> u32 {
+    if wire.is_null() || bytes > MAX_FRAME || leg_a == leg_b { return INVALID; }
+    let (Some(relay), Some(leg_a), Some(leg_b), Some(state), Some(frame), Some(submit)) = (
+        unsafe { relay.as_mut() }, unsafe { leg_a.as_mut() }, unsafe { leg_b.as_mut() },
+        unsafe { state.as_ref().and_then(|state| state.open()) }, unsafe { frame.as_mut() }, submit,
+    ) else { return INVALID; };
+    let (Some(a), Some(b)) = (leg_a.relay_leg(), leg_b.relay_leg()) else { return NO_RESULT; };
+    let wire = unsafe { slice::from_raw_parts(wire, bytes) };
+    result(relay.forward_stream((&state.0, state.1), [a, b], (source.into(), wire), now, frame, |endpoint, frame| {
+        (unsafe { submit(context, endpoint.into(), frame.as_ptr(), frame.len()) }) == 1
+    }).is_some())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_stream_stats(
+    relay: *const RelayForwarder, out: *mut StreamForwardStats,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    let Some(relay) = (unsafe { relay.as_ref() }) else { return INVALID; };
+    unsafe { out.write(relay.stream_stats()); }
+    OK
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_dispatch(

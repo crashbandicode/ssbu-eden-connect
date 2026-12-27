@@ -1781,8 +1781,28 @@ mod tests {
         active
     }
 
+    enum RelayExercise {
+        Reliable,
+        StreamRecovery,
+        StreamHandover,
+    }
+
     #[test]
     fn authenticated_relay_grant_proves_both_hops_and_recovers_through_the_hub() {
+        exercise_authenticated_relay(RelayExercise::Reliable);
+    }
+
+    #[test]
+    fn authenticated_relay_stream_has_one_delivery_and_held_route_recovers() {
+        exercise_authenticated_relay(RelayExercise::StreamRecovery);
+    }
+
+    #[test]
+    fn relay_stream_drains_once_while_handover_is_pending() {
+        exercise_authenticated_relay(RelayExercise::StreamHandover);
+    }
+
+    fn exercise_authenticated_relay(exercise: RelayExercise) {
         use crate::secure::{
             authority::{LeaseAttempt, RosterTransition},
             migration::MemberRoute,
@@ -1884,6 +1904,8 @@ mod tests {
         let mut outbound = [0; MAX_FRAME];
         let mut forwarded = [0; MAX_FRAME];
         let mut scratch = [0; MAX_FRAME];
+        assert!(a_path.seal_stream(&mut a_pair, (&roster, a_consent), a_c.relay_leg().unwrap(),
+            b"unproved", 7, &mut outbound).is_none());
         let (destination, mut size) = a_path.prove((&roster, a_consent), a_c.relay_leg().unwrap(), 7, &mut outbound).unwrap();
         assert_eq!(destination, c);
         for step in 0..4 {
@@ -1909,6 +1931,182 @@ mod tests {
             if step < 3 { size = reply.unwrap(); } else { assert!(reply.is_none()); }
         }
         assert!(a_path.proved() && b_path.proved());
+        if matches!(exercise, RelayExercise::StreamRecovery) {
+            let legs = [c_a.relay_leg().unwrap(), c_b.relay_leg().unwrap()];
+            let mut forward = |source, now, wire: &[u8], output: &mut [u8]| {
+                relay.forward_stream((&roster, c_consent), legs, (source, wire), now, &mut scratch,
+                    |endpoint, frame| {
+                        assert_eq!(endpoint, if source == a { b } else { a });
+                        output[..frame.len()].copy_from_slice(frame);
+                        true
+                    },
+                )
+            };
+            let a_state = (&roster, a_consent);
+            let b_state = (&roster, b_consent);
+            let mut inner = [0; MAX_INNER];
+            let mut plaintext = [0; 1024];
+            let (_, size) = a_path.seal_stream(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                b"game", 20, &mut outbound).unwrap();
+            assert!(forward(b, 20, &outbound[..size], &mut forwarded).is_none());
+            let len = forward(a, 20, &outbound[..size], &mut forwarded).unwrap();
+            let mut tampered = forwarded;
+            tampered[len - 1] ^= 1;
+            for (source, wire) in [(a, &forwarded[..len]), (c, &tampered[..len])] {
+                assert!(b_path.open_stream(&mut b_pair, b_state, b_c.relay_leg().unwrap(),
+                    (source, wire, 21), (&mut inner, &mut plaintext)).is_none());
+            }
+            assert_eq!(b_path.open_stream(&mut b_pair, b_state, b_c.relay_leg().unwrap(),
+                (c, &forwarded[..len], 21), (&mut inner, &mut plaintext)), Some(4));
+            assert_eq!(&plaintext[..4], b"game");
+            assert!(b_pair.open_at(Transport::Hub, &inner[..size - 64], &mut plaintext, 21).is_none());
+            assert!(b_path.open_stream(&mut b_pair, b_state, b_c.relay_leg().unwrap(),
+                (c, &forwarded[..len], 22), (&mut inner, &mut plaintext)).is_none());
+            let (_, size) = b_path.stream_ack(&mut b_pair, b_state, b_c.relay_leg().unwrap(),
+                22, &mut outbound).unwrap();
+            let len = forward(b, 22, &outbound[..size], &mut forwarded).unwrap();
+            assert_eq!(a_path.open_stream(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                (c, &forwarded[..len], 22), (&mut inner, &mut plaintext)), Some(0));
+            assert!(a_path.stream_ack(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                23, &mut outbound).is_none());
+
+            let max_payload = [0; 1016];
+            for _ in 0..27 {
+                assert!(a_path.seal_stream(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                    &max_payload, 30, &mut outbound).is_some());
+            }
+            assert!(a_path.seal_stream(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                &max_payload, 30, &mut outbound).is_none());
+            assert_eq!(a_path.stream_budget_dropped(), 1);
+            assert!(a_path.seal_stream(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                b"held", 280, &mut outbound).is_none());
+            assert_eq!(a_path.stream_budget_dropped(), 1);
+            assert_eq!(a_pair.stream_holds(), 1);
+            for at in [280, 343, 406, 469] {
+                assert!(a_path.stream_ack(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                    at, &mut outbound).is_some());
+            }
+            for at in [530, 718] {
+                assert!(a_path.stream_ack(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                    at, &mut outbound).is_none());
+            }
+            // A held path remains proved and can probe in the slower turns.
+            let (_, size) = a_path.stream_ack(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                719, &mut outbound).unwrap();
+            let len = forward(a, 719, &outbound[..size], &mut forwarded).unwrap();
+            assert_eq!(b_path.open_stream(&mut b_pair, b_state, b_c.relay_leg().unwrap(),
+                (c, &forwarded[..len], 720), (&mut inner, &mut plaintext)), Some(0));
+            // 1 DATA + 27 DATA + 5 probes. A declined seal consumed no sequence.
+            assert_eq!(u64::from_be_bytes(inner[24..32].try_into().unwrap()), 33);
+            let (_, size) = b_path.stream_ack(&mut b_pair, b_state, b_c.relay_leg().unwrap(),
+                721, &mut outbound).unwrap();
+            let len = forward(b, 721, &outbound[..size], &mut forwarded).unwrap();
+            assert_eq!(a_path.open_stream(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                (c, &forwarded[..len], 721), (&mut inner, &mut plaintext)), Some(0));
+            assert!(a_pair.stream_last_progress().is_none() && b_pair.direct_evidence().is_none());
+            let (_, size) = a_path.seal_stream(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
+                b"resumed", 722, &mut outbound).unwrap();
+            let len = forward(a, 722, &outbound[..size], &mut forwarded).unwrap();
+            assert_eq!(b_path.open_stream(&mut b_pair, b_state, b_c.relay_leg().unwrap(),
+                (c, &forwarded[..len], 723), (&mut inner, &mut plaintext)), Some(7));
+            prove_direct(&mut a_pair, &mut b_pair, a, b);
+            assert!(b_pair.open_at(Transport::Direct(a), &inner[..size - 64], &mut plaintext, 724).is_none());
+            let (_, size) = a_pair.seal_stream(b"direct", &mut outbound, 725).unwrap();
+            assert_eq!(u64::from_be_bytes(outbound[24..32].try_into().unwrap()), 35);
+            assert_eq!(b_pair.open_at(Transport::Direct(a), &outbound[..size], &mut plaintext, 726),
+                Some(PairPacket::Stream(6)));
+            assert!(a_path.seal_stream(&mut a_pair, (&roster, crate::secure::relay::Consent::disabled()),
+                a_c.relay_leg().unwrap(), b"revoked", 727, &mut outbound).is_none());
+            assert_eq!(relay.stream_stats().forwarded, 5);
+            return;
+        }
+        let lifetime = Arc::new(());
+        let voter = |id: MemberId| Voter::new(room, id, &mut |out: &mut [u8]| {
+            out.fill(id[0]); Ok(())
+        }).unwrap();
+        let [mut chair_voter, mut a_voter, mut b_voter, mut c_voter] = [chair, a_id, b_id, c_id].map(voter);
+        let predecessor = AuthorityRoster::new(room, 4,
+            &[chair_voter.identity(), a_voter.identity(), b_voter.identity(), c_voter.identity()]).unwrap();
+        let successors = AuthorityRoster::new(room, 5,
+            &[a_voter.identity(), b_voter.identity(), c_voter.identity()]).unwrap();
+        let mut routes = [None; 8];
+        for (index, member) in roster.members().iter().enumerate() {
+            routes[index] = Some(MemberRoute {
+                member: *member, virtual_ip: Ipv4Addr::new(10, 0, 0, index as u8 + 1),
+            });
+        }
+        let mut snapshot = MigrationState::new((room, 1, 4), 4, None, routes).unwrap();
+        snapshot.restrict_to_planned();
+        snapshot.planned_chair = Some(chair);
+        snapshot.bind_cohort(predecessor.fingerprint(), Arc::downgrade(&lifetime));
+        let plan = PlannedHandover {
+            predecessor: &predecessor, survivors: &successors, candidate: a_id, manifest: [23; 32],
+        };
+        let body = plan.retirement_body(&snapshot, &chair_voter).unwrap();
+        let prepare = Preparation::sign(body, &chair_voter);
+        let mut follower_snapshot = MigrationState::decode(&snapshot.encode()).unwrap();
+        follower_snapshot.planned_chair = Some(chair);
+        follower_snapshot.bind_cohort(predecessor.fingerprint(), Arc::downgrade(&lifetime));
+
+        let drain = |a_pair: &mut PairSession, b_pair: &mut PairSession, wire: &mut [u8]| {
+            let transfer = |sender: &mut PairSession, receiver: &mut PairSession, wire: &mut [u8]| {
+                let (mark, len) = sender.handover_frame(wire).unwrap();
+                assert!(sender.handover_queued(mark));
+                assert!(receiver.receive_handover(&wire[..len]));
+            };
+            for _ in 0..2 {
+                transfer(a_pair, b_pair, wire);
+                transfer(b_pair, a_pair, wire);
+            }
+        };
+        if matches!(exercise, RelayExercise::StreamHandover) {
+            let mut in_flight = [[0; MAX_FRAME]; 2];
+            let legs = [c_a.relay_leg().unwrap(), c_b.relay_leg().unwrap()];
+            let lengths = in_flight.each_mut().map(|pending| {
+                let (_, size) = a_path.seal_stream(&mut a_pair, (&roster, a_consent),
+                    a_c.relay_leg().unwrap(), b"old term", 20, &mut outbound).unwrap();
+                relay.forward_stream((&roster, c_consent), legs, (a, &outbound[..size]), 21,
+                    &mut scratch, |target, frame| {
+                        assert_eq!(target, b);
+                        pending[..frame.len()].copy_from_slice(frame);
+                        true
+                    },
+                ).unwrap()
+            });
+            let mut a_owner = RetainedPairs::prepare(&snapshot, &plan, &prepare).unwrap();
+            let mut b_owner = RetainedPairs::prepare(&follower_snapshot, &plan, &prepare).unwrap();
+            assert!(b_pair.begin_handover(&b_owner));
+            assert!(b_pair.handover_pending() && !a_pair.handover_pending());
+            let mut inner = [0; MAX_INNER];
+            let mut plain = [0; 128];
+            assert_eq!(b_path.open_stream(&mut b_pair, (&roster, b_consent), b_c.relay_leg().unwrap(),
+                (c, &in_flight[0][..lengths[0]], 22), (&mut inner, &mut plain)), Some(8),
+                "current relay stream dropped during pending handover");
+            assert_eq!(&plain[..8], b"old term");
+            assert!(b_path.open_stream(&mut b_pair, (&roster, b_consent), b_c.relay_leg().unwrap(),
+                (c, &in_flight[0][..lengths[0]], 22), (&mut inner, &mut plain)).is_none(),
+                "pending handover admitted a replay");
+
+            assert!(b_path.seal_stream(&mut b_pair, (&roster, b_consent), b_c.relay_leg().unwrap(),
+                b"new send while pending", 22, &mut outbound).is_none());
+            assert!(b_path.stream_ack(&mut b_pair, (&roster, b_consent), b_c.relay_leg().unwrap(),
+                22, &mut outbound).is_none());
+            assert!(a_pair.begin_handover(&a_owner));
+            drain(&mut a_pair, &mut b_pair, &mut wire);
+            let retire = Retirement::sign(body, &chair_voter);
+            assert!(a_owner.accept_retirement(&snapshot, &plan, &retire));
+            assert!(b_owner.accept_retirement(&follower_snapshot, &plan, &retire));
+            assert!(a_pair.install_handover(&mut a_owner) && b_pair.install_handover(&mut b_owner));
+            assert_eq!(b_pair.identity().coordinator_generation, 2);
+            // Frame 1 has never reached this endpoint, so replay protection
+            // alone cannot account for the rejection after install.
+            for index in 0..2 {
+                assert!(b_path.open_stream(&mut b_pair, (&roster, b_consent), b_c.relay_leg().unwrap(),
+                    (c, &in_flight[index][..lengths[index]], 23), (&mut inner, &mut plain)).is_none());
+            }
+            return;
+        }
+
         let sequence = a_pair.stage_relay_data(b"accepted only once").unwrap();
         let (_, immutable) = a_pair.next_relay().unwrap();
         let (_, size) = a_path.wrap_frame(&a_pair, (&roster, a_consent), a_c.relay_leg().unwrap(),
@@ -1947,33 +2145,6 @@ mod tests {
 
         // Return a follower over the same relay after the incumbent retires.
         // A separate successor grant carries the shadow and then new traffic.
-        let lifetime = Arc::new(());
-        let voter = |id: MemberId| Voter::new(room, id, &mut |out: &mut [u8]| {
-            out.fill(id[0]); Ok(())
-        }).unwrap();
-        let [mut chair_voter, mut a_voter, mut b_voter, mut c_voter] = [chair, a_id, b_id, c_id].map(voter);
-        let predecessor = AuthorityRoster::new(room, 4,
-            &[chair_voter.identity(), a_voter.identity(), b_voter.identity(), c_voter.identity()]).unwrap();
-        let successors = AuthorityRoster::new(room, 5,
-            &[a_voter.identity(), b_voter.identity(), c_voter.identity()]).unwrap();
-        let mut routes = [None; 8];
-        for (index, member) in roster.members().iter().enumerate() {
-            routes[index] = Some(MemberRoute {
-                member: *member, virtual_ip: Ipv4Addr::new(10, 0, 0, index as u8 + 1),
-            });
-        }
-        let mut snapshot = MigrationState::new((room, 1, 4), 4, None, routes).unwrap();
-        snapshot.restrict_to_planned();
-        snapshot.planned_chair = Some(chair);
-        snapshot.bind_cohort(predecessor.fingerprint(), Arc::downgrade(&lifetime));
-        let plan = PlannedHandover {
-            predecessor: &predecessor, survivors: &successors, candidate: a_id, manifest: [23; 32],
-        };
-        let body = plan.retirement_body(&snapshot, &chair_voter).unwrap();
-        let prepare = Preparation::sign(body, &chair_voter);
-        let mut follower_snapshot = MigrationState::decode(&snapshot.encode()).unwrap();
-        follower_snapshot.planned_chair = Some(chair);
-        follower_snapshot.bind_cohort(predecessor.fingerprint(), Arc::downgrade(&lifetime));
         let mut a_c_shadow = snapshot.prepare_shadow(
             &plan, &prepare, c_id, MemberSide::Coordinator, a_c_route,
         ).unwrap();
@@ -2043,6 +2214,9 @@ mod tests {
             ).unwrap();
             if step < 3 { size = reply.unwrap(); } else { assert!(reply.is_none()); }
         }
+        assert!(a_standby.proved());
+        assert!(a_standby.seal_stream(&mut a_pair, (&roster, a_consent), a_c.relay_leg().unwrap(),
+            b"unpromoted", 27, &mut outbound).is_none());
         let a_route = a_pair.standby_relay_route(&a_standby, (&roster, a_consent), a_c.relay_leg().unwrap(), 27).unwrap();
         let b_route = b_pair.standby_relay_route(&b_standby, (&roster, b_consent), b_c.relay_leg().unwrap(), 27).unwrap();
         let mut a_shadow = snapshot.prepare_shadow(&plan, &prepare, b_id, MemberSide::Coordinator, a_route).unwrap();
@@ -2053,15 +2227,7 @@ mod tests {
         let mut a_owner = RetainedPairs::prepare(&snapshot, &plan, &prepare).unwrap();
         let mut b_owner = RetainedPairs::prepare(&follower_snapshot, &plan, &prepare).unwrap();
         assert!(a_pair.begin_handover(&a_owner) && b_pair.begin_handover(&b_owner));
-        for _ in 0..2 {
-            let mut transfer = |sender: &mut PairSession, receiver: &mut PairSession| {
-                let (mark, len) = sender.handover_frame(&mut wire).unwrap();
-                assert!(sender.handover_queued(mark));
-                assert!(receiver.receive_handover(&wire[..len]));
-            };
-            transfer(&mut a_pair, &mut b_pair);
-            transfer(&mut b_pair, &mut a_pair);
-        }
+        drain(&mut a_pair, &mut b_pair, &mut wire);
         let boundary = a_owner.shadow_boundary(&[&a_pair]).unwrap();
         assert_eq!(b_owner.shadow_boundary(&[&b_pair]), Some(boundary));
         for phase in [ShadowPhase::Ready, ShadowPhase::Installed] {

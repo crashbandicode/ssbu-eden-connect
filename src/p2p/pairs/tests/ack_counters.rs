@@ -104,14 +104,17 @@ fn a_dead_route_hedges_then_falls_back_with_one_wait_line_each() {
     let mut lines = Vec::new();
     room.members[0].pairs.ack_trace(room.now, &mut |line| lines.push(line.to_owned()));
     assert!(lines[0].starts_with("p2p links ack_wait link=0 at=hedge "), "{lines:?}");
+    // Ruling 1003 B2: the second strike needs a packet that went only straight after the hedge.
+    let next = room.packet(0, 1, b"dead too");
+    assert!(room.send(0, &next));
     room.now = start + 2 * ACK_WAIT_MS;
     room.pass();
     assert_eq!(room.links(), [(1, 0), (1, 0)]);
-    assert_eq!(room.members[1].got, [packet]);
-    let fallback = AckWait { fallback: true, sent: acked + 1, acked, out_ms: Some(2 * ACK_WAIT_MS), in_ms: wait(&room, 0).unwrap().in_ms, newer_out: false, age_ms: ACK_WAIT_MS };
+    assert_eq!(room.members[1].got, [packet, next]);
+    let fallback = AckWait { fallback: true, sent: acked + 2, acked, out_ms: Some(ACK_WAIT_MS), in_ms: wait(&room, 0).unwrap().in_ms, newer_out: false, age_ms: ACK_WAIT_MS };
     assert_eq!(wait(&room, 0), Some(fallback));
     let now = counts(&room, 0);
-    assert_eq!((now.data_out, now.hedges, now.fallbacks), (before.data_out + 1, before.hedges + 1, before.fallbacks + 1));
+    assert_eq!((now.data_out, now.hedges, now.fallbacks), (before.data_out + 2, before.hedges + 1, before.fallbacks + 1));
     // The member opened nothing straight; its ACKs were written straight and lost.
     let member = counts(&room, 1);
     assert_eq!(member.open_new, after.open_new);
@@ -124,7 +127,7 @@ fn a_dead_route_hedges_then_falls_back_with_one_wait_line_each() {
     room.members[0].pairs.ack_trace(room.now + ACK_TRACE_MS, &mut |line| lines.push(line.to_owned()));
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines[1].starts_with("p2p links ack link=0 data_out="), "{}", lines[1]);
-    assert!(lines[1].ends_with(&format!("hedges={} fallbacks={}", now.hedges, now.fallbacks)), "{}", lines[1]);
+    assert!(lines[1].ends_with(&format!("hedges={} fallbacks={} window_streamed={} window_dropped={}", now.hedges, now.fallbacks, now.window_streamed, now.window_dropped)), "{}", lines[1]);
     assert_eq!(wait(&room, 0), None);
 }
 

@@ -9,8 +9,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::authority::MemberId;
 use super::member_control::Roster;
-use super::pair_session::PairSession;
+use super::pair_session::{PairSession, STREAM_OVERHEAD, STREAM_PAYLOAD_MAX};
+use super::pair_stream::StreamLane;
+use super::replay::Replay;
 use super::roster_limits::{MAX_ROOM_CAPACITY, MAX_ROOM_MEMBERS};
+use super::timing::ACK_WAIT_MS;
 
 /// Logical identity of a relayed returning seat. The physical UDP tuple
 /// remains the relay's and can also carry the relay's ordinary seat.
@@ -32,15 +35,16 @@ const HEADER: usize = 48;
 const TAG: usize = 16;
 const MAGIC: &[u8; 5] = b"EDMR\x01";
 pub(super) const FORWARD_LIMIT: u16 = 16 * 1024;
+const STREAM_FORWARD_LIMIT: u16 = 32 * 1024;
 
 mod assignment;
 pub(super) mod feedback;
 use assignment::MAX_STANDBY_ALLOCATIONS;
 pub use assignment::{StandbyAssignment, StandbyLeg};
 pub use feedback::{FeedbackStats, RELAY_RELEASE_BYTES, RELAY_RELEASE_KIND, ROUTE_REPORT_BYTES,
-    ROUTE_REPORT_KIND, ReleaseKey, ReleaseReceipt};
+    ROUTE_REPORT_KIND, RelayHubRtt, ReleaseKey, ReleaseReceipt};
 use feedback::Feedback;
-const TICK_MS: u64 = 63;
+pub(super) const TICK_MS: u64 = 63;
 const TICKS: usize = 17;
 const MAX_QUEUE: usize = 7;
 const MAX_DIRECTION: usize = 4;
@@ -50,6 +54,7 @@ pub enum FrameClass {
     Proof = 1,
     Control = 2,
     Data = 3,
+    Stream = 4,
 }
 
 impl FrameClass {
@@ -58,6 +63,7 @@ impl FrameClass {
             1 => Some(Self::Proof),
             2 => Some(Self::Control),
             3 => Some(Self::Data),
+            4 => Some(Self::Stream),
             _ => None,
         }
     }
@@ -69,8 +75,13 @@ impl FrameClass {
         match self {
             Self::Proof => inner.len() == super::pairs::PROBE_LEN && inner.starts_with(b"EDMP")
                 && !inner.starts_with(super::pairs::REACHABILITY_MAGIC),
-            Self::Control => inner.starts_with(b"EDMI\x01") || inner.starts_with(b"EDMT\x02") && inner.get(5).is_some_and(|&kind| kind != 1),
+            Self::Control => inner.starts_with(b"EDMI\x01")
+                || inner.starts_with(super::pair_session::CURRENT) && inner.get(5)
+                    .is_some_and(|&kind| !matches!(kind, super::pair_session::DATA | super::pair_session::STREAM)),
             Self::Data => inner.starts_with(b"EDMT\x02\x01"),
+            Self::Stream => inner.len() >= super::pair_session::STREAM_OVERHEAD
+                && inner.starts_with(super::pair_session::CURRENT)
+                && inner.get(5) == Some(&super::pair_session::STREAM),
         }
     }
 }
@@ -224,27 +235,6 @@ impl Header {
     }
 }
 
-#[derive(Default)]
-struct Replay {
-    high: u64,
-    seen: u64,
-}
-
-impl Replay {
-    fn might_accept(&self, seq: u64) -> bool {
-        self.high.checked_sub(seq).is_none_or(|back| back < 64 && self.seen & (1 << back) == 0)
-    }
-
-    fn commit(&mut self, seq: u64) {
-        if let Some(back) = self.high.checked_sub(seq) {
-            self.seen |= 1 << back;
-        } else {
-            self.seen = self.seen.checked_shl((seq - self.high).min(64) as u32).unwrap_or(0) | 1;
-            self.high = seq;
-        }
-    }
-}
-
 fn open(header: Header, key: &[u8; 32], wire: &[u8], inner: &mut [u8]) -> Option<()> {
     let (associated, rest) = wire.split_at(HEADER);
     let (sealed, tag) = rest.split_at(header.size);
@@ -291,9 +281,13 @@ impl EndpointCarrier {
         if size > MAX_INNER || !class.accepts(inner) {
             return None;
         }
+        out.get_mut(HEADER..HEADER + size)?.copy_from_slice(inner);
+        self.wrap_prepared(class, size, out)
+    }
+
+    fn wrap_prepared(&mut self, class: FrameClass, size: usize, out: &mut [u8]) -> Option<usize> {
         let sequence = self.tx.checked_add(1)?;
         let header = Header { direction: self.side, hop: 1, class, sequence, size };
-        out.get_mut(HEADER..HEADER + size)?.copy_from_slice(inner);
         let len = seal(header, self.scope, &self.send, size, out)?;
         self.tx = sequence;
         Some(len)
@@ -324,7 +318,7 @@ struct Bytes {
 }
 
 impl Bytes {
-    fn spend(&mut self, now_ms: u64, len: usize) -> bool {
+    fn spend(&mut self, now_ms: u64, len: usize, limit: u16) -> bool {
         let tick = now_ms / TICK_MS;
         if let Some(last) = self.latest {
             let Some(delta) = tick.checked_sub(last) else { return false };
@@ -338,13 +332,27 @@ impl Bytes {
         }
         self.latest = Some(tick);
         if len + self.rotations.iter().map(|&bytes| usize::from(bytes)).sum::<usize>()
-            > usize::from(FORWARD_LIMIT)
+            > usize::from(limit)
         {
             return false;
         }
         self.rotations[(tick % TICKS as u64) as usize] += len as u16;
         true
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamForwardStats {
+    pub forwarded: u64,
+    pub budget_dropped: u64,
+    pub send_dropped: u64,
+}
+
+#[derive(Default)]
+struct StreamForwarding {
+    bytes: [Bytes; 2],
+    stats: StreamForwardStats,
 }
 
 struct Queued {
@@ -358,6 +366,7 @@ struct Queued {
 pub(super) struct Forwarding {
     queue: VecDeque<Queued>,
     bytes: Bytes,
+    stream: StreamForwarding,
 }
 
 pub(super) struct RelayCarrier {
@@ -396,6 +405,7 @@ impl RelayCarrier {
         let side = usize::from(header.direction);
         if header.hop != 1 || member != self.scope.endpoints[side]
             || !self.rx[side].might_accept(header.sequence)
+            || header.class == FrameClass::Stream
             || !output.has_space(header.direction, header.class)
             || self.scope.transfer != [0; 32] && self.promoted.is_none() && header.class == FrameClass::Data
         {
@@ -411,6 +421,46 @@ impl RelayCarrier {
         Some(())
     }
 
+    fn forward_stream(
+        &mut self, state: &mut StreamForwarding, member: MemberId, wire: &[u8],
+        now_ms: u64, out: &mut [u8], submit: impl FnOnce(&[u8]) -> bool,
+    ) -> Option<usize> {
+        let header = Header::parse(self.scope, wire)?;
+        let side = usize::from(header.direction);
+        if header.hop != 1 || header.class != FrameClass::Stream
+            || member != self.scope.endpoints[side] || !self.rx[side].might_accept(header.sequence)
+            || self.scope.transfer != [0; 32] && self.promoted.is_none()
+        {
+            return None;
+        }
+        let inner = out.get_mut(HEADER..HEADER + header.size)?;
+        open(header, &self.receive[side], wire, inner)?;
+        if !header.class.accepts(inner) {
+            inner.zeroize();
+            return None;
+        }
+        // A stream datagram gets one forwarding opportunity, including when
+        // the socket or this direction's allowance declines it.
+        self.rx[side].commit(header.sequence);
+        let mut budget = state.bytes[side].clone();
+        if !budget.spend(now_ms, header.size + HEADER + TAG + 28, STREAM_FORWARD_LIMIT) {
+            inner.zeroize();
+            state.stats.budget_dropped = state.stats.budget_dropped.saturating_add(1);
+            return None;
+        }
+        let sequence = self.tx[side].checked_add(1)?;
+        let forwarding_header = Header { hop: 0, sequence, ..header };
+        let len = seal(forwarding_header, self.scope, &self.send[side], header.size, out)?;
+        self.tx[side] = sequence;
+        if !submit(&out[..len]) {
+            state.stats.send_dropped = state.stats.send_dropped.saturating_add(1);
+            return None;
+        }
+        state.bytes[side] = budget;
+        state.stats.forwarded = state.stats.forwarded.saturating_add(1);
+        Some(len)
+    }
+
     /// The dispatcher spends the room allowance and offers one physical
     /// send. Backpressure keeps the immutable inner frame in its queue.
     fn dispatch(
@@ -423,7 +473,7 @@ impl RelayCarrier {
         let size = queued.header.size;
         let frame_len = size + HEADER + TAG;
         let mut budget = queue.bytes.clone();
-        if frame_len > out.len() || !budget.spend(now_ms, frame_len + 28) {
+        if frame_len > out.len() || !budget.spend(now_ms, frame_len + 28, FORWARD_LIMIT) {
             return None;
         }
         let sequence = self.tx[side].checked_add(1)?;
@@ -665,7 +715,20 @@ impl AllocationPool {
         &mut self, endpoints: [MemberId; 2], routes: &[RouteOption],
         standby: Option<&Standby>, now: u64, entropy: &mut impl Entropy,
     ) -> Option<u8> {
-        self.allocate_for(endpoints, routes, standby, Some(now), entropy)
+        self.allocate_reported_with_hub_rtt(
+            endpoints, routes, standby, now, &mut RelayHubRtt::default(), entropy,
+        )
+    }
+
+    /// Rank current admitted route reports against the two controller-to-peer
+    /// RTTs. A missing sample leaves that candidate eligible as before.
+    pub fn allocate_reported_with_hub_rtt(
+        &mut self, endpoints: [MemberId; 2], routes: &[RouteOption],
+        standby: Option<&Standby>, now: u64, rtt: &mut RelayHubRtt, entropy: &mut impl Entropy,
+    ) -> Option<u8> {
+        rtt.rejected_sum_ms = 0;
+        rtt.selected_sum_ms = 0;
+        self.allocate_for(endpoints, routes, standby, Some((now, rtt)), entropy)
     }
 
     /// Initialize the new coordinator's first pool with the consent carried
@@ -727,7 +790,7 @@ impl AllocationPool {
 
     fn allocate_for(
         &mut self, mut endpoints: [MemberId; 2], routes: &[RouteOption],
-        standby: Option<&Standby>, reported_at: Option<u64>, entropy: &mut impl Entropy,
+        standby: Option<&Standby>, mut reported: Option<(u64, &mut RelayHubRtt)>, entropy: &mut impl Entropy,
     ) -> Option<u8> {
         if standby.is_some_and(|next| {
             next.room != self.room || Some(next.term) != self.term.checked_add(1)
@@ -755,10 +818,10 @@ impl AllocationPool {
                 *destination = *route;
             }
         }
-        let relay = match reported_at {
-            Some(now) => self.choose_reported(endpoints, &available, now),
-            None => choose_relay(&self.roster, self.consent, endpoints, &available),
-        }?;
+        let (relay, selected_sum_ms) = match &mut reported {
+            Some((now, rtt)) => self.choose_reported(endpoints, &available, *now, rtt)?,
+            None => (choose_relay(&self.roster, self.consent, endpoints, &available)?, 0),
+        };
         let sequence = self.sequence.checked_add(1)?;
         let mut random = Zeroizing::new([0; 32]);
         entropy.fill(&mut random[..]).ok()?;
@@ -779,6 +842,9 @@ impl AllocationPool {
         self.sequence = sequence;
         let entries = if standby.is_some() { &mut self.standby } else { &mut self.allocations };
         entries[slot] = Some(Box::new(Allocation { scope, secret: Some(random), chair_life: None }));
+        if let Some((_, rtt)) = reported {
+            rtt.selected_sum_ms = selected_sum_ms;
+        }
         Some(slot as u8)
     }
 
@@ -875,6 +941,12 @@ pub struct EndpointPath {
     former_owner: Option<std::sync::Weak<()>>,
     pub(super) former_allocation: Option<std::sync::Weak<()>>,
     former_bound: bool,
+    stream: StreamLane,
+    stream_endpoint: Option<SocketAddrV4>,
+    stream_last_sent: Option<u64>,
+    stream_last_probe: Option<u64>,
+    stream_budget: Bytes,
+    stream_budget_dropped: u64,
 }
 
 impl EndpointPath {
@@ -911,7 +983,9 @@ impl EndpointPath {
         let key = ProbeKey::new(identity, scope.endpoints[usize::from(carrier.side)], &key, lifetime)?;
         let proof = Box::new(RouteProof::new(key, challenge, until)?);
         Some(Self { carrier, proof, until, lifetime: std::sync::Arc::new(()), promoted: None,
-            former_owner: None, former_allocation: None, former_bound: false })
+            former_owner: None, former_allocation: None, former_bound: false,
+            stream: StreamLane::default(), stream_endpoint: None, stream_last_sent: None,
+            stream_last_probe: None, stream_budget: Bytes::default(), stream_budget_dropped: 0 })
     }
 
     fn live_leg(&self, roster: &Roster, consent: Consent, leg: DirectLeg<'_>) -> bool {
@@ -1405,6 +1479,34 @@ impl RelayForwarder {
         })
     }
 
+    /// Authenticate and submit one stream datagram immediately. Stream frames
+    /// never enter the retained control and data queue.
+    pub fn forward_stream(
+        &mut self, (roster, consent): (&Roster, Consent), legs: [DirectLeg<'_>; 2],
+        (source, wire): (SocketAddrV4, &[u8]), now: u64, out: &mut [u8],
+        submit: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
+    ) -> Option<usize> {
+        if !is_frame(wire) || wire[6] != FrameClass::Stream as u8
+            || !self.check(roster, consent, legs, false)
+        {
+            return None;
+        }
+        let [a, b] = legs;
+        let (incoming, outgoing) = match (a.endpoint == source, b.endpoint == source) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            _ => return None,
+        };
+        self.current.as_mut()?.forward_stream(
+            &mut self.forwarding.stream, incoming.remote, wire, now, out,
+            |frame| submit(outgoing.endpoint, frame),
+        )
+    }
+
+    pub fn stream_stats(&self) -> StreamForwardStats {
+        self.forwarding.stream.stats
+    }
+
     pub fn dispatch(
         &mut self, (roster, consent): (&Roster, Consent), legs: [DirectLeg<'_>; 2],
         now: u64, out: &mut [u8], standby: bool,
@@ -1463,6 +1565,105 @@ impl EndpointPath {
         matches_pair && self.live_leg(roster, consent, leg)
     }
 
+    fn can_stream(
+        &self, pair: &PairSession, (roster, consent): (&Roster, Consent), leg: DirectLeg<'_>,
+    ) -> bool {
+        pair.can_stream_relay(self.carrier.scope.term)
+            && (self.carrier.scope.transfer == [0; 32] || self.promoted.is_some())
+            && self.can_carry(pair, roster, consent, leg)
+    }
+
+    fn stream_leg_changed(&mut self, endpoint: SocketAddrV4) {
+        if self.stream_endpoint != Some(endpoint) {
+            self.stream = StreamLane::default();
+            self.stream_last_sent = None;
+            self.stream_last_probe = None;
+            self.stream_endpoint = Some(endpoint);
+        }
+    }
+
+    pub fn seal_stream(
+        &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
+        packet: &[u8], now: u64, out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        if pair.handover_pending() || !self.can_stream(pair, state, leg) {
+            return None;
+        }
+        self.stream_leg_changed(leg.endpoint);
+        if !(1..=STREAM_PAYLOAD_MAX).contains(&packet.len()) || pair.relay_stream_in_hold(&mut self.stream, now) {
+            return None;
+        }
+        self.write_stream(pair, leg.endpoint, (packet, false), now, out)
+    }
+
+    pub fn stream_ack(
+        &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
+        now: u64, out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        if pair.handover_pending() || !self.can_stream(pair, state, leg) {
+            return None;
+        }
+        self.stream_leg_changed(leg.endpoint);
+        if self.stream_last_sent.is_some_and(|sent| now.saturating_sub(sent) < TICK_MS) {
+            return None;
+        }
+        let probe = pair.relay_stream_in_hold(&mut self.stream, now)
+            && (!self.stream.stalled(now)
+                || self.stream_last_probe.is_none_or(|sent| now.saturating_sub(sent) >= ACK_WAIT_MS));
+        if !probe && !self.stream.ack_due() {
+            return None;
+        }
+        self.write_stream(pair, leg.endpoint, (&[], probe), now, out)
+    }
+
+    /// Cumulative stream DATA copies declined by the sender's byte allowance.
+    pub fn stream_budget_dropped(&self) -> u64 {
+        self.stream_budget_dropped
+    }
+
+    fn write_stream(
+        &mut self, pair: &mut PairSession, endpoint: SocketAddrV4,
+        (packet, probe): (&[u8], bool), now: u64, out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        let size = STREAM_OVERHEAD + packet.len();
+        let wire_size = size + HEADER + TAG;
+        let out = out.get_mut(..wire_size)?;
+        self.carrier.tx.checked_add(1)?;
+        // Mirror the volunteer's per-direction allowance before consuming
+        // either sequence. A DATA copy declined here can still use the hub.
+        let mut budget = self.stream_budget.clone();
+        if !budget.spend(now, wire_size + 28, STREAM_FORWARD_LIMIT) {
+            if !packet.is_empty() {
+                self.stream_budget_dropped = self.stream_budget_dropped.saturating_add(1);
+            }
+            return None;
+        }
+        let scratch = &mut out[HEADER..HEADER + size];
+        let size = pair.write_relay_stream(&mut self.stream, packet, probe, scratch, now)?;
+        let len = self.carrier.wrap_prepared(FrameClass::Stream, size, out)?;
+        self.stream_budget = budget;
+        self.stream_last_sent = Some(now);
+        if probe {
+            self.stream_last_probe = Some(now);
+        }
+        Some((endpoint, len))
+    }
+
+    /// Authenticate both the current relay envelope and its pair stream.
+    /// A pending handover still accepts in-flight traffic for the installed term.
+    /// A zero-length result is an internal acknowledgement or probe.
+    pub fn open_stream(
+        &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
+        (source, wire, now): (SocketAddrV4, &[u8], u64), (inner, out): (&mut [u8], &mut [u8]),
+    ) -> Option<usize> {
+        if leg.endpoint != source || !self.can_stream(pair, state, leg) {
+            return None;
+        }
+        let (_, len) = self.carrier.unwrap(FrameClass::Stream, wire, inner)?;
+        self.stream_leg_changed(leg.endpoint);
+        pair.open_relay_stream(&mut self.stream, &inner[..len], out, now)
+    }
+
     /// Submit the resulting frame once, under both the existing room send
     /// budget and the selected relay allocation. The inner frame is retained
     /// unchanged by the pair when delivery has not yet been acknowledged.
@@ -1470,7 +1671,8 @@ impl EndpointPath {
         &mut self, pair: &PairSession, (roster, consent): (&Roster, Consent),
         leg: DirectLeg<'_>, class: FrameClass, inner: &[u8], out: &mut [u8],
     ) -> Option<(SocketAddrV4, usize)> {
-        if class == FrameClass::Proof || class == FrameClass::Data && self.carrier.scope.transfer != [0; 32] && self.promoted.is_none()
+        if matches!(class, FrameClass::Proof | FrameClass::Stream)
+            || class == FrameClass::Data && self.carrier.scope.transfer != [0; 32] && self.promoted.is_none()
             || !self.can_carry(pair, roster, consent, leg)
         {
             return None;
@@ -1489,7 +1691,9 @@ impl EndpointPath {
             return None;
         }
         let class = Header::parse(self.carrier.scope, frame)?.class;
-        if class == FrameClass::Proof || class == FrameClass::Data && self.carrier.scope.transfer != [0; 32] && self.promoted.is_none() {
+        if matches!(class, FrameClass::Proof | FrameClass::Stream)
+            || class == FrameClass::Data && self.carrier.scope.transfer != [0; 32] && self.promoted.is_none()
+        {
             return None;
         }
         self.carrier.unwrap(class, frame, out)
@@ -1657,6 +1861,73 @@ mod tests {
         let mut out = Zeroizing::new([0; GRANT_PAYLOAD]);
         scope.material(member, &[7; 32], &mut out).unwrap();
         Installed::decode(roster, consent, scope.room, scope.term, member, &out, None).unwrap()
+    }
+
+    #[test]
+    fn relay_stream_cannot_enter_the_control_queue() {
+        let mut inner = [0; 64];
+        inner[..6].copy_from_slice(b"EDMT\x02\x09");
+        assert!(!FrameClass::Control.accepts(&inner), "kind 9 entered the control class");
+        let stream = FrameClass::decode(4).expect("relay must recognize the stream class");
+        assert!(stream.accepts(&inner));
+        let (roster, scope, consent) = setup();
+        let Installed::Endpoint(mut a) = install(&roster, scope, consent, A) else { panic!("endpoint") };
+        let Installed::Endpoint(mut b) = install(&roster, scope, consent, B) else { panic!("endpoint") };
+        let Installed::Relay(mut c) = install(&roster, scope, consent, C) else { panic!("relay") };
+        let mut wire = [0; MAX_FRAME];
+        assert!(a.wrap(FrameClass::Control, &inner, &mut wire).is_none());
+        // Simulate a malicious grant holder authenticating a mislabeled frame.
+        wire[HEADER..HEADER + inner.len()].copy_from_slice(&inner);
+        let len = a.wrap_prepared(FrameClass::Control, inner.len(), &mut wire).unwrap();
+        let mut forwarding = Forwarding::default();
+        assert!(c.receive(&mut forwarding, A, &wire[..len]).is_none());
+        assert!(forwarding.queue.is_empty());
+        let header = Header { direction: 0, hop: 0, class: FrameClass::Control, sequence: 1, size: inner.len() };
+        wire[HEADER..HEADER + inner.len()].copy_from_slice(&inner);
+        let len = seal(header, scope, &c.send[0], inner.len(), &mut wire).unwrap();
+        assert!(b.unwrap(FrameClass::Control, &wire[..len], &mut [0; MAX_INNER]).is_none());
+        inner[5] = 1;
+        assert!(!stream.accepts(&inner));
+    }
+
+    #[test]
+    fn relay_stream_has_two_fixed_allowances_and_keeps_control_available() {
+        let (roster, scope, consent) = setup();
+        let Installed::Endpoint(mut a) = install(&roster, scope, consent, A) else { panic!("endpoint") };
+        let Installed::Endpoint(mut b) = install(&roster, scope, consent, B) else { panic!("endpoint") };
+        let Installed::Relay(mut c) = install(&roster, scope, consent, C) else { panic!("relay") };
+        let mut forwarding = Forwarding::default();
+        let mut inner = [0; MAX_INNER];
+        inner[..6].copy_from_slice(b"EDMT\x02\x09");
+        let mut incoming = [0; MAX_FRAME];
+        let mut outgoing = [0; MAX_FRAME];
+        let slots = usize::from(STREAM_FORWARD_LIMIT) / (MAX_FRAME + 28);
+
+        for _ in 0..slots {
+            let len = a.wrap(FrameClass::Stream, &inner, &mut incoming).unwrap();
+            assert!(c.receive(&mut forwarding, A, &incoming[..len]).is_none());
+            assert!(c.forward_stream(&mut forwarding.stream, A, &incoming[..len], 1, &mut outgoing, |_| true).is_some());
+        }
+        let len = a.wrap(FrameClass::Stream, &inner, &mut incoming).unwrap();
+        assert!(c.forward_stream(&mut forwarding.stream, A, &incoming[..len], 1, &mut outgoing, |_| panic!("over budget")).is_none());
+        assert!(c.forward_stream(&mut forwarding.stream, A, &incoming[..len], TICK_MS * TICKS as u64, &mut outgoing,
+            |_| panic!("dropped datagram must not be replayable")).is_none());
+
+        let len = b.wrap(FrameClass::Stream, &inner, &mut incoming).unwrap();
+        assert!(c.forward_stream(&mut forwarding.stream, B, &incoming[..len], 1, &mut outgoing, |_| true).is_some());
+        let len = b.wrap(FrameClass::Stream, &inner, &mut incoming).unwrap();
+        assert!(c.forward_stream(&mut forwarding.stream, B, &incoming[..len], 1, &mut outgoing, |_| false).is_none());
+        assert_eq!(forwarding.stream.stats, StreamForwardStats {
+            forwarded: slots as u64 + 1, budget_dropped: 1, send_dropped: 1,
+        });
+        assert!(forwarding.queue.is_empty());
+
+        let control = a.wrap(FrameClass::Control, b"EDMT\x02\x05opaque", &mut incoming).unwrap();
+        assert!(c.receive(&mut forwarding, A, &incoming[..control]).is_some());
+        assert!(c.dispatch(&mut forwarding, 1, B, &mut outgoing, |_| true).is_some());
+
+        let len = a.wrap(FrameClass::Stream, &inner, &mut incoming).unwrap();
+        assert!(c.forward_stream(&mut forwarding.stream, A, &incoming[..len], TICK_MS * TICKS as u64, &mut outgoing, |_| true).is_some());
     }
 
     #[test]

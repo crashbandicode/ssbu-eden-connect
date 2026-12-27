@@ -745,6 +745,7 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
 /// waiting room, with a guest in the room, starts a hand-over; a hand-over takes one step.
 #[inline(never)]
 fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>) {
+    search.round_trips(&mut |address| server.round_trip(&address));
     search.announce(&server.budget.clone(), &mut |member, message| server.send_member(member, message));
     // With a full reliable queue, wait before sealing any background work.
     // One producer, one maximum frame per active or leaving voter.

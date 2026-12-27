@@ -43,6 +43,91 @@ pub(crate) struct AckCounts {
     pub(crate) hedges: u32,
     /// ACK-timer fallbacks (route given up).
     pub(crate) fallbacks: u32,
+    /// Ruling 1004 B: packets sent on the stream lane while eight waited for an
+    /// acknowledgement on the direct path.
+    pub(crate) window_streamed: u32,
+    /// Ruling 1004 B: such packets the stream lane did not take, dropped.
+    pub(crate) window_dropped: u32,
+}
+
+/// Ruling 1002 C6: the game broadcast stream on one link (or, for `host`, the copies to the
+/// creator and to members without a link). Counts only; they stay in release.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct StreamCounts {
+    /// Copies sealed on the pair's stream lane and given to the socket once.
+    pub(crate) sent: u32,
+    /// Stream copies from the member handed to the room.
+    pub(crate) received: u32,
+    /// Highest accepted stream sequence minus the frames accepted, per term, summed (21:39Z
+    /// review point 14). A lost bare acknowledgement counts too; a late frame lowers it.
+    pub(crate) missing: u32,
+    /// Copies handed to the room that opened below the highest sequence already accepted.
+    pub(crate) late: u32,
+    /// Addressed copies given to the host's queue.
+    pub(crate) hub: u32,
+    /// Game broadcasts sent as the one hub broadcast while this link existed.
+    pub(crate) single: u32,
+    /// Stream stalls that sent the pair back to the host path.
+    pub(crate) stalls: u32,
+    /// Frames without a copy this end sent on the stream lane: bare acknowledgements and
+    /// the hold's probes.
+    pub(crate) acks: u32,
+    /// The core's hold count for this pair (`stream_holds`), read when the line is written.
+    pub(crate) holds: u32,
+    /// Ruling 1006 B8: copies sealed for this pair's volunteer route (DATA only; also in sent).
+    pub(crate) via_sent: u32,
+    /// Copies that came by the volunteer and were handed to the room (DATA only).
+    pub(crate) via_received: u32,
+    /// Copies this end did not seal for the volunteer because its own allowance was spent
+    /// (the core's count, read on the worker's turn); they went by the hub.
+    pub(crate) via_budget: u32,
+}
+
+/// `p2p links stream link=<i|host> sent=.. received=.. missing=.. late=.. hub=.. single=..
+/// stalls=.. acks=.. holds=.. via_sent=.. via_received=.. via_budget=..`, cumulative. No address,
+/// identity or payload.
+pub(crate) fn stream_line(link: Option<usize>, c: &StreamCounts) -> String {
+    let link = link.map_or_else(|| "host".to_owned(), |index| index.to_string());
+    format!(
+        "p2p links stream link={link} sent={} received={} missing={} late={} hub={} single={} stalls={} acks={} holds={} via_sent={} via_received={} via_budget={}",
+        c.sent, c.received, c.missing, c.late, c.hub, c.single, c.stalls, c.acks, c.holds, c.via_sent, c.via_received, c.via_budget,
+    )
+}
+
+/// A stream counts line at most every ACK_TRACE_MS while the counts move.
+#[derive(Debug, Default)]
+pub(super) struct StreamTrace {
+    pub(super) counts: StreamCounts,
+    /// The highest stream sequence accepted from the member in `term`.
+    top: u64,
+    /// The newest term a stream frame from the member opened in.
+    term: u64,
+    shown: StreamCounts,
+    next_ms: u64,
+}
+
+impl StreamTrace {
+    /// An authenticated stream frame of `sequence` in `term` opened; `data` whether it
+    /// carried a copy. Each term's sequence starts at 1: a newer term starts `top` over; a
+    /// frame of an older term, or below `top`, is one counted missing that came after all.
+    pub(super) fn opened(&mut self, sequence: u64, term: u64, data: bool) {
+        if term > self.term { (self.term, self.top) = (term, 0); }
+        if term == self.term && sequence > self.top {
+            let gap = sequence.saturating_sub(self.top.saturating_add(1)).min(u64::from(u32::MAX)) as u32;
+            self.counts.missing = self.counts.missing.saturating_add(gap);
+            self.top = sequence;
+            return;
+        }
+        self.counts.missing = self.counts.missing.saturating_sub(1);
+        if data { bump(&mut self.counts.late); }
+    }
+
+    pub(super) fn line(&mut self, link: Option<usize>, now: u64, line: &mut dyn FnMut(&str)) {
+        if self.counts != self.shown && now >= self.next_ms {
+            (self.shown, self.next_ms) = (self.counts, now.saturating_add(ACK_TRACE_MS));
+            line(&stream_line(link, &self.counts));
+        }
+    }
 }
 
 /// The moment an ACK wait ended on a link: a hedge or a fallback.
@@ -149,16 +234,17 @@ impl AckTrace {
 
 /// `p2p links ack link=<i> data_out=.. open_new=.. open_dup=.. open_gap=.. open_other=..
 /// ack_out_direct=.. ack_out_hub=.. ack_out_relay=.. ack_in_adv=.. ack_in_same=..
-/// inbox_busy=.. inbox_full=.. hedges=.. fallbacks=..`, cumulative.
+/// inbox_busy=.. inbox_full=.. hedges=.. fallbacks=.. window_streamed=.. window_dropped=..`, cumulative.
 pub(crate) fn counts_line(index: usize, c: &AckCounts) -> String {
     let mut text = format!("p2p links ack link={index}");
-    let fields: [(&str, u32); 14] = [
+    let fields: [(&str, u32); 16] = [
         ("data_out", c.data_out), ("open_new", c.open_new), ("open_dup", c.open_dup),
         ("open_gap", c.open_gap), ("open_other", c.open_other),
         ("ack_out_direct", c.ack_out_direct), ("ack_out_hub", c.ack_out_hub),
         ("ack_out_relay", c.ack_out_relay), ("ack_in_adv", c.ack_in_adv),
         ("ack_in_same", c.ack_in_same), ("inbox_busy", c.inbox_busy),
         ("inbox_full", c.inbox_full), ("hedges", c.hedges), ("fallbacks", c.fallbacks),
+        ("window_streamed", c.window_streamed), ("window_dropped", c.window_dropped),
     ];
     for (name, value) in fields { let _ = write!(text, " {name}={value}"); }
     text
@@ -190,13 +276,40 @@ mod tests {
 
     #[test]
     fn the_lines_have_the_documented_fields_in_order_and_no_identity() {
-        let counts = AckCounts { data_out: 1, open_new: 2, open_dup: 3, open_gap: 4, open_other: 5, ack_out_direct: 6, ack_out_hub: 7, ack_out_relay: 8, ack_in_adv: 9, ack_in_same: 10, inbox_busy: 11, inbox_full: 12, hedges: 13, fallbacks: 14 };
-        assert_eq!(counts_line(0, &counts), "p2p links ack link=0 data_out=1 open_new=2 open_dup=3 open_gap=4 open_other=5 ack_out_direct=6 ack_out_hub=7 ack_out_relay=8 ack_in_adv=9 ack_in_same=10 inbox_busy=11 inbox_full=12 hedges=13 fallbacks=14");
+        let counts = AckCounts { data_out: 1, open_new: 2, open_dup: 3, open_gap: 4, open_other: 5, ack_out_direct: 6, ack_out_hub: 7, ack_out_relay: 8, ack_in_adv: 9, ack_in_same: 10, inbox_busy: 11, inbox_full: 12, hedges: 13, fallbacks: 14, window_streamed: 15, window_dropped: 16 };
+        assert_eq!(counts_line(0, &counts), "p2p links ack link=0 data_out=1 open_new=2 open_dup=3 open_gap=4 open_other=5 ack_out_direct=6 ack_out_hub=7 ack_out_relay=8 ack_in_adv=9 ack_in_same=10 inbox_busy=11 inbox_full=12 hedges=13 fallbacks=14 window_streamed=15 window_dropped=16");
         let wait = AckWait { fallback: false, sent: 41, acked: 39, out_ms: Some(12), in_ms: None, newer_out: true, age_ms: 251 };
         assert_eq!(wait_line(1, &wait), "p2p links ack_wait link=1 at=hedge sent=41 acked=39 out_ms=12 in_ms=none newer_out=1 age_ms=251");
         let fallback = AckWait { fallback: true, newer_out: false, in_ms: Some(0), ..wait };
         assert_eq!(wait_line(0, &fallback), "p2p links ack_wait link=0 at=fallback sent=41 acked=39 out_ms=12 in_ms=0 newer_out=0 age_ms=251");
         for text in [counts_line(0, &counts), wait_line(1, &wait)] { assert!(!text.contains("refus")); }
+    }
+
+    #[test]
+    fn the_stream_line_counts_gaps_and_late_frames_and_names_nobody() {
+        let mut trace = StreamTrace::default();
+        // Term 7: 1, 2, then 5 (3 and 4 missing), then 4 late (one missing less), then a
+        // bare acknowledgement 6, then a bare acknowledgement 3 that came late (not a late
+        // copy, still one missing less).
+        for (sequence, data) in [(1, true), (2, true), (5, true), (4, true), (6, false), (3, false)] {
+            trace.opened(sequence, 7, data);
+        }
+        assert_eq!((trace.counts.missing, trace.counts.late, trace.top), (0, 1, 6));
+        // A hand-over: term 8 starts at 1 again; 1 and 3 (2 missing); a term-7 copy that
+        // was missing comes after (late, one missing less); 2 then fills the gap.
+        trace.counts.missing = 5;
+        for (sequence, term) in [(1, 8), (3, 8), (9, 7), (2, 8)] { trace.opened(sequence, term, true); }
+        assert_eq!((trace.counts.missing, trace.counts.late, trace.top, trace.term), (4, 3, 3, 8));
+        let mut lines = Vec::new();
+        trace.line(Some(0), 1_000, &mut |text| lines.push(text.to_owned()));
+        (trace.counts.sent, trace.counts.acks, trace.counts.holds) = (3, 2, 1);
+        trace.line(Some(0), 1_001, &mut |text| lines.push(text.to_owned()));
+        trace.line(None, 6_000, &mut |text| lines.push(text.to_owned()));
+        assert_eq!(lines, [
+            "p2p links stream link=0 sent=0 received=0 missing=4 late=3 hub=0 single=0 stalls=0 acks=0 holds=0 via_sent=0 via_received=0 via_budget=0",
+            "p2p links stream link=host sent=3 received=0 missing=4 late=3 hub=0 single=0 stalls=0 acks=2 holds=1 via_sent=0 via_received=0 via_budget=0",
+        ]);
+        assert!(lines.iter().all(|text| !text.contains("refus")));
     }
 
     #[test]
@@ -232,7 +345,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         trace.lines(0, (0, 1), 6_000, &mut |text| lines.push(text.to_owned()));
         assert_eq!(lines.len(), 3);
-        assert!(lines[2].ends_with("inbox_busy=0 inbox_full=1 hedges=1 fallbacks=0"), "{}", lines[2]);
+        assert!(lines[2].ends_with("inbox_busy=0 inbox_full=1 hedges=1 fallbacks=0 window_streamed=0 window_dropped=0"), "{}", lines[2]);
         // Nothing moved: no line.
         trace.lines(0, (0, 1), 11_000, &mut |text| lines.push(text.to_owned()));
         assert_eq!(lines.len(), 3);

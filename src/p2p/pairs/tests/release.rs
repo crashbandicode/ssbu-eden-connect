@@ -70,6 +70,7 @@ fn wire_of_copy(wire: &Wire) -> Wire {
         Wire::Hub(to, frame) => Wire::Hub(*to, frame.clone()),
         Wire::Direct(to, frame) => Wire::Direct(*to, frame.clone()),
         Wire::Host(frame) => Wire::Host(frame.clone()),
+        Wire::Room(packet) => Wire::Room(packet.clone()),
     }
 }
 

@@ -33,6 +33,10 @@ fn fall(room: &mut Room, from: usize, to: usize) {
     // next packet, through the hub after the fallback, is.
     room.now += ACK_WAIT_MS;
     room.pass();
+    // Ruling 1003 B2: the second strike needs a packet that went only straight after the
+    // copy round; it is carried by the fall-back's resend, so it is no new observation.
+    let straight = room.packet(from, to, b"lost, straight");
+    assert!(room.send(from, &straight));
     room.now += ACK_WAIT_MS;
     room.pass();
     let next = room.packet(from, to, b"after");
@@ -275,6 +279,8 @@ fn an_idle_stranded_pair_is_collected_again_when_its_traffic_resumes() {
     pair(&mut room, b"lost");
     room.now += ACK_WAIT_MS;
     room.pass();
+    // Ruling 1003 B2: the second strike needs a packet that went only straight.
+    pair(&mut room, b"lost, straight");
     room.now += ACK_WAIT_MS;
     room.pass();
     pair(&mut room, b"after");

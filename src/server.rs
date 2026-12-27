@@ -967,6 +967,14 @@ impl<S: Socket> Server<S> {
             self.delivery.notes.push(note);
         }
     }
+    /// Ruling 1007 4: the transport's round trip to the connected member at `address`, in
+    /// milliseconds as ENet keeps it; 0 when there is none.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub fn round_trip(&mut self, address: &S::Address) -> u16 where S::Address: PartialEq {
+        self.host.peers_mut()
+            .find(|peer| peer.connected() && peer.address().as_ref() == Some(address))
+            .map_or(0, |peer| u16::try_from(peer.round_trip_time().as_millis()).unwrap_or(u16::MAX))
+    }
     pub fn send_room(&mut self, w: &[u8]) -> bool {
         let sent = self.route(None, w).is_some();
         if !sent && w.starts_with(&[6, 5]) {
@@ -1380,7 +1388,7 @@ mod tests {
             Ok(())
         }
         fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
         fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
         fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
         fn leave(&mut self) -> bool { self.leaves }
@@ -1892,7 +1900,7 @@ mod tests {
                 Ok(())
             }
             fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-            fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+            fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
             fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) {
                 if !self.1 { self.1 = send(&[CONTROL_MESSAGE, 9, 9]); }
             }
@@ -2000,7 +2008,7 @@ mod tests {
             Ok(())
         }
         fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
         fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
         fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
     }
@@ -2526,6 +2534,37 @@ mod tests {
         assert_eq!((alone.delivery.subnet_broadcast, alone.delivery.failures), (1, 0));
     }
 
+    /// Ruling 1002 C1: a guest's addressed copy of its game broadcast is an ordinary game
+    /// packet to the creator. One named to the creator's own address reaches the creator's
+    /// game and nobody else; one named to another member goes to that member only; the flagged
+    /// broadcast still goes to everybody. (The members here have no connected transport, so a
+    /// forward shows as exactly one failed send per member it went to.)
+    #[test]
+    fn a_guests_addressed_broadcast_copy_reaches_exactly_the_member_it_names() {
+        let mut server = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "pw", "Host").unwrap();
+        let (a, b, c) = ([192, 168, 1, 2], [192, 168, 1, 3], [192, 168, 1, 4]);
+        for (peer, nick, ip) in [(PeerID(0), "Alpha", a), (PeerID(1), "Bravo", b), (PeerID(2), "Charlie", c)] {
+            assert_eq!(server.admit(peer, &join_request(nick, "pw")[1..]), Some(Ok(ip)));
+        }
+        let profile = server.profile;
+        let game = |to: Ip, broadcast: bool| {
+            let route = crate::proxy::Route { from: std::net::SocketAddrV4::new(a.into(), 30_000), to: std::net::SocketAddrV4::new(to.into(), 30_000), broadcast };
+            let mut wire = [0; 64];
+            let n = route.encode_for(profile, b"frame", &mut wire).unwrap();
+            wire[..n].to_vec()
+        };
+        // The creator's copy: delivered to its own game, sent to no member.
+        assert_eq!(server.route(Some(PeerID(0)), &game(HOST_IP, false)), Some(true));
+        assert_eq!((server.delivery.failures, server.delivery.partial, server.delivery.unknown_dst), (0, 0, 0));
+        // B's copy: to B alone, not to the creator's game (None: not local), not to C.
+        assert_eq!(server.route(Some(PeerID(0)), &game(b, false)), None);
+        assert_eq!((server.delivery.failures, server.delivery.partial), (1, 0));
+        // The flagged broadcast, as before: the creator's game and both other members.
+        assert_eq!(server.route(Some(PeerID(0)), &game([255; 4], true)), Some(true));
+        assert_eq!((server.delivery.failures, server.delivery.partial), (3, 1));
+        assert_eq!(server.delivery.spoofed, 0);
+    }
+
     /// Ruling 758: a hand-over's standby transports promoted in place to the room, over the
     /// standby seam (the real ENet client and server, the room's standby queues as the wire).
     mod promotion {
@@ -2552,7 +2591,7 @@ mod tests {
                 Ok(())
             }
             fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-            fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+            fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
             fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
             fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
             fn returned(&mut self) -> Option<Box<[u8]>> { (self.0 == 2).then(|| { self.0 = 3; b"mine"[..].into() }) }

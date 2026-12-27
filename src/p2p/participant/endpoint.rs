@@ -143,6 +143,39 @@ impl ParticipantCarrier {
         Some(Opened::Frame(n))
     }
 
+    /// Ruling 1006 A2: a gameplay copy sealed on the pair's stream lane and wrapped for the
+    /// relay as class Stream, ready for `Path::Via`. None (proved route missing, held, over
+    /// this end's allowance, fenced by the core): the copy goes by the hub.
+    pub(crate) fn seal_stream(&mut self, (pair, leg): (&mut PairSession, &mut PairSession), state: (&Roster, Consent), packet: &[u8], now: u64) -> Option<(SocketAddrV4, &[u8])> {
+        if self.release_only { return None; }
+        let (path, buffer) = (self.path.as_deref_mut()?, self.out.as_deref_mut()?);
+        let (to, n) = path.seal_stream(pair, state, leg.relay_leg()?, packet, now, &mut buffer[..])?;
+        Some((to, &buffer[..n]))
+    }
+
+    /// Ruling 1007 6(c): the stream feedback (or the hold's probe) for frames that came by
+    /// this volunteer, answered by it.
+    pub(crate) fn stream_ack(&mut self, (pair, leg): (&mut PairSession, &mut PairSession), state: (&Roster, Consent), now: u64) -> Option<(SocketAddrV4, &[u8])> {
+        if self.release_only { return None; }
+        let (path, buffer) = (self.path.as_deref_mut()?, self.out.as_deref_mut()?);
+        let (to, n) = path.stream_ack(pair, state, leg.relay_leg()?, now, &mut buffer[..])?;
+        Some((to, &buffer[..n]))
+    }
+
+    /// A class Stream envelope from the relay: both layers authenticated and the inner frame
+    /// opened on the pair (`inner`: the inner frame afterwards, header included). The room
+    /// packet's length in `out`; 0 for feedback.
+    pub(crate) fn open_stream(&mut self, (pair, leg): (&mut PairSession, &mut PairSession), state: (&Roster, Consent), (from, datagram, now): (SocketAddrV4, &[u8], u64), (inner, out): (&mut [u8], &mut [u8])) -> Option<usize> {
+        if self.release_only { return None; }
+        let path = self.path.as_deref_mut()?;
+        let opened = path.open_stream(pair, state, leg.relay_leg()?, (from, datagram, now), (inner, out));
+        if opened.is_none() { self.rejected = self.rejected.saturating_add(1); }
+        opened
+    }
+
+    /// Copies this end did not seal because its own stream allowance was spent (R1007 2).
+    pub(crate) fn stream_budget_dropped(&self) -> u64 { self.path.as_deref().map_or(0, EndpointPath::stream_budget_dropped) }
+
     #[cfg(test)]
     pub(crate) fn holding(nonce: Nonce) -> Self { Self { nonce, ..Self::default() } }
 

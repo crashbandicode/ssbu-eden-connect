@@ -516,6 +516,7 @@ impl Stage {
             if !self.pairs.iter().any(|pair| pair.member == link.member && pair.began) { return true; }
             let installed = self.retired && self.keep.install(&mut link.session);
             link.offer_after_install = installed && link.route.is_some() && !link.ended && !link.direct;
+            if installed { link.clear_strike(); }
             installed
         });
         self.committed = true;
@@ -526,6 +527,7 @@ impl Stage {
     pub(crate) fn cancel(&mut self, links: &mut [Link]) {
         for pair in self.pairs.iter_mut().filter(|pair| pair.began) {
             if let Some(live) = session(links, &pair.member) { self.keep.cancel(live); }
+            if let Some(link) = links.iter_mut().find(|link| link.member == pair.member) { link.clear_strike(); }
             (pair.began, pair.pending) = (false, None);
         }
     }
