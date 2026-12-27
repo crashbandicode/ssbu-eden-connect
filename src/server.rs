@@ -1950,6 +1950,52 @@ mod tests {
         assert!(full.heard.iter().all(|heard| heard.get() == 0));
     }
 
+    /// The creator's full close must retain ENet until a station that missed the
+    /// first Destroy can receive the reliable retry on channel zero before CloseRoom.
+    #[test]
+    fn creator_close_retries_a_lost_destroy_before_the_close_reply() {
+        use crate::{client::State, ldn::{Body, Message}};
+        let Full { mut server, mut guests, mut host_game, mut stations, .. } = Full::new();
+        let mut destroys = vec![0; guests.len()];
+        host_game.destroy().unwrap();
+        host_game.host_updates(|message| {
+            let mut bytes = [0; 15];
+            let n = message.write(&mut bytes).unwrap();
+            assert!(server.send_room(&bytes[..n]));
+        });
+        server.flush();
+        // Drop, at this station's real UDP socket, the datagram containing its Destroy.
+        let lost = Message { source: server.address(), destination: stations[0].ip(), broadcast: false, body: Body::Destroy };
+        let mut expected = [0; 15];
+        lost.write(&mut expected).unwrap();
+        let mut datagram = [0; rusty_enet::MTU_MAX];
+        loop {
+            let (n, _) = guests[0].socket_mut().recv_from(&mut datagram).unwrap();
+            if datagram[..n].windows(expected.len()).any(|w| w == expected) { break; }
+        }
+        let start = Instant::now();
+        let mut receive = || {
+            for ((guest, station), count) in guests.iter_mut().zip(&mut stations).zip(&mut destroys) {
+                if matches!(guest.state, State::End(_)) { continue; }
+                guest.tick_room(|| true, |wire, _| {
+                    let msg = Message::read(wire)?;
+                    if msg.body == Body::Destroy {
+                        station.station_update(Instant::now(), &msg).unwrap();
+                        *count += 1;
+                    }
+                    None
+                });
+                guest.flush_room();
+            }
+            start.elapsed() < Duration::from_millis(crate::p2p::pairs::LINGER_MS)
+        };
+        server.close();
+        drop(server);
+        while receive() { std::thread::sleep(Duration::from_millis(1)); }
+        assert_eq!(destroys, vec![1; guests.len()]);
+        assert!(guests.iter().all(|guest| guest.state == State::End("room_closed")));
+    }
+
     /// A member that leaves a full room by code does not end it for the others.
     #[test]
     fn a_member_that_leaves_a_full_room_leaves_it_open_for_the_others() {
