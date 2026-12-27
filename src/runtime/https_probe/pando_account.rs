@@ -306,12 +306,16 @@ fn unix_seconds() -> io::Result<i64> {
 /// Pando's public player counts (Ruling 987 C): one anonymous GET, inside this visit, on the
 /// same pinned origin with the same TLS rules as the account jobs. No session is read or
 /// sent. At most `counts::READ_LIMIT` bytes are read; a longer answer shows nothing.
-pub(in crate::runtime) fn visit_counts(visit: https::Visit, serial: u64) -> Option<pando::counts::Counts> {
+///
+/// Ruling 996 D: `host` is the address the visit pinned for this origin at its selection, so
+/// nothing is looked up here: a blocked lookup would hold the park's permit until it returned,
+/// and its helper is the one the account jobs use. The request ends when the game leaves Main.
+pub(in crate::runtime) fn visit_counts(visit: https::Visit, serial: u64, host: std::net::Ipv4Addr) -> Option<pando::counts::Counts> {
     let q = pando::counts::request().ok()?;
     let mut a = Attempt::new(visit, 12);
     a.trial_serial = Some(serial);
-    let ip = sdk::resolve(&a, API).ok()?;
-    let response = sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), API, |stream| {
+    a.at_main = true;
+    let response = sdk::exchange(&mut a, SocketAddrV4::new(host, 443), API, |stream| {
         stream.send(q.bytes())?;
         https::response(io::Read::take(stream, pando::counts::READ_LIMIT as u64))
     });

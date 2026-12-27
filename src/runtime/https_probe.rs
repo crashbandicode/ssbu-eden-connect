@@ -31,6 +31,9 @@ struct Attempt {
     // request's own deadline even if the visit or serial is cancelled, so the
     // answer is saved before the sign-in state is dropped.
     sent: bool,
+    // Pando's public counts (Ruling 996 D): asked only at Main or in our menu, and a request
+    // still out when the game leaves it ends there.
+    at_main: bool,
 }
 impl Attempt {
     fn new(visit: Visit, seconds: u64) -> Self {
@@ -39,9 +42,13 @@ impl Attempt {
             trial_serial: None,
             deadline: Instant::now() + Duration::from_secs(seconds),
             sent: false,
+            at_main: false,
         }
     }
     fn check(&self) -> io::Result<()> {
+        if self.at_main && !super::local_scene::main_menu() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if self.sent {
             return if Instant::now() >= self.deadline {
                 Err(io::ErrorKind::TimedOut.into())

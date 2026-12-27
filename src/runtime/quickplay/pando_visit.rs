@@ -105,6 +105,8 @@ fn renew(bound: BoundService, key: u64) {
     }
     // How SSC answered the game's WebSockets since the last pass: one line per class.
     STREAM_NOTES.report(&mut visit.streams, |line| crate::runtime::event(line));
+    // Ruling 996 D: from the request to park on, no counts request starts and no answer is shown.
+    let parking = super::teardown::park_phase_number() != 0;
     let mut jobs = jobs();
     if jobs.is_finished() {
         // An answer for an earlier visit is dropped.
@@ -117,7 +119,7 @@ fn renew(bound: BoundService, key: u64) {
             // Ruling 987 C: an answer that could not be read changes nothing; the shown numbers
             // age out after 90 s.
             Some((_, Job::Counts(counts))) => {
-                if let Some(counts) = counts { crate::net_state::TAPS.pando_counts(counts, crate::runtime::mode_provider::now_ms()); }
+                if let Some(counts) = counts.filter(|_| !parking) { crate::net_state::TAPS.pando_counts(counts, crate::runtime::mode_provider::now_ms()); }
             }
             Some((_, Job::Renewal(outcome))) => {
             let revoke = || super::account::revoke_pando_login(bound);
@@ -172,11 +174,12 @@ fn renew(bound: BoundService, key: u64) {
     }
     // Ruling 987 C: Pando's counts, only at Main or in our menu (never searching, in an arena,
     // at character select or in a match): on arrival, then every 30 s. Anonymous, inside this visit.
-    if jobs.is_none() && visit.counts.due(now, crate::runtime::local_scene::main_menu(), false) {
+    // The request goes to the address this visit pinned for the origin: nothing is looked up.
+    if jobs.is_none() && visit.counts.due(now, crate::runtime::local_scene::main_menu(), parking) {
         let serial = super::super::https_probe::trial_serial();
-        if let Some(account) = super::pando_account_visit() {
+        if let (Some(account), Some(host)) = (super::pando_account_visit(), super::account::pando_auth(bound)) {
             jobs.start("ssc-pando-renew", Some(64 * 1024), move || {
-                (key, Job::Counts(super::super::https_probe::pando_visit_counts(account, serial)))
+                (key, Job::Counts(super::super::https_probe::pando_visit_counts(account, serial, host)))
             });
         }
     }
