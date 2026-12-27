@@ -257,10 +257,15 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
                 // Secure Register reply carries the seat's own local station; EdenNso stopped
                 // with 2618-0201 when its parser was stopped there (72872e8, operator decision
                 // 2026-12-18). A kept literal opens nothing.
+                // P2 C20 (operator 2026-12-27): a kept literal is an address the game itself
+                // obtained during the live, authenticated visit; it becomes a peer of the
+                // current Secure station generation (bounded table, class counted only).
                 if crate::relay::quickplay::pando::global_unicast(ip) && pando_login() == Some(visit) {
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKept);
+                    pando_station_note(account::pando_admit_peer(visit, ip));
                 } else if crate::relay::quickplay::pando::routes::local(ip) && pando_login() == Some(visit) {
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKeptLocal);
+                    pando_station_note(account::pando_admit_peer(visit, ip));
                 } else {
                     ctx.registers[0].set_x(0);
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationLiteral);

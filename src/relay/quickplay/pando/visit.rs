@@ -214,6 +214,12 @@ pub enum StreamNote {
     /// P2 C18: the same for a local unicast literal (as EdenNso keeps every literal; the
     /// Register reply carries the seat's own local station). Not a route.
     StationKeptLocal,
+    /// P2 C20: that kept literal became a peer of the current Secure station; or it did not,
+    /// because no Secure station is current, or because it is one of the table's own addresses
+    /// or the table is full or changed meanwhile.
+    PeerAdmitted,
+    PeerStation,
+    PeerTable,
     /// The WebSocket started on the current Secure station.
     Secure,
     /// Not this visit's own scheduled work (no live owner, permit or schedule).
@@ -254,6 +260,7 @@ impl StreamNote {
                                 Self::SecureAuthPort, Self::SecureClass, Self::SecureAuthRoute, Self::SecureBusy,
                                 Self::SecureExhausted, Self::SecureVisit, Self::SecureHost, Self::SecureUnusable,
                                 Self::SecureOwner, Self::StationLiteral, Self::StationKept, Self::StationKeptLocal,
+                                Self::PeerAdmitted, Self::PeerStation, Self::PeerTable,
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TcpSecure, Self::TcpOther,
                                 Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName,
@@ -285,6 +292,9 @@ impl StreamNote {
             Self::StationLiteral => "pando station ended reason=literal",
             Self::StationKept => "pando station kept literal",
             Self::StationKeptLocal => "pando station kept local",
+            Self::PeerAdmitted => "pando peer admitted",
+            Self::PeerStation => "pando peer ended reason=station",
+            Self::PeerTable => "pando peer ended reason=table",
             Self::Secure => "pando stream route=secure",
             Self::Owner => "pando stream ended reason=owner",
             Self::Url => "pando stream ended reason=url",
@@ -323,7 +333,7 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 40;
+pub const NOTE_CLASSES: usize = 43;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -601,7 +611,14 @@ mod tests {
         let kept = literal.find("if crate::relay::quickplay::pando::global_unicast(ip) && pando_login() == Some(visit) {").unwrap();
         assert!(kept < literal.find("StreamNote::StationKept").unwrap());
         assert!(literal[kept..].find("} else {").unwrap() < literal.find("ctx.registers[0].set_x(0);").unwrap());
-        assert!(!literal.contains("admit_peer") && !literal.contains("record_"));
+        assert!(!literal.contains("record_"));
+        // P2 C20: only a kept literal (live login) is offered as a peer, once per kept class;
+        // a stopped literal and a name never are.
+        assert_eq!(literal.matches("account::pando_admit_peer(visit, ip)").count(), 2);
+        let stopped = literal.find("StreamNote::StationLiteral").unwrap();
+        assert!(literal.rfind("account::pando_admit_peer(").unwrap() < stopped);
+        let name = &parser[parser.find("// A name (P2 C16)").unwrap()..];
+        assert!(!name.contains("admit_peer"));
         // P2 C18: a local unicast literal is kept too, during the live login only, counted apart.
         let local = literal.find("} else if crate::relay::quickplay::pando::routes::local(ip) && pando_login() == Some(visit) {").unwrap();
         assert!(kept < local && local < literal.find("StreamNote::StationKeptLocal").unwrap());

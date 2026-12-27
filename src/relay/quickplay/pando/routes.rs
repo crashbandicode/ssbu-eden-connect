@@ -170,14 +170,19 @@ impl PandoRoutes {
         for slot in &self.peers { slot.store(0, Release); }
     }
 
-    /// Only a peer supplied by this visit's service may be admitted. The shared
-    /// StationURL parser cannot establish that provenance. The first-menu build
-    /// has no authenticated peer-list source and leaves these slots empty.
+    /// P2 C20 (operator 2026-12-27): a literal the game itself parses while this visit's login
+    /// is live and its Secure station (handed over by the authenticated auth stream) is current
+    /// is a peer of that station generation. It ends with the generation: a later handoff,
+    /// sign-out, service switch or withdrawal. The table's own addresses (auth, which is also
+    /// the address the retail auth name maps to, NAT, the Secure station) are never peers.
     /// Admit once into the first expired or unused slot. No current peer can be
     /// displaced. A simultaneous insert can win the slot. Never spin in the hook.
     pub fn admit_peer(&self, owner: u64, ip: Ipv4Addr, generation: u32) -> bool {
         if StationClass::of(ip) == StationClass::Unusable || generation == 0 { return false; }
         self.read(owner, || {
+            let bits = ip.to_bits();
+            if self.auth.load(Acquire) == bits || self.nat.iter().any(|slot| slot.load(Acquire) == bits)
+                || self.station().is_some_and(|s| s.ip == ip || s.guest == ip) { return None; }
             let revision = self.revision.load(Acquire);
             if revision & 1 != 0 || (revision >> 32) as u32 != generation || self.secure.load(Acquire) == 0 { return None; }
             let word = peer_word(ip, revision);
@@ -193,6 +198,26 @@ impl PandoRoutes {
             }
             (self.revision.load(Acquire) == revision).then_some(())
         }).is_some()
+    }
+
+    /// Sign-out (P2 C20): every admitted peer goes stale, while the Secure station keeps its
+    /// generation (its WebSocket pin stays valid). A write in flight already replaces the
+    /// revision, so a lost race also leaves no peer current. Never waits.
+    pub fn revoke_peers(&self, owner: u64) -> bool {
+        let old = self.revision.load(Acquire);
+        if !self.owner_is(owner) { return false; }
+        let Some(next) = self.begin_station(old, (old >> 32) as u32) else { return false };
+        self.revision.store(next, Release);
+        self.owner_is(owner)
+    }
+
+    /// The station parser's peer step (P2 C20), with its class: admitted; no current Secure
+    /// station (a literal parsed before the handoff, e.g. the auth reply's); one of the table's
+    /// own addresses or the table full or changed meanwhile. The caller checks the live login.
+    pub fn peer_from_station(&self, owner: u64, literal: Ipv4Addr) -> super::visit::StreamNote {
+        use super::visit::StreamNote as N;
+        let Some(station) = self.secure(owner) else { return N::PeerStation };
+        if self.admit_peer(owner, literal, station.generation) { N::PeerAdmitted } else { N::PeerTable }
     }
 
     // Called inside an owner-checked read. A replacement or a failed Secure
@@ -1225,6 +1250,73 @@ mod tests {
         // An empty table (owner 0) fails closed too.
         let empty = PandoRoutes::new();
         assert!(!empty.clears_verification(visit, visit, Some(AUTH_STREAM)));
+    }
+
+    /// P2 C20 (operator 2026-12-27): a literal the game keeps during the live visit becomes a
+    /// peer of the current Secure station: its datagrams pass both ways on any non-zero port.
+    /// Admission needs a current station, never takes the table's own addresses (the auth
+    /// address is what the retail auth name maps to), is bounded, and ends with the station
+    /// generation, sign-out (`revoke_peers`, station kept) and withdrawal. No Pando table
+    /// answers once the visit is gone, so a Nintendo selection has no Pando admission.
+    #[test]
+    fn a_literal_the_game_keeps_during_the_live_visit_is_a_peer_of_that_station_only() {
+        use super::super::visit::StreamNote as N;
+        let routes = PandoRoutes::new();
+        let foe = Ipv4Addr::new(198, 51, 101, 7);
+        let lan = Ipv4Addr::new(192, 168, 4, 9);
+        let guest = Ipv4Addr::new(10, 0, 5, 7);
+        let at = |ip, port| SocketAddrV4::new(ip, port);
+        // No visit (the state while Nintendo is selected): nothing admits, nothing passes.
+        assert_eq!(routes.peer_from_station(OWNER, foe), N::PeerStation);
+        assert!(!routes.admit_peer(OWNER, foe, 1));
+        assert_eq!(routes.datagram(OWNER, at(foe, 3000)), None);
+        assert!(routes.publish(OWNER, AUTH, [AUTH, Ipv4Addr::UNSPECIFIED]));
+        // Before the Secure handoff (the auth reply's literals): no peer.
+        assert_eq!(routes.peer_from_station(OWNER, foe), N::PeerStation);
+        assert_eq!(routes.datagram(OWNER, at(foe, 3000)), None);
+        let generation = routes.record_mapped_handoff(OWNER, guest, 60002).unwrap();
+        for ip in [foe, lan] {
+            assert_eq!(routes.peer_from_station(OWNER + 1, ip), N::PeerStation, "another visit");
+            assert_eq!(routes.peer_from_station(OWNER, ip), N::PeerAdmitted);
+            for port in [1, 3000, 49152, u16::MAX] {
+                assert_eq!(routes.datagram(OWNER, at(ip, port)), Some(at(ip, port)));
+            }
+            assert_eq!(routes.datagram(OWNER, at(ip, 0)), None);
+            assert_eq!(routes.datagram(OWNER + 1, at(ip, 3000)), None);
+            assert_eq!(routes.convert(OWNER, ip), Conversion::Route(ip));
+        }
+        // The table's own addresses are never peers: the auth address (the retail auth name's
+        // mapping, also primary NAT) keeps its stream ports closed to UDP; the station's literal
+        // stays stream-only.
+        for own in [AUTH, guest] {
+            assert_eq!(routes.peer_from_station(OWNER, own), N::PeerTable, "{own}");
+        }
+        assert_eq!(routes.datagram(OWNER, at(AUTH, AUTH_PORT)), None);
+        assert_eq!(routes.datagram(OWNER, at(AUTH, 60002)), None);
+        assert_eq!(routes.datagram(OWNER, at(guest, 60002)), None);
+        // Bounded: a full generation refuses; it never evicts.
+        for i in 3..=MAX_PEERS as u8 { assert_eq!(routes.peer_from_station(OWNER, Ipv4Addr::new(198, 51, 102, i)), N::PeerAdmitted); }
+        assert_eq!(routes.peer_from_station(OWNER, Ipv4Addr::new(198, 51, 102, 200)), N::PeerTable);
+        assert!(routes.datagram(OWNER, at(foe, 3000)).is_some(), "no eviction");
+        // Sign-out: peers end, the station and its pin stay.
+        assert!(routes.revoke_peers(OWNER));
+        assert_eq!(routes.datagram(OWNER, at(foe, 3000)), None);
+        assert_eq!(routes.secure(OWNER).map(|s| s.generation), Some(generation));
+        assert!(routes.stream_url(OWNER, "https://10.0.5.7:60002/").is_some_and(|s| s.pinned(Some(generation)).is_some()));
+        // A new handoff starts empty too; a re-admission belongs to the new generation only.
+        assert_eq!(routes.peer_from_station(OWNER, foe), N::PeerAdmitted);
+        let next = routes.record_mapped_handoff(OWNER, guest, 60002).unwrap();
+        assert_ne!(next, generation);
+        assert_eq!(routes.datagram(OWNER, at(foe, 3000)), None);
+        assert_eq!(routes.peer_from_station(OWNER, foe), N::PeerAdmitted);
+        // Withdrawal (close, service switch, scene revocation) ends everything; the next visit,
+        // or a Nintendo selection that publishes no Pando table, sees nothing.
+        assert!(routes.clear(OWNER));
+        assert_eq!(routes.datagram(OWNER, at(foe, 3000)), None);
+        assert!(!routes.revoke_peers(OWNER));
+        assert!(routes.publish(OWNER + 1, AUTH, [AUTH, Ipv4Addr::UNSPECIFIED]));
+        assert_eq!(routes.datagram(OWNER + 1, at(foe, 3000)), None);
+        assert_eq!(routes.peer_from_station(OWNER + 1, foe), N::PeerStation);
     }
 
     /// P2 C20b: every check that closes a Secure handoff gives its own class, and every class but

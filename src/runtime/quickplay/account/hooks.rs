@@ -547,6 +547,14 @@ pub(in crate::runtime::quickplay) fn pando_secure_target(
     PROVIDER.routes.secure_target(bound.key(), target)
 }
 
+/// `station_ip` hook, P2 C20: a literal the game kept during this visit's live login becomes a
+/// peer of the current Secure station generation. Lock-free, no allocation.
+pub(in crate::runtime::quickplay) fn pando_admit_peer(
+    bound: crate::relay::quickplay::service::BoundService, literal: std::net::Ipv4Addr,
+) -> crate::relay::quickplay::pando::visit::StreamNote {
+    PROVIDER.routes.peer_from_station(bound.key(), literal)
+}
+
 /// `station_ip` hook: a converted literal routes only through this visit's table. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_convert(
     bound: crate::relay::quickplay::service::BoundService, literal: std::net::Ipv4Addr,

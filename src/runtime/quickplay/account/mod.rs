@@ -287,6 +287,8 @@ impl Provider {
         let current = self.fixture.lock().unwrap_or_else(|error| error.into_inner());
         if current.as_ref().is_some_and(|fixture| fixture.visit == Owner::Service(bound)) {
             self.pando.clear();
+            // P2 C20: peer admission ends with the login; the routes and station stay.
+            let _ = self.routes.revoke_peers(bound.key());
         }
     }
 
@@ -516,7 +518,7 @@ mod hooks;
 mod stock;
 #[cfg(target_os = "switch")]
 pub(super) use hooks::{convert_station, with_companion, install, publish, publish_companion, publish_pando,
-    publish_pando_visit, pando_clears_verification, pando_convert, pando_datagram, pando_login_live, pando_nat, pando_record_secure, pando_record_mapped_secure, pando_declined_secure, pando_secure_target, pando_secure, pando_station_name, pando_stream, pando_stream_check, revoke_pando_login, warm,
+    publish_pando_visit, pando_admit_peer, pando_clears_verification, pando_convert, pando_datagram, pando_login_live, pando_nat, pando_record_secure, pando_record_mapped_secure, pando_declined_secure, pando_secure_target, pando_secure, pando_station_name, pando_stream, pando_stream_check, revoke_pando_login, warm,
     withdraw};
 
 #[cfg(test)]
