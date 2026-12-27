@@ -50,6 +50,7 @@ pub(crate) struct Ticket {
     owner: ParkOwner,
     handle: Handle,
     serial: u32,
+    parent: u32,
     index: u8,
 }
 
@@ -154,6 +155,10 @@ pub(crate) struct Registry {
     managed_sockets: AtomicUsize,
     refs: [AtomicU32; SLOTS],
     finished: [AtomicU32; SLOTS],
+    // The serial whose close or destroy the game requested: gone for new use at once.
+    retired: [AtomicU32; SLOTS],
+    // Lock-free copy of each entry's serial, for a close whose caller lacks its ticket.
+    serials: [AtomicU32; SLOTS],
     pending: AtomicU32,
     status: [AtomicU8; SLOTS],
 }
@@ -199,6 +204,31 @@ pub(crate) struct ClosePermit<'a> {
     completed: bool,
 }
 
+/// A close or destroy the game asked for. The caller makes the native call
+/// and reports its result.
+#[must_use]
+pub(crate) struct GameClose<'a> {
+    registry: &'a Registry,
+    owner: ParkOwner,
+    permit: Option<ClosePermit<'a>>,
+    index: usize,
+    serial: u32,
+}
+
+impl GameClose<'_> {
+    /// A failed native close leaves an object this registry cannot account for.
+    pub(crate) fn finish(self, success: bool) {
+        if !success { self.registry.uncertain(self.owner); }
+        if let Some(permit) = self.permit {
+            permit.finish(success);
+        } else if success {
+            // Only the native return, never the request, can let a park drain.
+            self.registry.finished[self.index].fetch_max(self.serial, SeqCst);
+            self.registry.pending.fetch_or(1 << self.index, SeqCst);
+        }
+    }
+}
+
 pub(crate) struct AbortPermit<'a> {
     registry: &'a Registry,
     ticket: Ticket,
@@ -231,15 +261,17 @@ impl ClosePermit<'_> {
         self.ticket
     }
     pub(crate) fn finish(mut self, success: bool) {
-        self.registry.status[self.ticket.index as usize]
-            .store(if success { CLOSED } else { self.previous }, SeqCst);
-        self.completed = true;
+        if success {
+            self.registry.status[self.ticket.index as usize].store(CLOSED, SeqCst);
+            self.completed = true;
+        }
     }
 }
 
 impl Drop for ClosePermit<'_> {
     fn drop(&mut self) {
         if !self.completed {
+            self.registry.serials[self.ticket.index as usize].store(self.ticket.serial, SeqCst);
             self.registry.status[self.ticket.index as usize].store(self.previous, SeqCst);
         }
     }
@@ -300,6 +332,8 @@ impl Registry {
             managed_sockets: AtomicUsize::new(0),
             refs: [const { AtomicU32::new(0) }; SLOTS],
             finished: [const { AtomicU32::new(0) }; SLOTS],
+            retired: [const { AtomicU32::new(0) }; SLOTS],
+            serials: [const { AtomicU32::new(0) }; SLOTS],
             pending: AtomicU32::new(0),
             status: [const { AtomicU8::new(CLOSED) }; SLOTS],
         }
@@ -312,14 +346,16 @@ impl Registry {
             // incarnation counted until its last previously admitted use returns.
             let mut busy = 0;
             for i in indices(self.pending.swap(0, SeqCst)) {
-                if state.entries[i].serial == self.finished[i].load(SeqCst)
-                    && self.status[i].load(SeqCst) == OPEN
-                {
-                    if self.refs[i].load(SeqCst) == 0 {
+                if state.entries[i].serial != self.finished[i].load(SeqCst) {
+                    continue;
+                }
+                // An abort or reserved close still under way settles on a later pass.
+                match self.status[i].load(SeqCst) {
+                    CLOSED => (),
+                    OPEN | SHUT_DOWN | AWAIT_NATIVE_CLOSE if self.refs[i].load(SeqCst) == 0 => {
                         self.status[i].store(CLOSED, SeqCst);
-                    } else {
-                        busy |= 1 << i;
                     }
+                    _ => busy |= 1 << i,
                 }
             }
             if busy != 0 { self.pending.fetch_or(busy, SeqCst); }
@@ -332,8 +368,46 @@ impl Registry {
     pub(crate) fn finished(&self, ticket: Ticket) {
         debug_assert!(!matches!(ticket.handle, Handle::Fd(_)));
         let i = usize::from(ticket.index);
+        // A late completion must not clear a replacement's claim.
+        let _ = self.claim_close(i, ticket.serial);
         self.finished[i].fetch_max(ticket.serial, SeqCst);
         self.pending.fetch_or(1 << i, SeqCst);
+    }
+
+    // The game has given this incarnation up: nothing new is admitted on it
+    // from now on, and it stays counted until its admitted uses have returned.
+    // Lock-free, so a busy table never keeps the game's close from being made.
+    fn retire_incarnation(&self, i: usize, serial: u32) -> Result<(), Error> {
+        self.claim_close(i, serial)?;
+        self.retired[i].fetch_max(serial, SeqCst);
+        Ok(())
+    }
+
+    // Shared by the ticket and mirror paths. A delayed reader cannot close a
+    // replacement or compete with a close already inside the native layer.
+    fn claim_close(&self, i: usize, serial: u32) -> Result<(), Error> {
+        self.serials[i].compare_exchange(serial, 0, SeqCst, SeqCst)
+            .map(|_| ()).map_err(|_| Error::Stale)
+    }
+
+    /// Whether the game has closed or destroyed this ticket's incarnation.
+    pub(crate) fn retired_by_game(&self, ticket: Ticket) -> bool {
+        self.retired[usize::from(ticket.index)].load(SeqCst) >= ticket.serial
+    }
+
+    // Retired or closed: the number or address may already name a new object.
+    fn gone(&self, s: &State, i: usize) -> bool {
+        self.status[i].load(SeqCst) == CLOSED || self.retired[i].load(SeqCst) == s.entries[i].serial
+    }
+
+    // Owner check for admission. A fault blocks only a switch: its owner is
+    // the only place this owner's data can go until it is sealed and retired.
+    fn admitted(&self, owner: ParkOwner) -> Result<(), Error> {
+        if self.owner.load(SeqCst) & !(FAULT | SEALED) == owner.key() {
+            Ok(())
+        } else {
+            Err(Error::WrongOwner)
+        }
     }
 
     pub(crate) fn owner(&self) -> Option<ParkOwner> {
@@ -373,7 +447,7 @@ impl Registry {
         let mut s = self.lock()?;
         let held = self.owner.load(SeqCst);
         if held != 0 {
-            self.current(owner)?;
+            self.admitted(owner)?;
             return if held & SEALED != 0 {
                 Err(Error::Sealed)
             } else {
@@ -448,7 +522,7 @@ impl Registry {
         let i = usize::from(ticket.index);
         if s.entries[i].serial != ticket.serial
             || s.entries[i].handle != ticket.handle
-            || self.status[i].load(SeqCst) == CLOSED
+            || self.gone(s, i)
         {
             return Err(Error::Stale);
         }
@@ -461,6 +535,7 @@ impl Registry {
             owner,
             handle: e.handle,
             serial: e.serial,
+            parent: e.parent,
             index: i as u8,
         }
     }
@@ -470,11 +545,19 @@ impl Registry {
         let Some(owner) = self.owner() else {
             return Ok(None);
         };
-        Ok(s.entries
-            .iter()
-            .enumerate()
-            .position(|(i, e)| e.handle == handle && self.status[i].load(SeqCst) != CLOSED)
-            .map(|i| self.token(&s, owner, i)))
+        // None permits untracked SDK I/O, including Close. Prefer a replacement
+        // if one exists, but never give that permission during the native call.
+        let mut missing = Ok(None);
+        for (i, entry) in s.entries.iter().enumerate() {
+            if entry.handle != handle { continue; }
+            if !self.gone(&s, i) { return Ok(Some(self.token(&s, owner, i))); }
+            if self.closing_by_game(i, entry.serial) { missing = Err(Error::Busy); }
+        }
+        missing
+    }
+
+    fn closing_by_game(&self, i: usize, serial: u32) -> bool {
+        self.retired[i].load(SeqCst) == serial && self.finished[i].load(SeqCst) != serial
     }
 
     // The SDK can bind an untracked connection only to an untracked fd.
@@ -482,7 +565,7 @@ impl Registry {
     pub(crate) fn unowned_tls_bind(&self, connection: usize, fd: i32) -> bool {
         let Ok(s) = self.lock() else { return false };
         !s.entries.iter().enumerate().any(|(i, entry)|
-            self.status[i].load(SeqCst) != CLOSED
+            (!self.gone(&s, i) || self.closing_by_game(i, entry.serial))
                 && (entry.handle == Handle::TlsConnection(connection) || entry.handle == Handle::Fd(fd)))
     }
 
@@ -495,17 +578,18 @@ impl Registry {
         socket: u32,
         target: Option<usize>,
     ) -> Result<Ticket, Error> {
-        self.current(owner)?;
+        self.admitted(owner)?;
         if !handle.valid() {
             return Err(Error::Conflict);
         }
         let index = if let Some(i) = target {
             i
         } else {
+            // A retired incarnation keeps its own slot until its uses return.
             if s.entries
                 .iter()
                 .enumerate()
-                .any(|(i, e)| e.handle == handle && self.status[i].load(SeqCst) != CLOSED)
+                .any(|(i, e)| e.handle == handle && !self.gone(s, i))
             {
                 return Err(Error::Conflict);
             }
@@ -527,13 +611,14 @@ impl Registry {
                 socket
             },
         };
+        self.serials[index].store(serial, SeqCst);
         self.status[index].store(OPEN, SeqCst);
         Ok(self.token(s, owner, index))
     }
 
     pub(crate) fn register(&self, owner: ParkOwner, handle: Handle) -> Result<Ticket, Error> {
         let mut s = self.lock()?;
-        self.current(owner)?;
+        self.admitted(owner)?;
         if self.owner.load(SeqCst) & SEALED != 0 {
             return Err(Error::Sealed);
         }
@@ -572,7 +657,7 @@ impl Registry {
         setup: bool,
     ) -> Result<IoPermit<'_>, Error> {
         let s = self.lock()?;
-        self.current(ticket.owner)?;
+        self.admitted(ticket.owner)?;
         if self.owner.load(SeqCst) & SEALED != 0 {
             return Err(Error::Sealed);
         }
@@ -616,7 +701,7 @@ impl Registry {
                         .iter()
                         .position(|x| x.serial == id)
                         .ok_or(Error::Stale)?;
-                    if self.status[pos].load(SeqCst) == CLOSED {
+                    if self.gone(&s, pos) {
                         return Err(Error::Stale);
                     }
                     todo |= (1 << pos) & !mask;
@@ -639,7 +724,7 @@ impl Registry {
     }
 
     pub(crate) fn allows(&self, owner: ParkOwner) -> bool {
-        self.owner.load(SeqCst) == owner.key()
+        self.owner.load(SeqCst) & !FAULT == owner.key()
     }
     pub(crate) fn parking(&self, owner: ParkOwner) -> bool {
         self.owner.load(SeqCst) == (owner.key() | SEALED)
@@ -657,14 +742,14 @@ impl Registry {
     pub(crate) fn io_owner(&self, owner: ParkOwner) -> Result<IoPermit<'_>, Error> {
         let expected = owner.key();
         let before = self.owner.load(SeqCst);
-        if before != expected {
+        if before & !FAULT != expected {
             return Err(Self::denied(before, expected));
         }
         // The counter cannot wrap: each unit holds a distinct live guard on the
         // call stack, and the supported process address space is smaller than u64.
         self.in_flight.fetch_add(1, SeqCst);
         let after = self.owner.load(SeqCst);
-        if after != expected {
+        if after & !FAULT != expected {
             self.in_flight.fetch_sub(1, SeqCst);
             return Err(Self::denied(after, expected));
         }
@@ -685,7 +770,7 @@ impl Registry {
         // An open admitted before seal can complete afterwards. Its permit pins this
         // generation through publication; each successful native open publishes once.
         let _state = self.lock()?;
-        self.current(permit.owner)?;
+        self.admitted(permit.owner)?;
         self.managed_sockets.fetch_add(1, SeqCst);
         Ok(ManagedSocket {
             registry: self,
@@ -769,6 +854,39 @@ impl Registry {
         self.reserve_close(ticket, Some(parent))
     }
 
+    /// The game's own close or destroy of a tracked object. Another thread's
+    /// I/O on it, an abort under way, or a momentarily held table
+    /// never keeps the native call from being made: the incarnation is
+    /// retired for new use first and settles once its admitted uses return.
+    pub(crate) fn close_by_game(
+        &self,
+        ticket: Ticket,
+        parent: Option<Ticket>,
+    ) -> Result<GameClose<'_>, Error> {
+        if parent.is_some_and(|p| p.owner != ticket.owner || p.serial != ticket.parent) {
+            return Err(Error::Stale);
+        }
+        let index = usize::from(ticket.index);
+        let permit = match self.reserve_close(ticket, parent) {
+            Ok(permit) => Some(permit),
+            Err(Error::Busy) => {
+                self.retire_incarnation(index, ticket.serial)?;
+                None
+            }
+            Err(refused) => return Err(refused),
+        };
+        Ok(GameClose { registry: self, owner: ticket.owner, permit, index, serial: ticket.serial })
+    }
+
+    /// `close_by_game` for a caller that has only the incarnation's serial,
+    /// read from a lock-free mirror while its own table is held elsewhere.
+    pub(crate) fn close_serial_by_game(&self, serial: u32) -> Option<GameClose<'_>> {
+        let owner = self.owner()?;
+        let i = self.serials.iter().position(|s| serial != 0 && s.load(SeqCst) == serial)?;
+        self.retire_incarnation(i, serial).ok()?;
+        Some(GameClose { registry: self, owner, permit: None, index: i, serial })
+    }
+
     fn reserve_close(
         &self,
         ticket: Ticket,
@@ -788,6 +906,7 @@ impl Registry {
         {
             return Err(Error::Busy);
         }
+        self.claim_close(i, ticket.serial)?;
         self.status[i].store(CLOSING, SeqCst);
         Ok(ClosePermit {
             registry: self,
@@ -842,8 +961,12 @@ impl Registry {
         if self.in_flight.load(SeqCst) != 0 {
             return Err(Error::Busy);
         }
+        // A retired number may already name another object: never shut it down.
         for (i, e) in s.entries.iter().enumerate() {
-            if !matches!(e.handle, Handle::Fd(_)) || self.status[i].load(SeqCst) != OPEN {
+            if !matches!(e.handle, Handle::Fd(_))
+                || self.status[i].load(SeqCst) != OPEN
+                || self.gone(&s, i)
+            {
                 continue;
             }
             let mut mask = 0;
@@ -853,7 +976,7 @@ impl Registry {
                 .enumerate()
                 .filter(|(_, a)| a.socket == e.socket)
             {
-                if !matches!(a.handle, Handle::Fd(_)) {
+                if !matches!(a.handle, Handle::Fd(_)) || self.gone(&s, j) {
                     continue;
                 }
                 match self.status[j].load(SeqCst) {
@@ -865,7 +988,7 @@ impl Registry {
                     }
                 }
             }
-            if mask != 0 {
+            if mask & (1 << i) != 0 {
                 for j in indices(mask) {
                     self.status[j].store(ABORTING, SeqCst);
                 }
@@ -1532,5 +1655,191 @@ mod tests {
         for refused in [Error::WrongOwner, Error::Sealed, Error::Stale, Error::Conflict, Error::Full, Error::Uncertain] {
             assert_eq!(refused.native_tls_result(), 0xbca7b);
         }
+    }
+
+    // Switch events.log 60228788: `close.kept[registry=1]` after a quickplay match.
+    #[test]
+    fn sw1_close_in_progress_cannot_fall_through_to_untracked_native_io() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        for handle in [Handle::Fd(7), Handle::TlsConnection(8)] {
+            let ticket = r.register(stock, handle).unwrap();
+            let lock = r.lock().unwrap();
+            let close = r.close_by_game(ticket, None).unwrap();
+            drop(lock);
+            // Ok(None) authorizes the SDK passthrough, including a second native close.
+            assert_eq!(r.lookup(handle), Err(Error::Busy));
+            assert!(!r.unowned_tls_bind(8, 7));
+            close.finish(true);
+            assert_eq!(r.lookup(handle), Ok(None));
+        }
+    }
+
+    #[test]
+    fn sw1_busy_registry_still_checks_the_parent_of_a_child() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let parent = r.register(stock, Handle::Client(1)).unwrap();
+        let other = r.register(stock, Handle::Client(2)).unwrap();
+        let child = r.derive(&r.io(parent).unwrap(), Handle::TlsContext(3)).unwrap();
+        let _held = r.lock().unwrap();
+        assert!(r.close_by_game(child, Some(other)).is_err());
+        r.close_by_game(child, Some(parent)).unwrap().finish(true);
+    }
+
+    #[test]
+    fn sw1_park_waits_for_native_result_even_after_the_last_use_returns() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        let io = r.io(fd).unwrap();
+        let close = r.close_by_game(fd, None).unwrap();
+        drop(io);
+        r.seal(stock).unwrap();
+        assert!(!r.drained(stock).unwrap());
+        assert_eq!(r.retire(stock), Err(Error::Busy));
+        close.finish(false);
+        assert_eq!(r.retire(stock), Err(Error::Uncertain));
+    }
+
+    #[test]
+    fn sw1_only_one_closer_can_claim_a_serial_even_during_abort_or_reuse() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        let first = r.close_by_game(fd, None).unwrap();
+        assert!(r.close_serial_by_game(fd.serial()).is_none());
+        first.finish(true);
+        assert!(r.close_serial_by_game(fd.serial()).is_none());
+        let next = r.register(stock, Handle::Fd(7)).unwrap();
+        let held = r.lock().unwrap();
+        assert!(r.close_by_game(fd, None).is_err());
+        drop(held);
+        r.seal(stock).unwrap();
+        let abort = r.next_abort(stock).unwrap().unwrap();
+        let close = r.close_serial_by_game(next.serial()).unwrap();
+        assert!(r.close_serial_by_game(next.serial()).is_none());
+        abort.finish(true);
+        assert!(!r.drained(stock).unwrap());
+        close.finish(true);
+        assert!(r.drained(stock).unwrap());
+    }
+
+    #[test]
+    fn game_close_during_another_threads_io_keeps_the_owner_usable_and_closes_the_object() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        let other = r.register(stock, Handle::Fd(8)).unwrap();
+        let in_flight = r.io(fd).unwrap(); // Pia's receive thread is inside RecvFrom.
+        r.close_by_game(fd, None).expect("the game's Close is made").finish(true);
+        assert!(r.allows(stock));
+        assert!(r.io_owner(stock).is_ok());
+        assert!(r.io(other).is_ok());
+        assert!(matches!(r.io(fd), Err(Error::Stale)), "closed for every new use");
+        assert_eq!(r.lookup(Handle::Fd(7)).unwrap(), None);
+        // Counted until its last admitted use returns, then gone.
+        assert_eq!(r.inventory(stock), Err(Error::Busy));
+        drop(in_flight);
+        assert_eq!(r.inventory(stock).unwrap().sockets, 1);
+    }
+
+    #[test]
+    fn game_close_under_momentary_lock_contention_keeps_the_owner_usable_and_closes_the_object() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        let held = r.lock().unwrap(); // Another thread is inside the table for an instant.
+        let close = r.close_by_game(fd, None).expect("the game's Close is made");
+        close.finish(true);
+        drop(held);
+        assert!(r.allows(stock));
+        assert!(r.io_owner(stock).is_ok());
+        assert!(matches!(r.io(fd), Err(Error::Stale)));
+        assert_eq!(r.inventory(stock).unwrap().sockets, 0);
+    }
+
+    #[test]
+    fn a_park_after_contended_game_closes_drains_and_a_later_switch_works() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let busy = r.register(stock, Handle::Fd(7)).unwrap();
+        let locked = r.register(stock, Handle::Fd(8)).unwrap();
+        let in_flight = r.io(busy).unwrap();
+        r.close_by_game(busy, None).expect("close beside I/O").finish(true);
+        let held = r.lock().unwrap();
+        let close = r.close_by_game(locked, None).expect("close beside the table lock");
+        close.finish(true);
+        drop(held);
+        // The admitted use still counts against the seal; nothing is lost.
+        assert_eq!(r.seal(stock), Err(Error::Busy));
+        assert!(!r.drained(stock).unwrap());
+        drop(in_flight);
+        r.seal(stock).unwrap();
+        assert!(r.next_abort(stock).unwrap().is_none(), "no shutdown of a closed number");
+        assert!(r.drained(stock).unwrap());
+        r.retire(stock).unwrap();
+        let next = visit(ServiceId::Internal, 2);
+        r.activate(next).unwrap();
+        assert!(r.io_owner(next).is_ok());
+        assert!(r.register(next, Handle::Fd(7)).is_ok());
+    }
+
+    #[test]
+    fn a_number_reused_at_once_after_a_contended_game_close_is_a_separate_object() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let old = r.register(stock, Handle::Fd(7)).unwrap();
+        let old_io = r.io(old).unwrap();
+        r.close_by_game(old, None).expect("close beside I/O").finish(true);
+        // The SDK hands the same number out again before the old use returns.
+        let new = r.register(stock, Handle::Fd(7)).expect("the reused number is a new object");
+        assert_ne!(new, old);
+        assert_ne!(new.serial(), old.serial());
+        assert_eq!(r.lookup(Handle::Fd(7)).unwrap(), Some(new));
+        assert!(matches!(r.io(old), Err(Error::Stale)));
+        assert!(r.retired_by_game(old) && !r.retired_by_game(new));
+        // The old use is not the new object's: the new one closes without waiting for it.
+        drop(r.begin_close(new).expect("no I/O on the new object"));
+        assert!(r.io(new).is_ok());
+        drop(old_io);
+        assert_eq!(r.inventory(stock).unwrap().sockets, 1);
+        // Same under lock contention.
+        let held = r.lock().unwrap();
+        let close = r.close_by_game(new, None).expect("close beside the table lock");
+        close.finish(true);
+        drop(held);
+        let third = r.register(stock, Handle::Fd(7)).expect("reused again");
+        assert_eq!(r.lookup(Handle::Fd(7)).unwrap(), Some(third));
+        assert!(matches!(r.io(new), Err(Error::Stale)));
+        assert_eq!(r.inventory(stock).unwrap().sockets, 1);
+    }
+
+    #[test]
+    fn a_fault_while_no_switch_is_under_way_keeps_the_service_in_use_and_blocks_only_a_switch() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        r.uncertain(stock);
+        // The owner is and stays Nintendo: there is no wrong place for its data.
+        assert!(r.allows(stock));
+        assert!(r.io_owner(stock).is_ok());
+        assert!(r.io(fd).is_ok());
+        assert!(r.register(stock, Handle::Fd(8)).is_ok());
+        assert_eq!(r.activate(stock), Ok(()));
+        // Switching to another service stays blocked.
+        assert_eq!(r.seal(stock), Err(Error::Uncertain));
+        assert_eq!(r.retire(stock), Err(Error::Uncertain));
+        assert_eq!(r.activate(visit(ServiceId::Internal, 2)), Err(Error::WrongOwner));
+        assert_eq!(r.inventory(stock), Err(Error::Uncertain));
     }
 }

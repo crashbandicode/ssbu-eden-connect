@@ -117,8 +117,13 @@ impl DeviceSerials {
     }
 
     pub(super) fn lookup(&self, native: usize, fd: i32) -> Lookup {
+        let mut miss = Lookup::Absent;
         for slot in &self.slots {
-            let Some((slot_native, word)) = slot.read() else { return Lookup::Busy };
+            let Some((slot_native, word)) = slot.read() else {
+                // A writer on another row cannot hide an exact live match.
+                miss = Lookup::Busy;
+                continue;
+            };
             if slot_native == 0 { continue; }
             let slot_fd = (word >> 32) as u32 as i32;
             let serial = word as u32;
@@ -131,7 +136,7 @@ impl DeviceSerials {
             }
             if slot_native == native { return Lookup::Mismatch; }
         }
-        Lookup::Absent
+        miss
     }
 }
 
@@ -195,6 +200,14 @@ mod tests {
         let table = DeviceSerials::new();
         table.publish(1, 0x1000, 5, 0);
         assert_eq!(table.lookup(0x1000, 5), Lookup::Mismatch);
+    }
+
+    #[test]
+    fn sw1_an_unrelated_writer_does_not_hide_a_live_device() {
+        let table = DeviceSerials::new();
+        table.publish(3, 0x1000, 5, 9);
+        table.slots[0].seq.store(1, Ordering::Relaxed);
+        assert_eq!(table.lookup(0x1000, 5), Lookup::Serial(9));
     }
 
     #[test]
