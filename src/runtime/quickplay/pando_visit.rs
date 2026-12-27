@@ -4,7 +4,7 @@
 //! `relay::quickplay::pando::visit`; no line here names a host, account or address.
 use super::{BoundService, ServiceId};
 use crate::helper::Runner;
-use crate::https::pando::live::{Fresh, Outcome};
+use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}};
 use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage, STREAM_NOTES}, RouteSet, StationClass};
 use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
 
@@ -66,20 +66,24 @@ pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepa
     let streams = STREAM_NOTES.snapshot();
     super::switch::publish_ready(key)?;
     stage.published();
-    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams });
+    // Arrival: the first counts request goes out on the next pass at Main or our menu.
+    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams, counts: Poll::new() });
     crate::runtime::event(Jobs::Ok.line());
     Ok(Some(bound.service))
 }
 
 /// The live visit's renewal, and the `pando stream` classes it already wrote (P2 C15). Editor
 /// thread only; no hook takes this lock (the hooks only count, in `STREAM_NOTES`).
-struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES] }
+struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES], counts: Poll }
+/// One job of the visit's helper: a renewal of the account jobs, or Pando's public counts.
+enum Job { Renewal(Outcome), Counts(Option<Counts>) }
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
-/// The renewal's account jobs, on one helper thread kept for good; the answer names its key.
-static JOBS: Mutex<Runner<(u64, Outcome)>> = Mutex::new(Runner::new());
+/// The renewal's account jobs and the counts request, on one helper thread kept for good; the
+/// answer names its key.
+static JOBS: Mutex<Runner<(u64, Job)>> = Mutex::new(Runner::new());
 
 fn live() -> MutexGuard<'static, Option<Live>> { LIVE.lock().unwrap_or_else(PoisonError::into_inner) }
-fn jobs() -> MutexGuard<'static, Runner<(u64, Outcome)>> { JOBS.lock().unwrap_or_else(PoisonError::into_inner) }
+fn jobs() -> MutexGuard<'static, Runner<(u64, Job)>> { JOBS.lock().unwrap_or_else(PoisonError::into_inner) }
 
 /// Editor pass while the visit is published: the Secure class line once per generation, a
 /// finished renewal's answer, and a new renewal when due (D4: signed out or barred stops it,
@@ -99,7 +103,13 @@ fn renew(bound: BoundService, key: u64) {
     let mut jobs = jobs();
     if jobs.is_finished() {
         // An answer for an earlier visit is dropped.
-        if let Some((_, outcome)) = jobs.join().filter(|(owner, _)| *owner == key) {
+        match jobs.join().filter(|(owner, _)| *owner == key) {
+            // Ruling 987 C: an answer that could not be read changes nothing; the shown numbers
+            // age out after 90 s.
+            Some((_, Job::Counts(counts))) => {
+                if let Some(counts) = counts { crate::net_state::TAPS.pando_counts(counts, crate::runtime::mode_provider::now_ms()); }
+            }
+            Some((_, Job::Renewal(outcome))) => {
             let revoke = || super::account::revoke_pando_login(bound);
             let line = match outcome {
                 Outcome::Fresh(fresh) => match super::account::publish_pando(bound, &fresh) {
@@ -111,12 +121,24 @@ fn renew(bound: BoundService, key: u64) {
                 Outcome::Failed => visit.renewal.failed(now),
             };
             if let Some(line) = line { crate::runtime::event(line); }
+            }
+            None => {}
         }
     }
     if jobs.is_none() && visit.renewal.due(now) {
-        let started = account_jobs().is_some_and(|run| jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, run())));
+        let started = account_jobs().is_some_and(|run| jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, Job::Renewal(run()))));
         if !started {
             if let Some(line) = visit.renewal.failed(now) { crate::runtime::event(line); }
+        }
+    }
+    // Ruling 987 C: Pando's counts, only at Main or in our menu (never searching, in an arena,
+    // at character select or in a match): on arrival, then every 30 s. Anonymous, inside this visit.
+    if jobs.is_none() && visit.counts.due(now, crate::runtime::local_scene::main_menu(), false) {
+        let serial = super::super::https_probe::trial_serial();
+        if let Some(account) = super::pando_account_visit() {
+            jobs.start("ssc-pando-renew", Some(64 * 1024), move || {
+                (key, Job::Counts(super::super::https_probe::pando_visit_counts(account, serial)))
+            });
         }
     }
 }
@@ -126,4 +148,6 @@ fn renew(bound: BoundService, key: u64) {
 pub(super) fn retired(key: u64) {
     let mut live = live();
     if live.as_ref().is_some_and(|visit| visit.key == key) { *live = None; }
+    // Ruling 987 C: parking or switching withdraws Pando's counts; an answer still out is dropped.
+    crate::net_state::TAPS.withdraw_pando();
 }

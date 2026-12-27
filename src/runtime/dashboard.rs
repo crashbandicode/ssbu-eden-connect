@@ -217,9 +217,15 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         else if on_form {
             // On the OpenSmash pages the relay's counts stand in for the idle line while they are known.
             let mut count = [0; crate::dashboard_layout::BANNER_BYTES];
-            let online = crate::net_state::TAPS.online_shown(super::mode_provider::now_ms())
+            let mut line = [0; crate::dashboard_layout::MENU_LINE_BYTES];
+            let now = super::mode_provider::now_ms();
+            let online = crate::net_state::TAPS.online_shown(now)
                 .filter(|_| matches!(nav.page, Page::Private | Page::Official));
+            // Ruling 987 C: on Pando's page (Account in Pando mode) its counts while they are known.
+            let pando = crate::net_state::TAPS.pando_shown(now)
+                .filter(|_| nav.page == Page::Account && super::https_probe::pando_page());
             paint_text(status,match (nav.page, online) {
+                (Page::Account, _) if pando.is_some() => pando.map_or("", |counts| crate::dashboard_layout::pando_menu_text(counts, &mut line)),
                 (Page::Account, _) => "Switch account",
                 (_, Some(online)) => crate::dashboard_layout::count_text(online, &mut count),
                 _ => "Not connected",
@@ -607,7 +613,10 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     // OpenSmash to the region Auto chose, three seconds each: relaxed loads,
     // never on Nintendo or over a cause.
     use crate::net_state::{Turn, TAPS};
-    let turn = if matches!(mode, crate::dashboard_layout::BannerMode::Private(_)) {
+    let turn = if matches!(mode, crate::dashboard_layout::BannerMode::Private(_)) && super::quickplay::on_pando() {
+        // Ruling 987 C: Pando's counts take turns with its name, as a relay's do.
+        crate::net_state::pando_turn(TAPS.pando_shown(now), now)
+    } else if matches!(mode, crate::dashboard_layout::BannerMode::Private(_)) {
         let auto = TAPS.auto_shown().filter(|_| super::quickplay::on_opensmash());
         crate::net_state::banner_turn(auto, TAPS.online_shown(now), now)
     } else { Turn::Label };
@@ -616,6 +625,7 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     let text = match turn {
         Turn::Count(count) => Some(crate::dashboard_layout::count_text(count, &mut buffer)),
         Turn::Region(region) => Some(region.banner()),
+        Turn::Pando(counts, split) => Some(crate::dashboard_layout::pando_card_text(counts, split, &mut buffer)),
         Turn::Label => mode.painted(&mut buffer),
     };
     let painted = text.is_none_or(|text| paint_text(pane, text, false));

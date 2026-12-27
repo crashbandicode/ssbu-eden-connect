@@ -13,6 +13,9 @@ use std::io;
 pub(crate) const PATH: &str = "/api/online-counts";
 /// The longest answer read; anything longer shows nothing.
 pub(crate) const ANSWER_LIMIT: usize = 4 * 1024;
+/// The most bytes read from the stream: the head's limit, the answer's and one byte, so a
+/// longer answer is seen as longer and rejected without reading it whole.
+pub(crate) const READ_LIMIT: usize = crate::https::HEAD_LIMIT + ANSWER_LIMIT + 1;
 /// Asked once on arrival, then every 30 s while the game is at Main or in our menu.
 pub(crate) const PERIOD_S: u64 = 30;
 /// Without a newer answer, the numbers are withdrawn after 90 s.
@@ -23,8 +26,8 @@ pub(crate) const COUNT_MAX: u16 = 0x7fff;
 pub(crate) const EDEN_KEY: &str = "01006A800016E000";
 /// The title id as every other client pushes it (Switch).
 pub(crate) const SWITCH_KEY: &str = "01006a800016e000";
-/// Whether the two spellings mean Eden and Switch (Ruling 987: strong inference, B1 confirms).
-/// If B1 disproves it, this becomes false and only the total is shown.
+/// Whether the two spellings mean Eden and Switch: confirmed over 19 paired reads (Ruling 990 C).
+/// Were it ever disproved, this becomes false and only the total is shown.
 const SPLIT_MEANING: bool = true;
 
 /// Players on Pando for this title: the total, and Eden then Switch when both are known.
@@ -36,14 +39,29 @@ pub struct Counts {
 
 /// The request: origin-form GET with only the fixed `Accept` and `User-Agent` headers.
 pub(crate) fn request() -> io::Result<Scratch> {
-    let _ = (ORIGIN, USER_AGENT);
-    Err(io::ErrorKind::Unsupported.into())
+    crate::https::request_with_auth(ORIGIN, PATH, None, None, Some(USER_AGENT))
 }
 
 /// The counts in one answer, or None when it cannot be read whole.
 pub(crate) fn answer(response: &io::Result<Response>) -> Option<Counts> {
-    let _ = response;
-    None
+    let Ok(r) = response else { return None };
+    if r.status != 200 || !r.json_content || r.body.bytes().len() > ANSWER_LIMIT { return None; }
+    let counts = crate::https::json::field(r.body.bytes(), "counts").ok()??;
+    let read = |key| crate::https::json::field(counts.as_bytes(), key).ok().flatten().and_then(count);
+    let (eden, switch) = (read(EDEN_KEY), read(SWITCH_KEY));
+    if eden.is_none() && switch.is_none() { return None; }
+    let total = eden.unwrap_or(0).checked_add(switch.unwrap_or(0)).filter(|total| *total <= COUNT_MAX)?;
+    let split = match (eden, switch) {
+        (Some(eden), Some(switch)) if SPLIT_MEANING => Some((eden, switch)),
+        _ => None,
+    };
+    Some(Counts { total, split })
+}
+
+/// A JSON integer from 0 to `COUNT_MAX`; a sign, fraction, string or anything longer is not one.
+fn count(raw: &str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    raw.parse::<u16>().ok().filter(|n| *n <= COUNT_MAX)
 }
 
 /// When to ask: once on arrival at Main or our menu, then every `PERIOD_S` seconds, only
@@ -58,8 +76,9 @@ impl Poll {
 
     /// True when a request starts now (seconds); the next one is then `PERIOD_S` later.
     pub(crate) fn due(&mut self, now: u64, at_main: bool, busy: bool) -> bool {
-        let _ = (now, at_main, busy);
-        false
+        if !at_main || busy || self.next_at.is_some_and(|at| now < at) { return false; }
+        self.next_at = Some(now.saturating_add(PERIOD_S));
+        true
     }
 }
 

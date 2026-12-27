@@ -8,6 +8,7 @@ pub(super) use trial::Trial;
 mod pando_account;
 pub(super) use pando_account::{account as pando_account, page as pando_page, set_page as set_pando_page};
 pub(in crate::runtime) use pando_account::visit_refresh as pando_visit_refresh;
+pub(in crate::runtime) use pando_account::visit_counts as pando_visit_counts;
 
 /// The sign-in serial now. Account jobs started with it end once a sign-out moves it on.
 pub(in crate::runtime) fn trial_serial() -> u64 { trial::serial() }

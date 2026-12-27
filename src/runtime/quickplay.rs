@@ -173,6 +173,11 @@ pub(in crate::runtime) fn on_opensmash() -> bool {
     destination() == Some(ServiceId::OpenSmash)
 }
 
+/// Pando is the selected service (its counts may stand in its banner, Ruling 987 C).
+pub(in crate::runtime) fn on_pando() -> bool {
+    destination() == Some(ServiceId::Pando)
+}
+
 pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     use crate::dashboard_layout::BannerMode;
     use crate::relay::quickplay::service::switching::Cause;

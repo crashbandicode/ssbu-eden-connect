@@ -274,16 +274,35 @@ pub(crate) const MENU_LINE_BYTES: usize = 64;
 /// fit the banner or is not known.
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) fn pando_card_text(counts: crate::net_state::PandoCounts, split: bool, buffer: &mut [u8; BANNER_BYTES]) -> &str {
-    let _ = (counts, split, buffer);
-    ""
+    use std::io::Write;
+    let divided = counts.split.filter(|_| split);
+    let mut length = 0;
+    for pair in [divided, None] {
+        let mut room = &mut buffer[..];
+        let written = match pair {
+            Some((eden, switch)) => write!(room, "{eden} Eden, {switch} Switch"),
+            None => write!(room, "{} online", counts.total),
+        };
+        length = BANNER_BYTES - room.len();
+        if written.is_ok() { break; }
+    }
+    std::str::from_utf8(&buffer[..length]).unwrap_or("")
 }
 
 /// Pando's line on our menu page: "33 playing now: 27 on Eden, 6 on Switch", or the total
 /// alone ("33 playing now") without the split.
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) fn pando_menu_text(counts: crate::net_state::PandoCounts, buffer: &mut [u8; MENU_LINE_BYTES]) -> &str {
-    let _ = (counts, buffer);
-    ""
+    use std::io::Write;
+    let mut room = &mut buffer[..];
+    let written = match counts.split {
+        Some((eden, switch)) => write!(room, "{} playing now: {eden} on Eden, {switch} on Switch", counts.total),
+        None => write!(room, "{} playing now", counts.total),
+    };
+    let length = MENU_LINE_BYTES - room.len();
+    // At most 50 bytes with 15-bit counts; a line that did not fit is never cut.
+    if written.is_err() { return ""; }
+    std::str::from_utf8(&buffer[..length]).unwrap_or("")
 }
 
 // Commit only after the directory, pane tree and all copy ranges have been validated.

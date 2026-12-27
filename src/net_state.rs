@@ -249,6 +249,23 @@ fn age_ms(word: u64, now_ms: u64) -> Option<u64> {
     (word & KNOWN != 0 && age <= ONLINE_MAX_AGE_MS).then_some(age)
 }
 
+/// Set in Pando's word when it holds Eden (bits 16–30) and Switch (bits 0–15); without it
+/// the low bits are the total alone.
+const PANDO_SPLIT: u64 = 1 << 31;
+
+/// Pando's counts and their age, while younger than 90 s.
+fn pando_word(word: u64, now_ms: u64) -> Option<(PandoCounts, u64)> {
+    let age = now_ms.wrapping_sub(word >> 33) & TIME_MASK;
+    if word & KNOWN == 0 || age > crate::https::pando::counts::MAX_AGE_MS { return None; }
+    let counts = if word & PANDO_SPLIT != 0 {
+        let (eden, switch) = ((word >> 16) as u16 & 0x7fff, word as u16);
+        PandoCounts { total: eden + switch, split: Some((eden, switch)) }
+    } else {
+        PandoCounts { total: word as u16, split: None }
+    };
+    Some((counts, age))
+}
+
 fn pair(word: u64) -> Option<(u16, u16)> {
     (word & KNOWN != 0).then_some(((word >> 16) as u16, word as u16))
 }
@@ -300,8 +317,13 @@ pub(crate) use crate::https::pando::counts::Counts as PandoCounts;
 /// Pando's banner at `now_ms`, like a relay's: without counts only the name; with them the
 /// name, the total and, when both device classes are known, the split take turns.
 pub fn pando_turn(counts: Option<PandoCounts>, now_ms: u64) -> Turn {
-    let _ = (counts, now_ms);
-    Turn::Label
+    let Some(counts) = counts else { return Turn::Label };
+    let period = now_ms / ONLINE_BANNER_MS;
+    match (counts.split.is_some(), period % 3, period % 2) {
+        (true, 1, _) | (false, _, 1) => Turn::Pando(counts, false),
+        (true, 2, _) => Turn::Pando(counts, true),
+        _ => Turn::Label,
+    }
 }
 
 /// The banner's text at `now_ms`. Without counts the lobby is not answering and
@@ -407,7 +429,16 @@ impl Taps {
     /// One readable answer of Pando's counts, received at `at_ms`. Runs on the Pando worker's
     /// editor pass.
     pub fn pando_counts(&self, counts: PandoCounts, at_ms: u64) {
-        let _ = (counts, at_ms);
+        use crate::https::pando::counts::COUNT_MAX;
+        let value = match counts.split {
+            Some((eden, switch)) if eden <= COUNT_MAX && switch <= COUNT_MAX
+                && u32::from(eden) + u32::from(switch) == u32::from(counts.total) =>
+                PANDO_SPLIT | u64::from(eden) << 16 | u64::from(switch),
+            None if counts.total <= COUNT_MAX => u64::from(counts.total),
+            // Not what an answer gives: never shown.
+            _ => return self.withdraw_pando(),
+        };
+        self.pando.store(at_ms << 33 | KNOWN | value, Release);
     }
 
     /// Pando is no longer selected, or its visit parked, closed or was replaced.
@@ -418,8 +449,7 @@ impl Taps {
     /// Pando's counts for the card and our menu: one relaxed load, safe in the UI pass.
     /// None after 90 s without a newer answer.
     pub fn pando_shown(&self, now_ms: u64) -> Option<PandoCounts> {
-        let _ = now_ms;
-        None
+        pando_word(self.pando.load(Relaxed), now_ms).map(|(counts, _)| counts)
     }
 
     /// Seats and rooms for the banner: one relaxed load, safe in the UI pass.
@@ -484,6 +514,7 @@ impl Taps {
         // Counts belong to the relay of one visit: a new request and the end of a visit drop them.
         if matches!(next, Visit::Requested | Visit::Parked | Visit::Closed) {
             self.withdraw_online();
+            self.withdraw_pando();
         }
     }
 
@@ -561,7 +592,8 @@ impl Taps {
             online: age.and_then(|_| pair(word)),
             online_v3: age.and_then(|_| pair(extra)),
             online_age_s: age.map(|ms| (ms / 1_000) as u8),
-            pando: None,
+            pando: pando_word(self.pando.load(Acquire), live.now_ms)
+                .map(|(counts, age)| (counts, (age / 1_000).min(u64::from(u8::MAX)) as u8)),
         }
     }
 }
@@ -708,10 +740,16 @@ pub fn encode(out: &mut [u8], rev: u64, s: &Snapshot) -> Option<usize> {
         let _ = writeln!(buf, "hook.errno.{name}={count}");
     }
     let (ab, v3) = (s.online, s.online_v3);
+    // Pando's counts take the relay's keys only when no relay counts are held.
+    let pando = s.pando.filter(|_| ab.is_none());
+    let split = pando.and_then(|(counts, _)| counts.split);
     let _ = writeln!(buf, "online.seats={}\nonline.rooms={}\nonline.searching={}\nonline.partition={}\nonline.age_s={}",
-                     Count(ab.map(|c| c.0), "unknown"), Count(ab.map(|c| c.1), "unknown"),
+                     Count(ab.map(|c| c.0).or(pando.map(|(counts, _)| counts.total)), "unknown"),
+                     Count(ab.map(|c| c.1), "unknown"),
                      Count(v3.map(|c| c.0), "unknown"), Count(v3.map(|c| c.1), "unknown"),
-                     Count(s.online_age_s, "none"));
+                     Count(s.online_age_s.or(pando.map(|(_, age)| age)), "none"));
+    let _ = writeln!(buf, "online.eden={}\nonline.switch={}",
+                     Count(split.map(|s| s.0), "unknown"), Count(split.map(|s| s.1), "unknown"));
     buf.finish()
 }
 

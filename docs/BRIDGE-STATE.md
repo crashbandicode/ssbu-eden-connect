@@ -132,6 +132,16 @@ token. No account data, address, port, code, id or name is ever published.
   PONG, 0 to 10; `none` without counts. Counts older than ten
   seconds, and the counts of a visit that was parked, closed or replaced by a
   new request, are withdrawn: all five keys read `unknown` / `none` again.
+- On Pando (Ruling 987 C, 2026-12-27), with no relay counts held:
+  `online.seats` is Pando's total for this title from `GET /api/online-counts`
+  (anonymous, on arrival at Main or in our menu and every 30 s there, never
+  while searching, in an arena, at character select or in a match).
+  `online.eden` and `online.switch` are its two parts: the capital title-id key
+  (Eden) and the small one (Switch), confirmed in Ruling 990 C. `online.age_s`
+  is the answer's age, 0 to 90. A missing or non-integer key leaves the total
+  alone with both parts `unknown`. Withdrawn after 90 s without an answer and
+  when the visit parks, closes or is replaced. Elsewhere `online.eden` and
+  `online.switch` read `unknown`.
 
 Visits: `requested` is a switch request taken (L3, or X + Y held alone for
 30 input samples at Main with Online highlighted). A driver releases X and Y

@@ -303,6 +303,21 @@ fn unix_seconds() -> io::Result<i64> {
     i64::try_from(time.time).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
+/// Pando's public player counts (Ruling 987 C): one anonymous GET, inside this visit, on the
+/// same pinned origin with the same TLS rules as the account jobs. No session is read or
+/// sent. At most `counts::READ_LIMIT` bytes are read; a longer answer shows nothing.
+pub(in crate::runtime) fn visit_counts(visit: https::Visit, serial: u64) -> Option<pando::counts::Counts> {
+    let q = pando::counts::request().ok()?;
+    let mut a = Attempt::new(visit, 12);
+    a.trial_serial = Some(serial);
+    let ip = sdk::resolve(&a, API).ok()?;
+    let response = sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), API, |stream| {
+        stream.send(q.bytes())?;
+        https::response(io::Read::take(stream, pando::counts::READ_LIMIT as u64))
+    });
+    pando::counts::answer(&response)
+}
+
 /// One account request: the pinned account origin for DNS, TLS name verification (system
 /// roots, P2f default) and the Host header; inside this visit, 12 s.
 fn request(visit: https::Visit, serial: u64, q: &Scratch) -> io::Result<https::Response> {
