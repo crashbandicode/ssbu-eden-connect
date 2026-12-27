@@ -182,12 +182,15 @@ impl PandoRoutes {
         for slot in &self.mappings { slot.store(0, Release); }
     }
 
-    /// P2 C22 (reference row 8): a NAT-check reply from one of this visit's NAT addresses names
-    /// the external address and the external port of the local port it reached. Lock-free.
+    /// P2 C22 (reference row 8): a NAT-check reply names the external address and the external
+    /// port of the local port it reached. Lock-free.
+    ///
+    /// Ruling 944 B: as the reference (eden-nx bsd.cpp:2550-2574), every NAT-check reply on the
+    /// visit's socket counts, from either NAT server (the latest wins). The secondary may be the
+    /// game's own lookup, whose address the visit never publishes. The caller has already
+    /// checked the reply's form (16 bytes from port 10025 or 10125).
     pub fn observe_nat(&self, owner: u64, from: Ipv4Addr, local: u16, external: SocketAddrV4) -> bool {
-        let from = from.to_bits();
-        if from == 0 || external.ip().is_unspecified() || !self.owner_is(owner)
-            || !self.nat.iter().any(|slot| slot.load(Acquire) == from) { return false; }
+        if from.is_unspecified() || external.ip().is_unspecified() || !self.owner_is(owner) { return false; }
         self.external.store(OBSERVED | u64::from(external.ip().to_bits()), Release);
         let pair = u32::from(local) << 16 | u32::from(external.port());
         if local != 0 && external.port() != 0 {
@@ -1249,7 +1252,8 @@ mod tests {
     }
 
     /// P2 C22 (reference row 8): the NAT check's observed external address and port mappings
-    /// belong to the visit: learned only from its NAT addresses, read only by it, cleared with it.
+    /// belong to the visit: read only by it, cleared with it. Ruling 944 B: learned from every
+    /// NAT-check reply, as the reference does, including the secondary's own server.
     #[test]
     fn the_observed_external_address_is_the_visits_own_and_ends_with_it() {
         let routes = PandoRoutes::new();
@@ -1257,8 +1261,9 @@ mod tests {
         assert!(!routes.observe_nat(OWNER, NAT1, 50001, seen), "no visit");
         assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
         assert_eq!(routes.external(OWNER), None);
-        assert!(!routes.observe_nat(OWNER, SECURE, 50001, seen), "not a NAT address of the visit");
         assert!(!routes.observe_nat(OWNER + 1, NAT1, 50001, seen), "another visit");
+        assert!(!routes.observe_nat(OWNER, Ipv4Addr::UNSPECIFIED, 50001, seen), "no source");
+        assert_eq!(routes.external(OWNER), None);
         assert_eq!(routes.external(OWNER), None);
         assert!(routes.observe_nat(OWNER, NAT1, 50001, seen));
         assert!(routes.observe_nat(OWNER, NAT2, 50002, SocketAddrV4::new(*seen.ip(), 50002)));
@@ -1277,5 +1282,25 @@ mod tests {
         assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
         assert_eq!(routes.external(OWNER + 1), None, "a new visit starts with nothing observed");
         assert_eq!(routes.external_port(OWNER + 1, 50001), None);
+    }
+
+    /// Ruling 944 B: with one Pando address the secondary is unpublished (the game's own lookup).
+    /// Its NAT index is unknown, and a reply from that server still names the visit's external
+    /// address and port, as in the reference.
+    #[test]
+    fn a_secondary_from_the_games_own_lookup_is_unpublished_and_its_reply_still_counts() {
+        let routes = PandoRoutes::new();
+        assert!(routes.publish(OWNER, AUTH, [NAT1, Ipv4Addr::UNSPECIFIED]));
+        assert_eq!((routes.nat(OWNER, 0), routes.nat(OWNER, 1)), (Some(NAT1), None));
+        let other = Ipv4Addr::new(192, 0, 2, 77);
+        let seen = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 61234);
+        assert!(routes.observe_nat(OWNER, other, 50001, seen));
+        assert_eq!(routes.external(OWNER), Some(*seen.ip()));
+        assert_eq!(routes.external_port(OWNER, 50001), Some(61234));
+        // The game's own datagrams to and from that server pass the visit check unchanged.
+        let to = SocketAddrV4::new(other, 10125);
+        assert_eq!(routes.datagram(OWNER, to), Some(to));
+        // A station literal naming it keeps its native conversion (no route, no gate).
+        assert_eq!(routes.convert(OWNER, other), Conversion::Refused);
     }
 }

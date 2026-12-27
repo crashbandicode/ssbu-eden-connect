@@ -233,6 +233,9 @@ pub enum StreamNote {
     /// no route (the secondary until D2 is ruled); any other name (P2 C17).
     NatPrimary,
     NatSecondary,
+    /// Ruling 944 B: the secondary NAT name, with no second Pando address, went to the game's
+    /// own lookup unchanged.
+    NatSecondaryNative,
     NatRoute,
     NatName,
     /// P2 C22: an outgoing visit WebSocket frame went out with its private station rewritten to
@@ -255,7 +258,7 @@ impl StreamNote {
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TlsKey, Self::TlsKeyMismatch,
                                 Self::TcpSecure, Self::TcpOther,
-                                Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName, Self::NatStation,
+                                Self::NatPrimary, Self::NatSecondary, Self::NatSecondaryNative, Self::NatRoute, Self::NatName, Self::NatStation,
                                 Self::DatagramGame, Self::DatagramVisit, Self::DatagramAddress];
 
     pub const fn line(self) -> &'static str {
@@ -292,6 +295,7 @@ impl StreamNote {
             Self::TcpOther => "pando tcp ended reason=other",
             Self::NatPrimary => "pando nat route=primary",
             Self::NatSecondary => "pando nat route=secondary",
+            Self::NatSecondaryNative => "pando nat route=secondary_native",
             Self::NatRoute => "pando nat ended reason=route",
             Self::NatName => "pando nat ended reason=name",
             Self::NatStation => "pando nat station rewritten",
@@ -326,7 +330,7 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 38;
+pub const NOTE_CLASSES: usize = 39;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -606,14 +610,19 @@ mod tests {
         // curl's parser names a stale pin separately from an unknown endpoint.
         let curl = &names[names.find("unsafe fn curl_owner_ip(").unwrap()..names.find("unsafe fn curl_parent_ip(").unwrap()];
         assert!(curl.contains("None => return stop(StreamNote::Pin),"));
-        // Pia's NAT lookup counts each answer and still looks nothing up.
+        // Pia's NAT lookup counts each answer. Ruling 944 B: only the secondary name with no second
+        // Pando address reaches the game's own lookup, through `NatAnswer::Native`, unchanged.
         let udp = include_str!("../../../runtime/quickplay/retail_udp.rs");
         let nat = &udp[udp.find("ServiceScope::Private(bound) if bound.service == ServiceId::Pando => {").unwrap()..];
         let nat = &nat[..nat.find("        _ => match origin {").unwrap()];
-        for class in ["StreamNote::NatPrimary", "StreamNote::NatSecondary", "StreamNote::NatRoute", "StreamNote::NatName"] {
+        for class in ["StreamNote::NatPrimary", "StreamNote::NatSecondary", "StreamNote::NatSecondaryNative",
+                      "StreamNote::NatRoute", "StreamNote::NatName"] {
             assert!(nat.contains(class), "{class}");
         }
-        assert!(!nat.contains("resolve") && !nat.contains("CStr"));
+        assert_eq!(nat.matches("retail.resolve").count(), 1, "one pass-through only");
+        let native = &nat[nat.find("NatAnswer::Native =>").unwrap()..nat.find("NatAnswer::Refused =>").unwrap()];
+        assert!(native.contains("(retail.resolve)(node, service, hints, result)"), "the game's own lookup, unchanged");
+        assert!(!nat.contains("CStr"));
     }
 
     /// P2 C17: the later classes keep their order after the Secure stream.

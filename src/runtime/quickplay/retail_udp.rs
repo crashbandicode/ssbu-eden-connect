@@ -894,7 +894,10 @@ unsafe extern "C" fn sdk_recv(
 // The Pia NAT caller supplies two immutable stock names. Other calls can
 // resolve only numeric IPv4 literals, any range (operator order 2026-12-20,
 // coordinator Ruling 502); a name is never looked up, which keeps Nintendo's
-// names away from a private visit. Preserve SDK ownership
+// names away from a private visit. The one exception (Ruling 944 B) is a Pando
+// visit's secondary NAT name without a second Pando address: Pia's NAT start
+// needs two different servers, so that name takes the game's own lookup,
+// unchanged, as the reference does. Preserve SDK ownership
 // of the allocated AddrInfo list so the original FreeAddrInfo can consume it.
 unsafe extern "C" fn sdk_resolve(
     node: *const c_char,
@@ -928,21 +931,33 @@ unsafe extern "C" fn sdk_resolve(
             let Ok(name) = unsafe { CStr::from_ptr(node) }.to_str() else { return 8 };
             super::account::with_companion(bound, |visit| visit.resolve_role(bound, role, name))
         }
-        // Pando: the two qualified NAT literals only, from the visit's table; an unknown
-        // address (0) or any other name fails, and nothing is looked up.
+        // Pando: the two qualified NAT literals only; any other name fails.
+        // Ruling 944 B: the primary takes the visit's route; the secondary takes Pando's second
+        // distinct address, and without one the game's own lookup, passed through unchanged
+        // (Pia's NAT start needs two different addresses; eden-nx sfdnsres.cpp:287-308).
         // P2 C17: each answer is counted by class (one relaxed add).
         ServiceScope::Private(bound) if bound.service == ServiceId::Pando => {
-            use crate::relay::quickplay::pando::visit::{StreamNote, STREAM_NOTES};
-            let (address, mapped) = match origin {
-                Some(PRIMARY_NAT_NAME) => (super::account::pando_nat(bound, 0), StreamNote::NatPrimary),
-                Some(ALTERNATE_NAT_NAME) => (super::account::pando_nat(bound, 1), StreamNote::NatSecondary),
-                _ => {
-                    STREAM_NOTES.note(StreamNote::NatName);
+            use crate::relay::quickplay::pando::{nat_answer, visit::{StreamNote, STREAM_NOTES}, NatAnswer};
+            let index = match origin {
+                Some(PRIMARY_NAT_NAME) => Some(0),
+                Some(ALTERNATE_NAT_NAME) => Some(1),
+                _ => None,
+            };
+            let route = index.and_then(|index| super::account::pando_nat(bound, index));
+            match nat_answer(index, route) {
+                NatAnswer::Route(address) => {
+                    STREAM_NOTES.note(if index == Some(0) { StreamNote::NatPrimary } else { StreamNote::NatSecondary });
+                    Some(address)
+                }
+                NatAnswer::Native => {
+                    STREAM_NOTES.note(StreamNote::NatSecondaryNative);
+                    return unsafe { (retail.resolve)(node, service, hints, result) };
+                }
+                NatAnswer::Refused => {
+                    STREAM_NOTES.note(if index.is_some() { StreamNote::NatRoute } else { StreamNote::NatName });
                     return 8;
                 }
-            };
-            STREAM_NOTES.note(if address.is_some() { mapped } else { StreamNote::NatRoute });
-            address
+            }
         }
         _ => match origin {
             Some(PRIMARY_NAT_NAME) => Some(crate::relay::quickplay::GAME_SERVICE),

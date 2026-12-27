@@ -266,13 +266,42 @@ impl RouteSet {
 /// `public`, or when `retail` (the game's resolver) shows a redirect outside Pando's set.
 ///
 /// P2 C20d (fence rule: the fence is against Nintendo, not other servers): the secondary NAT
-/// host is Pando's next distinct address in that same answer, else the same Pando host. It is
-/// always one of Pando's own addresses; no Nintendo answer ever becomes a route.
+/// host is Pando's next distinct address in that same answer. No Nintendo answer ever becomes
+/// a route.
+///
+/// Ruling 944 B: Pia's two-server NAT start (Main+0xc64e0 → 0xcb4b0) needs the secondary at a
+/// DIFFERENT address than the primary; the same address for both ends the start with 0x10c08
+/// (2618-0006) before any socket opens. With a single Pando address the secondary therefore
+/// stays unspecified, and `nat_answer` hands the secondary name to the game's own lookup, as
+/// the reference does (eden-nx sfdnsres.cpp:287-308). It is never the primary's address.
 pub fn visit_routes(retail: &Addresses, pando: &Addresses) -> Option<RouteSet> {
     if !public(pando) || redirected_elsewhere(retail, pando) { return None; }
     let auth = pando.first()?;
-    let secondary = pando.iter().find(|address| *address != auth).unwrap_or(auth);
+    let secondary = pando.iter().find(|address| *address != auth).unwrap_or(Ipv4Addr::UNSPECIFIED);
     Some(RouteSet { auth, nat: [auth, secondary] })
+}
+
+/// How SSC answers one of Pia's two NAT-check names on a Pando visit (Ruling 944 B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NatAnswer {
+    /// The visit's own NAT route for this name.
+    Route(Ipv4Addr),
+    /// The game's own lookup, passed through unchanged (the secondary name with no second
+    /// Pando address).
+    Native,
+    /// No answer: the primary name without a route, or any other name.
+    Refused,
+}
+
+/// `index` is 0 for the primary NAT name, 1 for the secondary, None for any other name;
+/// `route` is the visit's NAT route for that index. Only the secondary name can fall back to
+/// the game's own lookup; the primary name and every other name never do.
+pub const fn nat_answer(index: Option<usize>, route: Option<Ipv4Addr>) -> NatAnswer {
+    match (index, route) {
+        (Some(0 | 1), Some(ip)) => NatAnswer::Route(ip),
+        (Some(1), None) => NatAnswer::Native,
+        _ => NatAnswer::Refused,
+    }
 }
 
 /// The class of the Secure station address the auth server hands the title. Only the class is
@@ -577,6 +606,7 @@ mod tests {
         // The routes are always Pando's own: none of the retail answer is ever taken.
         let routes = visit_routes(&set(&[[203, 0, 114, 2]]), &pando).unwrap();
         assert!(pando.contains(routes.auth) && pando.contains(routes.nat[0]) && pando.contains(routes.nat[1]));
+        assert_ne!(routes.nat[0], routes.nat[1]);
     }
 
     #[test]
@@ -805,12 +835,13 @@ mod tests {
             // P2 C20d: the secondary is Pando's next distinct address in its own answer.
             nat: [Ipv4Addr::new(203, 0, 114, 3), Ipv4Addr::new(203, 0, 114, 1)],
         }));
-        // One Pando address: the secondary is that same Pando host, never unspecified and never
-        // an address from the game's resolver (retail) answer.
+        // One Pando address (Ruling 944 B): the secondary stays unspecified, so the secondary
+        // name goes to the game's own lookup. It is never the primary's address and never an
+        // address from the game's resolver (retail) answer.
         let one = set(&[[203, 0, 114, 3]]);
         for retail in [Addresses::default(), set(&[[198, 51, 101, 9]]), set(&[[203, 0, 114, 3]])] {
             let routes = visit_routes(&retail, &one).unwrap();
-            assert_eq!(routes.nat, [Ipv4Addr::new(203, 0, 114, 3); 2], "{retail:?}");
+            assert_eq!(routes.nat, [Ipv4Addr::new(203, 0, 114, 3), Ipv4Addr::UNSPECIFIED], "{retail:?}");
         }
         assert_eq!(Addresses::default().first(), None);
         assert_eq!(pando.first(), Some(Ipv4Addr::new(203, 0, 114, 3)));
@@ -824,6 +855,26 @@ mod tests {
         let one = set(&[[203, 0, 114, 3]]);
         let routes = visit_routes(&Addresses::default(), &one).unwrap();
         assert_ne!(routes.nat[0], routes.nat[1], "one address for both NAT names fails Pia's NAT start");
+    }
+
+    /// Ruling 944 B: only the secondary name may fall back to the game's own lookup; the
+    /// primary keeps Pando's route, and any other name is still refused.
+    #[test]
+    fn only_the_secondary_nat_name_falls_back_to_the_games_own_lookup() {
+        let pando = Ipv4Addr::new(203, 0, 114, 3);
+        let second = Ipv4Addr::new(203, 0, 114, 4);
+        assert_eq!(nat_answer(Some(0), Some(pando)), NatAnswer::Route(pando));
+        assert_eq!(nat_answer(Some(1), Some(second)), NatAnswer::Route(second));
+        assert_eq!(nat_answer(Some(1), None), NatAnswer::Native);
+        assert_eq!(nat_answer(Some(0), None), NatAnswer::Refused, "the primary never leaves Pando");
+        assert_eq!(nat_answer(None, Some(pando)), NatAnswer::Refused, "any other name");
+        assert_eq!(nat_answer(None, None), NatAnswer::Refused);
+        assert_eq!(nat_answer(Some(2), Some(pando)), NatAnswer::Refused);
+        // With one published Pando address, the two answers differ: a route, then the game's own.
+        let one = visit_routes(&Addresses::default(), &set(&[[203, 0, 114, 3]])).unwrap();
+        let route = |i: usize| Some(one.nat[i]).filter(|ip| !ip.is_unspecified());
+        assert_eq!(nat_answer(Some(0), route(0)), NatAnswer::Route(pando));
+        assert_eq!(nat_answer(Some(1), route(1)), NatAnswer::Native);
     }
 
     #[test]
