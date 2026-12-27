@@ -200,6 +200,22 @@ impl Taps {
     /// Frame hook: the dashboard page and row, and whether it is drawn.
     pub fn nav(&self, page: Page, index: usize, visible: bool) {
         let word = KNOWN | (visible as u32) << 16 | (index.min(255) as u32) << 8 | page_code(page);
+        // Keep the outcome until the menu is drawn again. Never overwrite a
+        // newer connection published by the worker or reset the keyboard count.
+        if visible && page == Page::Menu {
+            let status = self.status.load(Relaxed);
+            let left = KNOWN | State::Left as u32;
+            let closed = KNOWN | (Class::Closed as u32) << 8 | State::Failed as u32;
+            if (status == left || status == closed)
+                && self.status.compare_exchange(status, KNOWN | State::Idle as u32, Relaxed, Relaxed).is_ok()
+            {
+                self.status_gen.fetch_add(1, Relaxed);
+                let last = self.kbd.load(Relaxed);
+                if last >> 8 == Typed::Code.code() {
+                    let _ = self.kbd.compare_exchange(last, 0, Relaxed, Relaxed);
+                }
+            }
+        }
         self.nav.store(word, Relaxed);
     }
 

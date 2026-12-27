@@ -193,6 +193,37 @@ fn the_longest_block_fits_its_cap() {
     assert!(block(&s).len() < 600);
 }
 #[test]
+fn reopening_the_menu_clears_only_the_previous_room_close() {
+    for (state, class) in [(State::Left, Class::None), (State::Failed, Class::of("room_closed")),
+                           (State::Failed, Class::of("disconnected"))] {
+        let t = Taps::new();
+        t.keyboard_shown(Typed::Code);
+        t.keyboard(Typed::Code, Outcome::Ok);
+        t.status(state, class, None);
+        t.nav(Page::Native, 0, false);
+        t.nav(Page::Button, 0, true);
+        t.nav(Page::Menu, 0, false);
+        assert_eq!(t.snapshot().state, state as u8);
+        t.nav(Page::Menu, 0, true);
+        t.nav(Page::Menu, 1, true);
+        let text = block(&t.snapshot());
+        assert_eq!(value(&text, "form.state"), "idle");
+        assert_eq!(value(&text, "form.declined.class"), "none");
+        assert_eq!(value(&text, "form.state.gen"), "2");
+        assert_eq!(value(&text, "form.kbd.field"), "none");
+        assert_eq!(value(&text, "form.kbd.last"), "none");
+        assert_eq!(value(&text, "form.kbd.count"), "1");
+    }
+    for (state, class) in [(State::Joined, Class::None), (State::Pending, Class::None),
+                           (State::Failed, Class::Timeout), (State::Refused, Class::Full)] {
+        let t = Taps::new();
+        t.status(state, class, None);
+        t.nav(Page::Menu, 0, true);
+        assert_eq!(t.snapshot().state, state as u8);
+    }
+}
+
+#[test]
 fn opening_another_keyboard_cannot_replay_the_last_success() {
     let t = Taps::new();
     t.keyboard_shown(Typed::Host);
