@@ -7,7 +7,7 @@ use super::{
     relay,
 };
 
-pub use super::pair_session::{PAIR_OVERHEAD, PAIR_PAYLOAD_MAX};
+pub use super::pair_session::{PAIR_OVERHEAD, PAIR_PAYLOAD_MAX, STREAM_PAYLOAD_MAX};
 pub use super::pairs::PROBE_LEN;
 pub use super::relay::{MAX_FRAME as RELAY_FRAME_MAX, MAX_INNER as RELAY_INNER_MAX};
 pub use super::shadow_control::SHADOW_FRAME_BYTES;
@@ -37,6 +37,7 @@ pub enum PairKind {
     Authority = pair::AUTHORITY,
     DrainBoundary = pair::DRAIN_BOUNDARY,
     DrainAck = pair::DRAIN_ACK,
+    Stream = pair::STREAM,
 }
 
 impl PairKind {
@@ -50,6 +51,7 @@ impl PairKind {
             pair::AUTHORITY => Some(Self::Authority),
             pair::DRAIN_BOUNDARY => Some(Self::DrainBoundary),
             pair::DRAIN_ACK => Some(Self::DrainAck),
+            pair::STREAM => Some(Self::Stream),
             _ => None,
         }
     }
@@ -262,9 +264,10 @@ mod tests {
                 PairKind::DeliveryAck as u8,
                 PairKind::Authority as u8,
                 PairKind::DrainBoundary as u8,
-                PairKind::DrainAck as u8
+                PairKind::DrainAck as u8,
+                PairKind::Stream as u8
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9],
         );
         assert_eq!(MemberKind::RelayGrant as u8, 14);
         assert_eq!(MemberKind::RouteReport as u8, 15);

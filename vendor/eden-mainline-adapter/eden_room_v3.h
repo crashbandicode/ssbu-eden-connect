@@ -532,6 +532,17 @@ uint32_t eden_room_m3_open_successor(const eden_room_m1_host_config*, const eden
 enum { EDEN_ROOM_M3B_RECEIPT_BYTES = 144, EDEN_ROOM_M3B_MANIFEST_BYTES = 32 };
 enum { EDEN_ROOM_M3B_PAIR_MARKER_LEN = EDEN_ROOM_M2_PAIR_OVERHEAD + 8 };
 
+/* Direct stream sends are single-use. On OK, result gives the
+ * UDP destination and byte count. NO_RESULT on seal permits a hub copy.
+ * On open, result kind 7 has the proxy length (0 for feedback), authenticated
+ * sequence in first_sequence and term in incarnation. Only direct ingress
+ * is accepted. Open needs up to EDEN_ROOM_M2_PAIR_PAYLOAD_MAX bytes scratch. */
+#define EDEN_ROOM_M3B_STREAM_PAYLOAD_MAX (EDEN_ROOM_M2_PAIR_PAYLOAD_MAX - 8u)
+uint32_t eden_room_m3b_pair_stream_seal(eden_room_m2_pair*, const uint8_t* packet, size_t length,
+    uint8_t* out, size_t capacity, eden_room_m2_result*, uint64_t now_ms);
+uint32_t eden_room_m3b_pair_stream_ack(eden_room_m2_pair*, uint8_t* out, size_t capacity,
+    eden_room_m2_result*, uint64_t now_ms);
+uint32_t eden_room_m3b_pair_stream_stalled(const eden_room_m2_pair*, uint64_t now_ms);
 uint32_t eden_room_m3b_open_pair_packet(eden_room_m2_pair*, const eden_dht_endpoint* direct,
     const uint8_t*, size_t, uint8_t*, size_t, eden_room_m2_result*, uint64_t now_ms);
 uint32_t eden_room_m3b_open_replacement_packet(eden_room_m2_pair*, const eden_room_m3b_retained_pairs*,
@@ -1012,6 +1023,7 @@ uint32_t eden_room_m3b_open_successor(
 #define EDEN_ROOM_WIRE_PAIR_AUTHORITY 6u
 #define EDEN_ROOM_WIRE_PAIR_DRAIN_BOUNDARY 7u
 #define EDEN_ROOM_WIRE_PAIR_DRAIN_ACK 8u
+#define EDEN_ROOM_WIRE_PAIR_STREAM 9u
 #define EDEN_ROOM_WIRE_MEMBER_INTRODUCTION 1u
 #define EDEN_ROOM_WIRE_MEMBER_ROSTER 2u
 #define EDEN_ROOM_WIRE_MEMBER_MIGRATION 3u

@@ -13,7 +13,10 @@ use crate::secure::{
         Introduction, MemberControl, Roster, RosterAddresses, ROSTER_ADDRESSES_FRAME_LEN,
     },
     pair_handover::RetainedPairs,
-    pair_session::{PairPacket, PairSession, AUTHORITY_PAYLOAD_MAX, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
+    pair_session::{
+        PairPacket, PairSession, AUTHORITY_PAYLOAD_MAX, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX,
+        STREAM_OVERHEAD, STREAM_PAYLOAD_MAX,
+    },
     pairs::{Cutover, PairIdentity, Transport, PROBE_LEN},
     recovery::{RecoverySends, is_direct_recovery},
     reachability::HandoverAsk,
@@ -588,6 +591,58 @@ pub unsafe extern "C" fn eden_room_m3_pair_seal(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_stream_seal(
+    pointer: *mut PairSession, input: *const u8, len: usize, output: *mut u8,
+    capacity: usize, result: *mut PairResult, now_ms: u64,
+) -> u32 {
+    if input.is_null() || !(1..=STREAM_PAYLOAD_MAX).contains(&len) {
+        return INVALID;
+    }
+    unsafe { stream_send(pointer, output, capacity, result, Some(slice::from_raw_parts(input, len)), now_ms) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_stream_ack(
+    pointer: *mut PairSession, output: *mut u8, capacity: usize, result: *mut PairResult, now_ms: u64,
+) -> u32 {
+    unsafe { stream_send(pointer, output, capacity, result, None, now_ms) }
+}
+
+unsafe fn stream_send(
+    pointer: *mut PairSession, output: *mut u8, capacity: usize, result: *mut PairResult,
+    input: Option<&[u8]>, now_ms: u64,
+) -> u32 {
+    let minimum = STREAM_OVERHEAD + input.map_or(0, <[u8]>::len);
+    if output.is_null() || result.is_null()
+        || !(minimum..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&capacity)
+    {
+        return INVALID;
+    }
+    let Some(pair) = (unsafe { pointer.as_mut() }) else { return INVALID; };
+    let out = unsafe { slice::from_raw_parts_mut(output, capacity) };
+    let sent = match input {
+        Some(packet) => pair.seal_stream(packet, out, now_ms),
+        None => pair.stream_ack(out, now_ms),
+    };
+    let Some((endpoint, bytes)) = sent else { return NO_RESULT; };
+    unsafe {
+        result.write(PairResult {
+            kind: 1,
+            bytes: bytes as u32,
+            first_sequence: 0,
+            incarnation: 0,
+            endpoint: endpoint.into(),
+        });
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_stream_stalled(pointer: *const PairSession, now_ms: u64) -> u32 {
+    u32::from(unsafe { pointer.as_ref() }.is_some_and(|pair| pair.stream_stalled(now_ms)))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m2_open_packet(
     pointer: *mut PairSession,
     direct: *const Endpoint,
@@ -667,8 +722,12 @@ unsafe fn open_pair_packet(
         PairPacket::Fallback => (4, 0, 0, 0),
         PairPacket::DeliveryAcknowledged(delivered) => (5, 0, delivered, 0),
         PairPacket::Authority(len) => (6, len as u32, 0, 0),
-        // STUB (SSC G2 only, replaced by the G1 revendor).
-        PairPacket::Stream(len) => (7, len as u32, 0, 0),
+        PairPacket::Stream(len) => (
+            7,
+            len as u32,
+            u64::from_be_bytes(input[24..32].try_into().expect("authenticated header")),
+            u64::from_be_bytes(input[32..40].try_into().expect("authenticated header")),
+        ),
     };
     unsafe {
         result.write(PairResult {

@@ -1,7 +1,7 @@
 //! Single pair transport state shared by the direct and relayed paths.
 
 use std::net::SocketAddrV4;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, atomic::{AtomicBool, Ordering}};
 
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use hkdf::Hkdf;
@@ -10,6 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::authority_control::{Message, PAYLOAD_MAX, REACHABILITY_COLLECTION};
 use super::pair_delivery::Delivery;
+use super::pair_stream::StreamState;
 use super::pair_handover::{Drain, RetainedPairs, Transfer};
 use super::member_control::MemberControl;
 use super::pairs::{
@@ -31,11 +32,14 @@ pub(super) const DELIVERY_ACK: u8 = 5;
 pub(super) const AUTHORITY: u8 = 6;
 pub(super) const DRAIN_BOUNDARY: u8 = 7;
 pub(super) const DRAIN_ACK: u8 = 8;
+pub(super) const STREAM: u8 = 9;
 const RETAINED: u8 = 1;
 pub(super) const ACK_BYTES: usize = 8;
 const SWITCH_BYTES: usize = 16;
 pub const PAIR_OVERHEAD: usize = HEADER + TAG;
 pub const PAIR_PAYLOAD_MAX: usize = 1_024;
+pub const STREAM_PAYLOAD_MAX: usize = PAIR_PAYLOAD_MAX - ACK_BYTES;
+pub const STREAM_OVERHEAD: usize = PAIR_OVERHEAD + ACK_BYTES;
 pub const AUTHORITY_PAYLOAD_MAX: usize = PAYLOAD_MAX;
 
 struct FrameKeys {
@@ -43,10 +47,23 @@ struct FrameKeys {
     rx: Zeroizing<[u8; 32]>,
 }
 
+struct Stream {
+    keys: FrameKeys,
+    state: StreamState,
+}
+
+impl Stream {
+    fn new(keys: FrameKeys) -> Self {
+        Self { keys, state: StreamState::default() }
+    }
+}
+
 struct PendingTerm {
     drain: Drain,
     marker: FrameKeys,
     data: FrameKeys,
+    stream: Stream,
+    retirement: Weak<AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +86,7 @@ pub enum PairPacket {
     Fallback,
     DeliveryAcknowledged(u64),
     Authority(usize),
-    /// STUB (SSC G2 only, replaced by the G1 revendor): an opened stream frame, kind 9.
+    /// A live direct stream payload. Zero is feedback and carries no room packet.
     Stream(usize),
 }
 
@@ -85,6 +102,7 @@ pub struct PairSession {
     data: FrameKeys,
     ack: FrameKeys,
     authority: FrameKeys,
+    stream: Stream,
     authority_sent: u64,
     authority_seen: u64,
     migration: Zeroizing<[u8; 32]>,
@@ -164,6 +182,7 @@ impl PairSession {
             data: keys(b"multi/v5/pair/data"),
             ack: keys(b"multi/v5/pair/delivery-ack"),
             authority: keys(b"multi/v5/pair/authority"),
+            stream: Stream::new(keys(b"multi/v5/pair/stream")),
             authority_sent: 0,
             authority_seen: 0,
             migration: if side == 0 { migration.tx } else { migration.rx },
@@ -527,16 +546,6 @@ impl PairSession {
         Some((path, size))
     }
 
-    /// STUB of the R1002 G1 contract (SSC G2 only; the G1 revendor replaces this file):
-    /// never direct, so every stream copy takes the hub.
-    pub fn seal_stream(&mut self, _room_packet: &[u8], _output: &mut [u8], _now_ms: u64) -> Option<(SocketAddrV4, usize)> { None }
-
-    /// STUB of the R1002 G1 contract: no feedback due.
-    pub fn stream_ack(&mut self, _output: &mut [u8], _now_ms: u64) -> Option<(SocketAddrV4, usize)> { None }
-
-    /// STUB of the R1002 G1 contract: never stalled.
-    pub fn stream_stalled(&self, _now_ms: u64) -> bool { false }
-
     pub fn seal_data(&mut self, payload: &[u8], output: &mut [u8]) -> Option<(Transport, usize)> {
         if self.peer.strong_count() == 0 || payload.is_empty()
             || payload.len() > PAIR_PAYLOAD_MAX || self.send_blocked()
@@ -576,6 +585,8 @@ impl PairSession {
             drain: Drain::new(transfer, self.delivery.sent_through()),
             marker,
             data,
+            stream: Stream::new(self.term_keys(transfer, b"multi/v6/pair/stream")),
+            retirement: room.retirement_witness(),
         }));
         true
     }
@@ -707,6 +718,7 @@ impl PairSession {
             return false;
         }
         self.pending_term = None;
+        self.stream.state.restart_wait();
         // A sealed but unqueued boundary may exist in the caller's scratch.
         // Never reuse its directional AEAD sequence after cancellation.
         self.handover_sent = self.handover_sent.saturating_add(1);
@@ -732,6 +744,9 @@ impl PairSession {
         self.peer = owner;
         self.install_scope(term.term, term.roster);
         self.data = pending.data;
+        let mut stream = pending.stream;
+        stream.state.inherit_spacing(&self.stream.state);
+        self.stream = stream;
         self.controls = controls;
         self.ack = ack;
         self.authority = authority;
@@ -787,13 +802,100 @@ impl PairSession {
         Some((path, size))
     }
 
+    /// Seal once for the committed outbound UDP path. No reliable frame is
+    /// allocated and no stream bytes are retained for a later fallback.
+    pub fn seal_stream(
+        &mut self, room_packet: &[u8], output: &mut [u8], now_ms: u64,
+    ) -> Option<(SocketAddrV4, usize)> {
+        if !(1..=STREAM_PAYLOAD_MAX).contains(&room_packet.len()) || !self.transport.both_direct() {
+            return None;
+        }
+        self.write_stream(self.transport.endpoint()?, room_packet, output, now_ms)
+    }
+
+    /// Run after servicing the direct sends on the caller's existing turn.
+    /// An idle receiver can return feedback on its committed incoming route.
+    pub fn stream_ack(&mut self, output: &mut [u8], now_ms: u64) -> Option<(SocketAddrV4, usize)> {
+        if !self.transport.incoming_direct() || !self.stream.state.ack_due(now_ms) {
+            return None;
+        }
+        self.write_stream(self.transport.endpoint()?, &[], output, now_ms)
+    }
+
+    /// The caller uses the existing hub FALLBACK when the current direct
+    /// stream has unacknowledged data and its watermark stopped advancing.
+    pub fn stream_stalled(&self, now_ms: u64) -> bool {
+        self.pending_term.is_none() && self.stream_route_live() && self.transport.outgoing_direct()
+            && self.stream.state.stalled(now_ms)
+    }
+
+    fn stream_route_live(&self) -> bool {
+        !self.blocked_direct && !self.direct_ended && self.peer.strong_count() != 0
+    }
+
+    fn write_stream(
+        &mut self, endpoint: SocketAddrV4, packet: &[u8], output: &mut [u8], now_ms: u64,
+    ) -> Option<(SocketAddrV4, usize)> {
+        if !self.stream_route_live() {
+            return None;
+        }
+        let (sequence, ack) = self.stream.state.next_header()?;
+        let size = self.seal_parts(
+            &self.stream.keys.tx, [STREAM, 0], (sequence, self.traffic_term),
+            [&ack, packet], output,
+        )?;
+        self.stream.state.sent(sequence, !packet.is_empty(), now_ms);
+        Some((endpoint, size))
+    }
+
+    fn open_stream(
+        &mut self, from: Transport, frame: &[u8], output: &mut [u8],
+    ) -> Option<PairPacket> {
+        let len = frame.len() - PAIR_OVERHEAD;
+        let data = frame.len() > STREAM_OVERHEAD;
+        if frame.len() < STREAM_OVERHEAD || !self.stream_route_live()
+            || self.transport.endpoint().map(Transport::Direct) != Some(from)
+            || data && !self.transport.incoming_direct()
+            || !data && !self.transport.outgoing_direct()
+        {
+            return None;
+        }
+        let term = u64::from_be_bytes(frame[32..40].try_into().ok()?);
+        let stream = if term == self.traffic_term {
+            &mut self.stream
+        } else {
+            let pending = self.pending_term.as_mut()?;
+            // Only a verified Retire makes a staged term irrevocable. Do not
+            // consume its receive sequence in an attempt that can still cancel.
+            if pending.drain.transfer.term != term
+                || !pending.retirement.upgrade().is_some_and(|retire| retire.load(Ordering::Relaxed))
+            {
+                return None;
+            }
+            &mut pending.stream
+        };
+        let sequence = u64::from_be_bytes(frame[24..32].try_into().ok()?);
+        if !stream.state.accepts(sequence) {
+            return None;
+        }
+        let (header, rest) = frame.split_at(HEADER);
+        let (body, tag) = rest.split_at(len);
+        let plain = output.get_mut(..len)?;
+        open(&stream.keys.rx, sequence, header, body, tag, plain)?;
+        let ack = u64::from_be_bytes(plain[..ACK_BYTES].try_into().expect("checked length"));
+        stream.state.received(sequence, data, ack);
+        plain.copy_within(ACK_BYTES.., 0);
+        plain[len - ACK_BYTES..].zeroize();
+        Some(PairPacket::Stream(len - ACK_BYTES))
+    }
+
     /// Direct receipt evidence is emitted only after pair authentication.
     pub fn open_at(
         &mut self, from: Transport, frame: &[u8], output: &mut [u8], now_ms: u64,
     ) -> Option<PairPacket> {
         let packet = self.open(from, frame, output)?;
         if matches!(from, Transport::Direct(_))
-            && matches!(packet, PairPacket::Data(_) | PairPacket::DeliveryAcknowledged(_))
+            && matches!(packet, PairPacket::Data(_) | PairPacket::DeliveryAcknowledged(_) | PairPacket::Stream(_))
             && !self.direct_ended
         {
             self.last_direct_evidence_ms = Some(now_ms);
@@ -819,7 +921,6 @@ impl PairSession {
         if self.peer.strong_count() == 0
             || !(PAIR_OVERHEAD + 1..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&frame.len())
             || &frame[..5] != CURRENT
-            || frame[32..40] != self.traffic_term.to_be_bytes()
             || frame[6] != (self.side ^ 1)
             || frame[8..24] != self.identity.pair
             || frame[7] != 0 && (frame[5] != DATA || frame[7] != RETAINED)
@@ -827,6 +928,12 @@ impl PairSession {
             return None;
         }
         let kind = frame[5];
+        if kind == STREAM {
+            return self.open_stream(from, frame, output);
+        }
+        if frame[32..40] != self.traffic_term.to_be_bytes() {
+            return None;
+        }
         // The sequence starts after the pair ID. The same bytes authenticate
         // identically when retransmitted through the hub.
         let sequence = u64::from_be_bytes(frame[24..32].try_into().ok()?);
@@ -940,6 +1047,10 @@ impl PairSession {
         self.direct_rtt_ms = 0;
         self.last_direct_evidence_ms = None;
         self.successor_route = None;
+        self.stream.state.end_route();
+        if let Some(pending) = self.pending_term.as_mut() {
+            pending.stream.state.end_route();
+        }
         self.transport.route_failed();
     }
 
@@ -968,7 +1079,15 @@ impl PairSession {
         &self, key: &[u8; 32], [kind, flags]: [u8; 2], (sequence, term): (u64, u64),
         payload: &[u8], output: &mut [u8],
     ) -> Option<usize> {
-        let output = output.get_mut(..payload.len() + PAIR_OVERHEAD)?;
+        self.seal_parts(key, [kind, flags], (sequence, term), [payload, &[]], output)
+    }
+
+    fn seal_parts(
+        &self, key: &[u8; 32], [kind, flags]: [u8; 2], (sequence, term): (u64, u64),
+        [prefix, payload]: [&[u8]; 2], output: &mut [u8],
+    ) -> Option<usize> {
+        let size = prefix.len() + payload.len();
+        let output = output.get_mut(..size + PAIR_OVERHEAD)?;
         let (header, tail) = output.split_at_mut(HEADER);
         header[..5].copy_from_slice(CURRENT);
         header[5] = kind;
@@ -977,8 +1096,9 @@ impl PairSession {
         header[8..24].copy_from_slice(&self.identity.pair);
         header[24..32].copy_from_slice(&sequence.to_be_bytes());
         header[32..].copy_from_slice(&term.to_be_bytes());
-        let (body, tag) = tail.split_at_mut(payload.len());
-        body.copy_from_slice(payload);
+        let (body, tag) = tail.split_at_mut(size);
+        body[..prefix.len()].copy_from_slice(prefix);
+        body[prefix.len()..].copy_from_slice(payload);
         let value = ChaCha20Poly1305::new(key.into())
             .encrypt_inout_detached(&nonce(sequence), header, body.into())
             .ok()?;
@@ -1152,6 +1272,151 @@ mod tests {
         )
     }
 
+
+    fn direct_pair() -> (PairSession, PairSession, Arc<()>, [SocketAddrV4; 2]) {
+        let (mut a, mut b, live) = pair();
+        let left = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let right = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8);
+        let probe = a.probe(1).unwrap();
+        let answer = b.receive_probe(left, &probe, 2).unwrap().reply.unwrap();
+        let confirm = a.receive_probe(right, &answer, 3).unwrap().reply.unwrap();
+        let confirmed = b.receive_probe(left, &confirm, 4).unwrap().reply.unwrap();
+        assert_eq!(a.receive_probe(right, &confirmed, 5).unwrap().established, Some(right));
+        let mut wire = [0; PAIR_OVERHEAD + SWITCH_BYTES];
+        let mut plain = [0; SWITCH_BYTES];
+        install_direct_for_rtt(&mut a, &mut b, &mut wire, &mut plain);
+        install_direct_for_rtt(&mut b, &mut a, &mut wire, &mut plain);
+        (a, b, live, [left, right])
+    }
+
+    #[test]
+    fn authenticated_stream_wire_opens_without_reliable_sequence() {
+        let (a, mut b, _live, [left, _]) = direct_pair();
+        let identity = a.identity();
+        let mut key = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(Some(&identity.room), &[7; 32])
+            .expand_multi_info(
+                &[b"multi/v5/pair/stream", &identity.pair, &3u64.to_be_bytes(),
+                  &4u64.to_be_bytes(), &identity.members[0], &identity.members[1],
+                  &1000u32.to_be_bytes(), &[0]],
+                &mut key[..],
+            ).unwrap();
+        let mut wire = [0; PAIR_OVERHEAD + 9];
+        a.seal(&key, [9, 0], 1, &[0, 0, 0, 0, 0, 0, 0, 0, 42], &mut wire).unwrap();
+        let mut plain = [0; 9];
+        assert!(b.open_at(Transport::Direct(left), &wire, &mut plain, 10).is_some(),
+            "authenticated direct stream was not opened");
+        assert_eq!(plain[0], 42);
+        assert!(b.open_at(Transport::Direct(left), &wire, &mut plain, 11).is_none());
+    }
+
+    #[test]
+    fn stream_delivers_reordered_frames_despite_loss_and_rejects_replay_and_wrong_source() {
+        let (mut a, mut b, _live, [left, right]) = direct_pair();
+        let from = Transport::Direct(left);
+        let mut wire = [0; PAIR_OVERHEAD + PAIR_PAYLOAD_MAX];
+        let mut slightly_late = wire;
+        let mut first = wire;
+        let mut plain = [0; PAIR_PAYLOAD_MAX];
+        let payload = [42; STREAM_PAYLOAD_MAX];
+        assert!(a.seal_stream(&[0; STREAM_PAYLOAD_MAX + 1], &mut wire, 7).is_none());
+        let (route, len) = a.seal_stream(&payload, &mut first, 8).unwrap();
+        assert_eq!(route, right);
+        assert_eq!(len, wire.len());
+        for now in 9..209 {
+            a.seal_stream(&payload, &mut wire, now).unwrap();
+            assert_eq!(b.open_at(from, &wire, &mut plain, now), Some(PairPacket::Stream(payload.len())));
+        }
+        a.seal_stream(&payload, &mut slightly_late, 209).unwrap();
+        a.seal_stream(&payload, &mut wire, 210).unwrap();
+        assert!(b.open_at(Transport::Direct(right), &wire, &mut plain, 211).is_none());
+        assert!(b.open_at(Transport::Hub, &wire, &mut plain, 211).is_none());
+        let mut forged_term = wire;
+        forged_term[39] ^= 1;
+        assert!(b.open_at(from, &forged_term, &mut plain, 211).is_none());
+        let mut corrupted = wire;
+        corrupted[HEADER] ^= 1;
+        assert!(b.open_at(from, &corrupted, &mut plain, 211).is_none());
+        assert_eq!(b.open_at(from, &wire, &mut plain, 211), Some(PairPacket::Stream(payload.len())));
+        assert_eq!(&plain[..payload.len()], &payload);
+        assert_eq!(b.open_at(from, &slightly_late, &mut plain, 212), Some(PairPacket::Stream(payload.len())));
+        assert!(b.open_at(from, &slightly_late, &mut plain, 213).is_none());
+        assert!(b.open_at(from, &first, &mut plain, 213).is_none());
+        assert!(!a.awaiting_delivery());
+        assert!(a.next_relay().is_none());
+    }
+
+    #[test]
+    fn stream_piggyback_and_bare_feedback_stop_the_stall_then_existing_fallback_clears_it() {
+        let (mut a, mut b, _live, [left, right]) = direct_pair();
+        let mut wire = [0; 128];
+        let mut plain = [0; 128];
+        let direct_a = Transport::Direct(left);
+        let direct_b = Transport::Direct(right);
+
+        let (_, len) = a.seal_stream(b"one", &mut wire, 10).unwrap();
+        assert_eq!(b.open_at(direct_a, &wire[..len], &mut plain, 12), Some(PairPacket::Stream(3)));
+        let (_, len) = b.seal_stream(b"two", &mut wire, 20).unwrap();
+        assert_eq!(a.open_at(direct_b, &wire[..len], &mut plain, 21), Some(PairPacket::Stream(3)));
+        assert!(!a.stream_stalled(260));
+        assert!(b.stream_ack(&mut wire, 83).is_none(), "piggyback paid the debt");
+
+        let (_, len) = a.seal_stream(b"three", &mut wire, 30).unwrap();
+        assert_eq!(b.open_at(direct_a, &wire[..len], &mut plain, 31), Some(PairPacket::Stream(5)));
+        assert!(b.stream_ack(&mut wire, 82).is_none());
+        let (destination, len) = b.stream_ack(&mut wire, 83).unwrap();
+        assert_eq!((destination, len), (left, PAIR_OVERHEAD + ACK_BYTES));
+        assert_eq!(a.open_at(direct_b, &wire[..len], &mut plain, 84), Some(PairPacket::Stream(0)));
+        assert!(!a.stream_stalled(400));
+        assert!(b.stream_ack(&mut wire, 146).is_none());
+        // The return DATA still needs feedback even if its receiver sent a bare ACK only later.
+        assert!(!b.stream_stalled(270));
+
+        a.seal_stream(b"lost", &mut wire, 400).unwrap();
+        assert!(!a.stream_stalled(669), "one lost stream frame must not end a link");
+        a.seal_stream(b"also lost", &mut wire, 670).unwrap();
+        assert!(!a.stream_stalled(919));
+        assert!(a.stream_stalled(920));
+        let len = a.fallback(&mut wire).unwrap();
+        assert_eq!(b.open_at(Transport::Hub, &wire[..len], &mut plain, 921), Some(PairPacket::Fallback));
+        assert!(!a.stream_stalled(921));
+        assert!(a.seal_stream(b"use the hub", &mut wire, 922).is_none());
+        assert!(!a.awaiting_delivery());
+        assert!(a.next_relay().is_none());
+    }
+
+    #[test]
+    fn staged_stream_opens_before_install_and_retains_replay_after_handover() {
+        let (mut a, mut b, live, [left, _]) = direct_pair();
+        let from = Transport::Direct(left);
+        let mut old = [0; 128];
+        let (_, old_len) = a.seal_stream(b"old", &mut old, 6).unwrap();
+        let mut next = [0; 128];
+        let mut next_len = 0;
+        let mut plain = [0; 128];
+        let _owners = install_next_term_with(&mut a, &mut b, &live, |a, b, retired| {
+            if !retired {
+                b.seal_stream(b"before install", &mut plain, 7).unwrap();
+                b.seal_stream(b"before install, again", &mut plain, 8).unwrap();
+                assert!(!b.stream_stalled(260), "pending install fences the stall");
+                assert_eq!(b.open_at(from, &old[..old_len], &mut plain, 261), Some(PairPacket::Stream(3)));
+                (_, next_len) = a.seal_stream(b"new", &mut next, 262).unwrap();
+                assert!(b.open_at(from, &next[..next_len], &mut plain, 263).is_none());
+            } else {
+                assert_eq!(b.open_at(from, &next[..next_len], &mut plain, 264), Some(PairPacket::Stream(3)));
+                assert_eq!(&plain[..3], b"new");
+            }
+        });
+        assert!(b.open_at(from, &next[..next_len], &mut plain, 265).is_none());
+        assert!(b.open_at(from, &old[..old_len], &mut plain, 265).is_none());
+        let (_, len) = a.seal_stream(b"continued", &mut next, 266).unwrap();
+        assert_eq!(b.open_at(from, &next[..len], &mut plain, 267), Some(PairPacket::Stream(9)));
+        assert_eq!(&plain[..9], b"continued");
+        let (_, len) = b.stream_ack(&mut next, 268).unwrap();
+        assert_eq!(a.open_at(Transport::Direct(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8)),
+            &next[..len], &mut plain, 269), Some(PairPacket::Stream(0)));
+        assert!(!a.stream_stalled(600) && !b.stream_stalled(600));
+    }
 
     #[test]
     fn planned_reachability_uses_zero_two_or_four_disciplined_sends() {
@@ -1552,6 +1817,13 @@ mod tests {
     /// both members follow. Both drains and both installs are the real ones.
     /// The returned owners keep the adopted pair alive.
     fn install_next_term(a: &mut PairSession, b: &mut PairSession, control: &Arc<()>) -> [RetainedPairs; 2] {
+        install_next_term_with(a, b, control, |_, _, _| {})
+    }
+
+    fn install_next_term_with(
+        a: &mut PairSession, b: &mut PairSession, control: &Arc<()>,
+        mut staged: impl FnMut(&mut PairSession, &mut PairSession, bool),
+    ) -> [RetainedPairs; 2] {
         use super::super::{
             authority::{AuthorityRoster, Voter},
             migration::{MemberRoute, MigrationState},
@@ -1599,8 +1871,11 @@ mod tests {
         }
         assert!(a.handover_drained() && b.handover_drained());
         assert!(owner_a.accept_retirement(&snapshot, &plan, &retire));
+        assert!(a.install_handover(&mut owner_a));
+        staged(a, b, false);
         assert!(owner_b.accept_retirement(&follower_snapshot, &plan, &retire));
-        assert!(a.install_handover(&mut owner_a) && b.install_handover(&mut owner_b));
+        staged(a, b, true);
+        assert!(b.install_handover(&mut owner_b));
         [owner_a, owner_b]
     }
 
@@ -2022,6 +2297,8 @@ mod tests {
         let mut b_entropy = |bytes: &mut [u8]| { bytes.fill(11); Ok(()) };
 
         let setup = a.probe(1).unwrap();
+        // The failed route had already consumed one stream sequence.
+        a.stream.state.sent(1, true, 1);
         let length = a.fallback(&mut wire).unwrap();
         assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Fallback));
         assert!(a.poll_direct_recovery(&mut a_budget, Some(old_address_b), 5_000, &mut a_entropy).is_none());
@@ -2071,6 +2348,8 @@ mod tests {
             let length = other.acknowledge_direct(offer, &mut wire).unwrap();
             assert_eq!(caller.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::DirectActive));
         }
+        assert!(a.seal_stream(b"one-way", &mut wire, 6_201).is_none());
+        assert!(!a.stream_stalled(6_501));
         // A is sending direct while B still sends over the hub. A's
         // retained frame must not be mistaken for an overdue fallback.
         let (path, length) = a.seal_data(b"one way", &mut wire).unwrap();
@@ -2090,6 +2369,11 @@ mod tests {
         // B's Answer was credited at 6000 and the Confirm arrived at 6200.
         assert_eq!(a.relay_leg_rtt_ms(), 1);
         assert_eq!(b.relay_leg_rtt_ms(), 200);
+        let (destination, length) = a.seal_stream(b"again", &mut wire, 6_503).unwrap();
+        assert_eq!(destination, address_b);
+        assert_eq!(&wire[24..32], &2u64.to_be_bytes(), "fallback retains the stream nonce sequence");
+        assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 6_504),
+            Some(PairPacket::Stream(5)));
         let (path, length) = a.seal_data(b"direct", &mut wire).unwrap();
         assert_eq!(path, Transport::Direct(address_b));
         assert_eq!(b.open(Transport::Direct(address_a), &wire[..length], &mut plain), Some(PairPacket::Data(6)));

@@ -10,6 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::authority::MemberId;
 use super::member_control::Roster;
 use super::pair_session::PairSession;
+use super::replay::Replay;
 use super::roster_limits::{MAX_ROOM_CAPACITY, MAX_ROOM_MEMBERS};
 
 /// Logical identity of a relayed returning seat. The physical UDP tuple
@@ -40,7 +41,7 @@ pub use assignment::{StandbyAssignment, StandbyLeg};
 pub use feedback::{FeedbackStats, RELAY_RELEASE_BYTES, RELAY_RELEASE_KIND, ROUTE_REPORT_BYTES,
     ROUTE_REPORT_KIND, ReleaseKey, ReleaseReceipt};
 use feedback::Feedback;
-const TICK_MS: u64 = 63;
+pub(super) const TICK_MS: u64 = 63;
 const TICKS: usize = 17;
 const MAX_QUEUE: usize = 7;
 const MAX_DIRECTION: usize = 4;
@@ -221,27 +222,6 @@ impl Header {
         let mut nonce = Nonce::default();
         nonce[4..].copy_from_slice(&self.sequence.to_be_bytes());
         nonce
-    }
-}
-
-#[derive(Default)]
-struct Replay {
-    high: u64,
-    seen: u64,
-}
-
-impl Replay {
-    fn might_accept(&self, seq: u64) -> bool {
-        self.high.checked_sub(seq).is_none_or(|back| back < 64 && self.seen & (1 << back) == 0)
-    }
-
-    fn commit(&mut self, seq: u64) {
-        if let Some(back) = self.high.checked_sub(seq) {
-            self.seen |= 1 << back;
-        } else {
-            self.seen = self.seen.checked_shl((seq - self.high).min(64) as u32).unwrap_or(0) | 1;
-            self.high = seq;
-        }
     }
 }
 
