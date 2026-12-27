@@ -166,8 +166,21 @@ impl Guest {
         if !self.correlated_challenge(peer, frame, keys, now) {
             return Ok(None);
         }
+        self.start_provisional_challenge(peer, frame, keys, now, entropy).map(Some)
+    }
+
+    /// The caller has correlated the Challenge to a sent Hello. Start a
+    /// provisional exchange while keeping the original flight live.
+    pub(super) fn start_provisional_challenge(
+        &self,
+        peer: SocketAddrV4,
+        frame: &Frame<'_>,
+        keys: &EpochSecret,
+        now: u64,
+        entropy: &mut impl Entropy,
+    ) -> Result<Self, HandshakeError> {
         let (share, state) = start_guest(keys, frame.context, entropy)?;
-        Ok(Some(Self {
+        Ok(Self {
             peer,
             context: frame.context,
             outbound: frame.context.packet(Message::GuestShare, &share),
@@ -182,7 +195,7 @@ impl Guest {
             confirmation_sent: false,
             // An exchange opened at a second LAN address proves that exact tuple.
             alternate_confirmation_allowed: peer.ip() == self.peer.ip(),
-        }))
+        })
     }
 
     pub(super) fn epoch(&self) -> u64 {
@@ -236,13 +249,42 @@ impl Guest {
         {
             return false;
         }
-        let last = self.next_send.saturating_sub(retry_delay(self.sends - 1));
-        let earlier = now.max(last.saturating_add(HELLO_SPACING_MS));
+        let earlier = self.next_hello_after_spacing(now);
         if earlier >= self.until || (earlier >= self.next_send && !self.reserve_last_hello(now)) {
             return false;
         }
         self.next_send = earlier;
         true
+    }
+
+    fn next_hello_after_spacing(&self, now: u64) -> u64 {
+        if self.sends == 0 {
+            return now;
+        }
+        let last = self.next_send.saturating_sub(retry_delay(self.sends - 1));
+        now.max(last.saturating_add(HELLO_SPACING_MS))
+    }
+
+    // Borrow one retry, retaining the original nonce for replies already in flight.
+    pub(super) fn redirect_retry(
+        &mut self, epoch: u64, now: u64, entropy: &mut impl Entropy,
+    ) -> Result<Option<(Context, Context)>, HandshakeError> {
+        if self.context.slot != super::wire::CURRENT || !self.sent_any
+            || !self.waiting_for_challenge() || self.sends >= MAX_STEP_SENDS
+        {
+            return Ok(None);
+        }
+        let next = self.next_hello_after_spacing(now);
+        if next >= self.until {
+            return Ok(None);
+        }
+        let mut value = nonce(entropy)?;
+        let group = join_group(self.context.guest);
+        value[..group.len()].copy_from_slice(&group);
+        let mut hello = Context::fresh(epoch, value);
+        hello.guest_offer = self.context.guest_offer;
+        self.next_send = next;
+        Ok(Some((self.context, hello)))
     }
 
     pub(super) fn select(&mut self, now: u64) {

@@ -96,6 +96,13 @@ enum ReadyRetry {
     Used,
 }
 
+struct ReadyTurn {
+    original: Context,
+    route: Route,
+    hello: Context,
+    sent: bool,
+}
+
 struct Candidate {
     route: Route,
     guest: Option<Guest>,
@@ -104,6 +111,20 @@ struct Candidate {
     next_ready: u64,
     ready_sent: bool,
     ready_retry: ReadyRetry,
+}
+
+impl Candidate {
+    fn new(route: Route, guest: Option<Guest>, now: u64) -> Self {
+        Self {
+            route,
+            guest,
+            until: now.saturating_add(READY_TTL_MS),
+            sent: 0,
+            next_ready: now,
+            ready_sent: false,
+            ready_retry: ReadyRetry::Unused,
+        }
+    }
 }
 
 struct Routes {
@@ -366,6 +387,7 @@ pub struct SecureRendezvous {
     symmetric: bool,
     candidates: Vec<Candidate>,
     provisional_used: bool,
+    ready_turn: Option<ReadyTurn>,
     queued: VecDeque<(Route, u64)>,
     selected: Option<Route>,
     pub(crate) observer: Observer,
@@ -746,6 +768,7 @@ impl SecureRendezvous {
             symmetric: false,
             candidates,
             provisional_used: false,
+            ready_turn: None,
             queued,
             selected: None,
             observer,
@@ -2678,6 +2701,56 @@ impl SecureRendezvous {
         self.discovered = true;
     }
 
+    // A tagged Ready can move one unfamiliar route ahead of lookup hints.
+    // It does not authenticate the sender or replace a responsive exchange.
+    fn promote_guest_ready(
+        &mut self, route: Route, now: u64, entropy: &mut impl Entropy,
+    ) -> io::Result<bool> {
+        if self.ready_turn.is_some() || self.selected.is_some() || self.provisional_used
+            || now.saturating_sub(self.started) >= JOIN_WINDOW_MS
+            || self.candidates.len() < CANDIDATES - usize::from(!self.provisional_used)
+        {
+            return Ok(false);
+        }
+        for candidate in self.candidates.iter_mut().rev() {
+            if candidate.route.provisional || candidate.ready_retry != ReadyRetry::Unused {
+                continue;
+            }
+            let Some(guest) = candidate.guest.as_mut() else { continue; };
+            if let Some((original, hello)) = guest.redirect_retry(route.epoch, now, entropy)
+                .map_err(entropy_error)?
+            {
+                self.ready_turn = Some(ReadyTurn { original, route, hello, sent: false });
+                candidate.ready_retry = ReadyRetry::Pending;
+                self.observer.push(mark::HELLO_RETRY_ADVANCED, now);
+                self.queued.retain(|(queued, _)| *queued != route);
+                self.discovered = true;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn install_provisional(&mut self, route: Route, guest: Guest, now: u64) {
+        self.observer.push(mark::PUNCH_RECEIVED, now);
+        if !guest.waiting_for_challenge() {
+            self.observer.push(mark::CHALLENGE_RECEIVED, now);
+        }
+        self.provisional_used = true;
+        self.lan_solicit = None;
+        self.lan_solicit_available = false;
+        self.candidates.push(Candidate {
+            route: Route { provisional: true, ..route },
+            guest: Some(guest),
+            until: 0,
+            sent: 0,
+            next_ready: 0,
+            ready_sent: false,
+            // Provisional routes have already spent their Hello opportunity.
+            ready_retry: ReadyRetry::Used,
+        });
+    }
+
     fn keys_for(&self, epoch: u64, window: EpochWindow) -> Option<&EpochSecret> {
         if !window.accepts(epoch) {
             return None;
@@ -2834,7 +2907,7 @@ impl SecureRendezvous {
                     candidate.ready_retry = ReadyRetry::Pending;
                     self.observer.push(mark::HELLO_RETRY_ADVANCED, now);
                 }
-            } else {
+            } else if !self.promote_guest_ready(route, now, entropy)? {
                 self.offer_tagged(source, route.epoch, room_tag, now);
             }
             return Ok(());
@@ -2846,6 +2919,30 @@ impl SecureRendezvous {
         };
         // Match the sent Hello as well as the endpoint. Another candidate
         // on this port can carry a different nonce (Ready raced a reply).
+        // A correlated reply to the borrowed Hello can start a provisional
+        // exchange. Correlation alone cannot replace the original flight.
+        if frame.kind == Message::Challenge && self.selected.is_none()
+            && !self.provisional_used && self.candidates.len() < CANDIDATES
+        {
+            if let Some(turn) = self.ready_turn.as_ref().filter(|turn| {
+                turn.sent && turn.route == route && turn.hello.guest == frame.context.guest
+                    && turn.hello.guest_offer == frame.context.guest_offer
+                    && turn.hello.slot == frame.context.slot
+            }) {
+                if !self.candidates.iter().any(|c| c.route == route) {
+                    let original = self.candidates.iter().filter_map(|candidate| candidate.guest.as_ref())
+                        .find(|guest| guest.matches_hello(turn.original)
+                            && guest.waiting_for_challenge() && !guest.expired(now));
+                    if let Some(original) = original {
+                        let guest = original.start_provisional_challenge(source, &frame, keys, now, entropy)
+                            .map_err(entropy_error)?;
+                        self.queued.retain(|(queued, _)| *queued != route);
+                        self.install_provisional(route, guest, now);
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let exact = self.candidates.iter().position(|candidate| {
             candidate.route.endpoint == source && candidate.route.epoch == route.epoch
                 && candidate.guest.as_ref().is_some_and(|g| g.matches_hello(frame.context))
@@ -2873,24 +2970,7 @@ impl SecureRendezvous {
                         original.follow_challenge(source, &frame, keys, now, entropy)
                     }.map_err(entropy_error)?;
                     let Some(guest) = guest else { continue; };
-                    self.observer.push(mark::PUNCH_RECEIVED, now);
-                    if !guest.waiting_for_challenge() {
-                        self.observer.push(mark::CHALLENGE_RECEIVED, now);
-                    }
-                    self.provisional_used = true;
-                    self.lan_solicit = None;
-                    self.lan_solicit_available = false;
-                    self.candidates.push(Candidate {
-                        route: Route { provisional: true, ..route },
-                        guest: Some(guest),
-                        until: 0,
-                        sent: 0,
-                        next_ready: 0,
-                        ready_sent: false,
-                        // Ready targets ordinary routes. The redirected Hello
-                        // may spend the last remaining send immediately.
-                        ready_retry: ReadyRetry::Used,
-                    });
+                    self.install_provisional(route, guest, now);
                     if from_solicit {
                         self.observer.push(mark::LAN_SOLICIT_CHALLENGE, now);
                     }
@@ -3098,15 +3178,7 @@ impl SecureRendezvous {
             } else {
                 None
             };
-            self.candidates.push(Candidate {
-                route,
-                guest,
-                until: now.saturating_add(READY_TTL_MS),
-                sent: 0,
-                next_ready: now,
-                ready_sent: false,
-                ready_retry: ReadyRetry::Unused,
-            });
+            self.candidates.push(Candidate::new(route, guest, now));
         }
         if self.host.is_some() {
             self.send_ready(now);
@@ -3146,7 +3218,21 @@ impl SecureRendezvous {
                 let hello = guest.waiting_for_challenge();
                 let advanced = hello && candidate.ready_retry == ReadyRetry::Pending;
                 let endpoint = candidate.route.endpoint;
-                match guest.transmit(now, |packet| self.dht.send_raw(endpoint, packet)) {
+                let turn = self.ready_turn.as_mut().filter(|turn| {
+                    advanced && !turn.sent && !self.provisional_used
+                        && guest.matches_hello(turn.original)
+                        && window.accepts(turn.route.epoch) && self.selected.is_none()
+                });
+                match guest.transmit(now, |packet| {
+                    if let Some(turn) = turn {
+                        let hello = turn.hello.packet(Message::Hello, &turn.route.room_tag);
+                        let result = self.dht.send_raw(turn.route.endpoint, &hello);
+                        turn.sent = result.is_ok();
+                        result
+                    } else {
+                        self.dht.send_raw(endpoint, packet)
+                    }
+                }) {
                     Some(ProbeSend::Sent) => {
                         let sent = self.clock.now();
                         self.observer.push(mark::PUNCH_SENT, sent);
@@ -4154,6 +4240,158 @@ mod tests {
             }
         }
         assert_eq!(results, [(true, true); 3]);
+    }
+
+    #[test]
+    fn fresh_ready_gets_a_turn_before_silent_discovery_routes_expire() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug, Default)]
+        struct Sink(Arc<Mutex<Vec<SocketAddrV4>>>);
+        impl crate::DatagramSocket for Sink {
+            fn local_addr(&self) -> io::Result<SocketAddrV4> {
+                Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1))
+            }
+
+            fn send_to(&mut self, bytes: &[u8], endpoint: SocketAddrV4) -> io::Result<()> {
+                assert_eq!(Frame::parse(bytes).unwrap().kind, Message::Hello);
+                self.0.lock().unwrap().push(endpoint);
+                Ok(())
+            }
+
+            fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+                Ok(None)
+            }
+        }
+
+        let sink = Sink::default();
+        let window = EpochWindow::at(37_800);
+        let mut clock = WorkerClock::new(0);
+        clock.fixed = Some(0);
+        let mut guest = SecureRendezvous::new_timed(
+            Rendezvous::new(sink.clone(), &[]).unwrap(), Side::Guest,
+            RoomCode::parse([b'1'; 8]).unwrap(), None, 37_800, clock, &mut random,
+        ).unwrap();
+        let endpoint = |n| SocketAddrV4::new(Ipv4Addr::LOCALHOST, n);
+        let live = endpoint(6);
+        let another = endpoint(7);
+        let displaced = endpoint(4);
+        let mut invalid = guest.current.room_tag();
+        invalid[0] ^= 1;
+        let wrong_ready = Context::fresh(window.current, [0; 16]).packet(Message::Ready, &invalid);
+        let ready = Context::fresh(window.current, [0; 16])
+            .packet(Message::Ready, &guest.current.room_tag());
+        let mut first = None;
+        let mut moved_slot_sends = Vec::new();
+        let mut second_promoted = false;
+        for now in 0..JOIN_WINDOW_MS {
+            if now % 300 == 0 {
+                for n in 2..=5 {
+                    guest.offer(endpoint(n), window.current, now);
+                }
+            }
+            if now == 200 {
+                guest.incoming(live, &wrong_ready, window, now, &mut random).unwrap();
+            }
+            if now >= 225 && (now - 225) % 600 == 0 {
+                guest.incoming(live, &ready, window, now, &mut random).unwrap();
+            }
+            if now == 375 {
+                guest.incoming(another, &ready, window, now, &mut random).unwrap();
+            }
+            guest.send_probes(window, now, &mut random).unwrap();
+            assert!(guest.candidates.len() < CANDIDATES);
+            for sent in sink.0.lock().unwrap().drain(..) {
+                if now < 5_000 {
+                    if sent == displaced || sent == live {
+                        moved_slot_sends.push(now);
+                    }
+                    second_promoted |= sent == another;
+                }
+                if sent == live && first.is_none() {
+                    first = Some(now);
+                }
+            }
+        }
+        eprintln!("first tagged-route Hello: {first:?} ms");
+        assert!(matches!(first, Some(225..=375)));
+        assert!(!second_promoted);
+        assert!(moved_slot_sends.len() <= 6);
+        assert!(moved_slot_sends.windows(2).all(|pair| pair[1] - pair[0] >= 150));
+    }
+
+    #[test]
+    fn one_ready_turn_preserves_the_original_hello_and_accepts_either_answer() {
+        for answer in [0, 1, 2] {
+            let window = EpochWindow::at(37_800);
+            let mut guest = setup(Side::Guest, 37_800);
+            let mut host = Host::new(0, &mut random).unwrap();
+            let mut alternate = Host::new(0, &mut random).unwrap();
+            let mut draw = 1;
+            let mut distinct = |bytes: &mut [u8]| -> io::Result<()> {
+                bytes.fill(draw);
+                draw += 1;
+                Ok(())
+            };
+            let sockets: Vec<_> = (0..CANDIDATES).map(|_| {
+                let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                socket.set_nonblocking(true).unwrap();
+                socket
+            }).collect();
+            let addr = |i: usize| {
+                let SocketAddr::V4(addr) = sockets[i].local_addr().unwrap() else { unreachable!() };
+                addr
+            };
+            let old = CANDIDATES - 2;
+            let new = old + 1;
+            for i in 0..=old { guest.offer(addr(i), window.current, 0); }
+            guest.send_probes(window, 0, &mut distinct).unwrap();
+            let original = packet(&sockets[old]);
+            guest.send_probes(window, 150, &mut random).unwrap();
+            assert_eq!(packet(&sockets[old]), original);
+            let hint = Context::fresh(window.current, [0; 16])
+                .packet(Message::Ready, &guest.current.room_tag());
+            guest.incoming(addr(new), &hint, window, 225, &mut distinct).unwrap();
+            guest.send_probes(window, 300, &mut random).unwrap();
+            let redirected = packet(&sockets[new]);
+            assert_ne!(original, redirected);
+            guest.send_probes(window, 1_000, &mut random).unwrap();
+            assert_eq!(packet(&sockets[old]), original);
+            let mut empty = [0; PACKET_LEN];
+            assert_eq!(sockets[new].recv(&mut empty).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+            if answer == 2 {
+                // A live alternate can reach GuestConfirm and then stall.
+                // Keep the original flight available after the sole
+                // confirmation turn times out.
+                let challenge = alternate.receive(guest.bound(), &redirected, &guest.current, 1_001, &mut random)
+                    .unwrap().unwrap();
+                guest.incoming(addr(new), &challenge, window, 1_002, &mut random).unwrap();
+                guest.send_probes(window, 1_002, &mut random).unwrap();
+                let share = alternate.receive(guest.bound(), &packet(&sockets[new]), &guest.current, 1_003, &mut random)
+                    .unwrap().unwrap();
+                guest.incoming(addr(new), &share, window, 1_004, &mut random).unwrap();
+                guest.send_probes(window, 1_004, &mut random).unwrap();
+                assert_eq!(Frame::parse(&packet(&sockets[new])).unwrap().kind, Message::GuestConfirm);
+            }
+            let (target, hello) = if answer == 1 { (new, redirected) } else { (old, original) };
+            let challenge = host.receive(guest.bound(), &hello, &guest.current, 1_005, &mut random)
+                .unwrap().unwrap();
+            guest.incoming(addr(target), &challenge, window, 1_006, &mut random).unwrap();
+            guest.send_probes(window, 1_006, &mut random).unwrap();
+            let share = packet(&sockets[target]);
+            assert_eq!(Frame::parse(&share).unwrap().kind, Message::GuestShare);
+            let host_share = host.receive(guest.bound(), &share, &guest.current, 1_007, &mut random)
+                .unwrap().unwrap();
+            guest.incoming(addr(target), &host_share, window, 1_008, &mut random).unwrap();
+            guest.send_probes(window, 1_008, &mut random).unwrap();
+            if answer == 2 {
+                let mut empty = [0; PACKET_LEN];
+                assert_eq!(sockets[old].recv(&mut empty).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                guest.send_probes(window, 3_604, &mut random).unwrap();
+            }
+            assert_eq!(Frame::parse(&packet(&sockets[target])).unwrap().kind, Message::GuestConfirm);
+        }
     }
 
     #[test]
