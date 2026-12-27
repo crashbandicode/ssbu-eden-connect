@@ -262,11 +262,15 @@ mod tests {
         let io = include_str!("../../../runtime/quickplay/retail_tcp/park_io.rs");
         let write = &io[io.find("unsafe extern \"C\" fn ssl_write(").unwrap()..io.find("pub(super) fn note_close(").unwrap()];
         let permit = write.find("tls_io(conn as usize, caller, &[0x2700c])").unwrap();
-        let rewrite = write.find("fixed_tls::pando_write(call, conn, data, count, len)").unwrap();
+        // Ruling 946 / ADDENDUM 16:59Z: data frames leave through 0x223d90 → curl_easy_send
+        // (0x223e3c / 0x223ecc) on the NEX thread that sends, after WS_RUN returned; the decision
+        // is the connection's owner from this permit, never the WebSocket thread.
+        let rewrite = write.find("fixed_tls::pando_write(call, conn, data, count, len, owner)").unwrap();
+        assert!(permit < write.find("let owner = permit.as_ref().map(|permit| permit.owner());").unwrap());
         assert!(permit < rewrite && rewrite < write.find("unsafe { call(conn, data, count, len) }").unwrap());
         let tls = include_str!("../../../runtime/quickplay/retail_tcp/fixed_tls.rs");
         let body = &tls[tls.find("pub(super) unsafe fn pando_write(").unwrap()..tls.find("unsafe extern \"C\" fn reject_context(").unwrap()];
-        assert!(body.contains("!pando_websocket()") && body.contains("account::pando_external(bound)?"));
+        assert!(body.contains("owner != Some(bound)") && !body.contains("pando_websocket()"));
         for banned in ["lock(", "Vec", "String", "format!", "event("] { assert!(!body.contains(banned), "{banned}"); }
         let udp = include_str!("../../../runtime/quickplay/retail_udp.rs");
         let receive = udp.find("let Some(from) = from else { return fail(11) };\n        if bound.service == ServiceId::Pando { pando_nat_reply(bound, fd, source, raw); }").unwrap();

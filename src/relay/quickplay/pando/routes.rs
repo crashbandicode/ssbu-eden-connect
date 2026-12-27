@@ -1292,8 +1292,12 @@ mod tests {
         // table are not kept, and the address is still learned.
         assert!(routes.observe_nat(OWNER, NAT1, 50001, SocketAddrV4::new(*seen.ip(), 61000)));
         assert_eq!(routes.external_port(OWNER, 50001), Some(61000));
+        // ADDENDUM 16:59Z: each NAT start probes from a new local port; with neither the same port
+        // nor a free slot the OLDEST mapping is overwritten, so the newest one is always kept.
         for local in 50003..50010 { assert!(routes.observe_nat(OWNER, NAT1, local, seen)); }
-        assert_eq!(routes.external_port(OWNER, 50009), None);
+        assert_eq!(routes.external_port(OWNER, 50009), Some(seen.port()), "the newest port is kept");
+        for gone in [50001, 50002, 50003, 50004, 50005] { assert_eq!(routes.external_port(OWNER, gone), None, "{gone}"); }
+        for kept in [50006, 50007, 50008] { assert_eq!(routes.external_port(OWNER, kept), Some(seen.port()), "{kept}"); }
         assert!(routes.clear(OWNER));
         assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
         assert_eq!(routes.external(OWNER + 1), None, "a new visit starts with nothing observed");
