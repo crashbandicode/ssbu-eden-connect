@@ -320,3 +320,35 @@ fn nothing_is_sent_while_another_service_is_selected_or_without_a_sign_in() {
     let other = Session { origin: b"example.net", device: DEVICE, bearer: BEARER };
     for report in [Report::Playing(Platform::Eden), Report::Offline] { assert!(request(&other, report).is_err()); }
 }
+/// Ruling 1003 D2 in the Switch-only visit: what `Schedule::outcome` is told. Only an answer
+/// the site took (a 200) is recorded as sent; every other answer, and a report whose job could
+/// not start, is recorded as missed, so it is due again after `RETRY_S` and not on every pass.
+fn outcome_is_recorded(visit_rs: &str) -> bool {
+    let renew = between(visit_rs, "fn renew(", "pub(super) fn retired(");
+    let answered = between(renew, "Some((_, Job::Presence(report, answer))) => {", "Some((_, Job::Facts(");
+    let started = between(renew, "visit.presence.due(", "visit.counts.due(");
+    answered.contains("let delivery = if matches!(answer, Answer::Ok(())) { Delivery::Sent } else { Delivery::Failed };")
+        && answered.contains("visit.presence.outcome(now, report, delivery);")
+        && started.contains("} else { false };")
+        && started.contains("if !started { visit.presence.outcome(now, report, Delivery::NotStarted); }")
+        && renew.matches("visit.presence.outcome(").count() == 2
+        && renew.matches("Delivery::Sent").count() == 1
+}
+
+#[test]
+fn the_visit_records_a_report_as_sent_only_on_a_200_and_as_missed_when_it_could_not_start() {
+    assert!(outcome_is_recorded(VISIT_RS));
+    // A sign-out answer (400 or 401) taken as sent: the next report would wait 60 s and a
+    // status 0 could follow a report the site never took.
+    let signed_out = VISIT_RS.replace("matches!(answer, Answer::Ok(()))", "matches!(answer, Answer::Ok(()) | Answer::SignedOut)");
+    assert!(!outcome_is_recorded(&signed_out), "400 or 401 is not sent");
+    // Every answer taken as sent, as before Ruling 1003 D2.
+    let always = VISIT_RS.replace("{ Delivery::Sent } else { Delivery::Failed }", "{ Delivery::Sent } else { Delivery::Sent }");
+    assert!(!outcome_is_recorded(&always), "a failure is not sent");
+    // A report that could not start and is not recorded: due again on every pass.
+    let unrecorded = VISIT_RS.replace("if !started { visit.presence.outcome(now, report, Delivery::NotStarted); }", "");
+    assert!(!outcome_is_recorded(&unrecorded), "not started is missed");
+    // The answer of a finished report not recorded at all: the same report on every pass.
+    let dropped = VISIT_RS.replace("visit.presence.outcome(now, report, delivery);", "");
+    assert!(!outcome_is_recorded(&dropped), "an answer is recorded");
+}
