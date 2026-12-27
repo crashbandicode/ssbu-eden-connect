@@ -1,4 +1,6 @@
 //! One outgoing room session; only the worker services the host.
+mod return_socket;
+use return_socket::{ClientSocket, Leg};
 use crate::model::{self, Reply};
 use rusty_enet::{Event, Host, HostSettings, Socket};
 use std::{net::Ipv4Addr, time::{Duration, Instant}};
@@ -8,7 +10,7 @@ pub enum State { Connecting, Admitting, Joined(Ipv4Addr), End(&'static str) }
 impl State {
     fn deadline(self) -> Self { match self { Self::Connecting => Self::End("unreachable"), Self::Admitting => Self::End("admission_timeout"), other => other } }
 }
-pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Join>, /** A room by code: this guest's links to the other guests. */ pub links: Option<Box<dyn Links>>, /** Member control held until Joined, and what the channels dropped. */ pub order: Box<ControlOrder> }
+pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<ClientSocket<S>>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Join>, /** A room by code: this guest's links to the other guests. */ pub links: Option<Box<dyn Links>>, /** Member control held until Joined, and what the channels dropped. */ pub order: Box<ControlOrder> }
 
 /// The order of member control against admission (Ruling 732). ENet orders each channel
 /// alone, so the host's first control on `model::CONTROL_CHANNEL` can overtake this guest's
@@ -354,7 +356,13 @@ impl<S: Socket> Client<S> {
     fn open(sock: S, addr: S::Address, join: Join) -> Result<Self,&'static str> {
         let since=Instant::now();
         let channels=if matches!(join, Join::Standby) { STANDBY_CHANNELS } else { model::ROOM_CHANNELS };
-        let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:channels,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
+        let leg = match &join {
+            Join::Standby => Leg::Standby,
+            Join::Return(..) => Leg::Return,
+            _ => Leg::Room,
+        };
+        let socket = ClientSocket { inner: sock, leg };
+        let mut host=Host::new(socket, HostSettings {peer_limit:1,channel_limit:channels,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
         host.connect(addr,channels,0).map_err(|_| "transport_connect")?;
         Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join),links:None,order:Box::default()})
     }
@@ -569,7 +577,7 @@ impl<S: Socket> Client<S> {
         }
         None
     }
-    pub fn socket_mut(&mut self) -> &mut S { self.host.socket_mut() }
+    pub fn socket_mut(&mut self) -> &mut S { &mut self.host.socket_mut().inner }
     pub fn start_disconnect(&mut self) {
         for peer in self.host.connected_peers_mut() { peer.disconnect(0); }
         self.host.flush();
@@ -590,12 +598,12 @@ impl<S: Socket> Client<S> {
         let start = Instant::now();
         let (mut frames, mut bytes) = (0u32, 0u32);
         let budget: &crate::reliable::Budget = budget;
-        let mut say = |host: &mut Host<S>, message: &[u8]| {
+        let mut say = |host: &mut Host<ClientSocket<S>>, message: &[u8]| {
             let sent = message.first() == Some(&model::CONTROL_MESSAGE) && queue(budget, host.peer_mut(rusty_enet::PeerID(0)), message);
             if sent { frames += 1; bytes += message.len() as u32; }
             sent
         };
-        done.end = if !live(host.socket_mut()) { "scene" }
+        done.end = if !live(&mut host.socket_mut().inner) { "scene" }
         else if !say(host, &model::LEAVING) { "host_gone" } else {
             host.flush();
             let id = rusty_enet::PeerID(0);
@@ -609,7 +617,7 @@ impl<S: Socket> Client<S> {
                     break "delivered";
                 }
                 if start.elapsed() >= bound { break "deadline"; }
-                if !live(host.socket_mut()) { break "scene"; }
+                if !live(&mut host.socket_mut().inner) { break "scene"; }
                 if !draining && links.voted(&mut |message| say(host, message)) {
                     draining = true;
                     host.peer_mut(id).disconnect_later(0);
