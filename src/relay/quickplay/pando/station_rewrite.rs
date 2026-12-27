@@ -1,0 +1,313 @@
+//! P2 C22, reference row 8 (eden-nx `ssl/online_nat_rewrite.cpp`): in an outgoing visit
+//! WebSocket frame that carries SecureConnection Register(1)/ReplaceURL(7) or MatchmakeExtension
+//! 0x26/0x27/0x28, a `prudp:/` station whose address is private and whose `natf` is not 0 gets
+//! the external address the NAT check observed, and its port the external port observed for
+//! that local port. Everything else is left as it is. Pure: fixed buffers, no allocation.
+use std::net::Ipv4Addr;
+
+/// The largest frame payload rewritten; a larger frame is sent unchanged.
+pub const PAYLOAD_MAX: usize = 3072;
+/// The frame header (two bytes, a 16-bit length) and the mask key.
+pub const HEADER_MAX: usize = 8;
+
+const MARKER: &[u8] = b"prudp:/address=";
+const SECURE_CONNECTION: u8 = 0x0b;
+const MATCHMAKE_EXTENSION: u8 = 0x6d;
+
+fn put(out: &mut [u8], len: &mut usize, bytes: &[u8]) -> Option<()> {
+    out.get_mut(*len..*len + bytes.len())?.copy_from_slice(bytes);
+    *len += bytes.len();
+    Some(())
+}
+
+fn u16_le(b: &[u8], at: usize) -> Option<u16> { b.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]])) }
+fn u32_le(b: &[u8], at: usize) -> Option<u32> { b.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) }
+
+/// The reference's private class: 10/8, 192.168/16, 172.16/12, 100.64/10 (shared) and 127/8.
+fn private(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [10, ..] | [192, 168, ..] | [172, 16..=31, ..] | [100, 64..=127, ..] | [127, ..])
+}
+
+/// The value of `key=` in a station (up to `;`, the string's NUL or its end).
+fn field<'a>(station: &'a [u8], key: &[u8]) -> Option<(usize, &'a [u8])> {
+    let at = station.windows(key.len()).position(|w| w == key)? + key.len();
+    let len = station[at..].iter().position(|&b| b == b';' || b == 0).unwrap_or(station.len() - at);
+    Some((at, &station[at..at + len]))
+}
+
+fn needs_external(station: &[u8]) -> bool {
+    let address = field(station, b"address=")
+        .and_then(|(_, a)| std::str::from_utf8(a).ok()?.parse::<Ipv4Addr>().ok());
+    address.is_some_and(private)
+        && field(station, b"natf=").is_some_and(|(_, natf)| natf.first().is_some_and(|&b| b != b'0'))
+}
+
+/// Writes `station` with the external address (and mapped port) into `out`; its length.
+fn substitute(station: &[u8], ip: Ipv4Addr, port: &dyn Fn(u16) -> Option<u16>, out: &mut [u8]) -> Option<usize> {
+    let mut len = 0;
+    let (at, address) = field(station, b"address=")?;
+    let rest = &station[at + address.len()..];
+    let mut text = [0u8; 15];
+    let mut w = 0;
+    for (i, octet) in ip.octets().into_iter().enumerate() {
+        if i > 0 { text[w] = b'.'; w += 1; }
+        let digits = [octet / 100, octet / 10 % 10, octet % 10];
+        let skip = if octet >= 100 { 0 } else if octet >= 10 { 1 } else { 2 };
+        for d in &digits[skip..] { text[w] = b'0' + d; w += 1; }
+    }
+    put(out, &mut len, &station[..at])?;
+    put(out, &mut len, &text[..w])?;
+    // The router's external port for Pia's local one, when it differs (reference: 2618-0513).
+    let local = field(rest, b";port=").and_then(|(p, digits)| {
+        let value = std::str::from_utf8(digits).ok()?.parse::<u16>().ok().filter(|&v| v > 0)?;
+        Some((p, digits.len(), value))
+    });
+    match local.and_then(|(p, n, value)| port(value).filter(|&e| e != value).map(|e| (p, n, e))) {
+        Some((p, n, external)) => {
+            put(out, &mut len, &rest[..p])?;
+            let mut digits = [0u8; 5];
+            let mut d = 5;
+            let mut v = external;
+            loop { d -= 1; digits[d] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+            put(out, &mut len, &digits[d..])?;
+            put(out, &mut len, &rest[p + n..])?;
+        }
+        None => put(out, &mut len, rest)?,
+    }
+    Some(len)
+}
+
+/// The rewritten frame in `out` and its length; None leaves the frame as the title wrote it.
+pub fn rewrite(input: &[u8], ip: Ipv4Addr, port: &dyn Fn(u16) -> Option<u16>,
+               out: &mut [u8; HEADER_MAX + PAYLOAD_MAX]) -> Option<usize> {
+    // WebSocket: one final binary frame, exactly this buffer.
+    let (&first, rest) = input.split_first()?;
+    if first & 0x80 == 0 || first & 0x0f != 0x2 { return None; }
+    let (&second, mut rest) = rest.split_first()?;
+    let masked = second & 0x80 != 0;
+    let payload_len = match second & 0x7f {
+        126 => { let len = u16::from_be_bytes(rest.get(..2)?.try_into().ok()?); rest = &rest[2..]; usize::from(len) }
+        127 => return None,
+        len => usize::from(len),
+    };
+    let mask: [u8; 4] = if masked { let m = rest.get(..4)?.try_into().ok()?; rest = &rest[4..]; m } else { [0; 4] };
+    if rest.len() != payload_len || payload_len > PAYLOAD_MAX { return None; }
+    let mut payload = [0u8; PAYLOAD_MAX];
+    let payload = &mut payload[..payload_len];
+    for (i, (p, b)) in payload.iter_mut().zip(rest).enumerate() { *p = b ^ mask[i % 4]; }
+    // PRUDP-Lite DATA packet.
+    if payload.len() < 12 || payload[0] != 0x80 { return None; }
+    let options = usize::from(payload[1]);
+    let size = usize::from(u16_le(payload, 2)?);
+    if payload.len() != 12 + options + size || u16_le(payload, 8)? & 0xf != 2 { return None; }
+    let start = 12 + options;
+    // RMC request of the two protocols and methods.
+    let rmc = &payload[start..];
+    if rmc.len() < 13 || u32_le(rmc, 0)? as usize != rmc.len() - 4 || rmc[4] & 0x80 == 0 { return None; }
+    let method = u32_le(rmc, 9)?;
+    match rmc[4] & 0x7f {
+        SECURE_CONNECTION if matches!(method, 0x1 | 0x7) => {}
+        MATCHMAKE_EXTENSION if matches!(method, 0x26..=0x28) => {}
+        _ => return None,
+    }
+    let body = &rmc[13..];
+    // Rebuild into `out` after the largest header; move it down once the header is known.
+    let built = &mut out[HEADER_MAX..];
+    let mut len = 0;
+    put(built, &mut len, &payload[..start + 13])?;
+    let (mut cursor, mut search, mut changed) = (0, 0, false);
+    while let Some(found) = body[search..].windows(MARKER.len()).position(|w| w == MARKER) {
+        let marker = search + found;
+        search = marker + MARKER.len();
+        if marker < 2 { continue; }
+        let string = usize::from(u16_le(body, marker - 2)?);
+        let Some(station) = body.get(marker..marker + string) else { continue };
+        search = marker + string;
+        if !needs_external(station) { continue; }
+        put(built, &mut len, &body[cursor..marker - 2])?;
+        let at = len;
+        let written = substitute(station, ip, port, built.get_mut(at + 2..)?)?;
+        built[at..at + 2].copy_from_slice(&u16::try_from(written).ok()?.to_le_bytes());
+        len += 2 + written;
+        cursor = marker + string;
+        changed = true;
+    }
+    if !changed { return None; }
+    put(built, &mut len, &body[cursor..])?;
+    let new_payload = len;
+    let rmc_len = u32::try_from(new_payload - start - 4).ok()?;
+    built[start..start + 4].copy_from_slice(&rmc_len.to_le_bytes());
+    built[2..4].copy_from_slice(&u16::try_from(new_payload - 12 - options).ok()?.to_le_bytes());
+    for (i, b) in built[..new_payload].iter_mut().enumerate() { *b ^= mask[i % 4]; }
+    // Header: the title's first byte, the length (16-bit form above 125), the same mask key.
+    let mut header = [0u8; HEADER_MAX];
+    header[0] = first;
+    let mut h = 2;
+    let flag = if masked { 0x80 } else { 0 };
+    if new_payload <= 125 {
+        header[1] = flag | new_payload as u8;
+    } else {
+        header[1] = flag | 126;
+        header[2..4].copy_from_slice(&u16::try_from(new_payload).ok()?.to_be_bytes());
+        h = 4;
+    }
+    if masked { header[h..h + 4].copy_from_slice(&mask); h += 4; }
+    out.copy_within(HEADER_MAX..HEADER_MAX + new_payload, h);
+    out[..h].copy_from_slice(&header[..h]);
+    Some(h + new_payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXTERNAL: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
+
+    fn nex_string(text: &str) -> Vec<u8> {
+        let mut out = ((text.len() + 1) as u16).to_le_bytes().to_vec();
+        out.extend(text.as_bytes());
+        out.push(0);
+        out
+    }
+
+    /// A captured-shape request: WebSocket binary frame (masked or not) around a PRUDP-Lite DATA
+    /// packet (one option byte) around an RMC request with `body`.
+    fn frame(protocol: u8, method: u32, body: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+        let mut rmc = Vec::new();
+        rmc.extend(((body.len() + 9) as u32).to_le_bytes());
+        rmc.push(0x80 | protocol);
+        rmc.extend(7u32.to_le_bytes()); // call id
+        rmc.extend(method.to_le_bytes());
+        rmc.extend(body);
+        let mut prudp = vec![0x80, 1];
+        prudp.extend((rmc.len() as u16).to_le_bytes());
+        prudp.extend([0x1f, 0x00, 0x00, 0x00]); // source/destination ports
+        prudp.extend(0x0062u16.to_le_bytes()); // DATA, reliable, need ack
+        prudp.extend([0x01, 0x00]); // session, substream
+        prudp.push(0xaa); // options
+        prudp.extend(rmc);
+        ws(&prudp, mask)
+    }
+
+    fn ws(payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+        let mut out = vec![0x82];
+        let flag = if mask.is_some() { 0x80 } else { 0 };
+        if payload.len() <= 125 { out.push(flag | payload.len() as u8); }
+        else { out.push(flag | 126); out.extend((payload.len() as u16).to_be_bytes()); }
+        let key = mask.unwrap_or([0; 4]);
+        if mask.is_some() { out.extend(key); }
+        out.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i % 4]));
+        out
+    }
+
+    fn register(stations: &[&str]) -> Vec<u8> {
+        let mut body = (stations.len() as u32).to_le_bytes().to_vec();
+        for s in stations { body.extend(nex_string(s)); }
+        body
+    }
+
+    fn run(input: &[u8], port: &dyn Fn(u16) -> Option<u16>) -> Option<Vec<u8>> {
+        let mut out = [0u8; HEADER_MAX + PAYLOAD_MAX];
+        rewrite(input, EXTERNAL, port, &mut out).map(|n| out[..n].to_vec())
+    }
+
+    const LOCAL: &str = "prudp:/address=192.168.1.20;port=50001;natf=1;natm=1;pmp=0;sid=15;type=3;upnp=0";
+    const PUBLIC: &str = "prudp:/address=203.0.113.77;port=50001;natf=1;natm=1;pmp=0;sid=15;type=3;upnp=0";
+
+    #[test]
+    fn a_private_natf_station_gets_the_external_address_in_every_rewritten_method() {
+        for mask in [Some([0x11, 0x22, 0x33, 0x44]), None] {
+            for (protocol, method) in [(0x0b, 1), (0x0b, 7), (0x6d, 0x26), (0x6d, 0x27), (0x6d, 0x28)] {
+                let input = frame(protocol, method, &register(&[LOCAL, "prudp:/address=10.0.0.5;port=50002;natf=0;natm=0;type=2"]), mask);
+                let expected = frame(protocol, method, &register(&[PUBLIC, "prudp:/address=10.0.0.5;port=50002;natf=0;natm=0;type=2"]), mask);
+                assert_eq!(run(&input, &|_| None), Some(expected), "{protocol:#x} {method:#x} {mask:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_routers_external_port_replaces_pias_local_one() {
+        let input = frame(0x0b, 7, &[nex_string("prudp:/address=10.1.2.3;port=1"), nex_string(LOCAL)].concat(), None);
+        let port = |local: u16| (local == 50001).then_some(61234u16);
+        let expected = frame(0x0b, 7, &[nex_string("prudp:/address=10.1.2.3;port=1"),
+            nex_string(&PUBLIC.replace("port=50001", "port=61234"))].concat(), None);
+        assert_eq!(run(&input, &port), Some(expected));
+        // The same port is left as it is; a station whose port is last keeps its NUL.
+        let last = "prudp:/address=172.16.0.9;natf=2;port=50001";
+        let input = frame(0x0b, 1, &register(&[last]), None);
+        assert_eq!(run(&input, &|_| Some(50001)), Some(frame(0x0b, 1, &register(&["prudp:/address=203.0.113.77;natf=2;port=50001"]), None)));
+        assert_eq!(run(&input, &port), Some(frame(0x0b, 1, &register(&["prudp:/address=203.0.113.77;natf=2;port=61234"]), None)));
+    }
+
+    #[test]
+    fn a_frame_grows_into_the_sixteen_bit_length_form() {
+        // A shorter private literal grows by four bytes; some padding crosses 125.
+        let mut crossed = 0;
+        for pad in 0..40 {
+            let station = format!("prudp:/address=10.0.0.5;port=50001;natf=1;natm=1;type=3;x={}", "y".repeat(pad));
+            let fixed = station.replace("10.0.0.5", "203.0.113.77");
+            let input = frame(0x6d, 0x28, &register(&[station.as_str()]), Some([1, 2, 3, 4]));
+            let out = run(&input, &|_| None).unwrap();
+            assert_eq!(out, frame(0x6d, 0x28, &register(&[fixed.as_str()]), Some([1, 2, 3, 4])), "{pad}");
+            if input[1] & 0x7f <= 125 && out[1] & 0x7f == 126 { crossed += 1; }
+        }
+        assert!(crossed > 0);
+    }
+
+    /// Read from the Switch-only hook sources: the rewrite rides the existing title TLS write hook
+    /// and the existing fixed datagram receive; no new native hook, no lock or log text.
+    #[test]
+    fn the_rewrite_uses_the_existing_write_and_receive_hooks_only() {
+        let io = include_str!("../../../runtime/quickplay/retail_tcp/park_io.rs");
+        let write = &io[io.find("unsafe extern \"C\" fn ssl_write(").unwrap()..io.find("pub(super) fn note_close(").unwrap()];
+        let permit = write.find("tls_io(conn as usize, caller, &[0x2700c])").unwrap();
+        let rewrite = write.find("fixed_tls::pando_write(call, conn, data, count, len)").unwrap();
+        assert!(permit < rewrite && rewrite < write.find("unsafe { call(conn, data, count, len) }").unwrap());
+        let tls = include_str!("../../../runtime/quickplay/retail_tcp/fixed_tls.rs");
+        let body = &tls[tls.find("pub(super) unsafe fn pando_write(").unwrap()..tls.find("unsafe extern \"C\" fn reject_context(").unwrap()];
+        assert!(body.contains("!pando_websocket()") && body.contains("account::pando_external(bound)?"));
+        for banned in ["lock(", "Vec", "String", "format!", "event("] { assert!(!body.contains(banned), "{banned}"); }
+        let udp = include_str!("../../../runtime/quickplay/retail_udp.rs");
+        let receive = udp.find("let Some(from) = from else { return fail(11) };\n        if bound.service == ServiceId::Pando { pando_nat_reply(bound, fd, source, raw); }").unwrap();
+        assert!(udp.find("pando_datagram(bound, source)").unwrap() < receive);
+        let reply = &udp[udp.find("fn pando_nat_reply(").unwrap()..udp.find("unsafe extern \"C\" {").unwrap()];
+        assert!(reply.contains("matches!(source.port(), 10025 | 10125)") && reply.contains("account::pando_observe_nat("));
+        for banned in ["lock(", "Vec", "String", "format!", "event(", "send"] { assert!(!reply.contains(banned), "{banned}"); }
+        assert_eq!(io.matches("#[skyline::hook(").count() + tls.matches("#[skyline::hook(").count()
+            + udp.matches("#[skyline::hook(").count(), HOOKS_AT_17E10BE);
+    }
+
+    /// `#[skyline::hook(` attributes in park_io.rs, fixed_tls.rs and retail_udp.rs at 17e10be.
+    const HOOKS_AT_17E10BE: usize = 10;
+
+    #[test]
+    fn everything_else_is_sent_as_the_title_wrote_it() {
+        let station = register(&[LOCAL]);
+        // Other protocols and methods, a response, public or natf=0 stations, no station.
+        for input in [frame(0x0b, 2, &station, None), frame(0x6d, 0x29, &station, None), frame(0x0a, 1, &station, None),
+                      frame(0x0b, 1, &register(&[PUBLIC]), None),
+                      frame(0x0b, 1, &register(&["prudp:/address=192.168.1.20;port=50001;natf=0;natm=0"]), None),
+                      frame(0x0b, 1, &register(&["prudp:/address=192.168.1.20;port=50001"]), None),
+                      frame(0x0b, 1, &[0, 0, 0, 0], None)] {
+            assert_eq!(run(&input, &|_| None), None);
+        }
+        let mut response = frame(0x0b, 1, &station, None);
+        response[2 + 12 + 1 + 4] &= 0x7f;
+        assert_eq!(run(&response, &|_| None), None, "a response");
+        // Not one complete final binary frame, or not PRUDP-Lite DATA.
+        let good = frame(0x0b, 1, &station, None);
+        let mut text = good.clone();
+        text[0] = 0x81;
+        let mut partial = good.clone();
+        partial[0] = 0x02;
+        let mut ack = good.clone();
+        ack[2 + 8] = 0x61;
+        for input in [text, partial, ack, good[..good.len() - 1].to_vec(), [good.clone(), vec![0]].concat(), vec![], vec![0x82]] {
+            assert_eq!(run(&input, &|_| None), None);
+        }
+        assert!(run(&good, &|_| None).is_some());
+        // A payload over the bound is sent unchanged.
+        let big = frame(0x0b, 1, &[register(&[LOCAL]), vec![0; PAYLOAD_MAX]].concat(), None);
+        assert_eq!(run(&big, &|_| None), None);
+    }
+}

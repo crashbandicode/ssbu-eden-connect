@@ -617,6 +617,7 @@ unsafe extern "C" fn ssl_write(
         Ok(permit) => permit,
         Err(refused) => return refused.native_tls_result(),
     };
+    if let Some(rc) = unsafe { fixed_tls::pando_write(call, conn, data, count, len) } { return rc; }
     unsafe { call(conn, data, count, len) }
 }
 

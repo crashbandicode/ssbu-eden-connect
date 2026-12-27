@@ -170,6 +170,29 @@ unsafe fn pando_handshake(conn: *mut c_void, size: *mut u32, count: *mut u32) ->
     rc
 }
 
+pub(super) type Write = unsafe extern "C" fn(*mut c_void, *const c_void, *mut u32, u32) -> u32;
+
+/// P2 C22, reference row 8 (eden-nx `ssl/online_nat_rewrite.cpp`): on a running Pando
+/// WebSocket, once the visit's NAT check observed the external address, an outgoing frame whose
+/// private `natf` station needs it is sent rewritten (`station_rewrite`); success reports the
+/// title's own length, as the reference does. Anything else is None: the caller sends the
+/// title's bytes unchanged. Stack buffers only; no lock, no log text.
+pub(super) unsafe fn pando_write(call: Write, conn: *mut c_void, data: *const c_void, count: *mut u32, len: u32)
+    -> Option<u32> {
+    use crate::relay::quickplay::pando::{station_rewrite, visit::{StreamNote, STREAM_NOTES}};
+    if !crate::runtime::quickplay::private_selected_this_boot() || !pando_websocket()
+        || data.is_null() || count.is_null() { return None; }
+    let bound = fixed_names::pando_selected()?;
+    let external = account::pando_external(bound)?;
+    let input = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
+    let mut out = [0u8; station_rewrite::HEADER_MAX + station_rewrite::PAYLOAD_MAX];
+    let written = station_rewrite::rewrite(input, external, &|local| account::pando_external_port(bound, local), &mut out)?;
+    let rc = unsafe { call(conn, out.as_ptr().cast(), count, written as u32) };
+    if rc == 0 { unsafe { count.write(len) }; }
+    STREAM_NOTES.note(StreamNote::NatStation);
+    Some(rc)
+}
+
 unsafe extern "C" fn reject_context(_: usize, _: *mut c_void, _: usize) -> u32 {
     CURL_CERT_ERROR
 }

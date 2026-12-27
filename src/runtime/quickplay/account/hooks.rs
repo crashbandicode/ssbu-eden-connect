@@ -570,6 +570,29 @@ pub(in crate::runtime::quickplay) fn pando_datagram(
     PROVIDER.routes.datagram_check(bound.key(), address)
 }
 
+/// P2 C22: Pia's NAT-check reply from a NAT address of this visit names the external address
+/// and the external port of `local`. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_observe_nat(
+    bound: crate::relay::quickplay::service::BoundService, from: std::net::Ipv4Addr, local: u16,
+    external: std::net::SocketAddrV4,
+) -> bool {
+    PROVIDER.routes.observe_nat(bound.key(), from, local, external)
+}
+
+/// P2 C22: the observed external address of this visit, for the outgoing station rewrite.
+pub(in crate::runtime::quickplay) fn pando_external(
+    bound: crate::relay::quickplay::service::BoundService,
+) -> Option<std::net::Ipv4Addr> {
+    PROVIDER.routes.external(bound.key())
+}
+
+/// P2 C22: the observed external port of a local port of this visit.
+pub(in crate::runtime::quickplay) fn pando_external_port(
+    bound: crate::relay::quickplay::service::BoundService, local: u16,
+) -> Option<u16> {
+    PROVIDER.routes.external_port(bound.key(), local)
+}
+
 /// Pia's NAT name lookup: NAT address `index` (0 primary, 1 secondary); unknown is None. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_nat(
     bound: crate::relay::quickplay::service::BoundService, index: usize,

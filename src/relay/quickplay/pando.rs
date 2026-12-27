@@ -12,6 +12,7 @@
 //! GPL or AGPL Pando client is used.
 pub mod key_pin;
 pub mod routes;
+pub mod station_rewrite;
 pub mod visit;
 
 use std::ffi::CStr;

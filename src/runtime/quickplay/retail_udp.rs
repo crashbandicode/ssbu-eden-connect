@@ -242,6 +242,22 @@ pub(super) fn fixed_drained(bound: BoundService) -> bool {
         fd.serial == 0 && fd.visit.admission.get() == u64::from(bound.generation.get())))
 }
 
+/// P2 C22 (reference row 8, eden-nx `sockets/bsd.cpp`): Pia's NAT-check reply (16 bytes from
+/// port 10025 or 10125: type, external port, external address, server address, big-endian)
+/// names the external address and the external port of this socket's local port, for the
+/// outgoing station rewrite. The datagram itself is the game's and passes unchanged.
+fn pando_nat_reply(bound: BoundService, fd: i32, source: SocketAddrV4, raw: &[u8]) {
+    if raw.len() != 16 || !matches!(source.port(), 10025 | 10125) { return; }
+    let Ok(port) = u16::try_from(u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]])) else { return };
+    let external = SocketAddrV4::new(Ipv4Addr::new(raw[8], raw[9], raw[10], raw[11]), port);
+    let mut local = super::super::native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    let mut len = size_of::<Address>() as u32;
+    let local = if unsafe { local_address(fd, &mut local, &mut len) } == 0 {
+        endpoint(&local).map_or(0, |address| address.port())
+    } else { 0 };
+    super::account::pando_observe_nat(bound, *source.ip(), local, external);
+}
+
 unsafe extern "C" {
     #[link_name = "_ZN2nn6socket12SetLastErrnoEi"]
     fn set_errno(code: i32);
@@ -574,6 +590,7 @@ unsafe fn recv_guest(
             super::account::with_companion(bound, |v| v.datagram(bound, source, true))
         };
         let Some(from) = from else { return fail(11) };
+        if bound.service == ServiceId::Pando { pando_nat_reply(bound, fd, source, raw); }
         (from, raw)
     } else {
         let Some((serial, from, payload)) = unpack(raw) else { return fail(11) };

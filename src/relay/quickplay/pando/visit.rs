@@ -235,6 +235,9 @@ pub enum StreamNote {
     NatSecondary,
     NatRoute,
     NatName,
+    /// P2 C22: an outgoing visit WebSocket frame went out with its private station rewritten to
+    /// the observed external address (`station_rewrite`, reference row 8).
+    NatStation,
     /// P2 C21: a fixed datagram of the game's own passed unchanged (counted, never gated).
     DatagramGame,
     /// The owner has changed or the socket endpoint is unusable.
@@ -252,7 +255,7 @@ impl StreamNote {
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TlsKey, Self::TlsKeyMismatch,
                                 Self::TcpSecure, Self::TcpOther,
-                                Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName,
+                                Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName, Self::NatStation,
                                 Self::DatagramGame, Self::DatagramVisit, Self::DatagramAddress];
 
     pub const fn line(self) -> &'static str {
@@ -291,6 +294,7 @@ impl StreamNote {
             Self::NatSecondary => "pando nat route=secondary",
             Self::NatRoute => "pando nat ended reason=route",
             Self::NatName => "pando nat ended reason=name",
+            Self::NatStation => "pando nat station rewritten",
             Self::DatagramGame => "pando datagram route=game",
             Self::DatagramVisit => "pando datagram ended reason=visit",
             Self::DatagramAddress => "pando datagram ended reason=address",
@@ -322,7 +326,7 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 37;
+pub const NOTE_CLASSES: usize = 38;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.

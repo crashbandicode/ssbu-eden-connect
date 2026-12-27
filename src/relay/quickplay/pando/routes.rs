@@ -108,7 +108,15 @@ pub struct PandoRoutes {
     secure: AtomicU64,
     // Full station generation above a non-repeating sequence. Odd during a write.
     revision: AtomicU64,
+    // P2 C22: the external address the visit's NAT check observed (`OBSERVED` bit set), and up
+    // to `MAPPINGS` (local port << 16 | external port) pairs. Cleared with the visit.
+    external: AtomicU64,
+    mappings: [AtomicU32; MAPPINGS],
 }
+
+/// How many local-port mappings a visit keeps (Pia binds few sockets).
+const MAPPINGS: usize = 4;
+const OBSERVED: u64 = 1 << 32;
 
 impl PandoRoutes {
     pub const fn new() -> Self {
@@ -118,6 +126,8 @@ impl PandoRoutes {
             nat: [AtomicU32::new(0), AtomicU32::new(0)],
             secure: AtomicU64::new(0),
             revision: AtomicU64::new(0),
+            external: AtomicU64::new(0),
+            mappings: [const { AtomicU32::new(0) }; MAPPINGS],
         }
     }
 
@@ -168,6 +178,38 @@ impl PandoRoutes {
         self.auth.store(0, Release);
         for slot in &self.nat { slot.store(0, Release); }
         self.secure.store(0, Release);
+        self.external.store(0, Release);
+        for slot in &self.mappings { slot.store(0, Release); }
+    }
+
+    /// P2 C22 (reference row 8): a NAT-check reply from one of this visit's NAT addresses names
+    /// the external address and the external port of the local port it reached. Lock-free.
+    pub fn observe_nat(&self, owner: u64, from: Ipv4Addr, local: u16, external: SocketAddrV4) -> bool {
+        let from = from.to_bits();
+        if from == 0 || external.ip().is_unspecified() || !self.owner_is(owner)
+            || !self.nat.iter().any(|slot| slot.load(Acquire) == from) { return false; }
+        self.external.store(OBSERVED | u64::from(external.ip().to_bits()), Release);
+        let pair = u32::from(local) << 16 | u32::from(external.port());
+        if local != 0 && external.port() != 0 {
+            let same = self.mappings.iter().find(|slot| (slot.load(Acquire) >> 16) as u16 == local);
+            let free = || self.mappings.iter().find(|slot| slot.compare_exchange(0, pair, AcqRel, Acquire).is_ok());
+            match same { Some(slot) => slot.store(pair, Release), None => { free(); } }
+        }
+        self.owner_is(owner)
+    }
+
+    /// The observed external address, while this visit owns the table.
+    pub fn external(&self, owner: u64) -> Option<Ipv4Addr> {
+        self.read(owner, || {
+            let value = self.external.load(Acquire);
+            (value & OBSERVED != 0).then(|| Ipv4Addr::from_bits(value as u32))
+        })
+    }
+
+    /// The observed external port of a local port, while this visit owns the table.
+    pub fn external_port(&self, owner: u64, local: u16) -> Option<u16> {
+        self.read(owner, || self.mappings.iter().map(|slot| slot.load(Acquire))
+            .find(|pair| *pair != 0 && (pair >> 16) as u16 == local).map(|pair| pair as u16))
     }
 
     /// The game supplies its own UDP endpoint. The caller holds the descriptor's I/O permit
@@ -1187,5 +1229,36 @@ mod tests {
         // Identity still holds: another public host is never the station.
         assert_eq!(routes.record_handoff_checked(OWNER, SECURE, AUTH_PORT), Err(HandoffMiss::Host));
         assert_eq!(routes.secure(OWNER), None);
+    }
+
+    /// P2 C22 (reference row 8): the NAT check's observed external address and port mappings
+    /// belong to the visit: learned only from its NAT addresses, read only by it, cleared with it.
+    #[test]
+    fn the_observed_external_address_is_the_visits_own_and_ends_with_it() {
+        let routes = PandoRoutes::new();
+        let seen = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 61234);
+        assert!(!routes.observe_nat(OWNER, NAT1, 50001, seen), "no visit");
+        assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
+        assert_eq!(routes.external(OWNER), None);
+        assert!(!routes.observe_nat(OWNER, SECURE, 50001, seen), "not a NAT address of the visit");
+        assert!(!routes.observe_nat(OWNER + 1, NAT1, 50001, seen), "another visit");
+        assert_eq!(routes.external(OWNER), None);
+        assert!(routes.observe_nat(OWNER, NAT1, 50001, seen));
+        assert!(routes.observe_nat(OWNER, NAT2, 50002, SocketAddrV4::new(*seen.ip(), 50002)));
+        assert_eq!(routes.external(OWNER), Some(*seen.ip()));
+        assert_eq!(routes.external(OWNER + 1), None);
+        assert_eq!(routes.external_port(OWNER, 50001), Some(61234));
+        assert_eq!(routes.external_port(OWNER, 50002), Some(50002));
+        assert_eq!(routes.external_port(OWNER, 50003), None);
+        // A later reply for the same local port replaces its mapping; extra ports beyond the
+        // table are not kept, and the address is still learned.
+        assert!(routes.observe_nat(OWNER, NAT1, 50001, SocketAddrV4::new(*seen.ip(), 61000)));
+        assert_eq!(routes.external_port(OWNER, 50001), Some(61000));
+        for local in 50003..50010 { assert!(routes.observe_nat(OWNER, NAT1, local, seen)); }
+        assert_eq!(routes.external_port(OWNER, 50009), None);
+        assert!(routes.clear(OWNER));
+        assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
+        assert_eq!(routes.external(OWNER + 1), None, "a new visit starts with nothing observed");
+        assert_eq!(routes.external_port(OWNER + 1, 50001), None);
     }
 }
