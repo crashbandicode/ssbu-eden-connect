@@ -4,6 +4,7 @@ mod event_log;
 mod dashboard_asset;
 pub(crate) use dashboard_asset::symbol as loader_symbol;
 mod dashboard;
+mod title_version;
 mod keyboard;
 mod editor;
 mod local_scene;
@@ -1629,6 +1630,8 @@ fn install() {
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
     // restriction: NATIVE-GUARD
     if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }
+    // restriction: NATIVE-GUARD
+    if !title_version::install() { event("title version line not installed"); }
     unsafe {
         let t = (&raw mut THREAD).cast::<nn::os::ThreadType>();
         let p = nn::os::GetThreadPriority(nn::os::GetCurrentThread());

@@ -23,6 +23,9 @@ mod verbs;
 mod runtime;
 #[cfg(target_os = "switch")]
 mod site_guard;
+/// SSC's version line on the title screen (Ruling 1016 A).
+#[cfg(any(test, target_os = "switch"))]
+mod title_version;
 pub mod session_record;
 pub mod incoming;
 pub mod socket_book;

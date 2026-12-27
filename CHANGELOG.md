@@ -5,6 +5,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 ## v0.3.0
 
 - Rooms by code hold more players, gameplay goes straight between players where their networks allow it, and Pando joins Nintendo and OpenSmash as an online service.
+- The title screen shows SSC's version as a line under ARCropolis's.
 
 ## v0.2.8
 
