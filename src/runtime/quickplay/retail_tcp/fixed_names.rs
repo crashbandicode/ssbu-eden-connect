@@ -129,14 +129,25 @@ unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
             let _ = account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0);
             // A public literal that is not the visit's pinned host has its own class, so a
             // row does not read it as a lost login. A comparison only; it picks nothing.
+            // P2 C19: with the reply's own port it keeps the existing `port` class, as does
+            // the auth port, which the table never takes for Secure.
+            let live = pando_login() == Some(bound);
             let elsewhere = handoff == crate::relay::quickplay::pando::Handoff::Direct
-                && pando_login() == Some(bound) && !account::pando_is_visit_host(bound, ip);
-            if elsewhere { StreamNote::SecureHost } else { StreamNote::SecureOwner }
+                && live && !account::pando_is_visit_host(bound, ip);
+            let native = port == crate::relay::quickplay::pando::routes::SECURE_PORT;
+            if elsewhere && native { StreamNote::SecureHost }
+            else if live && !native { StreamNote::SecurePort } else { StreamNote::SecureOwner }
         }
         Err(note) => note,
     };
+    // Only a recorded form is a taken station; every other note is a close.
+    let taken = matches!(note, StreamNote::SecureCache | StreamNote::SecureText);
     pando_station_note(note);
-    if mapped && note != StreamNote::SecureOwner { pando_station_note(StreamNote::SecureMapped); }
+    if mapped && taken { pando_station_note(StreamNote::SecureMapped); }
+    // P2 C19: the table took the reply's own port (pinned host only). Counted, never logged.
+    if taken && port != crate::relay::quickplay::pando::routes::SECURE_PORT {
+        pando_station_note(StreamNote::SecurePortReply);
+    }
 }
 
 static STATION_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

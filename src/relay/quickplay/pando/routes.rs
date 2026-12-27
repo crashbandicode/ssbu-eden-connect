@@ -16,10 +16,11 @@ use crate::relay::quickplay::eden_nso::Conversion;
 /// The auth host's port; the table stores only its address.
 pub const AUTH_PORT: u16 = 443;
 
-/// The sole candidate for the Eden Secure experiment. This is the native Secure
-/// port (tcp_boundary::Service::Secure), not a discovery mechanism. An unknown
-/// reply port ends this handoff. Never substitute a port or try another listener.
-pub(super) const SECURE_PORT: u16 = 60001;
+/// The native Secure port (tcp_boundary::Service::Secure). P2 C19 (operator 2026-12-27): the
+/// authenticated reply may name another non-zero port, taken only when the station's
+/// destination is the visit's pinned host; elsewhere it ends the handoff. The auth port is
+/// never a Secure port. Never substitute a port or try another listener.
+pub const SECURE_PORT: u16 = 60001;
 
 /// Most peer literals one live station generation admits. A full table refuses; it never evicts.
 pub const MAX_PEERS: usize = 16;
@@ -182,8 +183,10 @@ impl PandoRoutes {
         if port == 0 || ip.is_unspecified() { return false; }
         self.read(owner, || {
             // Primary NAT aliases Auth in option B. The stream ports stay closed
-            // to UDP even between handoffs, on both send and receive.
-            if matches!(port, AUTH_PORT | SECURE_PORT) && self.auth.load(Acquire) == ip.to_bits() {
+            // to UDP even between handoffs, on both send and receive; a reply's
+            // Secure port (P2 C19) is closed while its station is current.
+            if self.auth.load(Acquire) == ip.to_bits() && (matches!(port, AUTH_PORT | SECURE_PORT)
+                || self.station().is_some_and(|station| station.port == port)) {
                 return None;
             }
             (self.nat.iter().any(|slot| slot.load(Acquire) == ip.to_bits())
@@ -231,7 +234,7 @@ impl PandoRoutes {
         self.record(owner, ip, port, false)
     }
 
-    /// A local handoff may use only the native Secure listener at the pinned address.
+    /// A local handoff may use only the pinned address, on the reply's port (P2 C19).
     /// Keep the game's literal and port for comparison. The destination comes
     /// from the visit's published Auth field under the same owner. A bad
     /// replacement revokes the old station without rewriting the Auth field.
@@ -243,10 +246,12 @@ impl PandoRoutes {
         let old = self.revision.load(Acquire);
         if !self.owner_is(owner) { return None; }
         let previous = (old >> 32) as u32;
-        // Treat the handoff as a request for the fixed Secure service. A
-        // different public literal must not bypass the local mapping rule.
+        // Treat the handoff as a request for the visit host's Secure service. A
+        // different public literal must not bypass the local mapping rule. P2 C19:
+        // both arms send only to the pinned host, so the reply's non-zero port is
+        // taken there; the auth port is never a Secure port.
         let auth = self.auth.load(Acquire);
-        let usable = port == SECURE_PORT && auth != 0
+        let usable = port != 0 && port != AUTH_PORT && auth != 0
             && if mapped { local(ip) } else { !local(ip) && ip.to_bits() == auth };
         let generation = previous.checked_add(1).filter(|_| usable);
         let next = self.begin_station(old, generation.unwrap_or(previous))?;
@@ -484,24 +489,52 @@ mod tests {
         assert_eq!(routes.stream(OWNER, "203.0.113.10", 60001).map(|s| s.address), Some(SocketAddrV4::new(AUTH, 60001)));
     }
 
+    /// P2 C19 (operator 2026-12-27): the authenticated reply's own non-zero port is taken only
+    /// where the station's destination is the visit's pinned host: a mapped local literal (its
+    /// streams go to the auth route address) or the pinned public literal itself. Any other
+    /// host closes and revokes; port 0 and the auth port never become Secure; the station's
+    /// port stays stream-only on the pinned host (which is also primary NAT in option B).
     #[test]
-    fn the_reply_cannot_select_another_listener_on_the_visit_host() {
+    fn the_replys_port_is_taken_only_on_the_pinned_host() {
         let routes = PandoRoutes::new();
         // Option B publishes the same host for Auth and primary NAT.
         let host = Ipv4Addr::new(203, 0, 114, 20);
         let guest = Ipv4Addr::new(10, 0, 5, 7);
+        let elsewhere = Ipv4Addr::new(203, 0, 114, 21);
         assert!(routes.publish(OWNER, host, [host, Ipv4Addr::UNSPECIFIED]));
         let mut generation = 0;
-        for port in [0, 1, 22, 80, AUTH_PORT, 5000, 60000, 60002, u16::MAX] {
+        for port in [1, 22, 80, 5000, 60000, 60002, u16::MAX] {
             generation += 1;
-            assert_eq!(routes.record_mapped_handoff(OWNER, guest, 60001), Some(generation));
-            assert_eq!(routes.record_mapped_handoff(OWNER, guest, port), None);
+            assert_eq!(routes.record_mapped_handoff(OWNER, guest, port), Some(generation), "{port}");
+            assert_eq!(routes.secure(OWNER), Some(Secure { ip: host, guest, port, generation }));
+            let url = format!("https://10.0.5.7:{port}/");
+            assert_eq!(routes.stream_url(OWNER, &url), Some(Stream { address: SocketAddrV4::new(host, port), station: generation }));
+            assert_eq!(routes.stream(OWNER, "10.0.5.7", SECURE_PORT), None, "only the reply's port");
+            assert!(routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)));
+            assert!(!routes.admits_datagram(OWNER, host, port), "Secure stays stream-only");
+            assert!(!routes.admits_datagram(OWNER, guest, port));
+            // The pinned public literal on the reply's port is the same host.
+            generation += 1;
+            assert_eq!(routes.record_handoff(OWNER, host, port), Some(generation), "{port}");
+            assert_eq!(routes.secure(OWNER), Some(Secure { ip: host, guest: host, port, generation }));
+            // Any other host on the reply's port closes and revokes the station.
+            assert_eq!(routes.record_handoff(OWNER, elsewhere, port), None);
             assert_eq!(routes.secure(OWNER), None);
-            assert_eq!(routes.stream(OWNER, "10.0.5.7", port), None);
+            assert_eq!(routes.stream(OWNER, "203.0.114.21", port), None);
             assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)));
-            // A direct literal must not bypass the mapped port policy.
-            assert_eq!(routes.record_handoff(OWNER, host, port), None);
+            // Neither arm crosses into the other's host class.
+            assert_eq!(routes.record_mapped_handoff(OWNER, host, port), None);
+            assert_eq!(routes.record_handoff(OWNER, guest, port), None);
             assert_eq!(routes.auth(OWNER), Some(host));
+        }
+        // Port 0 and the auth port are never a Secure port, on either arm; each revokes.
+        for port in [0, AUTH_PORT] {
+            generation += 1;
+            assert_eq!(routes.record_mapped_handoff(OWNER, guest, SECURE_PORT), Some(generation));
+            assert_eq!(routes.record_mapped_handoff(OWNER, guest, port), None, "{port}");
+            assert_eq!(routes.secure(OWNER), None);
+            assert_eq!(routes.record_handoff(OWNER, host, port), None, "{port}");
+            assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)));
         }
         assert_eq!(routes.record_mapped_handoff(OWNER, host, 60001), None);
         assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::new(203, 0, 114, 21), 60001), None);
