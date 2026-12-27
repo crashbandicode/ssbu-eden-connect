@@ -1076,10 +1076,10 @@ mod tests {
     }
 
     /// P2 C21 (operator 2026-12-27): the fence keeps each service's data at its own service; the
-    /// game's own datagrams pass. Nintendo's preflight answer stays out of a Pando visit, and a
+    /// game's own datagrams pass. Only Pando's preflight answer supplies service routes, and a
     /// withdrawn (parked or switched) visit passes nothing.
     #[test]
-    fn the_games_datagrams_pass_while_nintendo_and_a_parked_visit_stay_out() {
+    fn game_udp_is_independent_of_service_names_until_the_visit_is_withdrawn() {
         use crate::relay::quickplay::pando::{Addresses, visit_routes, routes::DatagramMiss, visit::AttemptCell};
         use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -1090,7 +1090,7 @@ mod tests {
         let host = Ipv4Addr::new(203, 0, 114, 1);
         own.push(host);
         let routes = visit_routes(&retail, &own).unwrap();
-        assert!(!retail_ips.contains(&routes.auth) && routes.nat.iter().all(|ip| !retail_ips.contains(ip)));
+        assert!(!retail_ips.contains(&routes.auth()) && routes.nat().iter().all(|ip| !retail_ips.contains(ip)));
         let provider = Provider::new();
         let attempt = AttemptCell::new();
         let visit = pando(5);
@@ -1099,13 +1099,15 @@ mod tests {
         let fresh = crate::https::pando::live::Fresh { account: 1, country: *b"US", requested_at: 0,
             envelope: crate::https::Scratch::concat(&[&b"env"[..]]), lifetime: 3600 };
         provider.publish_pando_visit(visit, routes, &fresh, 100, &attempt, || true).unwrap();
-        // The retail (Nintendo) answer never passes, before or after a Secure handoff.
+        // A game endpoint can share an IP with a retail name checked during preflight.
         for ip in retail_ips {
-            assert_eq!(provider.routes.datagram_check(key, SocketAddrV4::new(ip, 4000)), Err(DatagramMiss::Retail));
+            let peer = SocketAddrV4::new(ip, 4000);
+            assert_eq!(provider.routes.datagram_check(key, peer), Ok(peer));
         }
         assert!(provider.routes.record_mapped_handoff(key, Ipv4Addr::LOCALHOST, 60002).is_some());
         for ip in retail_ips {
-            assert_eq!(provider.routes.datagram_check(key, SocketAddrV4::new(ip, 4000)), Err(DatagramMiss::Retail));
+            let peer = SocketAddrV4::new(ip, 4000);
+            assert_eq!(provider.routes.datagram_check(key, peer), Ok(peer));
         }
         // Opponents pass both ways with no admission, any number of them, before and after
         // a second Secure handoff in the same visit.
@@ -1166,7 +1168,7 @@ mod tests {
                    io::ErrorKind::Interrupted);
         assert!(attempt.is(6));
         let key = pando(6).key();
-        assert_eq!((provider.routes.auth(key), provider.routes.nat(key, 0)), (Some(ROUTES.auth), Some(ROUTES.nat[0])));
+        assert_eq!((provider.routes.auth(key), provider.routes.nat(key, 0)), (Some(ROUTES.auth()), Some(ROUTES.nat()[0])));
         assert_eq!(provider.pando_login(live(pando(6)), 10).unwrap().credentials(10), Some((1, &b"env\0"[..])));
         assert_eq!(provider.utility_country(Owner::Service(pando(6))), Route::Fixture(*b"US\0\0"));
         retire(&attempt, 6, || provider.withdraw(Owner::Service(pando(6))));

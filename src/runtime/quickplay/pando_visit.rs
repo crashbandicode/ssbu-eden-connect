@@ -40,7 +40,7 @@ fn open_in_attempt(bound: BoundService, key: u64, routes: RouteSet) -> Result<Bo
     if super::preparing_service(key) != Some(bound) { return Err(OpenFailure::Closed); }
     let mut attempt = [0; 8];
     crate::entropy::fill(&mut attempt).map_err(|_| OpenFailure::Save)?;
-    let image = crate::relay::quickplay::private_image::Binding::pando(bound, fresh.account, routes.auth, attempt)
+    let image = crate::relay::quickplay::private_image::Binding::pando(bound, fresh.account, routes.auth(), attempt)
         .map_err(|_| OpenFailure::Save)?;
     super::save_view::open(key, image).map_err(|_| OpenFailure::Save)?;
     Ok(Box::new(Prepared { fresh, routes }))

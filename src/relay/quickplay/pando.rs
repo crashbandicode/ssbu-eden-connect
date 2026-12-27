@@ -239,17 +239,21 @@ fn redirected_elsewhere(retail: &Addresses, pando: &Addresses) -> bool {
 /// The addresses a Pando visit routes: the auth host and the two NAT hosts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteSet {
-    pub auth: Ipv4Addr,
+    auth: Ipv4Addr,
     /// Primary, then secondary NAT host. Unspecified means unknown, and the routes then admit nothing there.
-    pub nat: [Ipv4Addr; 2],
-    // Retail-only answers are never a datagram destination of the visit (Nintendo stays out).
-    retail_only: [Option<Ipv4Addr>; MAX_ADDRESSES],
+    nat: [Ipv4Addr; 2],
 }
 
 impl RouteSet {
+    /// Verified destination for this visit's account service.
+    pub const fn auth(&self) -> Ipv4Addr { self.auth }
+
+    /// Primary and secondary NAT answers from the same verified lookup.
+    pub const fn nat(&self) -> [Ipv4Addr; 2] { self.nat }
+
     #[cfg(test)]
     pub(crate) const fn fixture(auth: Ipv4Addr, nat: [Ipv4Addr; 2]) -> Self {
-        Self { auth, nat, retail_only: [None; MAX_ADDRESSES] }
+        Self { auth, nat }
     }
 }
 
@@ -265,13 +269,7 @@ pub fn visit_routes(retail: &Addresses, pando: &Addresses) -> Option<RouteSet> {
     if !public(pando) || redirected_elsewhere(retail, pando) { return None; }
     let auth = pando.first()?;
     let secondary = pando.iter().find(|address| *address != auth).unwrap_or(auth);
-    // Mixed answers were rejected above. A redirect wholly to Pando is not a retail exclusion.
-    let retail_only = if retail.first().is_some_and(|ip| !pando.contains(ip)) {
-        retail.list
-    } else {
-        [None; MAX_ADDRESSES]
-    };
-    Some(RouteSet { auth, nat: [auth, secondary], retail_only })
+    Some(RouteSet { auth, nat: [auth, secondary] })
 }
 
 /// The class of the Secure station address the auth server hands the title. Only the class is
@@ -778,10 +776,10 @@ mod tests {
             assert_eq!(routes.stream_url(OWNER, &url), Some(Stream { address: SocketAddrV4::new(host, port), station: generation }));
             assert_eq!(routes.convert(OWNER, literal), crate::relay::quickplay::eden_nso::Conversion::Route(literal));
             assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)), "verification stays on");
-            // P2 C21: the pinned host is Pando's own; only the mapped literal on its port is declined.
+            // Game datagrams keep their native destination even when a service uses the same tuple.
             assert!(routes.datagram(OWNER, SocketAddrV4::new(host, port)).is_some());
-            assert_eq!(routes.datagram(OWNER, SocketAddrV4::new(literal, port)), None);
-            // The literal never becomes a direct destination.
+            assert_eq!(routes.datagram(OWNER, address), Some(address));
+            // A direct Secure stream still cannot use the literal.
             assert_eq!(routes.record_handoff(OWNER, literal, port), None);
             assert!(routes.record_mapped_handoff(OWNER, literal, port).is_some());
             generation += 1;
@@ -795,7 +793,6 @@ mod tests {
             auth: Ipv4Addr::new(203, 0, 114, 3),
             // P2 C20d: the secondary is Pando's next distinct address in its own answer.
             nat: [Ipv4Addr::new(203, 0, 114, 3), Ipv4Addr::new(203, 0, 114, 1)],
-            retail_only: [None; MAX_ADDRESSES],
         }));
         // One Pando address: the secondary is that same Pando host, never unspecified and never
         // an address from the game's resolver (retail) answer.

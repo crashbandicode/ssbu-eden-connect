@@ -243,11 +243,7 @@ pub enum StreamNote {
     NatName,
     /// P2 C21: a fixed datagram of the game's own passed unchanged (counted, never gated).
     DatagramGame,
-    /// A fixed datagram the table declined (sendto EACCES, recvfrom dropped), by
-    /// `routes::DatagramMiss`: a mapped Secure station's literal on its port; the retail
-    /// (Nintendo) preflight answer; no visit (parked or switched); port 0 or unspecified.
-    DatagramSecure,
-    DatagramRetail,
+    /// The owner has changed or the socket endpoint is unusable.
     DatagramVisit,
     DatagramAddress,
 }
@@ -262,7 +258,7 @@ impl StreamNote {
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TcpSecure, Self::TcpOther,
                                 Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName,
-                                Self::DatagramGame, Self::DatagramSecure, Self::DatagramRetail, Self::DatagramVisit, Self::DatagramAddress];
+                                Self::DatagramGame, Self::DatagramVisit, Self::DatagramAddress];
 
     pub const fn line(self) -> &'static str {
         match self {
@@ -304,9 +300,7 @@ impl StreamNote {
             Self::NatSecondary => "pando nat route=secondary",
             Self::NatRoute => "pando nat ended reason=route",
             Self::NatName => "pando nat ended reason=name",
-            Self::DatagramSecure => "pando datagram ended reason=secure",
             Self::DatagramGame => "pando datagram route=game",
-            Self::DatagramRetail => "pando datagram ended reason=retail",
             Self::DatagramVisit => "pando datagram ended reason=visit",
             Self::DatagramAddress => "pando datagram ended reason=address",
         }
@@ -335,8 +329,6 @@ impl StreamNote {
         match miss {
             M::Visit => Self::DatagramVisit,
             M::Address => Self::DatagramAddress,
-            M::Retail => Self::DatagramRetail,
-            M::Secure => Self::DatagramSecure,
         }
     }
 }
@@ -662,7 +654,7 @@ mod tests {
         let notes = StreamNotes::new();
         let mut shown = notes.snapshot();
         let mut lines = Vec::new();
-        for note in [StreamNote::DatagramAddress, StreamNote::DatagramVisit, StreamNote::DatagramRetail, StreamNote::DatagramSecure, StreamNote::DatagramGame, StreamNote::NatPrimary, StreamNote::TcpOther,
+        for note in [StreamNote::DatagramAddress, StreamNote::DatagramVisit, StreamNote::DatagramGame, StreamNote::NatPrimary, StreamNote::TcpOther,
                      StreamNote::TcpSecure, StreamNote::Secure, StreamNote::StationKeptLocal, StreamNote::SecurePortReply,
                      StreamNote::SecureMapped, StreamNote::SecureText, StreamNote::Auth] {
             notes.note(note);
@@ -671,7 +663,6 @@ mod tests {
         assert_eq!(lines, ["pando stream route=auth", "pando secure handoff form=text", "pando secure handoff form=mapped",
                            "pando secure handoff port=reply", "pando station kept local", "pando stream route=secure", "pando tcp ended reason=secure",
                            "pando tcp ended reason=other", "pando nat route=primary", "pando datagram route=game",
-                           "pando datagram ended reason=secure", "pando datagram ended reason=retail",
                            "pando datagram ended reason=visit", "pando datagram ended reason=address"]);
     }
 

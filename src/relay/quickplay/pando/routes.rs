@@ -33,12 +33,6 @@ pub enum DatagramMiss {
     Visit,
     /// Port 0 or the unspecified address: not a destination at all.
     Address,
-    /// An address the game's own resolver gave for the retail (Nintendo) name in the visit's
-    /// preflight: Nintendo stays out while Pando is selected.
-    Retail,
-    /// A mapped Secure station's local literal on its port: Secure session data goes only to
-    /// the pinned host (C19), never to the literal the reply named.
-    Secure,
 }
 
 /// The Secure station the auth stream handed over, within one station generation.
@@ -116,7 +110,6 @@ pub struct PandoRoutes {
     owner: AtomicU64,
     auth: AtomicU32,
     nat: [AtomicU32; 2],
-    retail_only: [AtomicU32; super::MAX_ADDRESSES],
     secure: AtomicU64,
     // Full station generation above a non-repeating sequence. Odd during a write.
     revision: AtomicU64,
@@ -128,7 +121,6 @@ impl PandoRoutes {
             owner: AtomicU64::new(0),
             auth: AtomicU32::new(0),
             nat: [AtomicU32::new(0), AtomicU32::new(0)],
-            retail_only: [const { AtomicU32::new(0) }; super::MAX_ADDRESSES],
             secure: AtomicU64::new(0),
             revision: AtomicU64::new(0),
         }
@@ -153,7 +145,8 @@ impl PandoRoutes {
     /// station. An earlier hook paused before its CAS can no longer win it. If it
     /// already won, fail closed until it finishes, without waiting on the game.
     pub fn publish_visit(&self, owner: u64, routes: super::RouteSet) -> bool {
-        let super::RouteSet { auth, nat, retail_only } = routes;
+        let auth = routes.auth();
+        let nat = routes.nat();
         if owner == 0 || owner == EDITING || auth.is_unspecified()
             || self.owner.compare_exchange(0, EDITING, AcqRel, Acquire).is_err() { return false; }
         let Some(next) = self.begin_station(self.revision.load(Acquire), 0) else {
@@ -163,9 +156,6 @@ impl PandoRoutes {
         self.zero_fields();
         self.auth.store(auth.to_bits(), Release);
         for (slot, address) in self.nat.iter().zip(nat) { slot.store(address.to_bits(), Release); }
-        for (slot, ip) in self.retail_only.iter().zip(retail_only) {
-            slot.store(ip.map_or(0, |ip| ip.to_bits()), Release);
-        }
         self.revision.store(next, Release);
         self.owner.store(owner, Release);
         true
@@ -182,37 +172,20 @@ impl PandoRoutes {
     fn zero_fields(&self) {
         self.auth.store(0, Release);
         for slot in &self.nat { slot.store(0, Release); }
-        for slot in &self.retail_only { slot.store(0, Release); }
         self.secure.store(0, Release);
     }
 
-    /// The fixed datagram path, both directions (P2 C21, operator 2026-12-27): the game's own
-    /// traffic during this visit passes unchanged, to any peer, any number of them, across
-    /// Secure handoffs. Only what keeps a service's data at its own service is declined: no
-    /// visit (parked or switched), the retail (Nintendo) preflight answer, and a mapped Secure
-    /// station's literal on its port. Nothing is translated or looked up.
+    /// The game supplies its own UDP endpoint. The caller holds the descriptor's I/O permit
+    /// across the native call. The published owner keeps both directions within that visit.
     pub fn datagram_check(&self, owner: u64, address: SocketAddrV4) -> Result<SocketAddrV4, DatagramMiss> {
-        let ip = *address.ip();
         if !self.owner_is(owner) { return Err(DatagramMiss::Visit); }
-        if address.port() == 0 || ip.is_unspecified() { return Err(DatagramMiss::Address); }
-        let bits = ip.to_bits();
-        self.read(owner, || Some(
-            if self.retail_only.iter().any(|slot| slot.load(Acquire) == bits) { Err(DatagramMiss::Retail) }
-            else if self.mapped_literal(ip, address.port()) { Err(DatagramMiss::Secure) }
-            else { Ok(address) }
-        )).unwrap_or(Err(DatagramMiss::Visit))
+        if address.port() == 0 || address.ip().is_unspecified() { return Err(DatagramMiss::Address); }
+        Ok(address)
     }
 
     /// `datagram_check` without its class.
     pub fn datagram(&self, owner: u64, address: SocketAddrV4) -> Option<SocketAddrV4> {
         self.datagram_check(owner, address).ok()
-    }
-
-    // The Secure word directly, so a station write in flight still declines the old or the
-    // new mapped literal; a direct station's literal is the pinned host itself.
-    fn mapped_literal(&self, ip: Ipv4Addr, port: u16) -> bool {
-        let word = self.secure.load(Acquire);
-        word & MAPPED != 0 && (word >> 32) as u32 == ip.to_bits() && word as u16 == port
     }
 
     /// Parsing a literal can recognize one of the table's own routes; any other literal is the
@@ -459,7 +432,7 @@ mod tests {
     /// P2 C18: a local Secure literal (C17b's row) is a mapped station. The game keeps its
     /// literal and port; the WebSocket URL with that literal maps to the visit's own published
     /// auth address on the handed-over port, pinned to the station generation; the literal
-    /// converts (read-only) and never becomes a datagram destination; NAT, peers and other
+    /// converts for the stream, while game datagrams keep their destination. Other
     /// literals or ports stay as they were.
     #[test]
     fn a_local_secure_literal_maps_only_to_the_visits_own_auth_address() {
@@ -485,13 +458,13 @@ mod tests {
         assert_eq!(routes.stream(OWNER, "10.0.5.8", 60001), None, "only its literal");
         assert_eq!(routes.stream(OWNER, "203.0.113.10", 60001), None, "the auth address is not a URL host for Secure");
         assert!(routes.clears_verification(Some(OWNER), Some(OWNER), Some(1)), "the existing pin rule, unchanged");
-        // The parser recognizes the literal; it is never a datagram destination.
+        // The same numeric tuple can identify an independent game datagram.
         assert_eq!(routes.convert(OWNER, guest), Conversion::Route(guest));
         assert_eq!(routes.convert(OWNER, Ipv4Addr::new(10, 0, 5, 8)), Conversion::Refused);
-        assert_eq!(routes.datagram_check(OWNER, SocketAddrV4::new(guest, 60001)), Err(DatagramMiss::Secure));
+        assert_eq!(routes.datagram_check(OWNER, SocketAddrV4::new(guest, 60001)), Ok(SocketAddrV4::new(guest, 60001)));
         let peer = SocketAddrV4::new(Ipv4Addr::new(203, 0, 114, 9), 3000);
         assert_eq!(routes.datagram_check(OWNER, peer), Ok(peer), "a peer passes");
-        assert_eq!(routes.datagram(OWNER, SocketAddrV4::new(guest, 3000)), Some(SocketAddrV4::new(guest, 3000)), "only its port");
+        assert_eq!(routes.datagram(OWNER, SocketAddrV4::new(guest, 3000)), Some(SocketAddrV4::new(guest, 3000)));
         assert!(routes.secure_target(OWNER, SocketAddrV4::new(guest, 60001)));
         assert!(!routes.secure_target(OWNER, SocketAddrV4::new(AUTH, 60001)));
         // Only a local literal maps; a global or unusable literal, or port 0, does not.
@@ -528,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mapped_literal_stays_declined_during_station_publication() {
+    fn game_udp_keeps_its_destination_during_station_publication() {
         let routes = PandoRoutes::new();
         let host = Ipv4Addr::new(203, 0, 114, 20);
         let guest = Ipv4Addr::LOCALHOST;
@@ -537,23 +510,22 @@ mod tests {
         let literal = SocketAddrV4::new(guest, port);
         let pinned = SocketAddrV4::new(host, port);
         assert_eq!(routes.record_mapped_handoff(OWNER, guest, port), Some(1));
-        assert_eq!(routes.datagram(OWNER, literal), None);
+        assert_eq!(routes.datagram(OWNER, literal), Some(literal));
         assert_eq!(routes.datagram(OWNER, pinned), Some(pinned), "the pinned host is Pando's own");
 
         // Pause the actual station writer between claim and publication.
         let next = routes.begin_station(routes.revision.load(Acquire), 2).unwrap();
-        assert_eq!(routes.datagram(OWNER, literal), None);
+        assert_eq!(routes.datagram(OWNER, literal), Some(literal));
         assert!(routes.finish_station(OWNER, next, guest, port, true));
-        assert_eq!(routes.datagram(OWNER, literal), None);
+        assert_eq!(routes.datagram(OWNER, literal), Some(literal));
         assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::UNSPECIFIED, 0), None);
-        assert_eq!(routes.datagram(OWNER, literal), Some(literal), "no station, no mapped literal");
+        assert_eq!(routes.datagram(OWNER, literal), Some(literal), "no station");
     }
 
     /// P2 C19 (operator 2026-12-27): the authenticated reply's own non-zero port is taken only
     /// where the station's destination is the visit's pinned host: a mapped local literal (its
     /// streams go to the auth route address) or the pinned public literal itself. Any other
-    /// host closes and revokes; port 0 and the auth port never become Secure; the station's
-    /// port stays stream-only on the pinned host (which is also primary NAT in option B).
+    /// host closes and revokes. Port 0 and the auth port never become Secure.
     #[test]
     fn the_replys_port_is_taken_only_on_the_pinned_host() {
         let routes = PandoRoutes::new();
@@ -571,7 +543,7 @@ mod tests {
             assert_eq!(routes.stream_url(OWNER, &url), Some(Stream { address: SocketAddrV4::new(host, port), station: generation }));
             assert_eq!(routes.stream(OWNER, "10.0.5.7", SECURE_PORT), None, "only the reply's port");
             assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)));
-            assert_eq!(routes.datagram_check(OWNER, SocketAddrV4::new(guest, port)), Err(DatagramMiss::Secure));
+            assert_eq!(routes.datagram_check(OWNER, SocketAddrV4::new(guest, port)), Ok(SocketAddrV4::new(guest, port)));
             // The pinned public literal on the reply's port is the same host.
             generation += 1;
             assert_eq!(routes.record_handoff(OWNER, host, port), Some(generation), "{port}");
@@ -619,17 +591,18 @@ mod tests {
         let routes = PandoRoutes::new();
         let guest = Ipv4Addr::LOCALHOST;
         assert!(routes.publish(OWNER, AUTH, [AUTH, Ipv4Addr::UNSPECIFIED]));
-        let check = |mapped: bool| {
+        let check = || {
             for port in [AUTH_PORT, 60001, 10025] {
                 assert!(routes.datagram(OWNER, SocketAddrV4::new(AUTH, port)).is_some(), "{port}");
             }
-            assert_eq!(routes.datagram(OWNER, SocketAddrV4::new(guest, 60001)).is_none(), mapped);
+            let addr = SocketAddrV4::new(guest, 60001);
+            assert_eq!(routes.datagram(OWNER, addr), Some(addr));
         };
-        check(false);
+        check();
         assert_eq!(routes.record_mapped_handoff(OWNER, guest, 60001), Some(1));
-        check(true);
+        check();
         assert_eq!(routes.record_mapped_handoff(OWNER, guest, AUTH_PORT), None);
-        check(false);
+        check();
     }
 
     trait Endpoints {
@@ -1138,9 +1111,8 @@ mod tests {
         for foe in foes {
             for port in [1, 3000, 49152, u16::MAX] { assert_eq!(routes.datagram(OWNER, at(foe, port)), Some(at(foe, port))); }
         }
-        // Only the mapped literal on the station's port stays declined (Secure data goes to the
-        // pinned host only); parking ends everything.
-        assert_eq!(routes.datagram_check(OWNER, at(guest, 60002)), Err(DatagramMiss::Secure));
+        // Game UDP to the same tuple is independent of the stream pin. Parking ends both.
+        assert_eq!(routes.datagram_check(OWNER, at(guest, 60002)), Ok(at(guest, 60002)));
         assert!(routes.clear(OWNER));
         for foe in foes { assert_eq!(routes.datagram_check(OWNER, at(foe, 3000)), Err(DatagramMiss::Visit)); }
     }
