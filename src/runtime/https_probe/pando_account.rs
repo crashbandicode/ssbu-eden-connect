@@ -318,6 +318,27 @@ pub(in crate::runtime) fn visit_counts(visit: https::Visit, serial: u64) -> Opti
     pando::counts::answer(&response)
 }
 
+/// One presence report (Ruling 994 A) with the saved session, inside this visit. No saved
+/// session is Failed and sends nothing; 400 or 401 clears the session it ran with, as the
+/// account jobs do.
+pub(in crate::runtime) fn visit_presence(visit: https::Visit, serial: u64, report: pando::presence::Report) -> pando::Answer<()> {
+    let saved = account().saved.clone();
+    let (value, generation) = {
+        let mut store = saved.lock().unwrap();
+        match store.load(Path::new(ROOT)) {
+            Ok(Some(value)) => (value, store.generation()),
+            _ => return pando::Answer::Failed,
+        }
+    };
+    let Ok(session) = pando::Session::parse(value.bytes()) else { return pando::Answer::Failed };
+    let Ok(q) = pando::presence::request(&session, report) else { return pando::Answer::Failed };
+    let answer = pando::presence::answer(&request(visit, serial, &q));
+    if matches!(answer, pando::Answer::SignedOut) {
+        let _ = saved.lock().unwrap().refused(Path::new(ROOT), generation);
+    }
+    answer
+}
+
 /// One account request: the pinned account origin for DNS, TLS name verification (system
 /// roots, P2f default) and the Host header; inside this visit, 12 s.
 fn request(visit: https::Visit, serial: u64, q: &Scratch) -> io::Result<https::Response> {

@@ -293,6 +293,7 @@ impl Snapshot {
 pub(crate) mod counts;
 pub(crate) mod envelope;
 pub(crate) mod live;
+pub(crate) mod presence;
 
 #[cfg(test)]
 mod tests;

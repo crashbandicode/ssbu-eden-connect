@@ -4,7 +4,7 @@
 //! `relay::quickplay::pando::visit`; no line here names a host, account or address.
 use super::{BoundService, ServiceId};
 use crate::helper::Runner;
-use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}};
+use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}, presence::{Report, Schedule, SHOWN}, Answer};
 use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage, STREAM_NOTES}, RouteSet, StationClass};
 use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
 
@@ -66,17 +66,20 @@ pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepa
     let streams = STREAM_NOTES.snapshot();
     super::switch::publish_ready(key)?;
     stage.published();
-    // Arrival: the first counts request goes out on the next pass at Main or our menu.
-    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams, counts: Poll::new() });
+    // Arrival: the first counts request goes out on the next pass at Main or our menu, and the
+    // first presence report as soon as the helper is free (the saved choice is read here).
+    SHOWN.set_choice(crate::https::pando::presence::stored(std::path::Path::new(super::super::P2P_ROOT)));
+    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams, counts: Poll::new(), presence: Schedule::new() });
     crate::runtime::event(Jobs::Ok.line());
     Ok(Some(bound.service))
 }
 
 /// The live visit's renewal, and the `pando stream` classes it already wrote (P2 C15). Editor
 /// thread only; no hook takes this lock (the hooks only count, in `STREAM_NOTES`).
-struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES], counts: Poll }
-/// One job of the visit's helper: a renewal of the account jobs, or Pando's public counts.
-enum Job { Renewal(Outcome), Counts(Option<Counts>) }
+struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES], counts: Poll, presence: Schedule }
+/// One job of the visit's helper: a renewal of the account jobs, a presence report, or Pando's
+/// public counts.
+enum Job { Renewal(Outcome), Presence(Report, Answer<()>), Counts(Option<Counts>) }
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// The renewal's account jobs and the counts request, on one helper thread kept for good; the
 /// answer names its key.
@@ -122,6 +125,8 @@ fn renew(bound: BoundService, key: u64) {
             };
             if let Some(line) = line { crate::runtime::event(line); }
             }
+            // Ruling 994 A: the class of the report and of its answer only.
+            Some((_, Job::Presence(report, answer))) => crate::runtime::event(presence_line(report, &answer)),
             None => {}
         }
     }
@@ -129,6 +134,19 @@ fn renew(bound: BoundService, key: u64) {
         let started = account_jobs().is_some_and(|run| jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, Job::Renewal(run()))));
         if !started {
             if let Some(line) = visit.renewal.failed(now) { crate::runtime::event(line); }
+        }
+    }
+    // Ruling 994 A: where the player is shown, on arrival, on a change and every 60 s; status 0
+    // once when a park or switch begins. Best effort: it waits for no job and holds no switch.
+    if jobs.is_none() {
+        let leaving = super::TEARDOWN.busy();
+        if let Some(report) = visit.presence.due(now, SHOWN.platform(), leaving) {
+            let serial = super::super::https_probe::trial_serial();
+            if let Some(account) = super::pando_account_visit() {
+                jobs.start("ssc-pando-renew", Some(64 * 1024), move || {
+                    (key, Job::Presence(report, super::super::https_probe::pando_visit_presence(account, serial, report)))
+                });
+            }
         }
     }
     // Ruling 987 C: Pando's counts, only at Main or in our menu (never searching, in an arena,
@@ -140,6 +158,18 @@ fn renew(bound: BoundService, key: u64) {
                 (key, Job::Counts(super::super::https_probe::pando_visit_counts(account, serial)))
             });
         }
+    }
+}
+
+/// The events.log line of one presence report: its kind and the answer's class, nothing else.
+fn presence_line(report: Report, answer: &Answer<()>) -> &'static str {
+    match (report, answer) {
+        (Report::Playing(_), Answer::Ok(())) => "pando presence shown ok",
+        (Report::Playing(_), Answer::SignedOut) => "pando presence shown signed_out",
+        (Report::Playing(_), Answer::Failed) => "pando presence shown failed",
+        (Report::Offline, Answer::Ok(())) => "pando presence offline ok",
+        (Report::Offline, Answer::SignedOut) => "pando presence offline signed_out",
+        (Report::Offline, Answer::Failed) => "pando presence offline failed",
     }
 }
 

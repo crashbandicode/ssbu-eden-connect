@@ -660,6 +660,10 @@ impl Editor {
                 // Back to the menu and Account again toggles OpenSmash / Pando.
                 let pando = self.editing_account && !super::https_probe::pando_page();
                 super::https_probe::set_pando_page(pando);
+                if pando {
+                    use crate::https::pando::presence;
+                    presence::SHOWN.set_choice(presence::stored(std::path::Path::new(super::P2P_ROOT)));
+                }
                 self.official=None; self.code=None;
                 erase(&mut self.password);
                 self.editing_account=true;
@@ -681,7 +685,16 @@ impl Editor {
                 };
                 self.publish(self.account_note);
             }
-            n if self.editing_account && (n==Action::Email as u8 || n==Action::AccountPassword as u8)
+            // Ruling 994 A4: on Pando's page the fourth row is "Shown on Pando as". A press writes
+            // the next choice; the visit's helper reports it on its next pass.
+            n if self.editing_account && n==Action::Email as u8 && super::https_probe::pando_page() => {
+                use crate::https::pando::presence;
+                let (choice, written) = presence::step(std::path::Path::new(super::P2P_ROOT));
+                presence::SHOWN.set_choice(choice);
+                if written.is_err() { super::event("pando presence choice write=error"); }
+                self.publish(presence::SHOWN.row());
+            }
+            n if self.editing_account && n==Action::AccountPassword as u8
                 && super::https_probe::pando_page() => self.publish("Pando uses the PC helper"),
             n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
             n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::AccountPassword),

@@ -262,6 +262,8 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::PrivateHost,1)=>"Host for OpenSmash",(Page::PrivateJoin,4)=>"Join",(Page::PrivateHost,4)=>"Host",
             (Page::Account,1)=>if labels.message.is_empty() {"Account"} else {labels.message},
             (Page::Account,2)=>"Sign in",(Page::Account,3)=>"Sign out",
+            // Ruling 994 A4: Pando's page shows where the player is shown on Pando (two atomics).
+            (Page::Account,4) if super::https_probe::pando_page()=>crate::https::pando::presence::SHOWN.row(),
             (Page::Account,4)=>if labels.email_set {"Email · set"} else {"Email"},
             (Page::Account,5)=>if labels.account_password_set {"Password · set"} else {"Password"},
             (Page::Join|Page::Host,1) if !labels.message.is_empty()=>labels.message,
