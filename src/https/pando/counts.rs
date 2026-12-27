@@ -149,6 +149,25 @@ mod tests {
     }
 
     #[test]
+    fn the_read_limit_takes_a_4_kib_answer_whole_and_never_a_longer_one() {
+        // What the visit reads from the stream: at most READ_LIMIT bytes, then `answer`.
+        let read = |wire: &[u8]| answer(&crate::https::response(io::Read::take(wire, READ_LIMIT as u64)));
+        let good = r#"{"counts":{"01006A800016E000":27,"01006a800016e000":6}}"#;
+        let edge = format!(r#"{{"counts":{{"01006A800016E000":27,"01006a800016e000":6}},"p":"{}"}}"#,
+                           "x".repeat(ANSWER_LIMIT - good.len() - 7));
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+        let sized = format!("{head}Content-Length: {}\r\n\r\n{edge}", edge.len());
+        assert_eq!(read(sized.as_bytes()), Some(Counts { total: 33, split: Some((27, 6)) }), "4 KiB with a length");
+        let closed = format!("{head}Connection: close\r\n\r\n{edge}");
+        assert_eq!(read(closed.as_bytes()), Some(Counts { total: 33, split: Some((27, 6)) }), "4 KiB to the close");
+        let chunked = format!("{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{edge}\r\n0\r\n\r\n", edge.len());
+        assert_eq!(read(chunked.as_bytes()), Some(Counts { total: 33, split: Some((27, 6)) }), "4 KiB in a chunk");
+        // A body that runs on to the close is cut at READ_LIMIT, which is over 4 KiB: nothing shown.
+        let endless = format!("{head}\r\n{edge}{}", "x".repeat(READ_LIMIT));
+        assert_eq!(read(endless.as_bytes()), None, "longer than the read limit");
+    }
+
+    #[test]
     fn the_poll_asks_on_arrival_then_every_30_s_and_only_at_main() {
         let mut poll = Poll::new();
         assert!(!poll.due(100, false, false), "not at Main: never");
