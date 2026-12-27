@@ -2677,6 +2677,32 @@ mod tests {
             drop(standby);
         }
 
+        #[test]
+        fn a_second_connection_cannot_displace_a_return_between_key_and_proof() {
+            let (sa, c) = (at(21), at(23));
+            let [wsa, wc]: [Wire; 2] = wires(&[(sa, &[c][..]), (c, &[sa][..])]).try_into().ok().unwrap();
+            let (candidate, _standby) = standing(wc, wsa.clone(), c);
+            let mut room = candidate.promoted(24872, "Taker", SEATS, [192, 168, 1, 3]).unwrap();
+            let mut held = Held { require_key: true, seats: vec![(7, sa)], returning: vec![(7, [192, 168, 1, 2])], ..Held::default() };
+            turn(&mut room, &mut held, &mut [], &mut Count::default(), false);
+            let original = room.standing[0];
+            room.sealed(original, Some(&sa), b"key", &mut held);
+            assert_eq!(held.keyed, [7]);
+            assert!(held.proved.is_empty());
+            let mut second = Client::returning(wsa, c, "Guest9", Ipv4Addr::new(192, 168, 1, 2)).unwrap();
+            for _ in 0..32 {
+                turn(&mut room, &mut held, &mut [&mut second], &mut Count::default(), false);
+                if room.delivery.turned[Turned::SeatClaimed as usize] != 0 { break; }
+            }
+            assert_eq!(room.delivery.turned[Turned::SeatClaimed as usize], 1);
+            assert_eq!(room.delivery.turned[Turned::Superseded as usize], 0);
+            assert_eq!(room.seat(original), Some(7));
+            assert!(held.released.is_empty());
+            assert_eq!(room.member_count(), 1);
+            room.sealed(original, Some(&sa), b"mine", &mut held);
+            assert_eq!(held.proved, [7]);
+        }
+
         /// A standby connection that took an admission step is the member's: a second
         /// connection from its address is turned away as before, by class.
         #[test]

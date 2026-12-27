@@ -388,6 +388,14 @@ pub(crate) struct Announced {
     pub(crate) grants: u8,
 }
 
+/// A returning member can move its admission to a second ENet connection. The roster
+/// and map are sealed once on its control and sent unchanged to that connection.
+struct ReturnGreeting {
+    generation: u64,
+    roster: Box<[u8]>,
+    addresses: Option<Box<[u8]>>,
+}
+
 struct Seat {
     seat: u64,
     member: Id,
@@ -410,6 +418,7 @@ struct Seat {
     proved: bool,
     /// Do not spend a roster twice when CONNECT and Join land on different turns.
     greeted: u64,
+    return_greeting: Option<Box<ReturnGreeting>>,
     /// The relay consent snapshot this member was last told (participant relay, step S3).
     consent: Option<Consent>,
 }
@@ -506,6 +515,7 @@ impl Hub {
     pub(crate) fn rejoined(&mut self, seat: u64) -> bool {
         let Some(held) = self.seats.iter_mut().find(|held| held.seat == seat && held.kept && held.away && held.proved) else { return false };
         held.away = false;
+        held.return_greeting = None;
         if held.greeted != self.announced { self.announced = 0; }
         true
     }
@@ -528,17 +538,27 @@ impl Hub {
     pub(crate) fn greet(&mut self, seat: u64, generation: Option<u64>, own: Ipv4Addr) -> Option<[Box<[u8]>; 2]> {
         let (creator, generation) = (self.creator?, generation?);
         let (roster, map) = Self::told(&self.seats, generation, creator, own)?;
-        let held = self.seats.iter_mut().find(|held| held.seat == seat && held.away)?;
+        let held = self.seats.iter_mut().find(|held| held.seat == seat && held.away && !held.retired)?;
         let mut message = [0; 1 + CONTROL_FRAME];
         message[0] = CONTROL_MESSAGE;
-        // The adapter seals a member one roster per generation: none the second time.
-        let n = held.control.seal_roster(roster, &mut message[1..])?;
-        let first = message[..1 + n].into();
-        let n = held.control.seal_addresses(map, &mut message[1..])?;
+        if held.return_greeting.as_ref().is_none_or(|old| old.generation != generation) {
+            let n = held.control.seal_roster(roster, &mut message[1..])?;
+            held.return_greeting = Some(Box::new(ReturnGreeting {
+                generation,
+                roster: message[..1 + n].into(),
+                addresses: None,
+            }));
+        }
+        let cached = held.return_greeting.as_mut()?;
+        if cached.addresses.is_none() {
+            let n = held.control.seal_addresses(map, &mut message[1..])?;
+            cached.addresses = Some(message[..1 + n].into());
+        }
+        let greeting = [cached.roster.clone(), cached.addresses.as_ref()?.clone()];
         held.greeted = generation;
         // CONNECT, Join and the first intent can all precede the next full worker pass.
         self.ensure_pool(roster);
-        Some([first, message[..1 + n].into()])
+        Some(greeting)
     }
 
     /// One empty pool per live scope. A follower greeted before a roster change
@@ -607,7 +627,7 @@ impl Hub {
     pub(crate) fn seated(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>) -> Option<Id> {
         if self.seats.len() == LINKS || self.seats.iter().any(|held| held.seat == seat) { return None; }
         let member = control.grant().member;
-        self.seats.push(Seat { seat, member, address, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, consent: None });
+        self.seats.push(Seat { seat, member, address, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, return_greeting: None, consent: None });
         Some(member)
     }
 
@@ -7592,6 +7612,7 @@ mod tests {
             assert!(hub.returning(seat, &note) && !hub.returning(seat, &note));
             assert_eq!(hub.rejoins(seat, &join(member.room)), Some(true));
             assert!(hub.rejoined(seat) && !hub.rejoined(seat));
+            assert!(hub.greet(seat, generation, own).is_none());
             assert_eq!(hub.rejoins(seat, &join(own)), Some(false));
         }
         assert_eq!(hub.absent(now + HAND_OVER_MS + 1), None);
