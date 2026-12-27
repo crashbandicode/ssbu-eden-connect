@@ -78,7 +78,7 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 
 - **Could not connect. Check code, version and network.** Check the code first. If it is right, the two networks pass nothing to each other.
 - **No direct path to a player** means the host answered but the connection could not be completed.
-- Joining fails when your network and the creator's both use symmetric NAT. Use Join/Host with a forwarded port instead.
+- Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT. Use Join/Host with a forwarded port instead.
 
 Room contacts are saved in `sd:/ultimate/smash-switch-connect/p2p-routing.bin` so the next room starts faster. An empty file `p2p-routing-off` in that folder turns this off.
 
@@ -215,7 +215,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 
 **Not covered, or not measured**
 
-- Joiner and creator both behind symmetric NAT: joining fails. Join/Host with a forwarded port is the way around.
+- Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT. Join/Host with a forwarded port is the way around.
 - Port-restricted NAT on both sides was not measured.
 - 0.3.0 rooms of more than two players, direct gameplay and connections through another player are not in this table. <!-- OPEN R1: add 0.3.0 rows from the release runs. -->
 - The phone carrier's NAT type was not measured.
