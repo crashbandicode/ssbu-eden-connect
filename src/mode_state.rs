@@ -198,6 +198,8 @@ pub struct Painted {
     pub count: Option<Online>,
     /// The region Auto chose, when it was the text painted.
     pub auto: Option<AutoRegion>,
+    /// Pando's counts, when they were the text painted: the total, or with `true` the split.
+    pub pando: Option<(crate::net_state::PandoCounts, bool)>,
 }
 
 /// Written by the UI pass, read by the worker: three atomics, no lock.
@@ -233,6 +235,7 @@ impl Recorder {
             Turn::Label => 0,
             Turn::Region(region) => u64::from(region.code()),
             Turn::Count(c) => 1 << 32 | u64::from(c.seats) << 16 | u64::from(c.rooms),
+            Turn::Pando(..) => 0,
         };
         self.count.store((stamp << 33) | text, Ordering::Release);
         self.stamped_mode.store(stamp, Ordering::Release);
@@ -257,6 +260,7 @@ impl Recorder {
             count: (counted && matches!(shown, Shown::Private(_)))
                 .then_some(Online { seats: (count >> 16) as u16, rooms: count as u16 }),
             auto: AutoRegion::from_code(count as u8).filter(|_| !counted && matches!(shown, Shown::Private(_))),
+            pando: None,
         }))
     }
 }

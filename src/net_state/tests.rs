@@ -57,6 +57,7 @@ fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
         "dlv.full.large=0", "hook.errno.11=0", "hook.errno.13=0", "hook.errno.90=0",
         "hook.errno.107=0", "hook.errno.other=0", "online.seats=unknown", "online.rooms=unknown",
         "online.searching=unknown", "online.partition=unknown", "online.age_s=none",
+        "online.eden=unknown", "online.switch=unknown",
     ];
     assert_eq!(block(&snapshot), expected.join("\n") + "\n");
     // No service: the token is none and the route is none.
@@ -403,7 +404,7 @@ fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
         park: Park::None, worker: Worker::Present, worker_removed: u64::MAX, worker_rebuilt: u64::MAX,
         dlv_delivered: u64::MAX, dlv_retried: u64::MAX, dlv_drops: [u64::MAX; REASONS],
         miss_frame: u64::MAX, miss_scope: u64::MAX, queue_full: [u64::MAX; 3], hook_errno: [u64::MAX; 5],
-        wide: [u64::MAX; WIDE], lease_end: 0, lease_end_gen: 0, online: None, online_v3: None, online_age_s: None,
+        wide: [u64::MAX; WIDE], lease_end: 0, lease_end_gen: 0, online: None, online_v3: None, online_age_s: None, pando: None,
     };
     // The words for a missing count are longer than any count.
     for known in [Snapshot { online: Some((u16::MAX, u16::MAX)), ..worst },
@@ -1534,4 +1535,69 @@ fn the_first_sync_mismatch_of_a_fight_is_written_once_before_the_error_it_leads_
     // A slot beyond the game's sixteen is held to the last; the frame is its 16 bits.
     leaves.mismatch(200, u16::MAX);
     assert_eq!(lines(30), ["net sync slot=15 frame=65535 words=different phase=paired"]);
+}
+// Ruling 987 C: Pando's counts, kept in their own word beside the relay's.
+#[test]
+fn pando_counts_are_the_newest_answer_for_90_s_and_withdrawn_by_a_park_or_a_new_visit() {
+    let taps = Taps::new();
+    let counts = PandoCounts { total: 33, split: Some((27, 6)) };
+    assert_eq!(taps.pando_shown(0), None);
+    taps.pando_counts(counts, 1_000);
+    assert_eq!(taps.pando_shown(1_000), Some(counts));
+    assert_eq!(taps.pando_shown(1_000 + 90_000), Some(counts), "90 s without a newer answer: still shown");
+    assert_eq!(taps.pando_shown(1_000 + 90_001), None, "then withdrawn");
+    let total = PandoCounts { total: 6, split: None };
+    taps.pando_counts(total, 200_000);
+    assert_eq!(taps.pando_shown(200_000), Some(total));
+    assert_eq!(taps.online_shown(200_000), None, "the relay's counts are not Pando's");
+    taps.withdraw_pando();
+    assert_eq!(taps.pando_shown(200_000), None);
+    // Park, close or a new request withdraws them, as it does the relay's; an entry does not.
+    for (visit, kept) in [(Visit::Requested, false), (Visit::Parked, false), (Visit::Closed, false), (Visit::Entered, true)] {
+        let taps = Taps::new();
+        taps.pando_counts(counts, 0);
+        taps.visit(visit);
+        assert_eq!(taps.pando_shown(1).is_some(), kept, "{visit:?}");
+    }
+    // The largest counts the word holds round-trip exactly.
+    let full = PandoCounts { total: 0x7fff, split: Some((0x7000, 0x0fff)) };
+    taps.pando_counts(full, 5);
+    assert_eq!(taps.pando_shown(5), Some(full));
+}
+
+#[test]
+fn the_receipt_carries_pandos_total_and_split_under_online() {
+    let taps = Taps::new();
+    taps.pando_counts(PandoCounts { total: 33, split: Some((27, 6)) }, 0);
+    let text = block(&taps.snapshot(Live { now_ms: 4_000, ..live() }));
+    for (key, expected) in [("online.seats", "33"), ("online.rooms", "unknown"), ("online.searching", "unknown"),
+                            ("online.partition", "unknown"), ("online.age_s", "4"),
+                            ("online.eden", "27"), ("online.switch", "6")] {
+        assert_eq!(value(&text, key), expected, "{key}");
+    }
+    let taps = Taps::new();
+    taps.pando_counts(PandoCounts { total: 6, split: None }, 0);
+    let text = block(&taps.snapshot(live()));
+    assert_eq!((value(&text, "online.seats"), value(&text, "online.eden"), value(&text, "online.switch")),
+               ("6".to_owned(), "unknown".to_owned(), "unknown".to_owned()));
+    // The relay's receipt is unchanged by the new keys.
+    let taps = Taps::new();
+    taps.online(12, 3, None, 0);
+    let text = block(&taps.snapshot(live()));
+    assert_eq!((value(&text, "online.seats"), value(&text, "online.rooms"), value(&text, "online.eden")),
+               ("12".to_owned(), "3".to_owned(), "unknown".to_owned()));
+}
+
+#[test]
+fn pandos_banner_shows_the_name_then_the_total_then_the_split() {
+    let split = PandoCounts { total: 33, split: Some((27, 6)) };
+    let total = PandoCounts { total: 6, split: None };
+    for period in 0..12u64 {
+        let now = period * ONLINE_BANNER_MS + 1;
+        assert_eq!(pando_turn(None, now), Turn::Label, "no counts: the name only");
+        let expected = match period % 3 { 0 => Turn::Label, 1 => Turn::Pando(split, false), _ => Turn::Pando(split, true) };
+        assert_eq!(pando_turn(Some(split), now), expected, "{period}");
+        let expected = if period % 2 == 1 { Turn::Pando(total, false) } else { Turn::Label };
+        assert_eq!(pando_turn(Some(total), now), expected, "{period}");
+    }
 }

@@ -233,6 +233,9 @@ pub struct Taps {
     online_v3: AtomicU64,
     /// The newest region the Auto setting chose this boot: its code, or 0.
     auto: AtomicU8,
+    /// Pando's counts (Ruling 987 C): receipt time, known bit, split bit, then Eden and
+    /// Switch, or the total alone without the split bit. Written by the Pando worker.
+    pando: AtomicU64,
 }
 
 /// Set in a count word that holds counts; without it the counts are unknown.
@@ -287,6 +290,18 @@ pub enum Turn {
     Label,
     Region(AutoRegion),
     Count(Online),
+    /// Pando's counts: the total, or with `true` the Eden and Switch split.
+    Pando(PandoCounts, bool),
+}
+
+/// Pando's counts as the banner and our menu show them.
+pub(crate) use crate::https::pando::counts::Counts as PandoCounts;
+
+/// Pando's banner at `now_ms`, like a relay's: without counts only the name; with them the
+/// name, the total and, when both device classes are known, the split take turns.
+pub fn pando_turn(counts: Option<PandoCounts>, now_ms: u64) -> Turn {
+    let _ = (counts, now_ms);
+    Turn::Label
 }
 
 /// The banner's text at `now_ms`. Without counts the lobby is not answering and
@@ -350,6 +365,7 @@ impl Taps {
             online: AtomicU64::new(0),
             online_v3: AtomicU64::new(0),
             auto: AtomicU8::new(0),
+            pando: AtomicU64::new(0),
         }
     }
 
@@ -386,6 +402,24 @@ impl Taps {
     /// that could erase a newer PONG's extension.
     pub fn withdraw_online(&self) {
         self.online.store(0, Relaxed);
+    }
+
+    /// One readable answer of Pando's counts, received at `at_ms`. Runs on the Pando worker's
+    /// editor pass.
+    pub fn pando_counts(&self, counts: PandoCounts, at_ms: u64) {
+        let _ = (counts, at_ms);
+    }
+
+    /// Pando is no longer selected, or its visit parked, closed or was replaced.
+    pub fn withdraw_pando(&self) {
+        self.pando.store(0, Relaxed);
+    }
+
+    /// Pando's counts for the card and our menu: one relaxed load, safe in the UI pass.
+    /// None after 90 s without a newer answer.
+    pub fn pando_shown(&self, now_ms: u64) -> Option<PandoCounts> {
+        let _ = now_ms;
+        None
     }
 
     /// Seats and rooms for the banner: one relaxed load, safe in the UI pass.
@@ -527,6 +561,7 @@ impl Taps {
             online: age.and_then(|_| pair(word)),
             online_v3: age.and_then(|_| pair(extra)),
             online_age_s: age.map(|ms| (ms / 1_000) as u8),
+            pando: None,
         }
     }
 }
@@ -573,6 +608,8 @@ pub struct Snapshot {
     online: Option<(u16, u16)>,
     online_v3: Option<(u16, u16)>,
     online_age_s: Option<u8>,
+    /// Pando's counts and their age in whole seconds, while they are shown.
+    pando: Option<(PandoCounts, u8)>,
 }
 
 /// A count, or the word for one that did not arrive.

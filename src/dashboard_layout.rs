@@ -265,6 +265,27 @@ pub(crate) fn count_text(online: crate::net_state::Online, buffer: &mut [u8; BAN
     std::str::from_utf8(&buffer[..length]).unwrap_or("")
 }
 
+/// Room for our menu's Pando line.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const MENU_LINE_BYTES: usize = 64;
+
+/// Pando's card text in one banner turn (Ruling 987 C drafts, the operator decides): the
+/// total "33 online", or with `split` "27 Eden, 6 Switch"; the total when the split does not
+/// fit the banner or is not known.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn pando_card_text(counts: crate::net_state::PandoCounts, split: bool, buffer: &mut [u8; BANNER_BYTES]) -> &str {
+    let _ = (counts, split, buffer);
+    ""
+}
+
+/// Pando's line on our menu page: "33 playing now: 27 on Eden, 6 on Switch", or the total
+/// alone ("33 playing now") without the split.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn pando_menu_text(counts: crate::net_state::PandoCounts, buffer: &mut [u8; MENU_LINE_BYTES]) -> &str {
+    let _ = (counts, buffer);
+    ""
+}
+
 // Commit only after the directory, pane tree and all copy ranges have been validated.
 pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     let Some(edit) = waiting::plan(archive) else { return false; };

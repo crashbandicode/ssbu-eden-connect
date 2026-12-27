@@ -290,6 +290,7 @@ impl Snapshot {
     pub(crate) fn due(&self, now: u64) -> bool { now >= self.renew_at }
 }
 
+pub(crate) mod counts;
 pub(crate) mod envelope;
 pub(crate) mod live;
 
