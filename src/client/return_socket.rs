@@ -4,15 +4,17 @@
 use rusty_enet::{PacketReceived, Socket, SocketOptions, MTU_MAX};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Leg {
+pub(crate) enum Leg {
     Room,
     Standby,
     Return,
 }
 
-pub(super) struct ClientSocket<S> {
-    pub(super) inner: S,
-    pub(super) leg: Leg,
+/// Also the room server's socket, with `Leg::Room`: every datagram passes unchanged, and
+/// the server and the client share one compiled ENet host.
+pub(crate) struct ClientSocket<S> {
+    pub(crate) inner: S,
+    pub(crate) leg: Leg,
 }
 
 // The sole local ENet peer is slot zero. The standby advertises zero as usual.

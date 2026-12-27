@@ -1,6 +1,6 @@
 //! One outgoing room session; only the worker services the host.
 mod return_socket;
-use return_socket::{ClientSocket, Leg};
+pub(crate) use return_socket::{ClientSocket, Leg};
 use crate::model::{self, Reply};
 use rusty_enet::{Event, Host, HostSettings, Socket};
 use std::{net::Ipv4Addr, time::{Duration, Instant}};

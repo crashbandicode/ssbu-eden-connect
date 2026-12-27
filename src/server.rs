@@ -4,6 +4,7 @@ use crate::{
     proxy::Route,
 };
 use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
+use crate::client::{ClientSocket, Leg};
 use std::time::{Duration, Instant};
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
@@ -237,7 +238,7 @@ fn string(out: &mut Vec<u8>, s: &[u8]) {
 }
 pub struct Server<S: Socket> {
     pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget,
-    host: Host<S>,
+    host: Host<ClientSocket<S>>,
     members: Vec<Member>,
     port: u16,
     seats: RoomSeats,
@@ -396,7 +397,7 @@ impl<S: Socket> Server<S> {
     pub(crate) fn standby_for(socket: S, followers: usize, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
         let room_peers = usize::from(seats.get()) - 1 + pending_limit(&Access::Granted(Vec::new()), seats);
-        let host = Host::new(socket, HostSettings {
+        let host = Host::new(ClientSocket { inner: socket, leg: Leg::Room }, HostSettings {
             peer_limit: followers.max(room_peers),
             channel_limit: crate::client::STANDBY_CHANNELS,
             time: Box::new(move || start.elapsed()),
@@ -506,7 +507,7 @@ impl<S: Socket> Server<S> {
         let start = Instant::now();
         let pending_limit = pending_limit(&access, seats);
         let host = Host::new(
-            socket,
+            ClientSocket { inner: socket, leg: Leg::Room },
             HostSettings {
                 peer_limit: usize::from(seats.get()) - 1 + pending_limit,
                 channel_limit: crate::model::ROOM_CHANNELS,
@@ -517,7 +518,7 @@ impl<S: Socket> Server<S> {
         .map_err(|_| "transport_init")?;
         Ok(Self::open_on(host, port, access, nick, seats))
     }
-    fn open_on(host: Host<S>, port: u16, access: Access, nick: &str, seats: RoomSeats) -> Self {
+    fn open_on(host: Host<ClientSocket<S>>, port: u16, access: Access, nick: &str, seats: RoomSeats) -> Self {
         let pending_limit = pending_limit(&access, seats);
         Self {
             profile:Default::default(),
@@ -990,7 +991,7 @@ impl<S: Socket> Server<S> {
         }
         self.close();
         while self.members.iter().filter_map(|m| m.peer).any(|id| self.host.peer(id).state() == rusty_enet::PeerState::DisconnectLater)
-            && live(self.host.socket_mut())
+            && live(&mut self.host.socket_mut().inner)
         {
             if self.host.service().is_err() { break; }
             std::thread::sleep(Duration::from_millis(1));
@@ -1151,7 +1152,7 @@ impl<S: Socket> Server<S> {
     pub fn member_addresses(&self) -> impl Iterator<Item=S::Address> + '_ {
         self.members.iter().filter_map(|member| self.host.get_peer(member.peer?).and_then(|peer|peer.address()))
     }
-    pub fn socket_mut(&mut self) -> &mut S { self.host.socket_mut() }
+    pub fn socket_mut(&mut self) -> &mut S { &mut self.host.socket_mut().inner }
     pub fn service_disconnect(&mut self) { let _ = self.host.service(); }
     pub fn close(&mut self) {
         let pkt = rusty_enet::Packet::reliable(&[12u8][..]);
