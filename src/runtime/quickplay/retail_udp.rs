@@ -928,11 +928,24 @@ unsafe extern "C" fn sdk_resolve(
     result: *mut *mut c_void,
 ) -> i32 {
     let Some(retail) = RETAIL.get() else { return 8 };
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.resolve)(node, service, hints, result) }; }
+    // Ruling 959 (F1 residual): a retail lookup holds Nintendo's registry permit across the call,
+    // so the park cannot seal, and the NAT pair reset cannot run, while it is blocked in DNS.
+    // No owner yet (hooks absent): unchanged. An owner already sealing: refused.
+    let refuse = || { if !result.is_null() { unsafe { result.write(std::ptr::null_mut()) } } 8 };
+    if !crate::runtime::quickplay::private_selected_this_boot() {
+        let _stock = match super::park::owner() {
+            Some(owner) => match super::park::permit(owner) { Ok(permit) => Some(permit), Err(_) => return 8 },
+            None => None,
+        };
+        return unsafe { (retail.resolve)(node, service, hints, result) };
+    }
     use crate::relay::quickplay::{eden_nso::Role, service::{ServiceId, ServiceScope}};
+    if let Some(_stock) = crate::relay::park_transport::REGISTRY.stock_resolver(super::service_scope) {
+        return unsafe { (retail.resolve)(node, service, hints, result) };
+    }
     let scope = super::service_scope();
     if matches!(scope, ServiceScope::Stock) {
-        return unsafe { (retail.resolve)(node, service, hints, result) };
+        return refuse();
     }
     if result.is_null() {
         return 8;
