@@ -217,3 +217,63 @@ fn a_report_holds_no_park_and_a_return_from_online_is_no_leaving() {
     assert!(!renew.contains("TEARDOWN.busy()"), "the teardown after an Online session is not a park");
     assert!(renew.contains("(super::pando_account_visit(), super::account::pando_auth(bound))"));
 }
+/// What the Switch-only sources must hold before a report can leave (Ruling 994 A1, A6): it
+/// starts only inside the Pando account visit, which does not exist while another service is
+/// selected; it reads and parses SSC's own saved session before a request is built, and
+/// without one sends nothing; and the request runs inside that visit, so it ends as soon as
+/// the visit is no longer the current one.
+fn report_is_guarded(visit_rs: &str, account_rs: &str, quickplay_rs: &str, probe_rs: &str) -> bool {
+    let part = |source: &str, from: &str, to: &str| {
+        let start = source.find(from)?;
+        Some(source[start..start + source[start..].find(to)?].to_owned())
+    };
+    let Some(renew) = part(visit_rs, "fn renew(", "pub(super) fn retired(") else { return false };
+    let Some(started) = part(&renew, "visit.presence.due(", "Job::Presence(report,") else { return false };
+    let Some(report) = part(account_rs, "pub(in crate::runtime) fn visit_presence(", "\n}\n") else { return false };
+    let Some(pinned) = part(account_rs, "fn request_pinned(", "\n}\n") else { return false };
+    let Some(visit) = part(quickplay_rs, "fn pando_account_visit()", "\n}\n") else { return false };
+    let Some(current) = part(probe_rs, "fn current() -> Option<Visit> {", "\n}\n") else { return false };
+    let Some(check) = part(probe_rs, "fn check(&self) -> io::Result<()> {", "\n    }\n") else { return false };
+    let order = [report.find("store.load(Path::new(ROOT))"), report.find("pando::Session::parse(value.bytes())"),
+                 report.find("pando::presence::request(&session, report)"), report.find("request_pinned(visit, serial, host, &q)")];
+    // Inside the Pando account visit only, which needs Pando selected.
+    started.contains("super::pando_account_visit()")
+        && visit.contains("destination() != Some(ServiceId::Pando) { return None; }")
+        // The saved session first; none, or one that does not parse, sends nothing.
+        && order.iter().all(Option::is_some) && order.windows(2).all(|pair| pair[0] < pair[1])
+        && report.contains("_ => return pando::Answer::Failed,")
+        && report.contains("pando::Session::parse(value.bytes()) else { return pando::Answer::Failed };")
+        // The request belongs to the visit: one current visit at a time, checked at every step.
+        && pinned.contains("Attempt::new(visit, 12)") && pinned.contains("sdk::exchange(&mut a,")
+        && current.contains("(Some(visit), None, None) | (None, Some(visit), None) | (None, None, Some(visit)) => Some(visit),")
+        && check.contains("self.visit.check(current(), self.deadline)")
+}
+
+/// Rulings 994 A6 and 996: nothing is sent while another service is selected or without a
+/// sign-in. The runtime enforces it; this holds the runtime to it, and each guard taken away
+/// is seen.
+#[test]
+fn nothing_is_sent_while_another_service_is_selected_or_without_a_sign_in() {
+    let quickplay = include_str!("../../../runtime/quickplay.rs");
+    let probe = include_str!("../../../runtime/https_probe.rs");
+    assert!(report_is_guarded(VISIT_RS, ACCOUNT_RS, quickplay, probe));
+    // A report started outside the Pando account visit.
+    let broken = between(VISIT_RS, "visit.presence.due(", "Job::Presence(report,").replace("super::pando_account_visit()", "Some(visit)");
+    let unguarded = VISIT_RS.replace(between(VISIT_RS, "visit.presence.due(", "Job::Presence(report,"), &broken);
+    assert!(!report_is_guarded(&unguarded, ACCOUNT_RS, quickplay, probe), "outside the visit");
+    // A Pando account visit while another service is selected.
+    let other = quickplay.replace("destination() != Some(ServiceId::Pando) { return None; }", "false { return None; }");
+    assert!(!report_is_guarded(VISIT_RS, ACCOUNT_RS, &other, probe), "another service selected");
+    // A report without a saved session, or with one that does not parse.
+    for (guard, without) in [("_ => return pando::Answer::Failed,", "_ => Default::default(),"),
+                             ("pando::Session::parse(value.bytes()) else { return pando::Answer::Failed };",
+                              "pando::Session::parse(value.bytes()) else { panic!() };")] {
+        assert!(!report_is_guarded(VISIT_RS, &ACCOUNT_RS.replace(guard, without), quickplay, probe), "{guard}");
+    }
+    // A request that outlives its visit.
+    let outliving = probe.replace("self.visit.check(current(), self.deadline)", "Ok(())");
+    assert!(!report_is_guarded(VISIT_RS, ACCOUNT_RS, quickplay, &outliving), "after the visit");
+    // And in the request itself: another origin's session is refused before anything is built.
+    let other = Session { origin: b"example.net", device: DEVICE, bearer: BEARER };
+    for report in [Report::Playing(Platform::Eden), Report::Offline] { assert!(request(&other, report).is_err()); }
+}
