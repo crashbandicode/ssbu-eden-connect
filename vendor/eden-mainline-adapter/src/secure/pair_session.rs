@@ -985,7 +985,7 @@ impl PairSession {
     }
 
     pub(super) fn can_stream_relay(&self, term: u64) -> bool {
-        self.peer.strong_count() != 0 && self.pending_term.is_none() && self.traffic_term == term
+        self.peer.strong_count() != 0 && self.traffic_term == term
     }
 
     pub(super) fn relay_stream_in_hold(&mut self, lane: &mut StreamLane, now_ms: u64) -> bool {

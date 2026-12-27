@@ -1586,7 +1586,7 @@ impl EndpointPath {
         &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
         packet: &[u8], now: u64, out: &mut [u8],
     ) -> Option<(SocketAddrV4, usize)> {
-        if !self.can_stream(pair, state, leg) {
+        if pair.handover_pending() || !self.can_stream(pair, state, leg) {
             return None;
         }
         self.stream_leg_changed(leg.endpoint);
@@ -1600,7 +1600,7 @@ impl EndpointPath {
         &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
         now: u64, out: &mut [u8],
     ) -> Option<(SocketAddrV4, usize)> {
-        if !self.can_stream(pair, state, leg) {
+        if pair.handover_pending() || !self.can_stream(pair, state, leg) {
             return None;
         }
         self.stream_leg_changed(leg.endpoint);
@@ -1650,6 +1650,7 @@ impl EndpointPath {
     }
 
     /// Authenticate both the current relay envelope and its pair stream.
+    /// A pending handover still accepts in-flight traffic for the installed term.
     /// A zero-length result is an internal acknowledgement or probe.
     pub fn open_stream(
         &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
@@ -1869,6 +1870,22 @@ mod tests {
         assert!(!FrameClass::Control.accepts(&inner), "kind 9 entered the control class");
         let stream = FrameClass::decode(4).expect("relay must recognize the stream class");
         assert!(stream.accepts(&inner));
+        let (roster, scope, consent) = setup();
+        let Installed::Endpoint(mut a) = install(&roster, scope, consent, A) else { panic!("endpoint") };
+        let Installed::Endpoint(mut b) = install(&roster, scope, consent, B) else { panic!("endpoint") };
+        let Installed::Relay(mut c) = install(&roster, scope, consent, C) else { panic!("relay") };
+        let mut wire = [0; MAX_FRAME];
+        assert!(a.wrap(FrameClass::Control, &inner, &mut wire).is_none());
+        // Simulate a malicious grant holder authenticating a mislabeled frame.
+        wire[HEADER..HEADER + inner.len()].copy_from_slice(&inner);
+        let len = a.wrap_prepared(FrameClass::Control, inner.len(), &mut wire).unwrap();
+        let mut forwarding = Forwarding::default();
+        assert!(c.receive(&mut forwarding, A, &wire[..len]).is_none());
+        assert!(forwarding.queue.is_empty());
+        let header = Header { direction: 0, hop: 0, class: FrameClass::Control, sequence: 1, size: inner.len() };
+        wire[HEADER..HEADER + inner.len()].copy_from_slice(&inner);
+        let len = seal(header, scope, &c.send[0], inner.len(), &mut wire).unwrap();
+        assert!(b.unwrap(FrameClass::Control, &wire[..len], &mut [0; MAX_INNER]).is_none());
         inner[5] = 1;
         assert!(!stream.accepts(&inner));
     }
