@@ -2150,10 +2150,9 @@ impl Link {
     /// room takes it as any addressed packet: the socket's broadcast option is not applied
     /// to a copy on either route (Ruling 1004 C).
     fn streamed(&mut self, datagram: &[u8], packet: &[u8], n: usize, own: Option<Ipv4Addr>) -> Option<usize> {
-        let StreamTrace { counts, top, .. } = &mut self.stream;
-        if let Some(sequence) = datagram.get(24..32).and_then(|bytes| bytes.try_into().ok()).map(u64::from_be_bytes) {
-            counts.opened(top, sequence, false);
-        }
+        // The authenticated clear header: sequence at 24..32, term at 32..40.
+        let field = |at: usize| datagram.get(at..at + 8).and_then(|bytes| bytes.try_into().ok()).map(u64::from_be_bytes);
+        if let (Some(sequence), Some(term)) = (field(24), field(32)) { self.stream.opened(sequence, term, n != 0); }
         let wire = packet.get(..n).filter(|wire| wire.first() == Some(&PACKET))?;
         let route = RoomAddressing::endpoints(wire)?;
         (!route.broadcast && self.address == Some(*route.from.ip()) && own == Some(*route.to.ip())).then_some(())?;
@@ -2733,6 +2732,7 @@ impl Pairs {
         let inbox = self.inbox.drops();
         for (index, link) in self.links.iter_mut().enumerate() {
             link.trace.lines(index, inbox, now, line);
+            link.stream.counts.holds = u32::try_from(link.session.stream_holds()).unwrap_or(u32::MAX);
             link.stream.line(Some(index), now, line);
         }
         self.stream.line(None, now, line);
@@ -4058,6 +4058,7 @@ impl Pairs {
             // the host path by the same fallback as a route that failed. The drain's fence
             // holds for it as for the ACK wait below: a hand-over's leg is not revoked.
             if let Some((to, n)) = link.session.stream_ack(&mut frame[..], now) {
+                bump(&mut link.stream.counts.acks);
                 link.send_direct(to, &frame[..n], send);
             }
             let draining = || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member));

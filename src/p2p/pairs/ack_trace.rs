@@ -58,10 +58,10 @@ pub(crate) struct StreamCounts {
     pub(crate) sent: u32,
     /// Stream copies from the member handed to the room.
     pub(crate) received: u32,
-    /// Stream sequences skipped over when a higher one opened (a lost bare
-    /// acknowledgement counts too).
+    /// Highest accepted stream sequence minus the frames accepted, per term, summed (21:39Z
+    /// review point 14). A lost bare acknowledgement counts too; a late frame lowers it.
     pub(crate) missing: u32,
-    /// Stream frames that opened below the highest one already seen.
+    /// Copies handed to the room that opened below the highest sequence already accepted.
     pub(crate) late: u32,
     /// Addressed copies given to the host's queue.
     pub(crate) hub: u32,
@@ -69,28 +69,20 @@ pub(crate) struct StreamCounts {
     pub(crate) single: u32,
     /// Stream stalls that sent the pair back to the host path.
     pub(crate) stalls: u32,
-}
-
-impl StreamCounts {
-    /// An authenticated stream frame of `sequence` opened; `data` whether it carried a copy.
-    pub(super) fn opened(&mut self, top: &mut u64, sequence: u64, data: bool) {
-        if sequence > *top {
-            self.missing = self.missing.wrapping_add(sequence.saturating_sub(top.saturating_add(1)).min(u64::from(u32::MAX)) as u32);
-            *top = sequence;
-        } else {
-            bump(&mut self.late);
-        }
-        if data { bump(&mut self.received); }
-    }
+    /// Frames without a copy this end sent on the stream lane: bare acknowledgements and
+    /// the hold's probes.
+    pub(crate) acks: u32,
+    /// The core's hold count for this pair (`stream_holds`), read when the line is written.
+    pub(crate) holds: u32,
 }
 
 /// `p2p links stream link=<i|host> sent=.. received=.. missing=.. late=.. hub=.. single=..
-/// stalls=..`, cumulative. No address, identity or payload.
+/// stalls=.. acks=.. holds=..`, cumulative. No address, identity or payload.
 pub(crate) fn stream_line(link: Option<usize>, c: &StreamCounts) -> String {
     let link = link.map_or_else(|| "host".to_owned(), |index| index.to_string());
     format!(
-        "p2p links stream link={link} sent={} received={} missing={} late={} hub={} single={} stalls={}",
-        c.sent, c.received, c.missing, c.late, c.hub, c.single, c.stalls,
+        "p2p links stream link={link} sent={} received={} missing={} late={} hub={} single={} stalls={} acks={} holds={}",
+        c.sent, c.received, c.missing, c.late, c.hub, c.single, c.stalls, c.acks, c.holds,
     )
 }
 
@@ -98,13 +90,30 @@ pub(crate) fn stream_line(link: Option<usize>, c: &StreamCounts) -> String {
 #[derive(Debug, Default)]
 pub(super) struct StreamTrace {
     pub(super) counts: StreamCounts,
-    /// The highest stream sequence that opened from the member.
-    pub(super) top: u64,
+    /// The highest stream sequence accepted from the member in `term`.
+    top: u64,
+    /// The newest term a stream frame from the member opened in.
+    term: u64,
     shown: StreamCounts,
     next_ms: u64,
 }
 
 impl StreamTrace {
+    /// An authenticated stream frame of `sequence` in `term` opened; `data` whether it
+    /// carried a copy. Each term's sequence starts at 1: a newer term starts `top` over; a
+    /// frame of an older term, or below `top`, is one counted missing that came after all.
+    pub(super) fn opened(&mut self, sequence: u64, term: u64, data: bool) {
+        if term > self.term { (self.term, self.top) = (term, 0); }
+        if term == self.term && sequence > self.top {
+            let gap = sequence.saturating_sub(self.top.saturating_add(1)).min(u64::from(u32::MAX)) as u32;
+            self.counts.missing = self.counts.missing.saturating_add(gap);
+            self.top = sequence;
+            return;
+        }
+        self.counts.missing = self.counts.missing.saturating_sub(1);
+        if data { bump(&mut self.counts.late); }
+    }
+
     pub(super) fn line(&mut self, link: Option<usize>, now: u64, line: &mut dyn FnMut(&str)) {
         if self.counts != self.shown && now >= self.next_ms {
             (self.shown, self.next_ms) = (self.counts, now.saturating_add(ACK_TRACE_MS));
@@ -271,20 +280,26 @@ mod tests {
     #[test]
     fn the_stream_line_counts_gaps_and_late_frames_and_names_nobody() {
         let mut trace = StreamTrace::default();
-        // 1, 2, then 5 (3 and 4 missing), then 4 late, then a bare acknowledgement 6.
-        for (sequence, data) in [(1, true), (2, true), (5, true), (4, true), (6, false)] {
-            trace.counts.opened(&mut trace.top, sequence, data);
+        // Term 7: 1, 2, then 5 (3 and 4 missing), then 4 late (one missing less), then a
+        // bare acknowledgement 6, then a bare acknowledgement 3 that came late (not a late
+        // copy, still one missing less).
+        for (sequence, data) in [(1, true), (2, true), (5, true), (4, true), (6, false), (3, false)] {
+            trace.opened(sequence, 7, data);
         }
-        let c = trace.counts;
-        assert_eq!((c.received, c.missing, c.late, trace.top), (4, 2, 1, 6));
+        assert_eq!((trace.counts.missing, trace.counts.late, trace.top), (0, 1, 6));
+        // A hand-over: term 8 starts at 1 again; 1 and 3 (2 missing); a term-7 copy that
+        // was missing comes after (late, one missing less); 2 then fills the gap.
+        trace.counts.missing = 5;
+        for (sequence, term) in [(1, 8), (3, 8), (9, 7), (2, 8)] { trace.opened(sequence, term, true); }
+        assert_eq!((trace.counts.missing, trace.counts.late, trace.top, trace.term), (4, 3, 3, 8));
         let mut lines = Vec::new();
         trace.line(Some(0), 1_000, &mut |text| lines.push(text.to_owned()));
-        trace.counts.sent = 3;
+        (trace.counts.sent, trace.counts.acks, trace.counts.holds) = (3, 2, 1);
         trace.line(Some(0), 1_001, &mut |text| lines.push(text.to_owned()));
         trace.line(None, 6_000, &mut |text| lines.push(text.to_owned()));
         assert_eq!(lines, [
-            "p2p links stream link=0 sent=0 received=4 missing=2 late=1 hub=0 single=0 stalls=0",
-            "p2p links stream link=host sent=3 received=4 missing=2 late=1 hub=0 single=0 stalls=0",
+            "p2p links stream link=0 sent=0 received=0 missing=4 late=3 hub=0 single=0 stalls=0 acks=0 holds=0",
+            "p2p links stream link=host sent=3 received=0 missing=4 late=3 hub=0 single=0 stalls=0 acks=2 holds=1",
         ]);
         assert!(lines.iter().all(|text| !text.contains("refus")));
     }
