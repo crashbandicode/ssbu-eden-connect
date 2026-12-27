@@ -1024,7 +1024,7 @@ impl Attempt {
     ///
     #[inline(never)]
     fn hand_over(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
-        if !self.host || self.stopped || self.leaving.is_some() || self.hub.restored() { return false; }
+        if !crate::p2p::handover::CREATOR_HANDS_OVER || !self.host || self.stopped || self.leaving.is_some() || self.hub.restored() { return false; }
         let now = now_ms();
         let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
         let Some(room) = self.room.as_mut() else { return false };

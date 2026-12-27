@@ -111,6 +111,8 @@ impl<'a> Fields<'a> {
 }
 struct Member {
     peer: Option<PeerID>,
+    /// One final native Destroy for this seated connection, if it was not queued.
+    close_destroy: bool,
     nick: Vec<u8>,
     ip: Ip,
     game: Vec<u8>,
@@ -487,6 +489,7 @@ impl<S: Socket> Server<S> {
             port, seats, access,
             members: vec![Member {
                 peer: None,
+                close_destroy: false,
                 nick: nick.as_bytes().to_vec(),
                 ip: HOST_IP,
                 game: crate::model::game_info()[1..].to_vec(),
@@ -575,6 +578,7 @@ impl<S: Socket> Server<S> {
         }
         self.members.push(Member {
             peer: Some(peer),
+            close_destroy: false,
             nick: nick.to_vec(),
             ip,
             game: vec![0; 16],
@@ -867,7 +871,55 @@ impl<S: Socket> Server<S> {
         }
     }
     pub fn send_room(&mut self, w: &[u8]) -> bool {
-        self.route(None, w).is_some()
+        let sent = self.route(None, w).is_some();
+        if !sent && w.starts_with(&[6, 5]) {
+            // The worker ends the session on a failed reliable send. Keep the AP's
+            // exact unsent Destroy for its current recipient until that close.
+            if let Some(message) = crate::ldn::Message::read(w) { self.remember_destroy(message); }
+        }
+        sent
+    }
+
+    pub fn has_unsent_destroy(&self) -> bool { self.members.iter().any(|member| member.close_destroy) }
+
+    fn remember_destroy(&mut self, message: crate::ldn::Message<'_>) {
+        if message.body != crate::ldn::Body::Destroy || message.broadcast || message.source != self.address() { return; }
+        if let Some(member) = self.members.iter_mut().find(|m| m.peer.is_some() && m.ip == message.destination) {
+            member.close_destroy = true;
+        }
+    }
+
+    /// Explicit creator Leave can precede the game's DestroyNetwork. Finish only
+    /// this room's own AP. A Destroy already queued by the game is not repeated.
+    pub fn finish_native_ap(&mut self, control: &mut crate::ldn::Control) {
+        if control.ip() != self.address() { return; }
+        if control.state() == crate::ldn::State::Created { let _ = control.destroy(); }
+        control.host_updates(|message| self.remember_destroy(message));
+    }
+
+    /// Voluntary creator close while the same Local Wireless visit still owns I/O.
+    /// Channel zero orders Destroy before CloseRoom. DisconnectLater preserves its
+    /// reliable prefix until acknowledged. Service ENet only, without game dispatch.
+    pub fn close_ordered(&mut self, mut live: impl FnMut(&mut S) -> bool) {
+        let source = self.address();
+        for member in &mut self.members {
+            let Some(id) = member.peer else { continue };
+            if !std::mem::take(&mut member.close_destroy) { continue; }
+            let mut wire = [0; 15];
+            let destroy = crate::ldn::Message { source, destination: member.ip, broadcast: false, body: crate::ldn::Body::Destroy };
+            if let Some(n) = destroy.write(&mut wire) {
+                // Bounded terminal traffic, like the close reply below: one fixed
+                // packet for this member, even if gameplay used all reliable credit.
+                let _ = self.host.peer_mut(id).send(0, &rusty_enet::Packet::reliable(&wire[..n]));
+            }
+        }
+        self.close();
+        while self.members.iter().filter_map(|m| m.peer).any(|id| self.host.peer(id).state() == rusty_enet::PeerState::DisconnectLater)
+            && live(self.host.socket_mut())
+        {
+            if self.host.service().is_err() { break; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     pub fn flush(&mut self) {
         self.host.flush()
@@ -1950,6 +2002,28 @@ mod tests {
         assert!(full.heard.iter().all(|heard| heard.get() == 0));
     }
 
+    /// Drive each station through its first terminal event; that event must see
+    /// its native association already ended by exactly one delivered Destroy.
+    fn receive_close(guests: &mut [crate::client::Client<UdpSocket>], stations: &mut [crate::ldn::Control], counts: &mut [usize]) -> bool {
+        use crate::client::State;
+        for ((guest, station), count) in guests.iter_mut().zip(stations).zip(counts) {
+            if matches!(guest.state, State::End(_)) { continue; }
+            guest.tick_room(|| true, |wire, _| {
+                let msg = Message::read(wire)?;
+                if msg.body == crate::ldn::Body::Destroy {
+                    station.station_update(Instant::now(), &msg).unwrap();
+                    *count += 1;
+                }
+                None
+            });
+            guest.flush_room();
+            if let State::End(reason) = guest.state {
+                assert_eq!((reason, *count, station.state()), ("room_closed", 1, crate::ldn::State::Station));
+            }
+        }
+        guests.iter().any(|guest| !matches!(guest.state, State::End(_)))
+    }
+
     /// The creator's full close must retain ENet until a station that missed the
     /// first Destroy can receive the reliable retry on channel zero before CloseRoom.
     #[test]
@@ -1969,31 +2043,49 @@ mod tests {
         let mut expected = [0; 15];
         lost.write(&mut expected).unwrap();
         let mut datagram = [0; rusty_enet::MTU_MAX];
-        loop {
-            let (n, _) = guests[0].socket_mut().recv_from(&mut datagram).unwrap();
-            if datagram[..n].windows(expected.len()).any(|w| w == expected) { break; }
-        }
         let start = Instant::now();
-        let mut receive = || {
-            for ((guest, station), count) in guests.iter_mut().zip(&mut stations).zip(&mut destroys) {
-                if matches!(guest.state, State::End(_)) { continue; }
-                guest.tick_room(|| true, |wire, _| {
-                    let msg = Message::read(wire)?;
-                    if msg.body == Body::Destroy {
-                        station.station_update(Instant::now(), &msg).unwrap();
-                        *count += 1;
-                    }
-                    None
-                });
-                guest.flush_room();
+        loop {
+            match guests[0].socket_mut().recv_from(&mut datagram) {
+                Ok((n, _)) if datagram[..n].windows(expected.len()).any(|w| w == expected) => break,
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
+                Err(e) => panic!("{e}"),
             }
-            start.elapsed() < Duration::from_millis(crate::p2p::pairs::LINGER_MS)
-        };
-        server.close();
+            assert!(start.elapsed() < LINGER, "first Destroy never reached the socket");
+        }
+        let mut receive = || receive_close(&mut guests, &mut stations, &mut destroys) && start.elapsed() < LINGER;
+        server.close_ordered(|_| receive());
         drop(server);
         while receive() { std::thread::sleep(Duration::from_millis(1)); }
         assert_eq!(destroys, vec![1; guests.len()]);
         assert!(guests.iter().all(|guest| guest.state == State::End("room_closed")));
+    }
+
+    #[test]
+    fn explicit_creator_leave_and_queue_pressure_preserve_one_destroy_per_seat() {
+        let Full { mut server, mut host_game, mut guests, mut stations, .. } = Full::new();
+        // The first game Destroy cannot use normal credit. The same close path also
+        // handles an explicit Leave that arrives before DestroyNetwork was drained.
+        let mut pressure = Vec::new();
+        for size in [65_536, 128] {
+            let data = vec![0; size];
+            while let Some(packet) = server.budget.packet(&data) { pressure.push(packet); }
+        }
+        let first = stations[0].ip();
+        let mut failed = [0; 15];
+        crate::ldn::Message { source: server.address(), destination: first, broadcast: false, body: crate::ldn::Body::Destroy }.write(&mut failed).unwrap();
+        assert!(!server.send_room(&failed));
+        assert!(server.has_unsent_destroy());
+        server.finish_native_ap(&mut host_game);
+        server.finish_native_ap(&mut host_game);
+        let mut count = vec![0; guests.len()];
+        let start = Instant::now();
+        let mut receive = || receive_close(&mut guests, &mut stations, &mut count) && start.elapsed() < LINGER;
+        server.close_ordered(|_| receive());
+        while receive() { std::thread::sleep(Duration::from_millis(1)); }
+        assert!(!server.has_unsent_destroy());
+        assert_eq!(count, vec![1; guests.len()]);
+        assert!(guests.iter().all(|guest| guest.state == crate::client::State::End("room_closed")));
     }
 
     /// A member that leaves a full room by code does not end it for the others.

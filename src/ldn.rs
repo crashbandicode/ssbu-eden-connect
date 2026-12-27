@@ -441,6 +441,8 @@ impl Control {
             body: Body::Connect(&association.node),
         })
     }
+    pub(crate) fn association_host(&self) -> Option<Ip> { self.association.as_ref().map(|peer| peer.host) }
+
     /// State publication is separate from the game's subsequent challenger approval.
     pub fn station_update(&mut self, now: std::time::Instant, msg: &Message<'_>) -> Result<(), &'static str> {
         let Some(peer) = self.association.as_ref() else {

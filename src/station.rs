@@ -135,6 +135,19 @@ impl<N: Notify> Service<N> {
         observe(&self.worker.control);
         (reply, self.complete(now))
     }
+    /// The room itself has closed. A station already told by its AP has no
+    /// association. Any station still attached (including to another member's
+    /// AP) must see its native network end before the room state is retired.
+    pub fn room_closed(&mut self, now: Instant, observe: impl FnOnce(&crate::ldn::Control)) {
+        let control = &self.worker.control;
+        let Some(source) = control.association_host() else { return };
+        let destroy = crate::ldn::Message { source, destination: control.ip(), broadcast: false, body: crate::ldn::Body::Destroy };
+        let mut wire = [0; 15];
+        if let Some(n) = destroy.write(&mut wire) {
+            self.receive(now, &wire[..n], &mut [], |_| (), observe);
+        }
+    }
+
     pub fn disconnect(&mut self) -> Result<(), u32> {
         if self.pending.is_some() {
             return Err(BAD_STATE);
@@ -240,6 +253,35 @@ mod tests {
             assert!(s.final_wire().unwrap().is_none());
         }
     }
+    #[test]
+    fn terminal_room_close_ends_the_current_native_association_once() {
+        use crate::ldn::{Body, Control, Message, State};
+        let now = Instant::now();
+        for wire_first in [false, true] {
+            let mut station = Service::new(1, [192, 168, 1, 2], Bell);
+            let mut ap = Control::new([192, 168, 1, 3]); // A member can host the native AP.
+            ap.initialize();
+            ap.open_ap().unwrap();
+            let mut cfg = [0; 32];
+            cfg[18] = crate::model::RoomSeats::BY_CODE.get();
+            ap.create_from_config(&cfg, &[0; 68], &[0; 48], [1; 16]).unwrap();
+            station.worker.control.initialize();
+            station.worker.control.open_station().unwrap();
+            ap.host_request(&station.worker.control.begin_connect(now, ap.network().unwrap(), &[0; 48], 1).unwrap());
+            ap.host_updates(|m| station.worker.control.station_update(now, &m).unwrap());
+            let mut destroyed = 0;
+            if wire_first {
+                let mut wire = [0; 15];
+                Message { source: ap.ip(), destination: station.worker.control.ip(), broadcast: false, body: Body::Destroy }.write(&mut wire).unwrap();
+                station.receive(now, &wire, &mut [], |_| (), |c| { assert_eq!(c.state(), State::Station); destroyed += 1; });
+            }
+            station.room_closed(now, |c| { assert_eq!(c.state(), State::Station); destroyed += 1; });
+            station.room_closed(now, |_| panic!("association already ended"));
+            assert_eq!(destroyed, 1);
+            assert!(station.take_wire().is_none());
+        }
+    }
+
     #[test]
     fn connect_waiter_sees_published_sync_before_success() {
         use crate::ldn::{State, Body, Message};

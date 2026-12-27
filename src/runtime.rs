@@ -496,6 +496,33 @@ fn depart(c: &mut Client<Udp>) {
     }
 }
 
+/// Finish a live creator's reliable room channel before retiring game I/O. The scene
+/// exit path retains its terminal-only socket filter and immediate revocation.
+#[inline(never)]
+fn close_creator(session: &mut Session) -> bool {
+    let Session::Host(server, _) = session else { return false };
+    let socket = server.socket_mut();
+    if matches!(socket.4, p2p::Gate::Open) || !normal_io() || !local_scene::MODE.permits(Some(socket.1)) {
+        return false;
+    }
+    keep_joined(server);
+    game::finish_creator(server);
+    let start = dashboard::tick();
+    server.close_ordered(|socket| {
+        socket.5.refill();
+        normal_io() && local_scene::MODE.permits(Some(socket.1))
+            && dashboard::tick().wrapping_sub(start) < crate::closing::FINISH_TICKS
+    });
+    true
+}
+
+fn finish_creator_before_release(session: &mut Option<Session>) {
+    if session.as_mut().is_some_and(close_creator) {
+        drop(session.take());
+        socket_error_summary();
+    }
+}
+
 // End a room before summarizing its errors, including any failure during close.
 fn leave_room(session: &mut Option<Session>) {
     if let Some(mut old) = session.take() {
@@ -979,6 +1006,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
         let visit = local_scene::MODE.visit().ok_or("unavailable: not in local wireless")?;
         // restriction: NATIVE-GUARD
         if !game::available() { return Err("unavailable: guard"); }
+        finish_creator_before_release(session);
         game::actions::terminate();
         game::retire();
         if let Some(to) = to { room_status::publish(Status::Connecting(to)); }
@@ -991,6 +1019,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
     };
     let started = match cmd {
         Command::Leave => {
+            finish_creator_before_release(session);
             game::actions::terminate();
             local_scene::clear();
             game::retire();
@@ -1420,6 +1449,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     // A room by code has no password: a seat proof its host did not accept
                     // reads as the join that could not be verified.
                     State::End("wrong_password") if by_code => room_error(crate::p2p::state::End::Unverified.token()),
+                    State::End(reason @ ("room_closed" | "disconnected")) if by_code && matches!(prev, State::Joined(_)) && matches!(c, Session::Guest(..)) => {
+                        game::closed_station(epoch);
+                        room_error(reason);
+                    }
                     State::End(reason) => room_error(reason),
                     _ => (),
                 }
@@ -1480,9 +1513,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
             if let Some(reason)=failure { editor::release_native(); room_status::publish(Status::Failed(reason)); }
             if failure.is_some() || matches!(state, State::End(_)) {
+                let pending_destroy = matches!(c, Session::Host(server, _) if server.has_unsent_destroy());
+                let closed = pending_destroy && close_creator(c);
                 game::actions::terminate();
                 game::retire();
-                c.leave();
+                if !closed { c.leave(); }
                 if p2p_failure.is_none() && !cancelled { end_attempt(&mut attempt, &mut session, &mut routing); }
                 session = None;
                 local_scene::clear();

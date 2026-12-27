@@ -72,6 +72,20 @@ pub(super) fn admit(epoch: NonZeroU32, ip: Ip, notice: Notice) {
     }));
 }
 pub(super) fn warm(){drop(LIVE.lock().unwrap());}
+/// A creator may leave explicitly while its game's native AP is still open.
+pub(super) fn finish_creator(server: &mut crate::server::Server<Udp>) {
+    if let Some(l) = LIVE.lock().unwrap().as_mut().filter(|l| l.epoch.get() == ADMISSION.epoch()) {
+        server.finish_native_ap(&mut l.service.worker.control);
+    }
+}
+
+/// Only for a terminal, previously joined room. The transport has already
+/// chosen End, so this cannot run on an in-place move to an Eden successor.
+pub(super) fn closed_station(epoch: u32) {
+    if let Some(l) = LIVE.lock().unwrap().as_mut().filter(|l| l.epoch.get() == epoch) {
+        l.service.room_closed(Instant::now(), |control| l.notice.observe(control));
+    }
+}
 pub(super) fn retire() {
     OWNER.retire();
     sockets::retire();

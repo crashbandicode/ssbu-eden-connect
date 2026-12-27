@@ -661,7 +661,7 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     if positive {WAITING.seen(visit.get(),now);} else {WAITING.revoked();}
     // The native waiting room: the creator's hold of the control that hands a room by code
     // over. The pad's state and atomics only; the room worker decides what a hold means.
-    if name==b"info_waiting" {
+    if crate::p2p::handover::CREATOR_HANDS_OVER && name==b"info_waiting" {
         crate::game_integration::smash::handover_input::HOLD.sample(safe && buttons() & crate::game_integration::smash::handover_input::BUTTON != 0, super::mode_provider::now_ms());
     }
     let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};
