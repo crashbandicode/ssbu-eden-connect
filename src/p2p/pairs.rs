@@ -4664,17 +4664,20 @@ mod tests {
 
     impl Room {
         /// A hosted room with `guests` members that proved the code and joined.
-        fn of(guests: u8) -> Self {
+        fn of(guests: u8) -> Self { Self::seated(4, guests) }
+
+        /// A hosted room of `capacity` seats (the creator included) with `guests` members.
+        fn seated(capacity: u8, guests: u8) -> Self {
             let mut seed = 0u32;
             let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
-            let host = Host::with_capacity(0, &mut crypto, 4).unwrap();
+            let host = Host::with_capacity(0, &mut crypto, capacity).unwrap();
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
                 topology: None, recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(), lag: 0, jitter: 0, loss: 0, late: Vec::new(), dice: 0x2545_f491,
             };
             for number in 1..=guests { room.join(number); }
-            assert!(room.members.iter().all(|member| member.pairs.capacity() == 4));
+            assert!(room.members.iter().all(|member| member.pairs.capacity() == capacity));
             room
         }
 
@@ -7425,8 +7428,10 @@ mod tests {
 
     impl Room {
         /// A room of `guests` with the stand-in checks and the room's real last state.
-        fn planned(guests: u8) -> Self {
-            let mut room = Room::of(guests);
+        fn planned(guests: u8) -> Self { Self::planned_at(4, guests) }
+
+        fn planned_at(capacity: u8, guests: u8) -> Self {
+            let mut room = Room::seated(capacity, guests);
             room.live = Some(Arc::new(()));
             room.settle();
             for member in &mut room.members { member.pairs.witness = Box::new(Checks); }
@@ -7534,7 +7539,11 @@ mod tests {
         /// A planned room of `guests` on the stand-in seams of stage 3b, and what their
         /// retained sets did.
         fn staged(guests: u8, boundary: bool, refuse: Option<usize>) -> (Self, Arc<Mutex<Kept>>) {
-            let mut room = Room::planned(guests);
+            Self::staged_at(4, guests, boundary, refuse)
+        }
+
+        fn staged_at(capacity: u8, guests: u8, boundary: bool, refuse: Option<usize>) -> (Self, Arc<Mutex<Kept>>) {
+            let mut room = Room::planned_at(capacity, guests);
             let kept = Arc::new(Mutex::new(Kept::default()));
             let refuse = refuse.map(|index| room.members[index].id);
             for member in &mut room.members { member.pairs.witness = Box::new(Staged { kept: kept.clone(), boundary, refuse, bounded: true }); }
@@ -9847,4 +9856,59 @@ mod tests {
         // queue's own slots.
         assert!(queued <= 3 * (crate::p2p::gate::STANDBY_BYTES + 1024), "queues {queued} bytes");
     }
-}
+
+    /// One staged hand-over at `capacity` seats with `guests` members, all of it on this thread's
+    /// counter (every console's stage, retained set and links, and the harness's own traffic: an
+    /// upper bound for the room). Returns the peak up to the candidate's lease (the window of
+    /// `STAGED_HEAP_AT_FOUR`), the peak until every other member follows the successor (its
+    /// server's peers and stream state included), and the bytes of one full standby queue per
+    /// member.
+    fn staged_heap(capacity: u8, guests: u8) -> (usize, usize, usize) {
+        let members = usize::from(guests);
+        let (mut room, _kept) = Room::staged_at(capacity, guests, true, None);
+        HEAP.with(|heap| heap.set((0, 0, true)));
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| (0..members).any(|index| room.succession(index).lease.is_some()));
+        assert_eq!(driver.signed, 1);
+        let (live, staged, _) = HEAP.with(|heap| heap.get());
+        // Each member's standby queue at its bound, while the stages hold (as at four).
+        HEAP.with(|heap| heap.set((live, live, true)));
+        let old = crate::p2p::gate::Admitted::default();
+        let queues: Vec<_> = room.members.iter().map(|member| {
+            let peers: Vec<SocketAddrV4> = member.pairs.staging().unwrap();
+            let standby = crate::p2p::gate::Standby::new(&peers).unwrap();
+            for _ in 0..crate::p2p::gate::STANDBY_HELD { assert!(standby.offer(&old, peers[0], &[7; rusty_enet::MTU_MAX + 1])); }
+            standby
+        }).collect();
+        let (_, queued_peak, _) = HEAP.with(|heap| heap.get());
+        drop(queues);
+        // Then the successor takes the room and every other member follows it.
+        HEAP.with(|heap| heap.set((live, staged, true)));
+        let host = (0..members).find(|&index| room.succession(index).lease.is_some()).unwrap();
+        assert!(room.takes(host, true));
+        room.run(&mut driver, |room| (0..members).filter(|&index| index != host).all(|index| room.succession(index).host.is_some()));
+        assert!((0..members).filter(|&index| index != host).all(|index| room.succession(index).host.is_some()), "every member follows");
+        let (_, followed, _) = HEAP.with(|heap| heap.replace((0, 0, false)));
+        (staged, followed, (queued_peak - live) / members)
+    }
+
+    /// Ruling 1011 (R1): an SSC console can be a member, and the successor, of an Eden room of
+    /// eight seats (`runtime.rs` passes the room's own capacity). The same measurement as at four,
+    /// at eight: seven pairs, every stage and retained set, the successor's server with seven
+    /// followers and the stream state of core ebb6135. The counter sees the whole room, so the
+    /// share per console is calculated (room peak / seats); one standby queue is measured.
+    #[test]
+    fn a_staged_hand_over_at_capacity_eight_stays_within_256_kib_of_the_four_seat_host_per_console() {
+        let (staged4, followed4, queue4) = staged_heap(4, 3);
+        let (staged8, followed8, queue8) = staged_heap(8, 7);
+        let four = followed4.max(staged4) / 4 + queue4;
+        let eight = followed8.max(staged8) / 8 + queue8;
+        eprintln!("hand-over heap at 4: staged {staged4} B, until followed {followed4} B, one standby queue {queue4} B, per console {four} B");
+        eprintln!("hand-over heap at 8: staged {staged8} B, until followed {followed8} B, one standby queue {queue8} B, per console {eight} B");
+        assert!(staged4 <= STAGED_HEAP_AT_FOUR, "four-seat staged peak {staged4} bytes");
+        assert!(eight <= four + 256 * 1024, "per console at eight {eight} B against {four} B at four");
+        // And if the whole room's heap sat on the successor's console (the counter cannot split it).
+        let (whole4, whole8) = (followed4.max(staged4) + queue4, followed8.max(staged8) + queue8);
+        assert!(whole8 <= whole4 + 256 * 1024, "whole room at eight {whole8} B against {whole4} B at four");
+    }}
