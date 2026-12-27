@@ -6,6 +6,10 @@ pub(super) struct Replay {
 }
 
 impl Replay {
+    pub(super) fn used(&self) -> bool {
+        self.seen != 0
+    }
+
     pub(super) fn might_accept(&self, seq: u64) -> bool {
         self.high.checked_sub(seq).is_none_or(|back| back < 64 && self.seen & (1 << back) == 0)
     }

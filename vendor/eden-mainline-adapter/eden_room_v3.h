@@ -534,7 +534,8 @@ enum { EDEN_ROOM_M3B_PAIR_MARKER_LEN = EDEN_ROOM_M2_PAIR_OVERHEAD + 8 };
 
 /* Direct stream sends are single-use. On OK, result gives the
  * UDP destination and byte count. NO_RESULT on seal permits a hub copy.
- * On open, result kind 7 has the proxy length (0 for feedback), authenticated
+ * Stream ack also services the direct hold probe on the existing turn.
+ * On open, result kind 7 has the proxy length (0 for feedback or probe), authenticated
  * sequence in first_sequence and term in incarnation. Only direct ingress
  * is accepted. Open needs up to EDEN_ROOM_M2_PAIR_PAYLOAD_MAX bytes scratch. */
 #define EDEN_ROOM_M3B_STREAM_PAYLOAD_MAX (EDEN_ROOM_M2_PAIR_PAYLOAD_MAX - 8u)
@@ -543,6 +544,9 @@ uint32_t eden_room_m3b_pair_stream_seal(eden_room_m2_pair*, const uint8_t* packe
 uint32_t eden_room_m3b_pair_stream_ack(eden_room_m2_pair*, uint8_t* out, size_t capacity,
     eden_room_m2_result*, uint64_t now_ms);
 uint32_t eden_room_m3b_pair_stream_stalled(const eden_room_m2_pair*, uint64_t now_ms);
+/* Worker monotonic time of an authenticated progress sample. NO_RESULT leaves out untouched. */
+uint32_t eden_room_m3b_pair_stream_last_progress(const eden_room_m2_pair*, uint64_t* out);
+uint64_t eden_room_m3b_pair_stream_holds(const eden_room_m2_pair*);
 uint32_t eden_room_m3b_open_pair_packet(eden_room_m2_pair*, const eden_dht_endpoint* direct,
     const uint8_t*, size_t, uint8_t*, size_t, eden_room_m2_result*, uint64_t now_ms);
 uint32_t eden_room_m3b_open_replacement_packet(eden_room_m2_pair*, const eden_room_m3b_retained_pairs*,

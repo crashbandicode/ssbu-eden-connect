@@ -643,6 +643,24 @@ pub unsafe extern "C" fn eden_room_m3b_pair_stream_stalled(pointer: *const PairS
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_stream_last_progress(
+    pointer: *const PairSession, output: *mut u64,
+) -> u32 {
+    let Some(pair) = (unsafe { pointer.as_ref() }) else { return INVALID; };
+    if output.is_null() {
+        return INVALID;
+    }
+    let Some(at) = pair.stream_last_progress() else { return NO_RESULT; };
+    unsafe { output.write(at) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_stream_holds(pointer: *const PairSession) -> u64 {
+    unsafe { pointer.as_ref() }.map_or(0, PairSession::stream_holds)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m2_open_packet(
     pointer: *mut PairSession,
     direct: *const Endpoint,
