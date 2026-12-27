@@ -281,6 +281,13 @@ mod tests {
     const HOOKS_AT_17E10BE: usize = 10;
 
     #[test]
+    fn a_station_marker_with_an_empty_declared_string_leaves_the_frame_alone() {
+        let mut body = vec![0, 0];
+        body.extend_from_slice(LOCAL.as_bytes());
+        assert_eq!(run(&frame(0x0b, 1, &body, None), &|_| None), None);
+    }
+
+    #[test]
     fn everything_else_is_sent_as_the_title_wrote_it() {
         let station = register(&[LOCAL]);
         // Other protocols and methods, a response, public or natf=0 stations, no station.

@@ -837,6 +837,24 @@ mod tests {
         assert_eq!(routes.convert(OWNER, Ipv4Addr::UNSPECIFIED), Conversion::Refused);
     }
     #[test]
+    fn a_named_secure_station_reaches_only_the_current_visits_pinned_endpoint() {
+        let routes = PandoRoutes::new();
+        assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
+        let generation = routes.record_handoff(OWNER, AUTH, 12345).unwrap();
+        for name in ["s.nintendo.net", "nintendo.com", "s.nintendowifi.net", "s.nintendo.co.jp"] {
+            assert_eq!(routes.station_name(OWNER, name.as_bytes()), Some(AUTH));
+            let stream = routes.stream(OWNER, name, 12345).unwrap();
+            assert_eq!(stream.address, SocketAddrV4::new(AUTH, 12345));
+            assert_eq!(stream.station, generation);
+            assert_eq!(routes.stream_url(OWNER, &format!("https://{name}:12345/")), Some(stream));
+            assert!(routes.stream(OWNER, name, 54321).is_none());
+        }
+        assert!(routes.station_name(OWNER, b"notnintendo.net").is_none());
+        assert!(routes.clear(OWNER));
+        assert!(routes.stream(OWNER, "s.nintendo.net", 12345).is_none());
+    }
+
+    #[test]
     fn the_station_parser_maps_only_the_exact_auth_name_of_the_owning_visit() {
         let name = super::super::AUTH_NAME.to_bytes();
         let routes = PandoRoutes::new();
