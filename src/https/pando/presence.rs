@@ -213,6 +213,8 @@ const INI_LIMIT: usize = 4096;
 /// `#` start a comment line; section and key names are compared without case.
 pub(crate) fn platform_override(text: &[u8]) -> Option<Place> {
     let text = std::str::from_utf8(text).ok()?;
+    // An editor's byte-order mark before the first line is not part of it.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut in_pando = false;
     for line in text.split('\n') {
         let line = line.trim();
@@ -240,8 +242,11 @@ pub(crate) fn read_override(root: &Path) -> Option<Place> {
     let mut file = match fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let _ = fs::OpenOptions::new().write(true).create_new(true).open(&path)
-                .and_then(|mut file| io::Write::write_all(&mut file, INI_DEFAULT.as_bytes()));
+            // The Switch's card file is created with its length before the write
+            // (`store::reserve`); a default that could not be written whole is taken away again.
+            let written = crate::https::store::reserve(&path, INI_DEFAULT.len())
+                .map(|mut file| io::Write::write_all(&mut file, INI_DEFAULT.as_bytes()));
+            if let Ok(Err(_)) = written { let _ = crate::https::store::remove(&path); }
             return None;
         }
         Err(_) => return None,

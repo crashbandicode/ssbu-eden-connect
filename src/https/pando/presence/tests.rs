@@ -386,3 +386,23 @@ fn the_visit_records_a_report_as_sent_only_on_a_200_and_as_missed_when_it_could_
     let dropped = VISIT_RS.replace("visit.presence.outcome(now, report, delivery);", "");
     assert!(!outcome_is_recorded(&dropped), "an answer is recorded");
 }
+
+/// Ruling 1015 A: the ini as a player's editor leaves it, and as the Switch's card takes it.
+#[test]
+fn a_byte_order_mark_is_not_part_of_the_ini_and_the_default_is_created_with_its_length() {
+    // An editor that saves UTF-8 with a byte-order mark: the first line is still `[pando]`.
+    assert_eq!(platform_override("\u{feff}[pando]\r\nplatform = eden_android\r\n".as_bytes()), Some(Place::EdenAndroid));
+    assert_eq!(platform_override("\u{feff}; note\n[pando]\nplatform = switch\n".as_bytes()), Some(Place::Switch));
+    assert_eq!(platform_override("\u{feff}".as_bytes()), None);
+    // Only at the start: elsewhere it is part of a name.
+    assert_eq!(platform_override("[pando]\n\u{feff}platform = switch\n".as_bytes()), None);
+    // The Switch's card file must be created exclusively and sized before any write
+    // (`store::reserve`); a plain create and write leaves an empty file there, which is then
+    // never rewritten. A default that could not be written whole does not stay.
+    let source = include_str!("../presence.rs");
+    let start = source.find("pub(crate) fn read_override(").unwrap();
+    let read = &source[start..start + source[start..].find("\n}\n").unwrap()];
+    assert!(read.contains("crate::https::store::reserve(&path, INI_DEFAULT.len())"));
+    assert!(read.contains("if let Ok(Err(_)) = written { let _ = crate::https::store::remove(&path); }"));
+    assert!(!read.contains("OpenOptions") && !read.contains("fs::write") && !read.contains("File::create"));
+}
