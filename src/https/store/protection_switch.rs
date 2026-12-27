@@ -12,6 +12,8 @@ unsafe extern "C" {
     #[link_name="_ZN2nn6crypto16EncryptAes128CcmEPvmS1_mPKvmS3_mS3_mS3_mm"]
     fn encrypt_ccm(out:*mut u8, cap:usize, mac:*mut u8, mac_cap:usize, key:*const u8, key_len:usize,
         nonce:*const u8, nonce_len:usize, src:*const u8, len:usize, aad:*const u8, aad_len:usize, tag_len:usize)->usize;
+    #[link_name="_ZN2nn2os20GetThreadNamePointerEPKNS0_10ThreadTypeE"]
+    fn thread_name(thread:*const skyline::nn::os::ThreadType)->*const std::ffi::c_char;
     #[link_name="_ZN2nn6crypto16DecryptAes128CcmEPvmS1_mPKvmS3_mS3_mS3_mm"]
     fn decrypt_ccm(out:*mut u8, cap:usize, mac:*mut u8, mac_cap:usize, key:*const u8, key_len:usize,
         nonce:*const u8, nonce_len:usize, src:*const u8, len:usize, aad:*const u8, aad_len:usize, tag_len:usize)->usize;
@@ -41,11 +43,26 @@ pub(super) fn encrypt(key:&Key, nonce:&[u8;NONCE], input:&[u8], out:&mut [u8], t
         nonce.as_ptr(),NONCE,input.as_ptr(),input.len(),HEADER.as_ptr(),HEADER.len(),TAG)};
     if count!=out.len() {return Err(invalid());} Ok(())
 }
-pub(super) fn decrypt(key:&Key, nonce:&[u8;NONCE], input:&[u8], out:&mut [u8], tag:&[u8;TAG])->io::Result<()> {
+pub(super) fn decrypt(key:&Key, nonce:&[u8;NONCE], input:&[u8], out:&mut [u8], tag:&[u8;TAG])->Result<(),super::Unopened> {
     let mut computed=[0;TAG];
     let count=unsafe {decrypt_ccm(out.as_mut_ptr(),out.len(),computed.as_mut_ptr(),TAG,key.0.bytes().as_ptr(),16,
         nonce.as_ptr(),NONCE,input.as_ptr(),input.len(),HEADER.as_ptr(),HEADER.len(),TAG)};
-    let ok=count==out.len() && same_target(&computed,tag);
+    let count_ok=count==out.len();
+    let tag_ok=count_ok && same_target(&computed,tag);
     wipe(&mut computed);
-    if !ok {return Err(invalid());} Ok(())
+    super::decrypted(count_ok, tag_ok)
+}
+
+/// The current thread's class. SSC's worker is a native thread named at install; the account
+/// helpers are std threads, named through `Runner::start`.
+pub(super) fn thread()->&'static str {
+    let native=unsafe {
+        let current=skyline::nn::os::GetCurrentThread();
+        let name=if current.is_null() {std::ptr::null()} else {thread_name(current)};
+        if name.is_null() {None} else {Some(std::ffi::CStr::from_ptr(name).to_bytes())}
+    };
+    match super::thread_class(native) {
+        "other" => super::thread_class(std::thread::current().name().map(str::as_bytes)),
+        class => class,
+    }
 }

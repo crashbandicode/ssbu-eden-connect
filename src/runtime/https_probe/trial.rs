@@ -94,6 +94,10 @@ impl Trial {
             Err(_) => "Account storage error",
         }
     }
+    /// A saved (or this-boot) OpenSmash session exists. A storage error counts as none.
+    pub(in crate::runtime) fn has_session(&mut self) -> bool {
+        self.login.signed_in() || matches!(self.saved.lock().unwrap().load(Path::new(STORE)), Ok(Some(_)))
+    }
     pub(in crate::runtime) fn sign_out(&mut self) -> &'static str {
         self.leave_region();
         cancel_and_is_busy();
@@ -495,7 +499,7 @@ fn run(
         if !(lan.is_private() || lan.is_link_local()) {
             crate::net_state::widened(crate::net_state::Wide::Host);
         }
-        let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
+        let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, LAN_MESSAGE, text);
         budget.check()?;
         // The outer Local Wireless parent also owns Waiting and gameplay.
         // Wait for a Rooms List frame from this attempt before opening a socket.

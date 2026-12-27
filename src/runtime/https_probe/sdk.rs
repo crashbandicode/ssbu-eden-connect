@@ -5,6 +5,8 @@ use super::Attempt;
 use crate::relay::park_transport::{ManagedSocket, REGISTRY};
 use crate::runtime::quickplay::{BoundService, park};
 use crate::helper::Runner;
+use crate::relay::quickplay::pando::key_pin::{self, Seen, Step};
+use std::sync::atomic::AtomicU8;
 use std::sync::{Mutex, PoisonError};
 use std::{
     ffi::CStr,
@@ -563,38 +565,65 @@ fn with_connection<T>(
 // The SDK also trusts its process certificate store. A successful mask-7
 // handshake must present the fixed receiver's provisioned public leaf.
 unsafe fn pinned_handshake(connection: *mut Connection, buffer: &mut [u8], pin: &[u8; 32],
-    size: &mut u32, count: &mut u32) -> u32 {
+    size: &mut u32, count: &mut u32, seen: &mut Seen) -> u32 {
+    unsafe { checked_handshake(connection, buffer, &|der| crate::https::store::digest(der) == *pin, size, count, seen) }.0
+}
+
+// The SSL service can report the total number of certificates even when
+// the caller requested only the raw leaf. `check` sees what it returned.
+// P2 C23: on a console in non-blocking mode the certificate arrives on whichever call filled
+// the buffer, and the call that succeeds may leave it empty (libnx `ssl.h:551`). Every call's
+// delivered certificate is checked and folded into `seen`; the successful call passes only when
+// a delivered certificate passed and none failed. Returns the result and, on the call that
+// ended the handshake successfully, the verdict (None: no certificate was ever delivered).
+unsafe fn checked_handshake(connection: *mut Connection, buffer: &mut [u8], check: &dyn Fn(&[u8]) -> bool,
+    size: &mut u32, count: &mut u32, seen: &mut Seen) -> (u32, Option<bool>) {
     *size = 0;
     *count = 0;
+    // SDK output without counters must come from this call, even if the title changed buffers.
+    buffer.fill(0);
     let rc = unsafe { handshake_certificate(connection, size, count, buffer.as_mut_ptr(), buffer.len() as u32) };
-    if rc != 0 { return rc; }
-    // The SSL service can report the total number of certificates even when
-    // the caller requested only the raw leaf. The digest covers that leaf.
-    if *count > 0 && buffer.get(..*size as usize).is_some_and(|der|
-        !der.is_empty() && crate::https::store::digest(der) == *pin) {
-        return 0;
+    let checked = key_pin::observation(buffer, *size, *count, check);
+    match key_pin::step(*seen, rc, checked) {
+        Step::Pending(next) => { *seen = next; (rc, None) }
+        Step::Failed => { *seen = Seen::Other; (rc, None) }
+        Step::Succeeded(Some(true)) => { *seen = Seen::Nothing; (0, Some(true)) }
+        Step::Succeeded(verdict) => {
+            *seen = Seen::Other;
+            *size = 0;
+            *count = 0;
+            (0xbca7b, verdict)
+        }
     }
-    *size = 0;
-    *count = 0;
-    0xbca7b
 }
 
 /// Retail's bound-buffer shim reads the pointer at +24 and capacity at +32.
 /// Preserve its returned certificate when the title supplied a buffer. A title
 /// that requested no certificate retains its empty outputs.
 pub(in crate::runtime) unsafe fn retail_pinned_handshake(conn: *mut std::ffi::c_void,
-    size: *mut u32, count: *mut u32, pin: &[u8; 32]) -> u32 {
-    if conn.is_null() || size.is_null() || count.is_null() { return 0xbca7b; }
-    let storage = conn.cast::<u8>();
-    let pointer = unsafe { storage.add(24).cast::<*mut u8>().read() };
-    let capacity = unsafe { storage.add(32).cast::<u32>().read() };
-    if !pointer.is_null() && capacity != 0 {
-        let buffer = unsafe { std::slice::from_raw_parts_mut(pointer, capacity as usize) };
-        return unsafe { pinned_handshake(conn.cast(), buffer, pin, &mut *size, &mut *count) };
-    }
-    unsafe { *size = 0; *count = 0; }
-    let mut buffer = vec![0; crate::https::BODY_LIMIT];
-    unsafe { pinned_handshake(conn.cast(), &mut buffer, pin, &mut 0, &mut 0) }
+    size: *mut u32, count: *mut u32, state: &AtomicU8, pin: &[u8; 32]) -> u32 {
+    unsafe { retail_checked_handshake(conn, size, count, state, &|der| crate::https::store::digest(der) == *pin) }.0
+}
+
+/// `retail_pinned_handshake` with any check of the returned certificate (P2 C22: the Pando
+/// key pin). The same native call; a failed check, or a handshake that never delivered a
+/// certificate, closes as a pin mismatch does. The verdict is `checked_handshake`'s.
+pub(in crate::runtime) unsafe fn retail_checked_handshake(conn: *mut std::ffi::c_void,
+    size: *mut u32, count: *mut u32, state: &AtomicU8, check: &dyn Fn(&[u8]) -> bool) -> (u32, Option<bool>) {
+    if conn.is_null() || size.is_null() || count.is_null() { return (0xbca7b, None); }
+    key_pin::with_verdict(state, |seen| {
+        let storage = conn.cast::<u8>();
+        let pointer = unsafe { storage.add(24).cast::<*mut u8>().read() };
+        let capacity = unsafe { storage.add(32).cast::<u32>().read() };
+        if !pointer.is_null() && capacity != 0 {
+            let buffer = unsafe { std::slice::from_raw_parts_mut(pointer, capacity as usize) };
+            unsafe { checked_handshake(conn.cast(), buffer, check, &mut *size, &mut *count, seen) }
+        } else {
+            unsafe { *size = 0; *count = 0; }
+            let mut buffer = vec![0; crate::https::BODY_LIMIT];
+            unsafe { checked_handshake(conn.cast(), &mut buffer, check, &mut 0, &mut 0, seen) }
+        }
+    }).unwrap_or((key_pin::WOULD_BLOCK, None))
 }
 
 /// Editor-side pre-entry handshake. The numeric target and verification name
@@ -612,11 +641,12 @@ pub(in crate::runtime) fn verify_companion(
     if peer_addr(fd.0)? != target { return Err(io::ErrorKind::PermissionDenied.into()); }
     with_connection(&fd, name, Some(pem_ca), |connection| {
         let mut buffer = vec![0; crate::https::BODY_LIMIT];
+        let mut seen = Seen::Nothing;
         loop {
             check()?;
             let result = {
                 let _permit = park::permit(bound)?;
-                unsafe { pinned_handshake(connection, &mut buffer, pin, &mut 0, &mut 0) }
+                unsafe { pinned_handshake(connection, &mut buffer, pin, &mut 0, &mut 0, &mut seen) }
             };
             if result != 0x1987b {
                 sdk(result)?;

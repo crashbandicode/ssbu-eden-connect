@@ -107,6 +107,17 @@ The protection against two hosts admitting players at once assumes that each pla
 
 </details>
 
+<details><summary>Pando sign-in (in progress, not in a release yet)</summary>
+
+Sign a seat in to Pando once from your PC; the seat keeps it across restarts until you sign out. Start the Pando sign-in on the seat, then run on the PC (Python 3, nothing to install):
+
+- Switch: `python3 tools/pando_sign_in.py http://<the address the Switch shows>`
+- Eden: `python3 tools/pando_sign_in.py --eden <Eden's sdmc folder>`
+
+Your browser opens Pando's sign-in page. The helper waits at most five minutes, checks that the answer belongs to this sign-in, and hands only the account's access bearer to that one seat; the seat takes it once. Cookies stay in the browser. The seat saves the bearer sealed like the OpenSmash session, in `smash-switch-connect/pando/session.bin`. Use trusted Wi-Fi for the Switch address. Tests (local fixture only): `python3 -I tools/test_pando_sign_in.py`.
+
+</details>
+
 ## Topologies covered
 
 Rooms by code in v0.2.6, run on December 23, 2026. Each row says what was run and how it went. Each count is for room joins. “Eden” means a build with room codes unless marked upstream. The [test results](VALIDATION.md) identify the builds. Rows marked *library* used the room connection code without the game.

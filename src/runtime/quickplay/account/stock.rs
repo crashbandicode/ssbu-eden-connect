@@ -269,10 +269,20 @@ impl RetailAccount {
             let id = unsafe { worker.add(0xf0).cast::<*mut u64>().read() };
             if !string.is_null() && !id.is_null() {
                 let shared = provider.companion_seat(scope);
+                // Keep this pin through assign(). No allocation or free on this thread.
+                let envelope;
                 let inputs = match (&shared, scope) {
                     (Some(seat), Scope::Internal(Owner::Service(bound))) => seat
                         .native_login(bound)
                         .map(|(id, text)| (id, text.as_ptr())),
+                    (None, Scope::Internal(Owner::Service(bound)))
+                        if bound.service == crate::relay::quickplay::service::ServiceId::Pando =>
+                    {
+                        let now = super::now_seconds();
+                        envelope = provider.pando_login(scope, now);
+                        envelope.as_ref().and_then(|login| login.credentials(now))
+                            .map(|(id, bytes)| (id, bytes.as_ptr().cast::<c_char>()))
+                    }
                     _ => match provider.load_outputs(scope, &mut cache, &mut length) {
                         Route::Fixture(id) => Some((id, cache.as_ptr().cast::<c_char>())),
                         _ => None,

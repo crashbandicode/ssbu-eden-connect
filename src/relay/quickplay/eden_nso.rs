@@ -113,6 +113,21 @@ pub fn kept_literal(conversion: Conversion, native: Option<Ipv4Addr>) -> Option<
     }
 }
 
+/// The host and port of an `https://` WebSocket URL (port 443 when absent). Any other
+/// scheme or a non-numeric port gives None.
+pub fn https_authority(url: &str) -> Option<(&str, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => Some((host, port.parse::<u16>().ok()?)),
+        Some(_) => None,
+        None => Some((authority, 443)),
+    }
+}
+
 fn dns_name(name: &str) -> &str {
     name.strip_suffix('.').unwrap_or(name)
 }
@@ -134,7 +149,7 @@ fn valid_name(name: &str) -> bool {
 
 /// The only NSD substitution in the explicit fixture is one "-%." region
 /// marker. Compare against an exact provisioned name without allocating in a hook.
-fn matches_name(query: &str, configured: &str) -> bool {
+pub(crate) fn matches_name(query: &str, configured: &str) -> bool {
     let query = dns_name(query);
     let configured = dns_name(configured);
     if let Some((prefix, suffix)) = query.split_once("-%.") {
@@ -407,18 +422,7 @@ impl Admitted {
     /// Retail converts WSS to HTTPS before setting CURLOPT_URL. Check that
     /// final authority after the secure StationURL fallback and reparse.
     pub fn stream_url(&self, current: BoundService, url: &str) -> Option<SocketAddrV4> {
-        let (scheme, rest) = url.split_once("://")?;
-        if !scheme.eq_ignore_ascii_case("https") {
-            return None;
-        }
-        let authority = rest.split(['/', '?', '#']).next()?;
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
-                (host, port.parse::<u16>().ok()?)
-            }
-            Some(_) => return None,
-            None => (authority, 443),
-        };
+        let (host, port) = https_authority(url)?;
         self.stream_address(current, host, Some(port))
             .map(|ip| SocketAddrV4::new(ip, port))
     }

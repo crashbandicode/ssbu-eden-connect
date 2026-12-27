@@ -25,7 +25,8 @@ pub(in crate::runtime) fn permit(bound: BoundService) -> io::Result<IoPermit<'st
         .map_err(|_| io::ErrorKind::Interrupted.into())
 }
 
-/// The Phase A account worker uses the upper admission bit only for Quickplay.
+/// The Phase A account worker uses the upper admission bit only for Quickplay (the
+/// OpenSmash regional visit, or the Pando visit's account jobs).
 pub(in crate::runtime) fn account_owner(
     visit: crate::https::Visit,
 ) -> io::Result<Option<BoundService>> {
@@ -33,9 +34,13 @@ pub(in crate::runtime) fn account_owner(
         return Ok(None);
     }
     let bound = owner()
-        .filter(|b| b.service == ServiceId::OpenSmash)
+        .filter(|b| matches!(b.service, ServiceId::OpenSmash | ServiceId::Pando))
         .ok_or(io::ErrorKind::Interrupted)?;
-    if super::regional_account_visit() != Some(visit) || !allows(bound) {
+    let current = match bound.service {
+        ServiceId::Pando => super::pando_account_visit(),
+        _ => super::regional_account_visit(),
+    };
+    if current != Some(visit) || !allows(bound) {
         return Err(io::ErrorKind::Interrupted.into());
     }
     Ok(Some(bound))
@@ -150,7 +155,7 @@ pub(in crate::runtime) fn inventory(
 pub(in crate::runtime) fn drained(old: BoundService) -> bool {
     inventory(old).is_some_and(|i| i.sends_sealed && i.sockets == 0 && i.tls == 0 && i.clients == 0)
         && super::retail_tcp::transport_workers_drained(old)
-        && (old.service != ServiceId::EdenNso
+        && (!matches!(old.service, ServiceId::EdenNso | ServiceId::Pando)
             || super::retail_tcp::fixed_drained(old) && super::retail_udp::fixed_drained(old))
 }
 

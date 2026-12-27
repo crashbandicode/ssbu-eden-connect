@@ -1,0 +1,129 @@
+//! Opening, publishing and renewing a Pando visit (stage P2, C7 and C8). Editor thread and
+//! one renewal helper thread only; never a game hook.
+//! Reached through Pando's private route (C13). The rules live in
+//! `relay::quickplay::pando::visit`; no line here names a host, account or address.
+use super::{BoundService, ServiceId};
+use crate::helper::Runner;
+use crate::https::pando::live::{Fresh, Outcome};
+use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage, STREAM_NOTES}, RouteSet, StationClass};
+use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
+
+/// What the open verified, kept until the private image attaches.
+pub(in crate::runtime) struct Prepared {
+    fresh: Fresh,
+    routes: RouteSet,
+}
+
+impl Prepared {
+    /// The routes carried from the selection, then the account jobs inside the Pando account
+    /// visit, then the private image. Any failure ends the attempt.
+    pub(super) fn open(bound: BoundService, key: u64) -> Result<Box<Self>, OpenFailure> {
+        let routes = super::pando::take_routes(super::super::dashboard::tick()).ok_or(OpenFailure::NoRoutes)?;
+        if !super::PANDO_ATTEMPT.begin(key) { return Err(OpenFailure::Closed); }
+        let opened = open_in_attempt(bound, key, routes);
+        if opened.is_err() { super::PANDO_ATTEMPT.end(key); }
+        opened
+    }
+}
+
+/// The account jobs inside the Pando account visit, for the open and for each renewal. The
+/// serial is read first: a sign-out after this read ends the jobs.
+fn account_jobs() -> Option<impl FnOnce() -> Outcome + Send + 'static> {
+    let serial = super::super::https_probe::trial_serial();
+    let visit = super::pando_account_visit()?;
+    Some(move || super::super::https_probe::pando_visit_refresh(visit, serial))
+}
+
+fn open_in_attempt(bound: BoundService, key: u64, routes: RouteSet) -> Result<Box<Prepared>, OpenFailure> {
+    let jobs = account_jobs().ok_or(OpenFailure::Closed)?;
+    let Outcome::Fresh(fresh) = jobs() else { return Err(OpenFailure::Jobs) };
+    if super::preparing_service(key) != Some(bound) { return Err(OpenFailure::Closed); }
+    let mut attempt = [0; 8];
+    crate::entropy::fill(&mut attempt).map_err(|_| OpenFailure::Save)?;
+    let image = crate::relay::quickplay::private_image::Binding::pando(bound, fresh.account, routes.auth(), attempt)
+        .map_err(|_| OpenFailure::Save)?;
+    super::save_view::open(key, image).map_err(|_| OpenFailure::Save)?;
+    Ok(Box::new(Prepared { fresh, routes }))
+}
+
+/// The entry's Pando arm. Once the private image attaches: the routes and the envelope,
+/// published once. A failure has already unwound what was published, and closes the visit;
+/// nothing retries it.
+#[inline(never)]
+pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepared>>) -> io::Result<Option<ServiceId>> {
+    if super::preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+    if stage.is_published() {
+        renew(bound, key);
+        return Ok(None);
+    }
+    if !stage.pending() { return Err(io::ErrorKind::NotConnected.into()); }
+    if !super::save_view::attached(bound)? { return Ok(None); }
+    let prepared = stage.take().ok_or(io::ErrorKind::NotConnected)?;
+    let (renew_at, expires_at) = super::account::publish_pando_visit(bound, &prepared.fresh, prepared.routes)?;
+    // From here a failure leaves the visit published; the entry's retirement withdraws it.
+    if super::preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+    // Take the baseline before a title callback can report this visit's first lookup.
+    let streams = STREAM_NOTES.snapshot();
+    super::switch::publish_ready(key)?;
+    stage.published();
+    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams });
+    crate::runtime::event(Jobs::Ok.line());
+    Ok(Some(bound.service))
+}
+
+/// The live visit's renewal, and the `pando stream` classes it already wrote (P2 C15). Editor
+/// thread only; no hook takes this lock (the hooks only count, in `STREAM_NOTES`).
+struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES] }
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+/// The renewal's account jobs, on one helper thread kept for good; the answer names its key.
+static JOBS: Mutex<Runner<(u64, Outcome)>> = Mutex::new(Runner::new());
+
+fn live() -> MutexGuard<'static, Option<Live>> { LIVE.lock().unwrap_or_else(PoisonError::into_inner) }
+fn jobs() -> MutexGuard<'static, Runner<(u64, Outcome)>> { JOBS.lock().unwrap_or_else(PoisonError::into_inner) }
+
+/// Editor pass while the visit is published: the Secure class line once per generation, a
+/// finished renewal's answer, and a new renewal when due (D4: signed out or barred stops it,
+/// a failure retries in 30 s until the envelope expires).
+#[inline(never)]
+fn renew(bound: BoundService, key: u64) {
+    let mut live = live();
+    let Some(visit) = live.as_mut().filter(|visit| visit.key == key) else { return };
+    let now = super::account::now_seconds();
+    if let Some(station) = super::account::pando_secure(bound) {
+        if visit.renewal.secure_unlogged(station.generation) {
+            crate::runtime::event(secure_line(StationClass::of(station.ip)));
+        }
+    }
+    // How SSC answered the game's WebSockets since the last pass: one line per class.
+    STREAM_NOTES.report(&mut visit.streams, |line| crate::runtime::event(line));
+    let mut jobs = jobs();
+    if jobs.is_finished() {
+        // An answer for an earlier visit is dropped.
+        if let Some((_, outcome)) = jobs.join().filter(|(owner, _)| *owner == key) {
+            let revoke = || super::account::revoke_pando_login(bound);
+            let line = match outcome {
+                Outcome::Fresh(fresh) => match super::account::publish_pando(bound, &fresh) {
+                    Ok((renew_at, expires_at)) => visit.renewal.renewed(renew_at, expires_at),
+                    Err(_) => visit.renewal.failed(now),
+                },
+                Outcome::SignedOut => visit.renewal.ended(Jobs::SignedOut, revoke),
+                Outcome::Barred(_) => visit.renewal.ended(Jobs::Barred, revoke),
+                Outcome::Failed => visit.renewal.failed(now),
+            };
+            if let Some(line) = line { crate::runtime::event(line); }
+        }
+    }
+    if jobs.is_none() && visit.renewal.due(now) {
+        let started = account_jobs().is_some_and(|run| jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, run())));
+        if !started {
+            if let Some(line) = visit.renewal.failed(now) { crate::runtime::event(line); }
+        }
+    }
+}
+
+/// The entry retired: its renewal ends. A renewal still out finishes inside the ended
+/// attempt, fails its visit check, and its answer is dropped.
+pub(super) fn retired(key: u64) {
+    let mut live = live();
+    if live.as_ref().is_some_and(|visit| visit.key == key) { *live = None; }
+}

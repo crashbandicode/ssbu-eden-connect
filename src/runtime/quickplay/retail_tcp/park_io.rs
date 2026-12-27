@@ -581,11 +581,12 @@ unsafe extern "C" fn handshake(
     caller: usize,
 ) -> u32 {
     let call: Handshake = unsafe { std::mem::transmute(original(Site::Handshake)) };
-    let _permit = match tls_io(conn as usize, caller, &[0x26670]) {
+    let permit = match tls_io(conn as usize, caller, &[0x26670]) {
         Ok(permit) => permit,
         Err(refused) => return refused.native_tls_result(),
     };
-    unsafe { fixed_tls::handshake(call, conn, size, count) }
+    let certificate = permit.as_ref().and_then(|p| p.tls_certificate(conn as usize));
+    unsafe { fixed_tls::handshake(call, conn, size, count, certificate) }
 }
 
 unsafe extern "C" fn ssl_read(
@@ -613,10 +614,14 @@ unsafe extern "C" fn ssl_write(
 ) -> u32 {
     let call: unsafe extern "C" fn(*mut c_void, *const c_void, *mut u32, u32) -> u32 =
         unsafe { std::mem::transmute(original(Site::Write)) };
-    let _permit = match tls_io(conn as usize, caller, &[0x2700c]) {
+    let permit = match tls_io(conn as usize, caller, &[0x2700c]) {
         Ok(permit) => permit,
         Err(refused) => return refused.native_tls_result(),
     };
+    // The connection's owner decides the station rewrite: data frames leave on whichever NEX
+    // thread sends (Main+0x223d90 → curl_easy_send), not inside the WebSocket run.
+    let owner = permit.as_ref().map(|permit| permit.owner());
+    if let Some(rc) = unsafe { fixed_tls::pando_write(call, conn, data, count, len, owner) } { return rc; }
     unsafe { call(conn, data, count, len) }
 }
 

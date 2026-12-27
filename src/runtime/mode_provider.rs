@@ -41,6 +41,7 @@ fn live(now_ms: u64) -> Live {
         service: service.map_or("none", ServiceId::token),
         route: match service {
             None => Route::None,
+            // A Pando visit (P2) is routed and private, as the companion is.
             Some(ServiceId::Nintendo) => Route::Native,
             Some(_) => Route::Relay,
         },

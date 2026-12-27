@@ -338,6 +338,9 @@ unsafe fn main_service_button(lua: usize) {
     }
     if SERVICE_BUTTON.pressed(buttons(), crate::relay::quickplay::service::gc_switch(), || top_input().is_some_and(|top| top.accepts_switch(settled))) {
         super::quickplay::switch::request();
+    } else if top_input().is_some_and(|top| top.accepts_switch(settled)) {
+        // A row passed through for want of a session moves on by itself after its notice.
+        super::quickplay::switch::auto_request();
     }
 }
 

@@ -78,6 +78,16 @@ impl Binding {
             visit, attempt })
     }
 
+    /// A Pando visit: the scope is the Pando account (`pid` from `/api/me`), the endpoint the
+    /// visit's auth route (port 443), the visit that of the bound service's key.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn pando(service: BoundService, pid: u64, auth: std::net::Ipv4Addr, attempt: Nonce) -> io::Result<Self> {
+        if service.service != ServiceId::Pando || pid == 0 || auth.is_unspecified() { return Err(invalid()); }
+        let visit = NativeProfile::visit(u64::from(service.generation.get())).ok_or_else(invalid)?;
+        let input = crate::https::Scratch::concat(&[b"SSC/Pando/title-image/v1", &pid.to_le_bytes()]);
+        Ok(Self { service, scope: digest(input.bytes()), endpoint: SocketAddrV4::new(auth, 443), visit, attempt })
+    }
+
     #[cfg(target_os = "switch")]
     pub(crate) fn owner(self) -> u64 { u64::from(self.service.generation.get()) }
 

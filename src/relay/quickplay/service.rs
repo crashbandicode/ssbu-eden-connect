@@ -4,12 +4,12 @@ pub(crate) mod switching;
 mod config;
 use std::{fs::File, io::Read, net::Ipv4Addr, num::NonZeroU32, path::Path, sync::{atomic::{AtomicBool, Ordering}, OnceLock}};
 
-/// The table has eight rows. Rows 0..4 are compiled in and keep their ids, tokens and every
-/// stored value. Rows 4..8 are file-defined: the n-th defining line of `online-services.txt`
-/// read at boot is row 4 + n. A later built-in "arena" row either takes the first file row (the
-/// file then has three) or widens `EnabledServices` to a `u16` mask; everything else addresses
-/// rows through `BUILT_IN_ROWS`, `FILE_ROWS` and the table length, so only those and this id
-/// list change.
+/// The table has nine rows. Rows 0..5 are compiled in; rows 0..4 keep their ids, tokens and
+/// every stored value, and row 4 is Pando. Rows 5..9 are file-defined: the n-th defining line
+/// of `online-services.txt` read at boot is row 5 + n. File rows are named in the journal by
+/// their token and never by their index, so Pando moving them up one changes no stored value.
+/// `EnabledServices` is a `u16` mask; everything else addresses rows through `BUILT_IN_ROWS`,
+/// `FILE_ROWS` and the table length.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceId {
@@ -17,6 +17,7 @@ pub enum ServiceId {
     EdenNso,
     Internal,
     OpenSmash,
+    Pando,
     File1,
     File2,
     File3,
@@ -24,7 +25,7 @@ pub enum ServiceId {
 }
 
 /// Compiled-in rows.
-pub(crate) const BUILT_IN_ROWS: usize = 4;
+pub(crate) const BUILT_IN_ROWS: usize = 5;
 /// Rows a file can define: the most the parser accepts.
 pub(crate) const FILE_ROWS: usize = SERVICES.len() - BUILT_IN_ROWS;
 const _: () = assert!(FILE_ROWS == config::MAX_INSTANCES);
@@ -61,7 +62,8 @@ pub(crate) fn private_writer(service: ServiceId) -> Option<PrivateWriter> {
     match service {
         ServiceId::Internal | ServiceId::OpenSmash | ServiceId::File1 | ServiceId::File2
             | ServiceId::File3 | ServiceId::File4 => Some(PrivateWriter::OpenSmash),
-        ServiceId::EdenNso => Some(PrivateWriter::Companion),
+        // A Pando visit (P2) keeps its private image as the companion does.
+        ServiceId::EdenNso | ServiceId::Pando => Some(PrivateWriter::Companion),
         ServiceId::Nintendo => None,
     }
 }
@@ -173,7 +175,7 @@ impl Descriptor {
 
 // Credentials and settings are resolved by the selected service's worker only.
 // This table contains no addresses or account material.
-pub const SERVICES: [Descriptor; 8] = [
+pub const SERVICES: [Descriptor; 9] = [
     Descriptor { private: false, solo_preferences: false, fingerprint_tag: Some(0), kind: ServiceKind::Stock,
                  ..Descriptor::native(ServiceId::Nintendo, "Nintendo Online", "nintendo") },
     // Host capabilities are documented. Advertise guest operations once the
@@ -192,6 +194,16 @@ pub const SERVICES: [Descriptor; 8] = [
     Descriptor { storage: storage!("opensmash"), journal: Journal::Legacy,
                  image_scope: ImageScope::Signed,
                  ..Descriptor::native(ServiceId::OpenSmash, "OpenSmash Online", "opensmash-official") },
+    // Stage P2: a routed private visit. Its own route, opened only on a fresh check that sees
+    // the redirect and every name inside Pando (`relay::quickplay::pando`); hooks map only
+    // through the visit's routes. Its folder, journal tag and fingerprint byte are its own, so
+    // a Pando save can never open under another service.
+    Descriptor { id: ServiceId::Pando, banner: super::pando::text::BANNER, token: "pando",
+                 kind: ServiceKind::Stock, origin: Origin::BuiltIn, solo: false,
+                 battle_arenas: false, rating: false, local_rooms: false,
+                 private: true, storage: storage!("pando"), solo_preferences: false,
+                 journal: Journal::Tagged(3), fingerprint_tag: Some(3),
+                 image_scope: ImageScope::None, fixture_settings: false },
     Descriptor::file(ServiceId::File1),
     Descriptor::file(ServiceId::File2),
     Descriptor::file(ServiceId::File3),
@@ -257,7 +269,7 @@ impl FileRow {
     /// The enabled-set bit a matching defining line turns on. An OpenSmash-compatible line enables
     /// its own file row `n`; the one NSO-style line enables built-in row 1 and leaves its own file
     /// row occupied and unused, so the row numbering stays as the file defines it.
-    fn enabled_bit(&self, n: usize) -> u8 {
+    fn enabled_bit(&self, n: usize) -> u16 {
         match self.kind {
             FileKind::OpenSmash { .. } => 1 << (BUILT_IN_ROWS + n),
             FileKind::Nso => 1 << ServiceId::EdenNso as u8,
@@ -428,11 +440,19 @@ fn file_service_in(boot: &[FileRow], token: &str) -> Option<ServiceId> {
 }
 
 #[derive(Clone, Copy)]
-pub struct EnabledServices(u8);
+pub struct EnabledServices(u16);
+const _: () = assert!(SERVICES.len() <= u16::BITS as usize);
+
+/// The L3 order. Pando follows Nintendo, so one press from Nintendo lands on it with no
+/// OpenSmash account involved; the other rows keep the order they had before Pando.
+const CYCLE: [ServiceId; SERVICES.len()] = [
+    ServiceId::Nintendo, ServiceId::Pando, ServiceId::EdenNso, ServiceId::Internal,
+    ServiceId::OpenSmash, ServiceId::File1, ServiceId::File2, ServiceId::File3, ServiceId::File4,
+];
 
 /// Bit per row, in table order: every built-in row, plus each development row whose bit is in
 /// `named`. The only place that turns `origin` into the enabled set.
-fn enabled_mask(origins: impl Iterator<Item = Origin>, named: u8) -> u8 {
+fn enabled_mask(origins: impl Iterator<Item = Origin>, named: u16) -> u16 {
     origins.enumerate().fold(0, |mask, (index, origin)| {
         if origin == Origin::BuiltIn || named & (1 << index) != 0 { mask | 1 << index } else { mask }
     })
@@ -458,13 +478,14 @@ impl EnabledServices {
         let Some(bytes) = read_limited(reader) else { return Self::default() };
         match config::parse(&bytes) {
             Ok(accepted) => {
-                let defined = accepted.instances().fold(0u8, |mask, instance| {
+                let defined = accepted.instances().fold(0u16, |mask, instance| {
                     match boot.iter().take(FILE_ROWS).position(|row| row.token == instance.token) {
                         Some(n) if boot[n].matches(instance) => mask | boot[n].enabled_bit(n),
                         _ => mask,
                     }
                 });
-                Self(enabled_mask(SERVICES.iter().map(|entry| entry.origin), accepted.named_mask() | defined))
+                Self(enabled_mask(SERVICES.iter().map(|entry| entry.origin),
+                                  u16::from(accepted.named_mask()) | defined))
             }
             Err(_) => Self::default(),
         }
@@ -472,11 +493,12 @@ impl EnabledServices {
 
     fn includes(self, id: ServiceId) -> bool { self.0 & (1 << id as u8) != 0 }
 
+    /// The next enabled row after `current` in `CYCLE`; Nintendo for a row not in the set.
     pub fn next(self, current: ServiceId) -> ServiceId {
-        if self.includes(current) {
-            for step in 1..SERVICES.len() {
-                let entry = &SERVICES[(current as usize + step) % SERVICES.len()];
-                if self.includes(entry.id) { return entry.id; }
+        if let Some(at) = CYCLE.iter().position(|id| *id == current).filter(|_| self.includes(current)) {
+            for step in 1..CYCLE.len() {
+                let id = CYCLE[(at + step) % CYCLE.len()];
+                if self.includes(id) { return id; }
             }
         }
         ServiceId::Nintendo
@@ -491,6 +513,7 @@ mod tests {
     fn private_writer_belongs_to_the_selected_service() {
         assert_eq!(private_writer(ServiceId::Nintendo), None);
         assert_eq!(private_writer(ServiceId::EdenNso), Some(PrivateWriter::Companion));
+        assert_eq!(private_writer(ServiceId::Pando), Some(PrivateWriter::Companion));
         for service in [ServiceId::Internal, ServiceId::OpenSmash, ServiceId::File1, ServiceId::File2,
                         ServiceId::File3, ServiceId::File4] {
             assert_eq!(private_writer(service), Some(PrivateWriter::OpenSmash));
@@ -551,7 +574,8 @@ mod tests {
         assert_eq!(ServiceId::from_legacy_journal(), Some(OpenSmash));
         assert_eq!(ServiceId::from_journal_tag(1), Some(Internal));
         assert_eq!(ServiceId::from_journal_tag(2), Some(EdenNso));
-        for tag in [0, 3, 4, 255] { assert_eq!(ServiceId::from_journal_tag(tag), None); }
+        assert_eq!(ServiceId::from_journal_tag(3), Some(Pando));
+        for tag in [0, 4, 5, 255] { assert_eq!(ServiceId::from_journal_tag(tag), None); }
         for entry in &SERVICES {
             match entry.journal {
                 Journal::Tagged(tag) => assert_eq!(ServiceId::from_journal_tag(tag), Some(entry.id)),
@@ -564,7 +588,7 @@ mod tests {
     #[test]
     fn the_private_service_set_is_the_set_with_a_writer() {
         use ServiceId::*;
-        for id in [Nintendo, EdenNso, Internal, OpenSmash, File1, File2, File3, File4] {
+        for id in [Nintendo, EdenNso, Internal, OpenSmash, Pando, File1, File2, File3, File4] {
             assert_eq!(private_writer(id).is_some(), id != Nintendo, "{id:?}");
             assert_eq!(id.descriptor().private, private_writer(id).is_some(), "{id:?}");
         }
@@ -573,15 +597,17 @@ mod tests {
     fn selecting_cycles_the_built_ins_and_the_named_development_services() {
         use ServiceId::*;
         let all = EnabledServices::read(&b"opensmash-official\r\nnintendo\r\nopensmash-mock\r\neden-nso"[..]);
-        for pair in [Nintendo, EdenNso, Internal, OpenSmash, Nintendo].windows(2) {
+        for pair in [Nintendo, Pando, EdenNso, Internal, OpenSmash, Nintendo].windows(2) {
             assert_eq!(all.next(pair[0]), pair[1]);
         }
         let private = EnabledServices::read(&b"opensmash-mock\n"[..]);
-        assert_eq!(private.next(Nintendo), Internal);
+        assert_eq!(private.next(Nintendo), Pando);
+        assert_eq!(private.next(Pando), Internal);
         assert_eq!(private.next(Internal), OpenSmash); // was Nintendo before OpenSmash became a built-in
         assert_eq!(private.next(OpenSmash), Nintendo);
         assert_eq!(private.next(EdenNso), Nintendo);
-        assert_eq!(EnabledServices::default().next(Nintendo), OpenSmash); // was Nintendo
+        assert_eq!(EnabledServices::default().next(Nintendo), Pando); // was OpenSmash before Pando
+        assert_eq!(EnabledServices::default().next(Pando), OpenSmash);
         assert_eq!(EnabledServices::default().next(OpenSmash), Nintendo);
         for entry in &SERVICES { assert_eq!(entry.id.descriptor().id, entry.id); }
     }
@@ -594,10 +620,10 @@ mod tests {
         std::fs::write(&path, b"eden-nso").unwrap();
         let second = EnabledServices::load(&path);
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(first.next(ServiceId::Nintendo), ServiceId::Internal);
-        assert_eq!(second.next(ServiceId::Nintendo), ServiceId::EdenNso);
+        assert_eq!(first.next(ServiceId::Pando), ServiceId::Internal);
+        assert_eq!(second.next(ServiceId::Pando), ServiceId::EdenNso);
         // No file: the built-ins only (was Nintendo only).
-        assert_eq!(EnabledServices::load(&path).next(ServiceId::Nintendo), ServiceId::OpenSmash);
+        assert_eq!(EnabledServices::load(&path).next(ServiceId::Pando), ServiceId::OpenSmash);
     }
 
     #[test]
@@ -606,7 +632,7 @@ mod tests {
         for bytes in [&b"opensmash-mock\nunknown"[..], b"eden-nso\neden-nso",
                       b"eden-nso\n\nopensmash-mock", b"eden-nso\n\xff", &[b'x'; 256], &[b'n'; 4096]] {
             let set = EnabledServices::read(bytes);
-            assert_eq!(set.next(ServiceId::Nintendo), ServiceId::OpenSmash, "{bytes:?}");
+            assert_eq!(set.next(ServiceId::Pando), ServiceId::OpenSmash, "{bytes:?}");
             assert_eq!(set.0, EnabledServices::default().0, "{bytes:?}");
         }
         struct InterruptedFile;
@@ -615,7 +641,7 @@ mod tests {
                 Err(std::io::ErrorKind::PermissionDenied.into())
             }
         }
-        assert_eq!(EnabledServices::read(InterruptedFile).next(ServiceId::Nintendo), ServiceId::OpenSmash);
+        assert_eq!(EnabledServices::read(InterruptedFile).next(ServiceId::Pando), ServiceId::OpenSmash);
     }
 
     /// The cycle from Nintendo, following `next` until it returns.
@@ -635,9 +661,9 @@ mod tests {
         for bytes in [&b""[..], b"nintendo", b"opensmash-official", b"nintendo\nopensmash-official\n",
                       b"lab = opensmash, Lab, 10.0.0.7, 39421, LabCode",
                       b"lab = nso, Lab NSO\nopensmash-official", b"dev = nso, Dev\r\n"] {
-            assert_eq!(cycle(EnabledServices::read(bytes)), [Nintendo, OpenSmash], "{bytes:?}");
+            assert_eq!(cycle(EnabledServices::read(bytes)), [Nintendo, Pando, OpenSmash], "{bytes:?}");
         }
-        assert_eq!(cycle(EnabledServices::default()), [Nintendo, OpenSmash]);
+        assert_eq!(cycle(EnabledServices::default()), [Nintendo, Pando, OpenSmash]);
         // Every subset and order of the two development tokens, with and without a built-in line.
         let token = |id| if id == EdenNso { "eden-nso" } else { "opensmash-mock" };
         let named: [&[ServiceId]; 5] = [&[], &[EdenNso], &[Internal], &[EdenNso, Internal], &[Internal, EdenNso]];
@@ -647,16 +673,16 @@ mod tests {
                 let text = format!("{built_in}{}", lines.join("\n"));
                 let mut want: Vec<_> = ids.to_vec();
                 want.sort_by_key(|id| *id as u8);
-                want.insert(0, Nintendo);
+                want.splice(0..0, [Nintendo, Pando]);
                 want.push(OpenSmash);
                 assert_eq!(cycle(EnabledServices::read(text.as_bytes())), want, "{text:?}");
             }
-        }        assert_eq!(cycle(EnabledServices::read(&b"opensmash-mock"[..])), [Nintendo, Internal, OpenSmash]);
-        assert_eq!(cycle(EnabledServices::read(&b"eden-nso"[..])), [Nintendo, EdenNso, OpenSmash]);
+        }        assert_eq!(cycle(EnabledServices::read(&b"opensmash-mock"[..])), [Nintendo, Pando, Internal, OpenSmash]);
+        assert_eq!(cycle(EnabledServices::read(&b"eden-nso"[..])), [Nintendo, Pando, EdenNso, OpenSmash]);
         assert_eq!(cycle(EnabledServices::read(&b"opensmash-mock\neden-nso"[..])),
-                   [Nintendo, EdenNso, Internal, OpenSmash]);
+                   [Nintendo, Pando, EdenNso, Internal, OpenSmash]);
         // An nso defining line together with the bare eden-nso line is rejected whole (stage 2c).
-        assert_eq!(cycle(EnabledServices::read(&b"eden-nso\nlab = nso, Lab"[..])), [Nintendo, OpenSmash]);
+        assert_eq!(cycle(EnabledServices::read(&b"eden-nso\nlab = nso, Lab"[..])), [Nintendo, Pando, OpenSmash]);
     }
 
     #[test]
@@ -712,15 +738,15 @@ mod tests {
     }
 
     #[test]
-    fn rows_zero_to_three_are_unchanged_and_four_to_seven_are_file_rows_with_the_mock_capabilities() {
+    fn rows_zero_to_three_are_unchanged_four_is_pando_and_five_to_eight_are_file_rows_with_the_mock_capabilities() {
         use ServiceId::*;
-        assert_eq!(SERVICES.len(), 8);
+        assert_eq!(SERVICES.len(), 9);
         for (index, entry) in SERVICES.iter().enumerate() { assert_eq!(entry.id as usize, index); }
-        assert_eq!([Nintendo, EdenNso, Internal, OpenSmash].map(|id| id as u8), [0, 1, 2, 3]);
-        assert_eq!([Nintendo, EdenNso, Internal, OpenSmash].map(ServiceId::token),
-                   ["nintendo", "eden-nso", "opensmash-mock", "opensmash-official"]);
-        assert_eq!([Nintendo, EdenNso, Internal, OpenSmash].map(ServiceId::banner),
-                   ["Nintendo Online", "Eden NSO", "Mock OpenSmash Online", "OpenSmash Online"]);
+        assert_eq!([Nintendo, EdenNso, Internal, OpenSmash, Pando].map(|id| id as u8), [0, 1, 2, 3, 4]);
+        assert_eq!([Nintendo, EdenNso, Internal, OpenSmash, Pando].map(ServiceId::token),
+                   ["nintendo", "eden-nso", "opensmash-mock", "opensmash-official", "pando"]);
+        assert_eq!([Nintendo, EdenNso, Internal, OpenSmash, Pando].map(ServiceId::banner),
+                   ["Nintendo Online", "Eden NSO", "Mock OpenSmash Online", "OpenSmash Online", "Pando Online"]);
         let mock = Internal.descriptor();
         for id in [File1, File2, File3, File4] {
             let d = id.descriptor();
@@ -733,7 +759,7 @@ mod tests {
             assert_eq!((d.journal, d.fingerprint_tag, d.image_scope), (Journal::Token, None, ImageScope::FileToken), "{id:?}");
             assert!(!EnabledServices::default().includes(id), "{id:?}");
         }
-        for id in [Nintendo, EdenNso, Internal, OpenSmash] { assert!(!id.is_file_row(), "{id:?}"); }
+        for id in [Nintendo, Pando, EdenNso, Internal, OpenSmash] { assert!(!id.is_file_row(), "{id:?}"); }
         assert_eq!(FILE_ROWS, 4);
     }
 
@@ -743,7 +769,7 @@ mod tests {
         let names = ["aa", "bb", "cc", "dd"];
         for count in 1..=4 {
             let text = lines(&names[..count].iter().enumerate().map(|(i, t)| row(t, 100 + i as u16)).collect::<Vec<_>>());
-            let mut want = vec![Nintendo, OpenSmash];
+            let mut want = vec![Nintendo, Pando, OpenSmash];
             want.extend([File1, File2, File3, File4].into_iter().take(count));
             assert_eq!(cycle_of(&text, &text), want, "{count} rows");
         }
@@ -765,7 +791,10 @@ mod tests {
         let mut request = switching::Request::new();
         // Each failed open returns the real route to Nintendo. Using only
         // that route as the starting point would repeat OpenSmash forever.
-        for target in [OpenSmash, File1, File2, File3, File4, OpenSmash] {
+        // The first press lands on Pando; one it did not admit continues past it.
+        assert_eq!(request.next_service(Nintendo, enabled), Pando);
+        request.after_fallback = Some(Pando);
+        for target in [OpenSmash, File1, File2, File3, File4, Pando] {
             assert_eq!(request.next_service(Nintendo, enabled), target);
             assert_eq!(request.after_fallback, None);
             request.after_fallback = Some(target);
@@ -776,25 +805,25 @@ mod tests {
         request.after_fallback = Some(File1);
         assert_eq!(request.next_service(Nintendo, reduced), File3);
         request.after_fallback = Some(File2);
-        assert_eq!(request.next_service(Nintendo, reduced), OpenSmash);
+        assert_eq!(request.next_service(Nintendo, reduced), Pando);
         request.after_fallback = Some(OpenSmash);
-        assert_eq!(request.next_service(Nintendo, EnabledServices::default()), OpenSmash);
+        assert_eq!(request.next_service(Nintendo, EnabledServices::default()), Pando);
         // If the return itself failed, use the actual private route.
         request.after_fallback = Some(File1);
         assert_eq!(request.next_service(File4, enabled), Nintendo);
-        assert_eq!(request.next_service(Nintendo, enabled), OpenSmash);
+        assert_eq!(request.next_service(Nintendo, enabled), Pando);
     }
 
     #[test]
     fn bare_tokens_and_defining_lines_mix_in_any_order() {
         use ServiceId::*;
         let text = format!("opensmash-mock\n{}\neden-nso\n{}\nnintendo", row("aa", 1), row("bb", 2));
-        assert_eq!(cycle_of(&text, &text), [Nintendo, EdenNso, Internal, OpenSmash, File1, File2]);
+        assert_eq!(cycle_of(&text, &text), [Nintendo, Pando, EdenNso, Internal, OpenSmash, File1, File2]);
         // Order in the file does not move a row: the boot table fixes the index.
         let reordered = format!("{}\neden-nso\n{}\nopensmash-mock", row("bb", 2), row("aa", 1));
-        assert_eq!(cycle_of(&text, &reordered), [Nintendo, EdenNso, Internal, OpenSmash, File1, File2]);
+        assert_eq!(cycle_of(&text, &reordered), [Nintendo, Pando, EdenNso, Internal, OpenSmash, File1, File2]);
         let only_second = row("bb", 2);
-        assert_eq!(cycle_of(&text, &only_second), [Nintendo, OpenSmash, File2]);
+        assert_eq!(cycle_of(&text, &only_second), [Nintendo, Pando, OpenSmash, File2]);
     }
 
     #[test]
@@ -802,10 +831,10 @@ mod tests {
         use ServiceId::*;
         let boot = lines(&[row("aa", 1), row("bb", 2), row("cc", 3)]);
         // Same fields: all three.
-        assert_eq!(cycle_of(&boot, &boot), [Nintendo, OpenSmash, File1, File2, File3]);
+        assert_eq!(cycle_of(&boot, &boot), [Nintendo, Pando, OpenSmash, File1, File2, File3]);
         // bb differs by port, dd is unknown: only aa and cc enable, plus the bare mock token.
         let text = format!("opensmash-mock\n{}\n{}\n{}\n{}", row("aa", 1), row("bb", 9), row("cc", 3), row("dd", 4));
-        assert_eq!(cycle_of(&boot, &text), [Nintendo, Internal, OpenSmash, File1, File3]);
+        assert_eq!(cycle_of(&boot, &text), [Nintendo, Pando, Internal, OpenSmash, File1, File3]);
         // One field at a time: banner, host, port, code, token, kind.
         let line = |banner: &str, host: &str, port: &str, code: &str, token: &str, kind: &str| {
             if kind == "nso" { format!("{token} = nso, {banner}") }
@@ -814,12 +843,12 @@ mod tests {
         let base = ["Lab", "10.0.0.7", "5", "Code", "aa", "opensmash"];
         let boot = line(base[0], base[1], base[2], base[3], base[4], base[5]);
         let same = cycle_of(&boot, &boot);
-        assert_eq!(same, [Nintendo, OpenSmash, File1]);
+        assert_eq!(same, [Nintendo, Pando, OpenSmash, File1]);
         for (field, value) in [(0, "Lab2"), (1, "10.0.0.8"), (1, "192.168.0.7"), (2, "6"), (3, "Code2"), (3, "code"), (4, "ab"), (5, "nso")] {
             let mut f = base;
             f[field] = value;
             let text = line(f[0], f[1], f[2], f[3], f[4], f[5]);
-            assert_eq!(cycle_of(&boot, &text), [Nintendo, OpenSmash], "{field} -> {value}");
+            assert_eq!(cycle_of(&boot, &text), [Nintendo, Pando, OpenSmash], "{field} -> {value}");
         }
     }
 
@@ -831,13 +860,13 @@ mod tests {
         let text = format!("aa = nso, Dev NSO\n{}", row("bb", 2));
         assert_eq!(file_rows(text.as_bytes()).len(), 2);
         // The nso line holds row 4, so the OpenSmash line after it is row 5 (as in 2b).
-        assert_eq!(cycle_of(&text, &text), [Nintendo, EdenNso, OpenSmash, File2]);
+        assert_eq!(cycle_of(&text, &text), [Nintendo, Pando, EdenNso, OpenSmash, File2]);
         let only_nso = "aa = nso, Dev NSO";
-        assert_eq!(cycle_of(only_nso, only_nso), [Nintendo, EdenNso, OpenSmash]);
+        assert_eq!(cycle_of(only_nso, only_nso), [Nintendo, Pando, EdenNso, OpenSmash]);
         // Its own file row is never enabled, whatever the file says.
         assert!(!EnabledServices::read_with(only_nso.as_bytes(), &file_rows(only_nso.as_bytes())).includes(File1));
         // The bare eden-nso line cannot join it: the file is rejected whole.
-        assert_eq!(cycle_of(&text, &format!("eden-nso\n{only_nso}")), [Nintendo, OpenSmash]);
+        assert_eq!(cycle_of(&text, &format!("eden-nso\n{only_nso}")), [Nintendo, Pando, OpenSmash]);
     }
 
     #[test]
@@ -845,7 +874,7 @@ mod tests {
         use ServiceId::*;
         let text = format!("{}\nab = nso, Dev NSO\n{}\nopensmash-mock", row("aa", 1), row("cc", 3));
         // Rows: aa = 4, ab (nso) = 5, cc = 6. Row 5 is occupied and unused.
-        assert_eq!(cycle_of(&text, &text), [Nintendo, EdenNso, Internal, OpenSmash, File1, File3]);
+        assert_eq!(cycle_of(&text, &text), [Nintendo, Pando, EdenNso, Internal, OpenSmash, File1, File3]);
         let rows = file_rows(text.as_bytes());
         assert_eq!(rows[1].token, "ab");
         assert!(!EnabledServices::read_with(text.as_bytes(), &rows).includes(File2));
@@ -858,8 +887,8 @@ mod tests {
         for bad in ["aa = nso, A\nbb = nso, B".to_owned(), format!("eden-nso\n{one}"), format!("{one}\neden-nso"),
                     format!("{one}\n{}\nbb = nso, B", row("cc", 3))] {
             assert!(file_rows(bad.as_bytes()).is_empty(), "{bad:?}");
-            assert_eq!(cycle_of(one, &bad), [Nintendo, OpenSmash], "{bad:?}");
-            assert_eq!(cycle_of(&bad, one), [Nintendo, OpenSmash], "{bad:?}");
+            assert_eq!(cycle_of(one, &bad), [Nintendo, Pando, OpenSmash], "{bad:?}");
+            assert_eq!(cycle_of(&bad, one), [Nintendo, Pando, OpenSmash], "{bad:?}");
         }
     }
 
@@ -871,17 +900,17 @@ mod tests {
         // Differing banner, differing token, not in the boot table, kind flipped to opensmash.
         for text in [format!("aa = nso, Other\n{bb}"), format!("ab = nso, Dev NSO\n{bb}"),
                      format!("zz = nso, Dev NSO\n{bb}"), format!("aa = opensmash, Dev NSO, 10.0.0.7, 1, c\n{bb}")] {
-            assert_eq!(cycle_of(&boot, &text), [Nintendo, OpenSmash, File2], "{text:?}");
+            assert_eq!(cycle_of(&boot, &text), [Nintendo, Pando, OpenSmash, File2], "{text:?}");
         }
         // A boot table without an nso line: a reload's nso line enables nothing.
-        assert_eq!(cycle_of(&bb, &format!("aa = nso, Dev NSO\n{bb}")), [Nintendo, OpenSmash, File1]);
+        assert_eq!(cycle_of(&bb, &format!("aa = nso, Dev NSO\n{bb}")), [Nintendo, Pando, OpenSmash, File1]);
         // A boot nso line flipped to opensmash on reload, same token: nothing for either.
-        assert_eq!(cycle_of("aa = nso, A", "aa = opensmash, A, 10.0.0.7, 1, c"), [Nintendo, OpenSmash]);
+        assert_eq!(cycle_of("aa = nso, A", "aa = opensmash, A, 10.0.0.7, 1, c"), [Nintendo, Pando, OpenSmash]);
         // Old files behave as before.
-        assert_eq!(cycle_of(&boot, "eden-nso"), [Nintendo, EdenNso, OpenSmash]);
-        assert_eq!(cycle_of(&boot, "opensmash-mock"), [Nintendo, Internal, OpenSmash]);
+        assert_eq!(cycle_of(&boot, "eden-nso"), [Nintendo, Pando, EdenNso, OpenSmash]);
+        assert_eq!(cycle_of(&boot, "opensmash-mock"), [Nintendo, Pando, Internal, OpenSmash]);
         // Omitting the nso line on reload leaves row 1 off.
-        assert_eq!(cycle_of(&boot, &bb), [Nintendo, OpenSmash, File2]);
+        assert_eq!(cycle_of(&boot, &bb), [Nintendo, Pando, OpenSmash, File2]);
     }
 
     #[test]
@@ -892,7 +921,7 @@ mod tests {
         assert_eq!(EdenNso.log_banner(), "Eden NSO");
         // The nso line's own file row shows it too (as in 2b); no other row changes.
         assert_eq!(File1.banner_in(&nso), "Dev NSO");
-        for id in [Nintendo, Internal, OpenSmash] { assert_eq!(id.banner_in(&nso), id.descriptor().banner); }
+        for id in [Nintendo, Pando, Internal, OpenSmash] { assert_eq!(id.banner_in(&nso), id.descriptor().banner); }
         // Later rows: the nso line may be any row.
         let mixed = file_rows(format!("{}\nab = nso, Second\n{}", row("aa", 1), row("cc", 3)).as_bytes());
         assert_eq!(EdenNso.banner_in(&mixed), "Second");
@@ -914,20 +943,20 @@ mod tests {
         let four = lines(&["aa", "bb", "cc", "dd"].map(|t| row(t, 1)));
         assert_eq!(file_rows(four.as_bytes()).len(), 4);
         // A boot file of five defines nothing, so a later valid file enables nothing from it.
-        assert_eq!(cycle_of(&five, &four), [Nintendo, OpenSmash]);
+        assert_eq!(cycle_of(&five, &four), [Nintendo, Pando, OpenSmash]);
         // A later file of five is rejected whole, bare tokens and rows alike.
-        assert_eq!(cycle_of(&four, &five), [Nintendo, OpenSmash]);
-        assert_eq!(cycle_of(&four, &format!("eden-nso\n{five}")), [Nintendo, OpenSmash]);
+        assert_eq!(cycle_of(&four, &five), [Nintendo, Pando, OpenSmash]);
+        assert_eq!(cycle_of(&four, &format!("eden-nso\n{five}")), [Nintendo, Pando, OpenSmash]);
         // Other rejections: unknown bare token, duplicate token, a host name, bad UTF-8, empty line.
         for bad in [format!("{four}\nunknown"), format!("{four}\n{}", row("aa", 2)),
                     format!("{four}\nxx = opensmash, X, lab.example, 1, c"), format!("{four}\n\n"), format!("\n{four}")] {
-            assert_eq!(cycle_of(&four, &bad), [Nintendo, OpenSmash], "{bad:?}");
+            assert_eq!(cycle_of(&four, &bad), [Nintendo, Pando, OpenSmash], "{bad:?}");
         }
         assert_eq!(cycle(EnabledServices::read_with(&b"aa = opensmash, A, 10.0.0.7, 1, c\n\xff"[..],
-                   &file_rows(b"aa = opensmash, A, 10.0.0.7, 1, c"))), [Nintendo, OpenSmash]);
+                   &file_rows(b"aa = opensmash, A, 10.0.0.7, 1, c"))), [Nintendo, Pando, OpenSmash]);
         // No boot rows (no file or a rejected one at boot): defining lines enable nothing.
-        assert_eq!(cycle_of("", &four), [Nintendo, OpenSmash]);
-        assert_eq!(cycle_of("garbage", &four), [Nintendo, OpenSmash]);
+        assert_eq!(cycle_of("", &four), [Nintendo, Pando, OpenSmash]);
+        assert_eq!(cycle_of("garbage", &four), [Nintendo, Pando, OpenSmash]);
     }
 
     #[test]
@@ -949,7 +978,7 @@ mod tests {
         assert!(File2.endpoint().is_none() && File2.banner().is_empty() && File2.token().is_empty());
         // The reload decides which rows are enabled.
         let same = std::fs::read(&first).unwrap();
-        assert_eq!(cycle(EnabledServices::read(&same[..])), [Nintendo, EdenNso, OpenSmash, File1]);
+        assert_eq!(cycle(EnabledServices::read(&same[..])), [Nintendo, Pando, EdenNso, OpenSmash, File1]);
         // A second init, even with another file, changes nothing.
         let second = dir.join("two.txt");
         std::fs::write(&second, "zz-other = opensmash, Other, 10.9.9.9, 1, c").unwrap();
@@ -966,8 +995,8 @@ mod tests {
             assert!(boot_file(on).1, "{on:?}");
         }
         assert!(boot_file(b"gc-switch-off").0.is_empty());
-        assert_eq!(cycle(EnabledServices::read(&b"zz-other = opensmash, Other, 10.9.9.9, 1, c"[..])), [Nintendo, OpenSmash]);
-        for id in [Nintendo, EdenNso, Internal, OpenSmash] { assert!(id.endpoint().is_none(), "{id:?}"); }
+        assert_eq!(cycle(EnabledServices::read(&b"zz-other = opensmash, Other, 10.9.9.9, 1, c"[..])), [Nintendo, Pando, OpenSmash]);
+        for id in [Nintendo, Pando, EdenNso, Internal, OpenSmash] { assert!(id.endpoint().is_none(), "{id:?}"); }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1041,7 +1070,7 @@ mod tests {
             assert_eq!(id.opensmash_compatible(), passes, "{id:?}");
         }
         // The same answer as the id list it replaces, for the four rows that list covered.
-        for id in [Nintendo, EdenNso, Internal, OpenSmash] {
+        for id in [Nintendo, Pando, EdenNso, Internal, OpenSmash] {
             assert_eq!(id.opensmash_compatible(), matches!(id, Internal | OpenSmash), "{id:?}");
         }
         // The settings fixture serves the mock and every file row, and nothing else.
@@ -1067,6 +1096,58 @@ mod tests {
         assert_eq!(rows[0], FileRow::new("aa", "Lab A",
             FileKind::OpenSmash { host: Ipv4Addr::new(192, 168, 1, 2), port: 7, code: "CodeA".into() }));
         assert_eq!(rows[1], FileRow::new("bb", "Dev NSO", FileKind::Nso));
-        assert_eq!((rows[0].enabled_bit(0), rows[1].enabled_bit(1)), (0b0001_0000, 0b0000_0010));
+        assert_eq!((rows[0].enabled_bit(0), rows[1].enabled_bit(1)), (0b0010_0000, 0b0000_0010));
+    }
+
+    // ---- Pando (stage P1) ----
+
+    #[test]
+    fn pando_is_private_with_companion_writer() {
+        let d = ServiceId::Pando.descriptor();
+        assert_eq!((d.id, d.kind, d.origin), (ServiceId::Pando, ServiceKind::Stock, Origin::BuiltIn));
+        assert_eq!((ServiceId::Pando.token(), ServiceId::Pando.banner()), ("pando", "Pando Online"));
+        assert!(d.private && private_writer(ServiceId::Pando) == Some(PrivateWriter::Companion));
+        assert!(!ServiceId::Pando.opensmash_compatible());
+        assert!(!d.solo && !d.battle_arenas && !d.rating && !d.local_rooms && !d.solo_preferences && !d.fixture_settings);
+        let storage = d.storage.as_ref().unwrap();
+        assert_eq!(storage.folder, "sd:/ultimate/smash-switch-connect/pando");
+        assert_eq!(storage.image_root, "sd:/ultimate/smash-switch-connect/pando/title");
+        assert_eq!((d.journal, d.fingerprint_tag, d.image_scope), (Journal::Tagged(3), Some(3), ImageScope::None));
+        assert!(EnabledServices::default().includes(ServiceId::Pando));
+        assert!(!ServiceId::Pando.is_file_row() && ServiceId::Pando.endpoint().is_none());
+    }
+
+    #[test]
+    fn journal_tags_fingerprint_bytes_folders_and_tokens_are_unique() {
+        for (i, a) in SERVICES.iter().enumerate() {
+            for b in &SERVICES[i + 1..] {
+                if let (Journal::Tagged(x), Journal::Tagged(y)) = (a.journal, b.journal) { assert_ne!(x, y, "{:?} {:?}", a.id, b.id); }
+                if a.fingerprint_tag.is_some() { assert_ne!(a.fingerprint_tag, b.fingerprint_tag, "{:?} {:?}", a.id, b.id); }
+                if let (Some(x), Some(y)) = (&a.storage, &b.storage) { assert_ne!(x.folder, y.folder); }
+                if !a.token.is_empty() { assert_ne!(a.token, b.token); }
+            }
+        }
+    }
+
+    #[test]
+    fn one_press_from_nintendo_lands_on_pando_and_the_next_on_opensmash_with_or_without_development_rows() {
+        use ServiceId::*;
+        for bytes in [&b""[..], b"opensmash-mock", b"eden-nso", b"opensmash-mock\neden-nso",
+                      b"aa = opensmash, A, 10.0.0.7, 1, c", b"pando", b"pando\nnintendo"] {
+            let set = EnabledServices::read_with(bytes, &file_rows(bytes));
+            assert_eq!(set.next(Nintendo), Pando, "{bytes:?}");
+            let order = cycle(set);
+            assert_eq!(order[..2], [Nintendo, Pando], "{bytes:?}");
+            assert!(order.contains(&OpenSmash), "{bytes:?}");
+        }
+        assert_eq!(EnabledServices::default().next(Pando), OpenSmash);
+        // A defining line cannot take the built-in token.
+        assert_eq!(cycle(EnabledServices::read(&b"pando = opensmash, P, 10.0.0.7, 1, c"[..])), [Nintendo, Pando, OpenSmash]);
+    }
+
+    #[test]
+    fn the_cycle_lists_every_row_once_and_starts_at_nintendo() {
+        assert_eq!(CYCLE[0], ServiceId::Nintendo);
+        for entry in &SERVICES { assert_eq!(CYCLE.iter().filter(|id| **id == entry.id).count(), 1, "{:?}", entry.id); }
     }
 }

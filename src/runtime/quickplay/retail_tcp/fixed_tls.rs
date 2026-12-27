@@ -1,6 +1,8 @@
 //! The retail SSL backend keeps ownership of its C++ context and connection.
 //! Only a running fixed-service WebSocket may import the visit CA or use its
 //! certificate name. Stock and mock requests keep their original SDK calls.
+//! A Pando visit's WebSocket keeps the stock context, name and handshake and changes only
+//! the verify options (`pando_worker`); its socket is tracked at connect.
 use super::{
     current_websocket, fixed_names, BoundService, InlineCtx, ServiceScope, RETAIL, WEBSOCKETS,
 };
@@ -125,6 +127,103 @@ fn fixed_worker() -> bool {
     current_websocket().is_some_and(|(key, _)| key.fixed())
 }
 
+/// The running WebSocket of the live Pando visit, on the station it pinned at start. Its
+/// connect reached only that station (`curl_connect`), so this TLS setup is that
+/// socket's. R774: certificate verification is cleared for these sockets only; every
+/// other TLS setup keeps the title's own options. Atomic reads only.
+fn pando_worker() -> bool {
+    let thread = thread();
+    let bound = fixed_names::pando_selected();
+    // The running work's key, when it is that visit's (a key holds service and generation).
+    let worker = WEBSOCKETS.current(thread).and_then(|(key, _)| {
+        bound.filter(|b| key.pando() && key.matches(ServiceScope::Private(*b)))
+    });
+    account::pando_clears_verification(bound.map(|b| b.key()), worker.map(|b| b.key()),
+        WEBSOCKETS.pinned_station(thread))
+}
+
+/// Any running Pando WebSocket on this thread, current station or not: its TLS may have had
+/// verification cleared at setup, so its handshake is always key-pinned (P2 C22).
+fn pando_websocket() -> bool {
+    WEBSOCKETS.current(thread()).is_some_and(|(key, _)| key.pando())
+}
+
+/// P2 C22: the same native handshake (the title's own call, with its certificate buffer when it
+/// supplied one); then the server certificate's public key must be the Pando host's pinned key,
+/// else the handshake fails as a pin mismatch and curl closes the connection. Counted by class
+/// (one relaxed add); no lock, no log text. P2 C23: the certificate may arrive on an earlier
+/// non-blocking call than the one that succeeds; the verdict is the connection's, written once
+/// when the handshake ends. A handshake that never delivered a certificate also fails (no line).
+unsafe fn pando_handshake(conn: *mut c_void, size: *mut u32, count: *mut u32, state: &AtomicU8) -> u32 {
+    use crate::relay::quickplay::pando::{key_pin, visit::{StreamNote, STREAM_NOTES}};
+    let (rc, verdict) = unsafe {
+        sdk::retail_checked_handshake(conn, size, count, state, &|der| key_pin::key_pinned(der, crate::https::store::digest))
+    };
+    match verdict {
+        Some(true) => STREAM_NOTES.note(StreamNote::TlsKey),
+        Some(false) => STREAM_NOTES.note(StreamNote::TlsKeyMismatch),
+        None => {}
+    }
+    rc
+}
+
+pub(super) type Write = unsafe extern "C" fn(*mut c_void, *const c_void, *mut u32, u32) -> u32;
+
+/// The station rewrite's frame buffers (Ruling 949 C), off every sender's stack.
+static STATION_POOL: crate::relay::quickplay::pando::station_rewrite::Pool =
+    crate::relay::quickplay::pando::station_rewrite::Pool::new();
+
+/// P2 C22, reference row 8 (eden-nx `ssl/online_nat_rewrite.cpp`): on a connection owned by the
+/// selected Pando visit, once the visit's NAT check observed the external address, an outgoing
+/// frame whose private `natf` station needs it is sent rewritten (`station_rewrite`); success
+/// reports the title's own length, as the reference does. Anything else is None: the caller sends
+/// the title's bytes unchanged. Each outcome of a station-carrying frame is counted by class.
+/// Buffers from the static `STATION_POOL` only; no lock, no log text.
+///
+/// ADDENDUM 16:59Z: data frames leave through the WebSocket object's send (Main+0x223d90 →
+/// curl_easy_send 0x223e3c / 0x223ecc) on whichever NEX thread sends, after the WebSocket run
+/// returned. So the decision is `owner`, the connection owner from the write's own registry
+/// permit, never the thread. A partial or merged buffer (after a would-block) is sent unchanged,
+/// as in the reference.
+pub(super) unsafe fn pando_write(call: Write, conn: *mut c_void, data: *const c_void, count: *mut u32, len: u32,
+    owner: Option<crate::relay::quickplay::service::BoundService>) -> Option<u32> {
+    use crate::relay::quickplay::pando::{station_rewrite::{self, Skip}, visit::{StreamNote, STREAM_NOTES}};
+    if !crate::runtime::quickplay::private_selected_this_boot() || data.is_null() || count.is_null() { return None; }
+    let bound = fixed_names::pando_selected()?;
+    if owner != Some(bound) { return None; }
+    let external = account::pando_external(bound);
+    let input = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
+    // Ruling 949 C: the frame buffers come from the static pool, never this thread's stack.
+    if !station_rewrite::binary_frame(input) { return None; }
+    let Some(mut claim) = STATION_POOL.claim() else {
+        STREAM_NOTES.note(StreamNote::NatStationBusy);
+        return None;
+    };
+    let buffers = claim.buffers();
+    let written = match station_rewrite::rewrite(input, external, &|local| account::pando_external_port(bound, local), buffers) {
+        Ok(written) => written,
+        Err(skip) => {
+            if let Some(note) = match skip {
+                Skip::Other => None,
+                Skip::NotOneFrame => Some(StreamNote::NatStationFrame),
+                Skip::NoExternal => Some(StreamNote::NatStationExternal),
+                Skip::NoStation => Some(StreamNote::NatStationNone),
+            } { STREAM_NOTES.note(note); }
+            return None;
+        }
+    };
+    let rc = unsafe { call(conn, buffers.out.as_ptr().cast(), count, written as u32) };
+    if rc != 0 { return Some(rc); }
+    // A prefix of the rebuilt frame has no corresponding offset in the title's input.
+    if unsafe { count.read() } != written as u32 {
+        unsafe { count.write(0) };
+        return Some(SSL_ERROR);
+    }
+    unsafe { count.write(len) };
+    STREAM_NOTES.note(StreamNote::NatStation);
+    Some(0)
+}
+
 unsafe extern "C" fn reject_context(_: usize, _: *mut c_void, _: usize) -> u32 {
     CURL_CERT_ERROR
 }
@@ -245,28 +344,37 @@ unsafe extern "C" fn set_name(conn: *mut c_void, name: *const c_char, len: u32) 
 #[skyline::hook(offset = 0x267bc, inline)]
 unsafe fn default_verify(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    if fixed_worker() {
+    if fixed_worker() || pando_worker() {
         ctx.registers[2].set_x(0);
     }
 }
 
+// The title's SetVerifyOption caller for all of its curl TLS. The fixed visit verifies
+// against its imported CA (mask 7); only a live Pando visit's own WebSocket clears it.
 #[skyline::hook(offset = 0x267f8, inline)]
 unsafe fn verify_mask(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if fixed_worker() {
         ctx.registers[1].set_x(7);
+    } else if pando_worker() {
+        ctx.registers[1].set_x(0);
     }
 }
 
 #[skyline::hook(offset = 0x26814, inline)]
 unsafe fn resumption(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    if fixed_worker() {
+    if fixed_worker() || pando_worker() {
         ctx.registers[1].set_x(0);
     }
 }
 
-pub(super) unsafe fn handshake(original: Handshake, conn: *mut c_void, size: *mut u32, count: *mut u32) -> u32 {
+pub(super) unsafe fn handshake(original: Handshake, conn: *mut c_void, size: *mut u32, count: *mut u32,
+    certificate: Option<&AtomicU8>) -> u32 {
+    if crate::runtime::quickplay::private_selected_this_boot() && pando_websocket() {
+        let Some(state) = certificate else { return SSL_ERROR };
+        return unsafe { pando_handshake(conn, size, count, state) };
+    }
     if !crate::runtime::quickplay::private_selected_this_boot() || !fixed_worker() && fixed_names::selected().is_none() {
         return unsafe { original(conn, size, count) };
     }
@@ -274,7 +382,8 @@ pub(super) unsafe fn handshake(original: Handshake, conn: *mut c_void, size: *mu
     if !WEBSOCKETS.owns_connection(thread(), conn as usize) { return SSL_ERROR; }
     let Some(pin) = account::with_companion(client.bound, |v| v.leaf_digest(client.bound, client.peer))
         else { return SSL_ERROR };
-    unsafe { sdk::retail_pinned_handshake(conn, size, count, &pin) }
+    let Some(state) = certificate else { return SSL_ERROR };
+    unsafe { sdk::retail_pinned_handshake(conn, size, count, state, &pin) }
 }
 
 #[skyline::hook(offset = 0x26670, inline)]

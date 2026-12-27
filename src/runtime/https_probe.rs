@@ -5,11 +5,19 @@ pub(in crate::runtime) mod sdk;
 mod trial;
 mod regional;
 pub(super) use trial::Trial;
+mod pando_account;
+pub(super) use pando_account::{account as pando_account, page as pando_page, set_page as set_pando_page};
+pub(in crate::runtime) use pando_account::visit_refresh as pando_visit_refresh;
+
+/// The sign-in serial now. Account jobs started with it end once a sign-out moves it on.
+pub(in crate::runtime) fn trial_serial() -> u64 { trial::serial() }
 static BUSY: AtomicBool=AtomicBool::new(false);
 
 fn current() -> Option<Visit> {
-    match (super::local_scene::account_visit(), super::quickplay::regional_account_visit()) {
-        (Some(visit), None) | (None, Some(visit)) => Some(visit),
+    // Exactly one visit may be current; two at once give none.
+    match (super::local_scene::account_visit(), super::quickplay::regional_account_visit(),
+           super::quickplay::pando_account_visit()) {
+        (Some(visit), None, None) | (None, Some(visit), None) | (None, None, Some(visit)) => Some(visit),
         _ => None,
     }
 }
@@ -44,7 +52,7 @@ impl Attempt {
     }
 }
 
-pub(in crate::runtime) use trial::{cancel_and_is_busy, clear_handoff, LAN_MESSAGE};
+pub(in crate::runtime) use trial::{cancel_and_is_busy, clear_handoff};
 pub(in crate::runtime) fn trial_live(visit: Visit, serial: u64) -> bool {
     trial::valid(serial) && current() == Some(visit) && super::local_scene::account_visit() == Some(visit)
 }

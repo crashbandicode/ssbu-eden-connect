@@ -177,6 +177,7 @@ impl Editor {
         self.set_labels(message);
     }
     fn set_labels(&self, message: &'static str) {
+        let open_account = self.editing_account && !super::https_probe::pando_page();
         let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
         let address=if self.hosting && !self.private {
             crate::form_input::host_seat_label(&ip, self.seats)
@@ -192,7 +193,7 @@ impl Editor {
             solo_private:self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
             solo_service:self.lobby_editor.as_ref().map(|draft| draft.service),
             relay_consent:self.relay_consent,
-            email_set:self.editing_account && !self.account.email.is_empty(),account_password_set:self.editing_account && !self.account.password.is_empty(),region:self.lobby_editor.as_ref().and_then(|draft| draft.region_choice()).or(self.official).unwrap_or_default(),message,
+            email_set:open_account && !self.account.email.is_empty(),account_password_set:open_account && !self.account.password.is_empty(),region:self.lobby_editor.as_ref().and_then(|draft| draft.region_choice()).or(self.official).unwrap_or_default(),message,
         };
     }
     fn edit(&mut self, field: Field) {
@@ -324,6 +325,13 @@ impl Editor {
                         .map_err(|_| "Eden NSO companion or private save unavailable");
                 }
                 qp::ServiceId::Nintendo => return Err("Private service selection closed"),
+                // Pando's own route (P2): the open takes the routes its selection carried.
+                qp::ServiceId::Pando => {
+                    return qp::Entry::open_pando(generation).map(Some).map_err(|failure| {
+                        super::event(failure.line());
+                        failure.text()
+                    });
+                }
                 qp::ServiceId::OpenSmash => {
                     let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
                     if first {
@@ -415,7 +423,9 @@ impl Editor {
     pub(super) fn service(&mut self, scratch: &mut [u8], dispatch: impl FnOnce(Command<'_>,Profile)) {
         super::quickplay::save_view::settle();
         super::quickplay::save_view::seed();
+        super::quickplay::pando::service(super::dashboard::tick());
         self.trial.service(scratch);
+        super::https_probe::pando_account().service();
         if let Some(generation) = self.preparing_region { self.open_quickplay(generation, false); }
         if let Some(online) = &mut self.online {
             match online.service(scratch) {
@@ -429,9 +439,13 @@ impl Editor {
                     crate::net_state::TAPS.closed(error.kind());
                     let key = online.owner();
                     let refusal = online.refusal();
+                    let pando_open_failed = online.pando_open_failed();
                     self.online = None;
                     super::quickplay::teardown::retired(key);
-                    let message = if error.kind() == std::io::ErrorKind::InvalidData {
+                    let message = if pando_open_failed {
+                        // Its publication did not finish: the Pando open failed.
+                        crate::relay::quickplay::pando::text::OPEN_FAILED
+                    } else if error.kind() == std::io::ErrorKind::InvalidData {
                         "Private online records could not be verified"
                     } else if let Some(reason) = refusal {
                         // The server answered the admission with a refusal: say which.
@@ -508,7 +522,8 @@ impl Editor {
         // checked separately, so a stale delivery cannot consume a later L3.
         if action == Action::NextService as u8 {
             use super::quickplay::switch;
-            match switch::Change::begin(generation) {
+            match switch::Change::begin(generation, || self.trial.has_session(),
+                || super::https_probe::pando_account().has_session()) {
                 Ok(change) => self.switching = change,
                 Err(reason) => { if switch::reject(generation) { switch::note(reason); self.publish(reason); } }
             }
@@ -642,11 +657,14 @@ impl Editor {
                 SUBMITTED.store(visit,Ordering::Release);
             }
             n if n==Action::AccountForm as u8 => {
+                // Back to the menu and Account again toggles OpenSmash / Pando.
+                let pando = self.editing_account && !super::https_probe::pando_page();
+                super::https_probe::set_pando_page(pando);
                 self.official=None; self.code=None;
                 erase(&mut self.password);
                 self.editing_account=true;
                 self.initialize_account();
-                self.account_note = self.trial.account_status();
+                self.account_note = if pando { super::https_probe::pando_account().account_status() } else { self.trial.account_status() };
                 self.publish(self.account_note);
             }
             n if self.editing_account && n==Action::SignIn as u8 => {
@@ -655,10 +673,16 @@ impl Editor {
                 SUBMITTED.store(visit,Ordering::Release);
             }
             n if n==Action::SignOut as u8 && self.editing_account => {
-                self.account_note = self.trial.sign_out();
-                erase(&mut self.account.password);
+                self.account_note = if super::https_probe::pando_page() {
+                    super::https_probe::pando_account().sign_out()
+                } else {
+                    erase(&mut self.account.password);
+                    self.trial.sign_out()
+                };
                 self.publish(self.account_note);
             }
+            n if self.editing_account && (n==Action::Email as u8 || n==Action::AccountPassword as u8)
+                && super::https_probe::pando_page() => self.publish("Pando uses the PC helper"),
             n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
             n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::AccountPassword),
             n if n==Action::FewerSeats as u8 || n==Action::MoreSeats as u8 => {

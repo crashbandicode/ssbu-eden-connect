@@ -126,7 +126,15 @@ pub(in crate::runtime) fn banner() -> Option<BannerMode> {
     mode
 }
 
-pub(in crate::runtime) fn request() -> bool {
+pub(in crate::runtime) fn request() -> bool { start(false) }
+
+/// UI pass: after a passed-through row's notice was shown for `CAUSE_SHOWN`, the cycle moves
+/// on by itself, as if L3 was pressed. try_lock only; never waits.
+pub(in crate::runtime) fn auto_request() -> bool {
+    ui_state().is_some_and(|s| s.auto_due(super::super::dashboard::tick())) && start(true)
+}
+
+fn start(auto: bool) -> bool {
     if super::interrupted_boot()
         || !local_scene::main_menu()
         || editor::pending_transition()
@@ -136,7 +144,9 @@ pub(in crate::runtime) fn request() -> bool {
     }
     let Some(mut s) = ui_state() else { return false };
     observe(&mut s);
-    let Some(id) = s.start(editor::form_generation(), super::super::dashboard::tick(), &CLOCK) else {
+    let (form, tick) = (editor::form_generation(), super::super::dashboard::tick());
+    let started = if auto { s.start_auto(form, tick, &CLOCK) } else { s.start(form, tick, &CLOCK) };
+    let Some(id) = started else {
         return false;
     };
     if !editor::REQUEST.post(id, editor::Action::NextService) {
@@ -189,7 +199,11 @@ pub(in crate::runtime) enum Fallback {
 }
 
 impl Change {
-    pub(in crate::runtime) fn begin(id: u32) -> Result<Option<Self>, &'static str> {
+    /// `opensmash_session`: the editor's OpenSmash account holds a session. Without one the
+    /// OpenSmash row is passed through: its usual notice, then the cycle moves on by itself.
+    /// `pando_session`: the same for the Pando account, read only when Pando is the target.
+    pub(in crate::runtime) fn begin(id: u32, opensmash_session: impl FnOnce() -> bool,
+                                    pando_session: impl FnOnce() -> bool) -> Result<Option<Self>, &'static str> {
         if !worker().claim(id, editor::form_generation())
             || !local_scene::main_menu()
             || editor::pending_transition()
@@ -199,7 +213,8 @@ impl Change {
         if TEARDOWN.busy() && teardown::back_owner().is_none() && !teardown::recover_on_selection() {
             return Err("Previous Online visit has not retired");
         }
-        let from = destination().ok_or("Previous private save has not retired")?;
+        let route = destination().ok_or("Previous private save has not retired")?;
+        let from = route;
         // Neutral list I/O runs outside the state lock, on the editor only.
         let enabled = crate::relay::quickplay::service::EnabledServices::load(SERVICE_LIST.as_ref());
         let target = {
@@ -207,11 +222,32 @@ impl Change {
             if !s.working(id) { return Err(CLOSED); }
             s.next_service(from, enabled)
         };
+        // This can load and recover a saved account. Each row reads only its own store,
+        // only when it is the target, and the switch guard has already been dropped.
+        let session = match target {
+            ServiceId::OpenSmash => opensmash_session(),
+            ServiceId::Pando => pando_session(),
+            _ => true,
+        };
+        if !session {
+            // Nothing is armed or parked: Online never opens on a row passed through. Its
+            // usual notice, then the cycle moves on by itself (R769), ending on Nintendo.
+            let mut s = worker();
+            if !s.working(id) { return Err(CLOSED); }
+            s.pass_through(target, super::super::dashboard::tick());
+            // The notice names the row passed through: "No Pando account" or "No OpenSmash account".
+            return Err(if target == ServiceId::Pando { crate::relay::quickplay::pando::text::SIGN_IN_FIRST }
+                       else { "Sign in from Account first" });
+        }
         if target != from && target != ServiceId::Nintendo && !warm_preinstalled() {
             // The route has not moved yet, so name the service that was asked for.
             CAUSE.store(Cause::row_bits(file_row(Some(target))), Release);
             // restriction: INTERNAL-ONLINE
             return Err("Private Online unavailable");
+        }
+        // Pando's routes come only from its own fresh check, made before anything is parked.
+        if target == ServiceId::Pando && !Self::pando_admitted(id)? {
+            return Err(crate::relay::quickplay::pando::text::NOT_ACTIVE);
         }
         let mut s = worker();
         if !s.working(id) {
@@ -224,7 +260,7 @@ impl Change {
             s.phase = Phase::Idle;
             return Ok(None);
         }
-        let old = super::park::owner().filter(|old| old.service == from)
+        let old = super::park::owner().filter(|old| old.service == route)
             .ok_or("Online transport ownership unknown")?;
         s.arm(id, super::super::dashboard::tick(), &CLOCK, target, &PRIVATE_BOOT,
             || teardown::request_park(id))?;
@@ -233,6 +269,28 @@ impl Change {
             return Err(CLOSED);
         }
         Ok(Some(Self { id, target, old, retired: false }))
+    }
+
+    /// Before the park, for the Pando row only: a fresh check made for this press must build
+    /// the visit's routes from Pando's own answer (C14a). Its routes are carried to the visit's
+    /// open; otherwise nothing is carried, nothing is parked, and the row is passed through
+    /// (its notice, then on by itself). Editor thread only.
+    #[inline(never)]
+    fn pando_admitted(id: u32) -> Result<bool, &'static str> {
+        use super::pando;
+        // Outside the state lock: the check waits for its lookups.
+        let routes = pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick());
+        let admitted = routes.is_some();
+        pando::carry(routes, super::super::dashboard::tick());
+        let mut s = worker();
+        if !s.working(id) { return Err(CLOSED); }
+        if !admitted {
+            s.pass_through(ServiceId::Pando, super::super::dashboard::tick());
+            return Ok(false);
+        }
+        drop(s);
+        super::super::event("Pando Online selected: own routes");
+        Ok(true)
     }
 
     /// The open of `generation` failed after the route moved to a private
@@ -303,6 +361,13 @@ impl Change {
         // The old owner is gone for good. A failure below leaves the route on
         // its service; the editor then gives that service a new owner.
         self.retired = true;
+        // F1 (Ruling 949 B): the game kept the old service's NAT server pair; the next NAT step
+        // must ask both names again. The pair and the queue are written only while every condition
+        // that excludes a running NAT step holds here and now. Otherwise nothing is written and
+        // the change ends: the route stays on the old service, never on a new one with old servers.
+        let quiet = teardown::park_left(self.id) && NATIVE.load(Acquire) == 0 && READY.load(Acquire) == 0
+            && SELECTED.load(Acquire) == 0 && !TEARDOWN.busy() && !save_view::busy() && local_scene::main_menu();
+        if !super::nat_pair::after_retire(self.old.service, self.target, quiet) { return Err("Online menu changed"); }
         if self.target == ServiceId::Nintendo {
             if !CLOCK.finish(super::super::dashboard::tick()) { return Err(CLOSED); }
             let generation = self.id.checked_add(1).and_then(std::num::NonZeroU32::new).ok_or(CLOSED)?;
@@ -319,6 +384,7 @@ impl Change {
             editor::close();
             let generation = editor::form_generation();
             OPENING.store(generation, Release);
+            // The routes carried by a Pando selection stay for the open, which takes them once.
             let previous = PRIVATE_ROUTE.swap(self.target as u8, std::sync::atomic::Ordering::AcqRel);
             if !super::reserve_selection(crate::relay::quickplay::profile::NativeProfile::OpenSmash, generation) {
                 PRIVATE_ROUTE.store(previous, Release);

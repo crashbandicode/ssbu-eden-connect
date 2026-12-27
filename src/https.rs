@@ -10,6 +10,8 @@ pub mod official;
 pub(crate) mod store;
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) mod handoff;
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) mod pando;
 #[cfg(test)]
 mod tests;
 
@@ -93,17 +95,22 @@ impl Visit {
 /// Builds the entire message within its limits before a byte is sent.
 /// The caller supplies an origin-form target, never an absolute redirect.
 pub fn request(host: &str, target: &str, json_body: Option<&[u8]>) -> io::Result<Scratch> {
-    request_with_auth(host, target, json_body, None)
+    request_with_auth(host, target, json_body, None, None)
 }
 
 // Only the fixed-origin account builders supply these headers.
-type AuthHeaders<'a> = (&'a [u8], Option<&'a [u8]>);
+type AuthHeaders<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 fn request_with_auth(
     host: &str,
     target: &str,
     json_body: Option<&[u8]>,
     auth: Option<AuthHeaders<'_>>,
+    // `Accept: application/json` and this `User-Agent`, for an API that asks for them.
+    client: Option<&str>,
 ) -> io::Result<Scratch> {
+    if client.is_some_and(|c| c.is_empty() || c.len() > 64 || !c.bytes().all(|b| b.is_ascii_graphic() || b == b' ')) {
+        return Err(invalid());
+    }
     if host.is_empty()
         || host.len() > 253
         || !host
@@ -123,9 +130,9 @@ fn request_with_auth(
         return Err(invalid());
     }
     // Includes all fixed fields and a decimal length; one allocation, no copies on grow.
-    let mut head_cap = host.len() + target.len() + 160;
+    let mut head_cap = host.len() + target.len() + 160 + client.map_or(0, |c| c.len() + 48);
     if let Some((key, bearer)) = auth {
-        for value in [Some(key), bearer].into_iter().flatten() {
+        for value in [key, bearer].into_iter().flatten() {
             if value.is_empty()
                 || value.len() > HEAD_LIMIT
                 || !value.iter().all(u8::is_ascii_graphic)
@@ -141,10 +148,15 @@ fn request_with_auth(
     let mut out = Scratch::new(head_cap + body_len);
     let method = if json_body.is_some() { "POST" } else { "GET" };
     write!(out.0, "{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n")?;
+    if let Some(client) = client {
+        write!(out.0, "Accept: application/json\r\nUser-Agent: {client}\r\n")?;
+    }
     if let Some((key, bearer)) = auth {
-        out.0.extend_from_slice(b"apikey: ");
-        out.0.extend_from_slice(key);
-        out.0.extend_from_slice(b"\r\n");
+        if let Some(key) = key {
+            out.0.extend_from_slice(b"apikey: ");
+            out.0.extend_from_slice(key);
+            out.0.extend_from_slice(b"\r\n");
+        }
         if let Some(token) = bearer {
             out.0.extend_from_slice(b"Authorization: Bearer ");
             out.0.extend_from_slice(token);

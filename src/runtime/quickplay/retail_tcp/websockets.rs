@@ -14,6 +14,16 @@ impl ServiceKey {
         self.0 >> 32 == crate::relay::quickplay::service::ServiceId::EdenNso as u64
     }
 
+    /// The work belongs to a Pando visit.
+    pub(super) fn pando(self) -> bool {
+        self.0 >> 32 == ServiceId::Pando as u64
+    }
+
+    /// The work belongs to a visit whose streams go only to its own routes.
+    pub(super) fn routed(self) -> bool {
+        self.fixed() || self.pando()
+    }
+
     pub(super) fn matches(self, scope: ServiceScope) -> bool {
         matches!(scope, ServiceScope::Private(bound) if self == Self::new(bound))
     }
@@ -37,6 +47,8 @@ struct Slot {
     client: AtomicUsize,
     context: AtomicUsize,
     connection: AtomicUsize,
+    // A running Pando work's pinned stream station + 1; zero is none.
+    station: AtomicU64,
 }
 
 pub(super) struct WebSockets([Slot; 4]);
@@ -47,6 +59,7 @@ impl WebSockets {
             object: AtomicUsize::new(0), key: AtomicU64::new(0),
             thread: AtomicUsize::new(0), client: AtomicUsize::new(0),
             context: AtomicUsize::new(0), connection: AtomicUsize::new(0),
+            station: AtomicU64::new(0),
         } }; 4])
     }
 
@@ -99,9 +112,11 @@ impl WebSockets {
         let captured = slot.client.load(Acquire);
         let valid = thread != 0 && client == captured && live(ServiceKey(slot.key.load(Acquire)));
         if valid {
+            slot.station.store(0, Relaxed);
             slot.thread.store(thread, Release);
             original();
             slot.thread.store(0, Relaxed);
+            slot.station.store(0, Relaxed);
             slot.connection.store(0, Relaxed);
             slot.context.store(0, Relaxed);
         }
@@ -135,6 +150,19 @@ impl WebSockets {
     pub(super) fn owns_connection(&self, thread: usize, connection: usize) -> bool {
         thread != 0 && connection != 0 && self.0.iter().any(|s|
             s.thread.load(Acquire) == thread && s.connection.load(Acquire) == connection)
+    }
+
+    /// The running work on `thread` pins the stream station its URL named at start.
+    pub(super) fn pin_station(&self, thread: usize, station: u32) -> bool {
+        let Some(slot) = self.0.iter().find(|s| thread != 0 && s.thread.load(Acquire) == thread) else { return false };
+        slot.station.store(u64::from(station) + 1, Release);
+        true
+    }
+
+    /// The station the running work on `thread` pinned, if any.
+    pub(super) fn pinned_station(&self, thread: usize) -> Option<u32> {
+        let slot = self.0.iter().find(|s| thread != 0 && s.thread.load(Acquire) == thread)?;
+        slot.station.load(Acquire).checked_sub(1).map(|station| station as u32)
     }
 
     // Only the running title thread looks up its own identity. It cannot finish
@@ -270,6 +298,43 @@ mod tests {
         assert!(jobs.schedule(8, next, 80));
         assert!(!jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, Some(old)),
             || panic!("worker ran with a stale owner")));
+    }
+
+    #[test]
+    fn a_pinned_station_belongs_to_one_run_of_its_thread() {
+        let jobs = WebSockets::new();
+        let visit = bound(ServiceId::Pando, 3);
+        assert!(!jobs.pin_station(10, 1), "no running work");
+        assert!(jobs.schedule(8, visit, 80));
+        assert!(jobs.run(8, 10, 80, |key| key.matches(ServiceScope::Private(visit)), || {
+            assert_eq!(jobs.pinned_station(10), None);
+            assert!(jobs.pin_station(10, 0));
+            assert_eq!(jobs.pinned_station(10), Some(0));
+            assert!(jobs.pin_station(10, 7));
+            assert_eq!(jobs.pinned_station(10), Some(7));
+            assert_eq!(jobs.pinned_station(11), None);
+            assert!(!jobs.pin_station(0, 1));
+        }));
+        assert_eq!(jobs.pinned_station(10), None);
+        // The next run of the same slot starts unpinned.
+        assert!(jobs.schedule(8, visit, 80));
+        assert!(jobs.run(8, 10, 80, |key| key.matches(ServiceScope::Private(visit)),
+            || assert_eq!(jobs.pinned_station(10), None)));
+    }
+
+    #[test]
+    fn a_pando_key_is_neither_fixed_nor_any_other_service() {
+        let visit = bound(ServiceId::Pando, 3);
+        let key = ServiceKey::new(visit);
+        assert!(key.pando() && !key.fixed() && key.routed());
+        assert!(ServiceKey::new(bound(ServiceId::EdenNso, 3)).routed());
+        assert!(key.matches(ServiceScope::Private(visit)));
+        assert!(!key.matches(ServiceScope::Private(bound(ServiceId::Pando, 4))));
+        for other in [ServiceId::Nintendo, ServiceId::EdenNso, ServiceId::OpenSmash, ServiceId::Internal] {
+            assert!(!ServiceKey::new(bound(other, 3)).pando(), "{other:?}");
+            assert_eq!(ServiceKey::new(bound(other, 3)).routed(), other == ServiceId::EdenNso, "{other:?}");
+            assert!(!key.matches(ServiceScope::Private(bound(other, 3))), "{other:?}");
+        }
     }
 
 }

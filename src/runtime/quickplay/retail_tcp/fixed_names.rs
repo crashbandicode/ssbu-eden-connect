@@ -1,6 +1,6 @@
 //! Resolve only the fixed visit's names in the native numeric parsers. curl
 //! and NEX keep ownership of their normal result objects and free paths.
-use super::{current_websocket, service_scope, BoundService, InlineCtx, ServiceScope};
+use super::{current_websocket, pinned_station, service_scope, BoundService, InlineCtx, ServiceScope};
 use crate::runtime::quickplay::{account, ServiceId};
 use skyline::hooks::{getRegionAddress, Region};
 use crate::relay::quickplay::eden_nso::{nsd_miss, Conversion, NSD_MISS};
@@ -13,8 +13,26 @@ type ResolveFqdn = unsafe extern "C" fn(*mut u8, *const u8) -> u32;
 static ORIGINAL_NSD: OnceLock<ResolveFqdn> = OnceLock::new();
 
 unsafe extern "C" fn nsd(out: *mut u8, input: *const u8) -> u32 {
-    if !crate::runtime::quickplay::private_selected_this_boot() || super::super::destination() != Some(ServiceId::EdenNso) {
-        return ORIGINAL_NSD.get().map_or(NSD_MISS, |original| unsafe { original(out, input) });
+    let original = || ORIGINAL_NSD.get().map_or(NSD_MISS, |original| unsafe { original(out, input) });
+    if !crate::runtime::quickplay::private_selected_this_boot() { return original(); }
+    match super::super::destination() {
+        Some(ServiceId::EdenNso) => {}
+        // A live Pando visit: its auth name's environment pattern gets the auth name, as the
+        // console's nsd answers it (P2 C15). Every other name goes to nsd unchanged.
+        Some(ServiceId::Pando) if !out.is_null() && !input.is_null() => {
+            let Some(bound) = pando_login() else { return original() };
+            let mut mapped = [0u8; 256];
+            let query = unsafe { std::slice::from_raw_parts(input, 256) };
+            if !crate::relay::quickplay::pando::auth_fqdn(query, &mut mapped)
+                || pando_login() != Some(bound)
+            {
+                return original();
+            }
+            unsafe { std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, mapped.len()) };
+            crate::relay::quickplay::pando::visit::STREAM_NOTES.note(crate::relay::quickplay::pando::visit::StreamNote::NameMapped);
+            return 0;
+        }
+        _ => return original(),
     }
     if out.is_null() { return NSD_MISS; }
     if input.is_null() { return nsd_miss(unsafe { &mut *out.cast::<[u8; 256]>() }); }
@@ -39,6 +57,87 @@ pub(super) fn selected() -> Option<BoundService> {
         ServiceScope::Private(bound) if bound.service == ServiceId::EdenNso => Some(bound),
         _ => None,
     }
+}
+
+/// The live Pando visit. Its arms read only `PandoRoutes` atomics: no lock, no allocation.
+pub(super) fn pando_selected() -> Option<BoundService> {
+    match service_scope() {
+        ServiceScope::Private(bound) if bound.service == ServiceId::Pando => Some(bound),
+        _ => None,
+    }
+}
+
+/// The attempt ends before withdrawal clears the routes and readiness.
+/// The login hooks must stand down as soon as retirement starts.
+pub(super) fn pando_login() -> Option<BoundService> {
+    let bound = pando_selected()?;
+    (super::super::PANDO_ATTEMPT.is(u64::from(bound.generation.get()))
+        && account::pando_login_live(bound)).then_some(bound)
+}
+
+/// The longest StationURL text the Pando Secure arm reads; a longer one is not parsed.
+const STATION_TEXT_MAX: usize = 512;
+
+/// The StationURL's numeric cache (+8: address +12, big-endian port +10), when it exists.
+unsafe fn station_cache(station: *const u8) -> Option<(Ipv4Addr, u16)> {
+    let addr = unsafe { station.add(8).cast::<*const u8>().read() };
+    if addr.is_null() { return None; }
+    let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
+    let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
+    Some((ip.into(), u16::from_be_bytes(port)))
+}
+
+/// The StationURL's text (+0x60, as the Auth role reads it), read in place up to its NUL or
+/// the bound; past the bound it is empty, so it never parses. No copy, lock or allocation.
+unsafe fn station_text<'a>(station: *const u8) -> Option<&'a [u8]> {
+    let text = unsafe { station.add(0x60).cast::<*const u8>().read() };
+    if text.is_null() { return None; }
+    let len = (0..STATION_TEXT_MAX).find(|&at| unsafe { text.add(at).read() } == 0);
+    Some(len.map_or(&[][..], |len| unsafe { std::slice::from_raw_parts(text, len) }))
+}
+
+/// The Pando arm of `secure_station`: the handed-over endpoint becomes the visit's next
+/// station generation. P2 C17: the numeric cache when it is filled, else the StationURL text
+/// (the game's numeric cache can still be empty here, as at the Auth handoff), only while this
+/// visit's login is live (checked before the read and after the record); any IPv4 literal on
+/// any port (P2 C22: the table's identity check is the only test); a name is never looked up. Each outcome is
+/// counted by class (one relaxed add); the editor pass writes the lines.
+unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
+    use crate::relay::quickplay::pando::visit::StreamNote;
+    let station = ctx.registers[2].x() as *const u8;
+    let found = if pando_login() != Some(bound) { Err(StreamNote::SecureOwner) }
+        else if station.is_null() { Err(StreamNote::SecureMissing) }
+        else {
+            use crate::relay::quickplay::pando;
+            let cache = unsafe { station_cache(station) };
+            let text = if pando::filled_cache(cache).is_some() { None } else { unsafe { station_text(station) } };
+            pando::secure_endpoint(cache, text, |name| account::pando_station_name(bound, name))
+        };
+    // The text scan may have straddled expiry or retirement. Reject before publication.
+    let found = if pando_login() != Some(bound) { Err(StreamNote::SecureOwner) } else { found };
+    // A failed handoff is a handoff too: it revokes the old Secure endpoint and its peer
+    // admissions without touching auth or NAT.
+    let (ip, port) = found.map_or((Ipv4Addr::UNSPECIFIED, 0), |(address, _, _)| (*address.ip(), address.port()));
+    // P2 C18: a local literal keeps the game's literal and port; the table sends its streams to
+    // the auth route address it already holds for this visit (never an address from the reply).
+    let mapped = matches!(found, Ok((_, _, crate::relay::quickplay::pando::Handoff::Mapped)));
+    let recorded = if mapped { account::pando_record_mapped_secure(bound, ip, port) }
+        else { account::pando_record_secure(bound, ip, port) };
+    // P2 C20b: every table check that closes the handoff has its own counted class.
+    let note = match (found, recorded) {
+        (Ok((_, form, _)), Ok(_)) if pando_login() == Some(bound) => form,
+        (Ok(_), Ok(generation)) => {
+            account::pando_revoke_handoff(bound, generation);
+            StreamNote::SecureOwner
+        }
+        (Ok(_), Err(miss)) if pando_login() == Some(bound) => StreamNote::handoff_miss(miss),
+        (Ok(_), Err(_)) => StreamNote::SecureOwner,
+        (Err(note), _) => note,
+    };
+    // Only a recorded form is a taken station; every other note is a close.
+    let taken = matches!(note, StreamNote::SecureCache | StreamNote::SecureText);
+    pando_station_note(note);
+    if mapped && taken { pando_station_note(StreamNote::SecureMapped); }
 }
 
 static STATION_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -86,13 +185,42 @@ unsafe fn auth_station(ctx: &mut InlineCtx) {
 #[skyline::hook(offset = 0x23ef04, inline)]
 unsafe fn secure_station(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
+    if let Some(bound) = pando_selected() { return unsafe { pando_secure_station(ctx, bound) }; }
     unsafe { station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Secure) };
+}
+
+fn pando_station_note(note: crate::relay::quickplay::pando::visit::StreamNote) {
+    crate::relay::quickplay::pando::visit::STREAM_NOTES.note(note);
+}
+
+/// The longest host the Pando station arm compares; the auth name is shorter.
+const STATION_NAME_MAX: usize = 253;
+
+/// `station_ip`'s Pando name arm: the visit's auth route address for a Nintendo service name,
+/// while this visit's login is live (the same check as the nsd arm, before and after the
+/// read, so retirement, a park, L3 or a new generation in between hands out nothing).
+/// Reads the caller's live C string byte by byte up to its NUL or the bound, onto the
+/// stack: no lock, allocation or wait.
+unsafe fn pando_auth_station(visit: BoundService, host: usize) -> Option<Ipv4Addr> {
+    if host == 0 || pando_login() != Some(visit) { return None; }
+    let mut name = [0u8; STATION_NAME_MAX];
+    let mut len = 0;
+    loop {
+        let byte = unsafe { (host as *const u8).add(len).read() };
+        if byte == 0 { break; }
+        if len == name.len() { return None; }
+        name[len] = byte;
+        len += 1;
+    }
+    let ip = account::pando_station_name(visit, &name[..len])?;
+    (pando_login() == Some(visit)).then_some(ip)
 }
 
 #[skyline::hook(offset = 0x1bed38, inline)]
 unsafe fn station_ip(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    let Some(bound) = selected() else { return };
+    let pando = pando_selected();
+    let Some(bound) = selected().or(pando) else { return };
     // The original stored its conversion result in w8 and tests w0 here.
     // The existing GetAddrInfo fence also rejects an unsuccessful conversion.
     // Main+1f4c78 passes this image literal directly for its internal station
@@ -108,6 +236,37 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
     // address only when the native conversion returned 1.
     let native = (ctx.registers[0].x() as u32 == 1)
         .then(|| Ipv4Addr::from((ctx.registers[8].x() as u32).to_ne_bytes()));
+    if let Some(visit) = pando {
+        if let Some(ip) = native {
+            // P2 C21/C22: every literal keeps its native conversion (the reference leaves the
+            // parser alone); it is the game's own address, not a route and not a gate.
+            if !matches!(account::pando_convert(visit, ip), Conversion::Route(_)) {
+                pando_station_note(if crate::relay::quickplay::pando::global_unicast(ip) {
+                    crate::relay::quickplay::pando::visit::StreamNote::StationKept
+                } else {
+                    crate::relay::quickplay::pando::visit::StreamNote::StationKeptLocal
+                });
+            }
+            return;
+        }
+        // A name (P2 C16). The NEX DNS check passes the auth name nsd gave this login; as
+        // EdenNso does here, it becomes the visit's own auth route, so the game never
+        // falls back to GetAddrInfo (whose fence answers 8 -> 2306-0520). Only a reference service
+        // name, while this login is live, and only from this visit's routes; any
+        // other name keeps the declined conversion and the resolver fence.
+        match unsafe { pando_auth_station(visit, host) } {
+            Some(ip) => {
+                ctx.registers[8].set_x(u64::from(u32::from_ne_bytes(ip.octets())));
+                ctx.registers[0].set_x(1);
+                pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationAuth);
+            }
+            None => {
+                ctx.registers[0].set_x(0);
+                pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationName);
+            }
+        }
+        return;
+    }
     // The caller has already passed this live native C string to its numeric
     // parser. The lookup never retains its storage.
     let text = if host == 0 { None } else { unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() };
@@ -131,19 +290,39 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
 // published station tuple of its current visit generation.
 unsafe fn curl_owner_ip(ctx: &mut InlineCtx, output_below_fp: usize) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    let Some(bound) = selected() else { return };
+    let pando = pando_selected();
+    let Some(bound) = pando.or_else(selected) else { return };
     ctx.registers[0].set_x(0);
-    let owner = current_websocket()
-        .is_some_and(|(key, _)| key.fixed() && key.matches(ServiceScope::Private(bound)));
+    let owner = current_websocket().is_some_and(|(key, _)| {
+        (if pando.is_some() { key.pando() } else { key.fixed() }) && key.matches(ServiceScope::Private(bound))
+    });
     if !owner { return; }
-    let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else { return };
+    // Under Pando a stop on the visit's own WebSocket is counted for the `pando stream ended`
+    // line (P2 C16). Other curl work is not this visit's stream and is not counted.
+    let stop = |note| if pando.is_some() { pando_station_note(note) };
+    use crate::relay::quickplay::pando::visit::StreamNote;
+    let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else { return stop(StreamNote::Station) };
     let host = ctx.registers[20].x() as usize;
-    if host == 0 { return; }
+    if host == 0 { return stop(StreamNote::Station); }
     // The caller has already passed this live native C string to the parser.
-    let Some(text) = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() else { return };
-    let Some(ip) = account::with_companion(bound, |visit| {
-        visit.curl_owner_ip(bound, owner, current_station(bound), text, port)
-    }) else { return };
+    let Some(text) = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() else {
+        return stop(StreamNote::Station);
+    };
+    // A Pando visit maps only its auth name, or its Secure literal on the recorded port
+    // while that is still the station this WebSocket pinned at its start; lock-free.
+    // P2 C17: the current station under a stale or other pin is its own class (`Pin`).
+    let ip = if pando.is_some() {
+        match account::pando_stream(bound, text, port) {
+            Some(stream) => match stream.pinned(pinned_station()) {
+                Some(address) => Some(*address.ip()),
+                None => return stop(StreamNote::Pin),
+            },
+            None => None,
+        }
+    } else {
+        account::with_companion(bound, |visit| visit.curl_owner_ip(bound, owner, current_station(bound), text, port))
+    };
+    let Some(ip) = ip else { return stop(StreamNote::Station) };
     let target = (ctx.registers[29].x() as *mut u8).wrapping_sub(output_below_fp);
     unsafe { target.cast::<[u8; 4]>().write_unaligned(ip.octets()) };
     ctx.registers[0].set_x(1);

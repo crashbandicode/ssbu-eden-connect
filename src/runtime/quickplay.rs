@@ -1,8 +1,12 @@
 //! Native Online service ownership across Main selection, admission and retirement.
 mod account;
+pub(in crate::runtime) use account::now_seconds as pando_seconds;
 mod eden_nso;
+pub(in crate::runtime) mod pando;
+mod pando_visit;
 pub(super) mod teardown;
 mod teardown_native;
+mod nat_pair;
 use teardown::{Phase, STATE as TEARDOWN};
 pub(in crate::runtime) mod switch;
 mod lease;
@@ -60,7 +64,7 @@ pub(in crate::runtime) fn rating_write_line(seen: &mut u64) -> Option<String> {
 const INTERRUPTED: u8 = u8::MAX;
 static PRIVATE_ROUTE: AtomicU8 = AtomicU8::new(ServiceId::Nintendo as u8);
 
-/// The service the route names, for `ssc.net/1`.
+/// The selected row, for `ssc.net/1`: the route's service. A Pando visit has its own route.
 pub(in crate::runtime) fn route_service() -> Option<ServiceId> { destination() }
 
 fn destination() -> Option<ServiceId> {
@@ -92,6 +96,24 @@ pub(in crate::runtime) fn regional_account_visit() -> Option<crate::https::Visit
     visit.admission = std::num::NonZeroU64::new((1u64 << 63) | key)?;
     Some(visit)
 }
+
+/// The key of the live `Entry::open_pando` attempt; 0 when none. Begun by the open, ended by a
+/// failed open or by the entry's retirement, before its withdrawal.
+static PANDO_ATTEMPT: crate::relay::quickplay::pando::visit::AttemptCell =
+    crate::relay::quickplay::pando::visit::AttemptCell::new();
+
+/// The Pando visit's account worker: the same admission-bit scheme as the regional visit,
+/// for the Pando route only, and only while an open attempt for the selected key is live.
+pub(in crate::runtime) fn pando_account_visit() -> Option<crate::https::Visit> {
+    if !PRIVATE_BOOT.load(Ordering::Acquire) || destination() != Some(ServiceId::Pando) { return None; }
+    let key = SELECTED.load(Ordering::Acquire);
+    if !PANDO_ATTEMPT.is(key)
+        || NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash) { return None; }
+    preparing_service(key)?;
+    let OnlineMode::Internal(mut visit) = preparation_mode(key) else { return None };
+    visit.admission = std::num::NonZeroU64::new((1u64 << 63) | key)?;
+    Some(visit)
+}
 static NATIVE: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicU64 = AtomicU64::new(0);
 static HOOKS: OnceLock<bool> = OnceLock::new();
@@ -116,7 +138,9 @@ pub(in crate::runtime) fn service_scope() -> ServiceScope {
             return ServiceScope::Private(bound);
         }
     }
-    if destination() == Some(ServiceId::Nintendo) && !private_owner_present()
+    // Nintendo's row requires a finished check that found the retail path not redirected: a
+    // redirected, pending or unknown path stays closed. Pando never opens Stock (its own route).
+    if destination() == Some(ServiceId::Nintendo) && !private_owner_present() && pando::retail_open()
         && park::owner().is_some_and(|b| b.service == ServiceId::Nintendo && park::allows(b)) {
         ServiceScope::Stock
     } else {
@@ -166,6 +190,12 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     }
     match destination() {
         None => BannerMode::RecoveryClosed,
+        // Nintendo's row while the emulator sends the retail path to Pando.
+        Some(ServiceId::Nintendo) if pando::redirect_active() && !private_owner_present() =>
+            Cause::Redirected.banner(None),
+        // An inconclusive check is not a failed switch or a verified redirect.
+        Some(ServiceId::Nintendo) if !private_owner_present() && !pando::retail_open() =>
+            Cause::Ownership.banner(None),
         // After an open failed and the route came back, the cause is shown
         // for three seconds; then, as at any other time on Nintendo, nothing is painted.
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => switch::restored_banner(),
@@ -236,6 +266,8 @@ pub(super) fn install(boot: Boot) {
     // The file's defining lines are read once, here on the plugin thread, never in a hook.
     // They fix which row index belongs to which token for the whole boot.
     crate::relay::quickplay::service::init_boot_table(switch::SERVICE_LIST.as_ref());
+    // Pando's first redirect check, on its own helper thread; nothing here waits for it.
+    pando::boot(super::dashboard::tick());
     switch::warm();
     let recovered = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold);
     if recovered == Boot::Interrupted {
@@ -335,6 +367,8 @@ enum Provider<P> {
     Relay(P),
     Companion(Option<Box<(crate::relay::quickplay::eden_nso::Admitted,
                           crate::relay::quickplay::eden_nso::seat::Seat)>>),
+    /// A Pando visit: its routes and fresh envelope, published once the private image attaches.
+    Pando(crate::relay::quickplay::pando::visit::Stage<Box<pando_visit::Prepared>>),
 }
 
 pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
@@ -369,6 +403,19 @@ impl Entry {
         save_view::open(key, prepared.image)?;
         Ok(Self { bound, key, start, transport: None, forward: None, udp: None,
             provider: Provider::Companion(Some(Box::new((prepared.routes, prepared.seat)))), announced: false })
+    }
+
+    /// A Pando visit (stage P2), on Pando's own private route. Editor thread only.
+    #[inline(never)]
+    pub(super) fn open_pando(generation: u32) -> Result<Self, crate::relay::quickplay::pando::visit::OpenFailure> {
+        use crate::relay::quickplay::pando::visit::{OpenFailure, Stage};
+        let key = NativeProfile::OpenSmash.key(generation);
+        let bound = preparing_service(key).filter(|b| b.service == ServiceId::Pando).ok_or(OpenFailure::Closed)?;
+        if HOOKS.get() != Some(&true) { return Err(OpenFailure::Closed); }
+        crate::relay::quickplay::private_image::visit::before_private_selection().map_err(|_| OpenFailure::Save)?;
+        let prepared = pando_visit::Prepared::open(bound, key)?;
+        Ok(Self { bound, key, start: Instant::now(), transport: None, forward: None, udp: None,
+            provider: Provider::Pando(Stage::Pending(prepared)), announced: false })
     }
 }
 
@@ -421,6 +468,11 @@ impl<P: EntryProvider> Entry<P> {
         self.transport.as_ref().and_then(|(lease, _)| lease.refusal())
     }
 
+    /// A Pando visit that ended before its publication finished: its open failed.
+    pub(super) fn pando_open_failed(&self) -> bool {
+        matches!(&self.provider, Provider::Pando(stage) if !stage.is_published())
+    }
+
     /// True while this visit forwards native datagrams.
     pub(super) fn forwarding(&self) -> bool { self.udp.is_some() }
 
@@ -444,6 +496,7 @@ impl<P: EntryProvider> Entry<P> {
                 }
                 return Ok(None);
             }
+            Provider::Pando(stage) => return pando_visit::service(bound, key, stage),
         };
         if self.transport.is_none() {
             if preparing_service(key) != Some(bound) {
@@ -530,6 +583,11 @@ impl<P: EntryProvider> Drop for Entry<P> {
         self.udp.take();
         self.transport.take();
         if matches!(self.provider, Provider::Companion(_)) { account::withdraw(self.bound); }
+        // The Pando account visit ends before the withdrawal clears its routes and envelope.
+        if matches!(self.provider, Provider::Pando(_)) {
+            crate::relay::quickplay::pando::visit::retire(&PANDO_ATTEMPT, self.key, || account::withdraw(self.bound));
+            pando_visit::retired(self.key);
+        }
         if P::PROFILE == NativeProfile::OpenSmash { save_view::retired(self.bound); }
         let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
         let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);

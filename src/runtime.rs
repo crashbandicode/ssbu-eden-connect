@@ -367,7 +367,8 @@ impl Socket for Udp {
 // from the install entry or SSC's own threads, never from a game hook or game thread, and only
 // for fixed classes and counts. A transition can emit several lines in one worker turn.
 // High-rate observations use counters. The same privacy rules apply to `log_only`.
-fn event(msg: &str) {
+// `https::store` reports its class-only reason lines here (editor and account helpers only).
+pub(crate) fn event(msg: &str) {
     skyline::logging::log(msg);
     event_log::append(msg);
 }
@@ -382,7 +383,7 @@ fn log_status(text: &str) {
 }
 enum Session {
     OfficialEntry { region: crate::relay::official::Choice, code: String, stage: u8 },
-    AccountVisit { file: bool },
+    AccountVisit { file: bool, pando: bool },
     Private(Box<private::Private>),
     Guest(Client<Udp>,SocketAddrV4),
     Host(crate::server::Server<Udp>,u16),
@@ -1044,7 +1045,10 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             let visit=match prepare(None,session) {Ok(v)=>v,Err(reason)=>{room_error(reason);return;}};
             local_scene::bind(visit);
             *new_host=true;
-            *session=Some(Session::AccountVisit {file});
+            // The explicit signin-file command belongs to OpenSmash. Pin
+            // the dashboard choice for the entire lifetime of this visit.
+            let pando = !file && https_probe::pando_page();
+            *session=Some(Session::AccountVisit {file, pando});
             return;
         }
         Command::CodeJoin(text) => {
@@ -1424,7 +1428,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 editor::release_native();
                                 match c {
                                     Session::OfficialEntry { .. }=>unreachable!(),
-                                    Session::AccountVisit {file} => editor.trial.start(false, *file),
+                                    Session::AccountVisit {file, pando} => if *pando { https_probe::pando_account().start() } else { editor.trial.start(false, *file) },
                                     Session::Private(p)=>{
                                         if p.room.region().is_some(){event("official relay admitted");}
                                         else if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
@@ -1490,7 +1494,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if full && failure.is_none() && matches!(state,State::Joined(_)) {
                 let status = match c {
                     Session::OfficialEntry { .. }=>unreachable!(),
-                    Session::AccountVisit { .. } => Status::Account(editor.trial.message()),
+                    Session::AccountVisit {pando, ..} => Status::Account(if *pando { https_probe::pando_account().message() } else { editor.trial.message() }),
                     Session::Private(p)=>if let Some(connection)=p.room.region() {
                         Status::Regional(connection.server_name(),connection.members())
                     } else { match p.room.server(){

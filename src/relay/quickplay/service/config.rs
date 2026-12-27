@@ -238,17 +238,18 @@ mod tests {
 
     fn ok(text: &str) -> Config<'_> { parse(text.as_bytes()).unwrap() }
     fn err(text: &str) -> Error { parse(text.as_bytes()).unwrap_err() }
-    /// Rows 0..4 are Nintendo, Eden NSO, mock OpenSmash, OpenSmash; the built-ins are bits 0 and 3.
-    const BUILT_INS: u8 = 0b1001;
-    fn enabled(bytes: &[u8]) -> u8 { EnabledServices::read(bytes).0 }
+    /// Rows 0..5 are Nintendo, Eden NSO, mock OpenSmash, OpenSmash, Pando; the built-ins are
+    /// bits 0, 3 and 4.
+    const BUILT_INS: u16 = 0b1_1001;
+    fn enabled(bytes: &[u8]) -> u16 { EnabledServices::read(bytes).0 }
     /// Independent oracle for a file of bare tokens: the built-ins plus each named development row.
-    fn expected(text: &str) -> Option<u8> {
+    fn expected(text: &str) -> Option<u16> {
         let mut mask = BUILT_INS;
         let mut seen = Vec::new();
         for line in text.lines() {
             let bit = match line {
                 "nintendo" => 0b0001, "eden-nso" => 0b0010, "opensmash-mock" => 0b0100,
-                "opensmash-official" => 0b1000, _ => return None,
+                "opensmash-official" => 0b1000, "pando" => 0b1_0000, _ => return None,
             };
             if seen.contains(&line) { return None; }
             seen.push(line);
@@ -451,7 +452,8 @@ mod tests {
         assert_eq!(err(&n(MAX_INSTANCES + 1)), Error::TooManyInstances);
         // file size: the exact bound is accepted, one byte more is not
         let bound = max_file_bytes();
-        assert_eq!(bound, 56 + 15 + 4 * 162);
+        // The built-in lines grew by "pando\r\n" (7 bytes) when Pando became a built-in row.
+        assert_eq!(bound, 63 + 15 + 4 * 162);
         let mut padded = b"nintendo\n".to_vec();
         padded.resize(bound, b' ');
         assert_eq!(parse(&padded), Err(Error::UnknownToken)); // read in full, refused for its content
@@ -459,13 +461,13 @@ mod tests {
         assert_eq!(parse(&padded), Err(Error::TooLarge));
         // A full file of maximal lines fits the bound.
         let maximal = format!("{}\n", line(&token, &"B".repeat(21), "65535", &"c".repeat(MAX_CODE)));
-        let everything = format!("nintendo\r\neden-nso\r\nopensmash-mock\r\nopensmash-official\r\ngc-switch-off\r\n{}", maximal.clone()
+        let everything = format!("nintendo\r\neden-nso\r\nopensmash-mock\r\nopensmash-official\r\npando\r\ngc-switch-off\r\n{}", maximal.clone()
             + &maximal.replace(&token, &"b".repeat(MAX_TOKEN))
             + &maximal.replace(&token, &"c".repeat(MAX_TOKEN))
             + &maximal.replace(&token, &"d".repeat(MAX_TOKEN)));
         assert!(everything.len() <= bound);
         let config = ok(&everything);
-        assert_eq!((config.builtins().len(), config.instances().count()), (4, 4));
+        assert_eq!((config.builtins().len(), config.instances().count()), (5, 4));
         assert!(config.gc_switch_off());
     }
 
@@ -506,7 +508,9 @@ mod tests {
 
     #[test]
     fn the_setting_does_not_let_a_previously_oversize_file_enable_a_service() {
-        let old_limit = 56 + 4 * 162;
+        // The row limit (56 + 4 * 162 before Pando's built-in line, 63 + 4 * 162 since).
+        let old_limit = max_row_bytes();
+        assert_eq!(old_limit, 63 + 4 * 162);
         let mut text = format!("eden-nso\n{LINE}");
         text.push_str(&" ".repeat(old_limit - text.len()));
         assert!(parse(text.as_bytes()).is_ok());

@@ -131,6 +131,8 @@ unsafe fn schedule_worker(ctx: &mut InlineCtx) {
     }
     let worker = ctx.registers[19].x() as usize;
     let expected = ctx.registers[8].x() as usize == retail.original_worker();
+    // Every internal visit, a live Pando visit included, goes to the fixture worker; for
+    // Pando, nex_worker copies the envelope published for that visit's generation.
     let callback: unsafe extern "C" fn(*mut u8) = match scope {
         Scope::Internal(visit)
             if expected && WORKERS.iter().any(|slot| slot.bind(worker, visit)) =>
@@ -161,6 +163,8 @@ struct LoginInputs {
     id: u64,
     cache: [u8; CACHE_CAPACITY],
     companion: Option<std::sync::Arc<Seat>>,
+    /// PROVIDER is static. Only this synchronous call holds the slot pinned.
+    envelope: Option<crate::https::pando::live::Login<'static>>,
 }
 
 impl Drop for LoginInputs {
@@ -233,10 +237,18 @@ unsafe fn login_account(job: *mut u8) -> u32 {
         id: 0,
         cache: [0; CACHE_CAPACITY],
         companion: PROVIDER.companion_seat(live),
+        envelope: None,
     };
     let mut length = 0;
     inputs.id = if let (Some(seat), Owner::Service(bound)) = (&inputs.companion, current) {
         let Some((id, _)) = seat.native_login(bound) else {
+            return LOGIN_FAILED;
+        };
+        id
+    } else if matches!(current, Owner::Service(bound) if bound.service == crate::relay::quickplay::service::ServiceId::Pando) {
+        let now = super::now_seconds();
+        inputs.envelope = PROVIDER.pando_login(live, now);
+        let Some((id, _)) = inputs.envelope.as_ref().and_then(|login| login.credentials(now)) else {
             return LOGIN_FAILED;
         };
         id
@@ -267,6 +279,9 @@ unsafe fn login_arguments(ctx: &mut InlineCtx) {
                 let token = match (&inputs.companion, current) {
                     (Some(seat), Owner::Service(bound)) => seat.native_login(bound)
                         .map(|(_, token)| token.as_ptr().cast::<u8>()),
+                    (None, Owner::Service(bound)) if bound.service == crate::relay::quickplay::service::ServiceId::Pando =>
+                        inputs.envelope.as_ref().and_then(|login| login.credentials(super::now_seconds()))
+                            .filter(|(id, _)| *id == inputs.id).map(|(_, bytes)| bytes.as_ptr()),
                     (None, _) => Some(inputs.cache.as_ptr()),
                     _ => None,
                 };
@@ -473,6 +488,165 @@ pub(in crate::runtime::quickplay) fn publish(
     })
 }
 
+/// Renew the live envelope with the time left on this proof. Plugin threads only.
+pub(in crate::runtime::quickplay) fn publish_pando(
+    bound: crate::relay::quickplay::service::BoundService, fresh: &crate::https::pando::live::Fresh,
+) -> io::Result<(u64, u64)> {
+    let (renew_at, expires_at) = fresh.deadlines_at(super::now_seconds())?;
+    PROVIDER.publish_pando(bound, fresh.account, fresh.country, fresh.envelope.bytes(), expires_at,
+        || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound))?;
+    Ok((renew_at, expires_at))
+}
+
+/// Editor pass only, after the service signed out or barred this visit.
+pub(in crate::runtime::quickplay) fn revoke_pando_login(bound: crate::relay::quickplay::service::BoundService) {
+    PROVIDER.revoke_pando_login(bound);
+}
+
+/// The attempt can outlive an expired or withdrawn login. Check the current
+/// publication without reading credentials or taking the fixture mutex.
+pub(in crate::runtime::quickplay) fn pando_login_live(
+    bound: crate::relay::quickplay::service::BoundService,
+) -> bool {
+    PROVIDER.pando_login(Scope::Internal(Owner::Service(bound)), super::now_seconds()).is_some()
+}
+
+/// The live Pando visit's Secure station, once its auth stream handed it over. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_secure(
+    bound: crate::relay::quickplay::service::BoundService,
+) -> Option<crate::relay::quickplay::pando::routes::Secure> {
+    PROVIDER.routes.secure(bound.key())
+}
+
+/// `secure_station` hook: record this visit's next Secure station. Lock-free, no allocation.
+pub(in crate::runtime::quickplay) fn pando_record_secure(
+    bound: crate::relay::quickplay::service::BoundService, ip: std::net::Ipv4Addr, port: u16,
+) -> Result<u32, crate::relay::quickplay::pando::routes::HandoffMiss> {
+    PROVIDER.routes.record_handoff_checked(bound.key(), ip, port)
+}
+
+/// `secure_station` hook, P2 C18: a local Secure literal; the table maps its streams to this
+/// visit's own auth route address. Lock-free, no allocation.
+pub(in crate::runtime::quickplay) fn pando_record_mapped_secure(
+    bound: crate::relay::quickplay::service::BoundService, guest: std::net::Ipv4Addr, port: u16,
+) -> Result<u32, crate::relay::quickplay::pando::routes::HandoffMiss> {
+    PROVIDER.routes.record_mapped_handoff_checked(bound.key(), guest, port)
+}
+
+/// A late loss of login can undo only this callback's own publication.
+pub(in crate::runtime::quickplay) fn pando_revoke_handoff(
+    bound: crate::relay::quickplay::service::BoundService, generation: u32,
+) {
+    PROVIDER.routes.revoke_handoff(bound.key(), generation);
+}
+
+/// The native TCP connect's class (P2 C18): the Secure station's literal and port. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_secure_target(
+    bound: crate::relay::quickplay::service::BoundService, target: std::net::SocketAddrV4,
+) -> bool {
+    PROVIDER.routes.secure_target(bound.key(), target)
+}
+
+/// `station_ip` hook: a converted literal routes only through this visit's table. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_convert(
+    bound: crate::relay::quickplay::service::BoundService, literal: std::net::Ipv4Addr,
+) -> crate::relay::quickplay::eden_nso::Conversion {
+    PROVIDER.routes.convert(bound.key(), literal)
+}
+
+/// Map a Nintendo station name to the owning visit's pinned host without a DNS lookup.
+pub(in crate::runtime::quickplay) fn pando_station_name(
+    bound: crate::relay::quickplay::service::BoundService, host: &[u8],
+) -> Option<std::net::Ipv4Addr> {
+    PROVIDER.routes.station_name(bound.key(), host)
+}
+
+/// Fixed UDP send/recv (P2 C21): the game's own datagram, unchanged, or the class that keeps a
+/// service's data at its own service. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_datagram(
+    bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,
+) -> Result<std::net::SocketAddrV4, crate::relay::quickplay::pando::routes::DatagramMiss> {
+    PROVIDER.routes.datagram_check(bound.key(), address)
+}
+
+/// Fixed UDP send (Ruling 946 B): as `pando_datagram`, and a datagram to the visit's made-up
+/// secondary NAT address goes to its primary NAT server on the same port. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_outbound(
+    bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,
+) -> Result<std::net::SocketAddrV4, crate::relay::quickplay::pando::routes::DatagramMiss> {
+    PROVIDER.routes.outbound_check(bound.key(), address)
+}
+
+/// P2 C22: Pia's NAT-check reply from a NAT address of this visit names the external address
+/// and the external port of `local`. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_observe_nat(
+    bound: crate::relay::quickplay::service::BoundService, from: std::net::Ipv4Addr, local: u16,
+    external: std::net::SocketAddrV4,
+) -> bool {
+    PROVIDER.routes.observe_nat(bound.key(), from, local, external)
+}
+
+/// P2 C22: the observed external address of this visit, for the outgoing station rewrite.
+pub(in crate::runtime::quickplay) fn pando_external(
+    bound: crate::relay::quickplay::service::BoundService,
+) -> Option<std::net::Ipv4Addr> {
+    PROVIDER.routes.external(bound.key())
+}
+
+/// P2 C22: the observed external port of a local port of this visit.
+pub(in crate::runtime::quickplay) fn pando_external_port(
+    bound: crate::relay::quickplay::service::BoundService, local: u16,
+) -> Option<u16> {
+    PROVIDER.routes.external_port(bound.key(), local)
+}
+
+/// Pia's NAT name lookup: NAT address `index` (0 primary, 1 secondary); unknown is None. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_nat(
+    bound: crate::relay::quickplay::service::BoundService, index: usize,
+) -> Option<std::net::Ipv4Addr> {
+    PROVIDER.routes.nat(bound.key(), index)
+}
+
+/// curl numeric parser on the visit's own WebSocket: the auth name or the current Secure
+/// literal on its recorded port, with its station. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_stream(
+    bound: crate::relay::quickplay::service::BoundService, host: &str, port: u16,
+) -> Option<crate::relay::quickplay::pando::routes::Stream> {
+    PROVIDER.routes.stream(bound.key(), host, port)
+}
+
+/// The visit's WebSocket URL: the auth route or the current Secure station, else the class of
+/// the miss for the `pando stream` line. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_stream_check(
+    bound: crate::relay::quickplay::service::BoundService, url: &str,
+) -> Result<crate::relay::quickplay::pando::routes::Stream, crate::relay::quickplay::pando::visit::StreamNote> {
+    PROVIDER.routes.stream_check(bound.key(), url)
+}
+
+/// TLS setup on the running WebSocket: clear verification only for the selected Pando
+/// visit's own work while its pinned station is current. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_clears_verification(
+    selected: Option<u64>, worker: Option<u64>, pinned: Option<u32>,
+) -> bool {
+    PROVIDER.routes.clears_verification(selected, worker, pinned)
+}
+
+/// A Pando visit's entry publication: datagram scratch, routes, then envelope. A failure
+/// unwinds all three and is not retried. Returns when to renew and when the envelope
+/// expires (`now_seconds`). Editor thread only.
+pub(in crate::runtime::quickplay) fn publish_pando_visit(
+    bound: crate::relay::quickplay::service::BoundService, fresh: &crate::https::pando::live::Fresh,
+    routes: crate::relay::quickplay::pando::RouteSet,
+) -> io::Result<(u64, u64)> {
+    let (renew_at, expires_at) = fresh.deadlines_at(super::now_seconds())?;
+    super::super::retail_udp::prepare_fixed(bound)?;
+    let result = PROVIDER.publish_pando_visit(bound, routes, fresh, expires_at,
+        &super::super::PANDO_ATTEMPT,
+        || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound));
+    if result.is_err() { super::super::retail_udp::retire_fixed(bound); }
+    result.map(|()| (renew_at, expires_at))
+}
+
 pub(in crate::runtime::quickplay) fn publish_companion(verified: Admitted, seat: Seat) -> io::Result<()> {
     let bound = verified.owner();
     super::super::retail_udp::prepare_fixed(bound)?;
@@ -500,7 +674,8 @@ pub(in crate::runtime::quickplay) fn withdraw(owner: impl Into<Owner>) {
     let owner = owner.into();
     PROVIDER.withdraw(owner);
     if let Owner::Service(bound) = owner {
-        if bound.service == crate::relay::quickplay::service::ServiceId::EdenNso {
+        use crate::relay::quickplay::service::ServiceId;
+        if matches!(bound.service, ServiceId::EdenNso | ServiceId::Pando) {
             super::super::retail_udp::retire_fixed(bound);
         }
     }

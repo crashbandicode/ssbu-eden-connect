@@ -1,5 +1,5 @@
 //! Boot-local attribution for park. A ticket names the object incarnation, not just its SDK number.
-use super::quickplay::service::{BoundService, SERVICES};
+use super::quickplay::service::{BoundService, ServiceScope, SERVICES};
 use std::{
     num::NonZeroU32,
     sync::{
@@ -154,6 +154,8 @@ pub(crate) struct Registry {
     in_flight: AtomicU64,
     managed_sockets: AtomicUsize,
     refs: [AtomicU32; SLOTS],
+    // Certificate retry state belongs to the same incarnation as its native TLS handle.
+    certificates: [AtomicU8; SLOTS],
     finished: [AtomicU32; SLOTS],
     // The serial whose close or destroy the game requested: gone for new use at once.
     retired: [AtomicU32; SLOTS],
@@ -247,6 +249,20 @@ fn indices(mask: u32) -> impl Iterator<Item = usize> {
     })
 }
 
+impl IoPermit<'_> {
+    /// The visit this permit was issued to: the owner of the pinned object.
+    pub(crate) fn owner(&self) -> ParkOwner {
+        self.owner
+    }
+
+    /// This permit pins the exact registered connection through the native call.
+    pub(crate) fn tls_certificate(&self, connection: usize) -> Option<&AtomicU8> {
+        let ticket = self.ticket?;
+        (ticket.handle == Handle::TlsConnection(connection))
+            .then(|| &self.registry.certificates[usize::from(ticket.index)])
+    }
+}
+
 impl Drop for IoPermit<'_> {
     fn drop(&mut self) {
         for i in indices(self.mask) {
@@ -262,6 +278,7 @@ impl ClosePermit<'_> {
     }
     pub(crate) fn finish(mut self, success: bool) {
         if success {
+            self.registry.certificates[usize::from(self.ticket.index)].store(0, SeqCst);
             self.registry.status[self.ticket.index as usize].store(CLOSED, SeqCst);
             self.completed = true;
         }
@@ -331,6 +348,7 @@ impl Registry {
             in_flight: AtomicU64::new(0),
             managed_sockets: AtomicUsize::new(0),
             refs: [const { AtomicU32::new(0) }; SLOTS],
+            certificates: [const { AtomicU8::new(0) }; SLOTS],
             finished: [const { AtomicU32::new(0) }; SLOTS],
             retired: [const { AtomicU32::new(0) }; SLOTS],
             serials: [const { AtomicU32::new(0) }; SLOTS],
@@ -600,6 +618,7 @@ impl Registry {
         };
         let serial = s.serial.checked_add(1).ok_or(Error::Full)?;
         s.serial = serial;
+        self.certificates[index].store(0, SeqCst);
         s.entries[index] = Entry {
             handle,
             serial,
@@ -739,6 +758,16 @@ impl Registry {
             Error::Sealed
         }
     }
+
+    /// Pin Nintendo before sampling the retail redirect verdict. A later private
+    /// generation must never supply the permit for an earlier Stock decision.
+    pub(crate) fn stock_resolver(&self, scope: impl FnOnce() -> ServiceScope) -> Option<IoPermit<'_>> {
+        use super::quickplay::service::ServiceId;
+        let owner = self.owner().filter(|b| b.service == ServiceId::Nintendo)?;
+        let permit = self.io_owner(owner).ok()?;
+        (scope() == ServiceScope::Stock).then_some(permit)
+    }
+
     pub(crate) fn io_owner(&self, owner: ParkOwner) -> Result<IoPermit<'_>, Error> {
         let expected = owner.key();
         let before = self.owner.load(SeqCst);
@@ -1076,6 +1105,45 @@ mod tests {
     }
 
     #[test]
+    fn certificate_state_belongs_to_one_live_tls_incarnation() {
+        let registry = Registry::new();
+        let owner = visit(ServiceId::EdenNso, 1);
+        registry.activate(owner).unwrap();
+        let tickets: Vec<_> = (1..=SLOTS).map(|address|
+            registry.register(owner, Handle::TlsConnection(address)).unwrap()).collect();
+        let last = tickets[SLOTS - 1];
+        {
+            let permit = registry.setup(last).unwrap();
+            assert!(permit.tls_certificate(1).is_none());
+            permit.tls_certificate(SLOTS).unwrap().store(2, SeqCst);
+            assert!(matches!(registry.begin_close(last), Err(Error::Busy)));
+        }
+        for (index, &ticket) in tickets[..SLOTS - 1].iter().enumerate() {
+            let permit = registry.setup(ticket).unwrap();
+            assert_eq!(permit.tls_certificate(index + 1).unwrap().load(SeqCst), 0);
+        }
+        registry.begin_close(last).unwrap().finish(false);
+        assert_eq!(registry.setup(last).unwrap().tls_certificate(SLOTS).unwrap().load(SeqCst), 2);
+        close(&registry, last);
+        let fresh = registry.register(owner, Handle::TlsConnection(SLOTS)).unwrap();
+        assert_ne!(fresh.serial(), last.serial());
+        assert!(matches!(registry.setup(last), Err(Error::Stale)));
+        assert_eq!(registry.setup(fresh).unwrap().tls_certificate(SLOTS).unwrap().load(SeqCst), 0);
+    }
+
+    /// The Pando station rewrite decides by the owner of the TLS write's own permit
+    /// (`park_io.rs` `ssl_write`), so the permit must name the visit that owns its connection.
+    #[test]
+    fn an_io_permit_names_the_visit_that_owns_its_connection() {
+        let registry = Registry::new();
+        let owner = visit(ServiceId::Pando, 3);
+        registry.activate(owner).unwrap();
+        let connection = registry.register(owner, Handle::TlsConnection(7)).unwrap();
+        assert_eq!(registry.setup(connection).unwrap().owner(), owner);
+        assert_eq!(registry.io_owner(owner).unwrap().owner(), owner);
+    }
+
+    #[test]
     fn delayed_pia_send_cannot_use_a_recycled_fd_or_a_sealed_owner() {
         let registry = Registry::new();
         let old_owner = visit(ServiceId::Nintendo, 1);
@@ -1103,7 +1171,7 @@ mod tests {
         use ServiceId::*;
         let r = Registry::new();
         for (index, id) in [File1, File2, File3, File4].into_iter().enumerate() {
-            assert_eq!(id as usize, 4 + index);
+            assert_eq!(id as usize, crate::relay::quickplay::service::BUILT_IN_ROWS + index);
             let first = visit(id, 3);
             r.activate(first).unwrap();
             assert_eq!(r.owner(), Some(first)); // the owner word decodes back to the file row
@@ -1348,6 +1416,31 @@ mod tests {
         assert_ne!(live, old);
         assert!(r.io(old).is_err());
         assert!(r.io(live).is_ok());
+    }
+
+    #[test]
+    fn stock_resolver_cannot_borrow_the_next_visits_permit() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        let private = visit(ServiceId::Pando, 1);
+        r.activate(stock).unwrap();
+        assert!(r.stock_resolver(|| ServiceScope::Closed).is_none());
+        // The call must already own the generation when it observes Stock.
+        let permit = r.stock_resolver(|| {
+            assert_eq!(r.inventory(stock), Err(Error::Busy));
+            ServiceScope::Stock
+        }).unwrap();
+        assert_eq!(r.seal(stock), Err(Error::Busy));
+        assert!(r.stock_resolver(|| ServiceScope::Stock).is_none());
+        drop(permit);
+        r.seal(stock).unwrap();
+        r.retire(stock).unwrap();
+        r.activate(private).unwrap();
+        // A stale Stock answer and a perfectly live private permit used to suffice.
+        assert!(r.io_owner(private).is_ok());
+        assert!(r.stock_resolver(|| ServiceScope::Stock).is_none());
+        assert!(r.stock_resolver(|| ServiceScope::Private(private)).is_none());
+        r.seal(private).unwrap();
     }
 
     #[test]

@@ -205,13 +205,35 @@ impl State {
 
 // Allocation belongs to the editor-side visit publication. Native hooks only
 // borrow this scratch under the existing descriptor reservation lock.
+/// P2 C21: a Pando visit's fixed datagram, counted by class only (one relaxed add). The game's own
+/// datagram passes unchanged; only what keeps a service's data at its own service is declined.
+fn pando_datagram(bound: BoundService, address: SocketAddrV4) -> Option<SocketAddrV4> {
+    use crate::relay::quickplay::pando::visit::{StreamNote, STREAM_NOTES};
+    let checked = super::account::pando_datagram(bound, address);
+    STREAM_NOTES.note(checked.map_or_else(StreamNote::datagram_miss, |_| StreamNote::DatagramGame));
+    checked.ok()
+}
+
+/// Ruling 946 B, outgoing only: as `pando_datagram`; a datagram to the visit's made-up secondary
+/// NAT address goes to its primary NAT server on the same port (the alias never leaves the console).
+fn pando_datagram_out(bound: BoundService, address: SocketAddrV4) -> Option<SocketAddrV4> {
+    use crate::relay::quickplay::pando::visit::{StreamNote, STREAM_NOTES};
+    let checked = super::account::pando_outbound(bound, address);
+    STREAM_NOTES.note(checked.map_or_else(StreamNote::datagram_miss, |_| StreamNote::DatagramGame));
+    checked.ok()
+}
+
 pub(super) fn prepare_fixed(bound: BoundService) -> io::Result<()> {
     let mut state = STATE.lock().map_err(|_| io::ErrorKind::Other)?;
-    if bound.service != ServiceId::EdenNso || state.fixed.is_some() || state.active.is_some() {
+    // Pando's fixed datagrams route only through its own route table (send/recv_guest).
+    if !matches!(bound.service, ServiceId::EdenNso | ServiceId::Pando) || state.fixed.is_some() || state.active.is_some() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     state.packet = Some(vec![0; BUFFER].into_boxed_slice());
     state.fixed = Some(bound);
+    // A Pando visit records the game's error paths as a relay visit does (P2 C15): its
+    // `net leave why=...` lines; disarmed in `retire_fixed`.
+    if bound.service == ServiceId::Pando { crate::net_state::LEAVES.arm(true); }
     Ok(())
 }
 
@@ -220,12 +242,29 @@ pub(super) fn retire_fixed(bound: BoundService) {
     if state.fixed == Some(bound) {
         state.fixed = None;
         state.packet = None;
+        if bound.service == ServiceId::Pando { crate::net_state::LEAVES.arm(false); }
     }
 }
 
 pub(super) fn fixed_drained(bound: BoundService) -> bool {
     STATE.try_lock().is_ok_and(|state| !state.slots.iter().flatten().any(|fd|
         fd.serial == 0 && fd.visit.admission.get() == u64::from(bound.generation.get())))
+}
+
+/// P2 C22 (reference row 8, eden-nx `sockets/bsd.cpp`): Pia's NAT-check reply (16 bytes from
+/// port 10025 or 10125: type, external port, external address, server address, big-endian)
+/// names the external address and the external port of this socket's local port, for the
+/// outgoing station rewrite. The datagram itself is the game's and passes unchanged.
+fn pando_nat_reply(bound: BoundService, fd: i32, source: SocketAddrV4, raw: &[u8]) {
+    if raw.len() != 16 || !matches!(source.port(), 10025 | 10125) { return; }
+    let Ok(port) = u16::try_from(u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]])) else { return };
+    let external = SocketAddrV4::new(Ipv4Addr::new(raw[8], raw[9], raw[10], raw[11]), port);
+    let mut local = super::super::native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    let mut len = size_of::<Address>() as u32;
+    let local = if unsafe { local_address(fd, &mut local, &mut len) } == 0 {
+        endpoint(&local).map_or(0, |address| address.port())
+    } else { 0 };
+    super::account::pando_observe_nat(bound, *source.ip(), local, external);
 }
 
 unsafe extern "C" {
@@ -442,11 +481,18 @@ unsafe fn send_guest(
     };
     if owner.serial == 0 {
         let Some(bound) = state.fixed_owner(owner.visit) else { return refuse(107) };
-        return super::account::with_companion(bound, |v| {
-            let target = v.datagram(bound, to, false)?;
+        let send_to = |target: SocketAddrV4| {
             let dest = super::super::native(target);
-            Some(unsafe { send(fd, data, n, flags | DONTWAIT, &dest, len) })
-        }).unwrap_or_else(|| refuse(13));
+            unsafe { send(fd, data, n, flags | DONTWAIT, &dest, len) }
+        };
+        // Pando: the lock-free table passes the game's own datagram unchanged (P2 C21); nothing
+        // is looked up. Ruling 946 B: only the made-up secondary NAT address is carried to the
+        // primary NAT server on the same port.
+        if bound.service == ServiceId::Pando {
+            return pando_datagram_out(bound, to).map_or_else(|| refuse(13), send_to);
+        }
+        return super::account::with_companion(bound, |v| v.datagram(bound, to, false).map(send_to))
+            .unwrap_or_else(|| refuse(13));
     }
     let Some(active) = state.active(owner.visit, scope) else {
         return refuse(107);
@@ -549,8 +595,13 @@ unsafe fn recv_guest(
     let Some(raw) = packet.get(..n as usize) else { return fail(11) };
     let (from, payload) = if let Some(bound) = fixed {
         if super::TEARDOWN.draining() { return fail(107); }
-        let Some(from) = super::account::with_companion(bound, |v| v.datagram(bound, source, true))
-            else { return fail(11) };
+        let from = if bound.service == ServiceId::Pando {
+            pando_datagram(bound, source)
+        } else {
+            super::account::with_companion(bound, |v| v.datagram(bound, source, true))
+        };
+        let Some(from) = from else { return fail(11) };
+        if bound.service == ServiceId::Pando { pando_nat_reply(bound, fd, source, raw); }
         (from, raw)
     } else {
         let Some((serial, from, payload)) = unpack(raw) else { return fail(11) };
@@ -877,11 +928,24 @@ unsafe extern "C" fn sdk_resolve(
     result: *mut *mut c_void,
 ) -> i32 {
     let Some(retail) = RETAIL.get() else { return 8 };
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.resolve)(node, service, hints, result) }; }
+    // Ruling 959 (F1 residual): a retail lookup holds Nintendo's registry permit across the call,
+    // so the park cannot seal, and the NAT pair reset cannot run, while it is blocked in DNS.
+    // No owner yet (hooks absent): unchanged. An owner already sealing: refused.
+    let refuse = || { if !result.is_null() { unsafe { result.write(std::ptr::null_mut()) } } 8 };
+    if !crate::runtime::quickplay::private_selected_this_boot() {
+        let _stock = match super::park::owner() {
+            Some(owner) => match super::park::permit(owner) { Ok(permit) => Some(permit), Err(_) => return 8 },
+            None => None,
+        };
+        return unsafe { (retail.resolve)(node, service, hints, result) };
+    }
     use crate::relay::quickplay::{eden_nso::Role, service::{ServiceId, ServiceScope}};
+    if let Some(_stock) = crate::relay::park_transport::REGISTRY.stock_resolver(super::service_scope) {
+        return unsafe { (retail.resolve)(node, service, hints, result) };
+    }
     let scope = super::service_scope();
     if matches!(scope, ServiceScope::Stock) {
-        return unsafe { (retail.resolve)(node, service, hints, result) };
+        return refuse();
     }
     if result.is_null() {
         return 8;
@@ -901,6 +965,32 @@ unsafe extern "C" fn sdk_resolve(
             };
             let Ok(name) = unsafe { CStr::from_ptr(node) }.to_str() else { return 8 };
             super::account::with_companion(bound, |visit| visit.resolve_role(bound, role, name))
+        }
+        // Pando: the two qualified NAT literals only, from the visit's table; a name without a
+        // route, or any other name, fails, and nothing is looked up (operator 2026-12-27: no
+        // part of the NAT check goes to Nintendo). Ruling 946 B: the secondary is Pando's second
+        // address, or SSC's made-up `NAT_ALIAS` (only while the primary route exists), which the
+        // fixed send path carries to Pando's own NAT server on the same port.
+        // P2 C17: each answer is counted by class (one relaxed add).
+        ServiceScope::Private(bound) if bound.service == ServiceId::Pando => {
+            use crate::relay::quickplay::pando::{nat_answer, visit::{StreamNote, STREAM_NOTES}, NatAnswer};
+            let index = match origin {
+                Some(PRIMARY_NAT_NAME) => Some(0),
+                Some(ALTERNATE_NAT_NAME) => Some(1),
+                _ => None,
+            };
+            let primary = super::account::pando_nat(bound, 0);
+            let route = index.and_then(|index| super::account::pando_nat(bound, index));
+            match nat_answer(index, primary, route) {
+                NatAnswer::Route(address) => {
+                    STREAM_NOTES.note(if index == Some(0) { StreamNote::NatPrimary } else { StreamNote::NatSecondary });
+                    Some(address)
+                }
+                NatAnswer::Refused => {
+                    STREAM_NOTES.note(if index.is_some() { StreamNote::NatRoute } else { StreamNote::NatName });
+                    return 8;
+                }
+            }
         }
         _ => match origin {
             Some(PRIMARY_NAT_NAME) => Some(crate::relay::quickplay::GAME_SERVICE),

@@ -441,7 +441,7 @@ mod renewal {
 
     fn seeded(tag: &str) -> (Store, PathBuf) {
         let root = std::env::temp_dir().join(format!("ssc-renewal-{tag}-{}", std::process::id()));
-        let mut store = Store::default();
+        let mut store = Store::<crate::https::store::OpenSmash>::default();
         let generation = store.generation();
         store.rotated(&root, generation, b"synthetic-old").unwrap();
         (store, root)

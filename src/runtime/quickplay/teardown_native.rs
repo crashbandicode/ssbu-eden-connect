@@ -34,6 +34,11 @@ pub(super) fn park_sample(id: u32) -> u32 {
     PARK_SAMPLE.get(id).unwrap_or(0)
 }
 
+/// Main's text base once `install` checked every fixed window, including the kept NAT pair's.
+pub(super) fn verified_base() -> Option<usize> {
+    Some(BASE.load(Acquire)).filter(|base| *base != 0)
+}
+
 pub(super) fn at_main() -> bool {
     let base = BASE.load(Acquire);
     base != 0 && unsafe { field::<u8>(base, ONLINE) == 0 }
@@ -45,10 +50,34 @@ pub(super) fn old_idle(key: u32) -> bool {
 
 pub(super) fn forget(key: u32) {
     OBSERVATION.update(key, |_| Some(0));
+    let _ = ENTRY_ERROR.compare_exchange(key, 0, AcqRel, Acquire);
 }
 
 pub(super) fn resume_secure(key: u32) {
     OBSERVATION.resume_secure(key);
+    // The same visit enters Online again: an earlier entry's error no longer stands.
+    let _ = ENTRY_ERROR.compare_exchange(key, 0, AcqRel, Acquire);
+}
+
+// The visit that held native when the title raised its error applet before any Secure
+// session of it existed (P2 C15): its entry ended on the title's own error, e.g. a login
+// that never started. Written by the two error applet imports; read by the L3 gate.
+static ENTRY_ERROR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Call the original once. Publish only after it returns to the same private owner.
+pub(super) fn show_entry_error(show: impl FnOnce()) {
+    let current = || {
+        let owner = super::NATIVE.load(Acquire);
+        if owner == 0 || owns_secure_session(owner) || !super::private_selected_this_boot() { return 0; }
+        u32::try_from(owner).unwrap_or(0)
+    };
+    if let Some(key) = teardown::completed_entry_error(current, show) {
+        ENTRY_ERROR.store(key, Release);
+    }
+}
+
+pub(super) fn entry_error() -> u32 {
+    ENTRY_ERROR.load(Acquire)
 }
 
 fn observed_generation(observation: u64) -> u32 {
@@ -253,6 +282,7 @@ fn install_once() -> bool {
             }) == expected
         })
     }) || unsafe { field::<usize>(base, MESH_GOT) } != base + MESH_SLOT
+        || !nat_pair_slots(base)
     {
         return false;
     }
@@ -263,6 +293,15 @@ fn install_once() -> bool {
         ssc_secure_attach
     );
     true
+}
+
+/// F1: the GOT slots of the kept NAT server pair and of the NAT checker name the objects that
+/// `nat_pair` clears at a change of service.
+fn nat_pair_slots(base: usize) -> bool {
+    use crate::relay::quickplay::nat_pair::{CHECKER, CHECKER_GOT, KEPT, KEPT_GOT};
+    let checker = unsafe { field::<usize>(base, CHECKER_GOT) };
+    checker == base + CHECKER
+        && KEPT_GOT.iter().zip(KEPT).all(|(&got, kept)| unsafe { field::<usize>(base, got) } == base + kept)
 }
 
 const WINDOWS: &[(u32, u32)] = &[
@@ -287,4 +326,12 @@ const WINDOWS: &[(u32, u32)] = &[
     (0x1680fb0, 0xa190634a),
     (0x1680fd0, 0x9d878308), // NetSystem worker and active clear
     (0x190270, 0x33b15888),
+    // F1, the kept NAT server pair (`nat_pair`): the NAT step's queue test and its fill, the
+    // lookups that skip a set address, the two static objects, the checker and its queue member.
+    (0xc4e70, 0xc5ffeba8),
+    (0xc4f40, 0x38973652),
+    (0xc5bac, 0xb0d26e2a),
+    (0xc2bc4, 0x714bb04e),
+    (0xc2cc8, 0x335e0274),
+    (0xc74c0, 0xeb758990),
 ];
