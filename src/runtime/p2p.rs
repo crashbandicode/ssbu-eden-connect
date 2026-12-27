@@ -220,6 +220,8 @@ struct GuestLinks {
     via: u32,
     /// The released relay grant count last logged (step S7).
     released: u32,
+    /// The forwarder's stream counts last logged (Ruling 1006 B8).
+    forwarded: (u64, u64, u64),
 }
 
 /// Eden test seats only: the seat's file names the member whose direct path it drops. One
@@ -240,7 +242,7 @@ pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: N
     #[cfg(feature = "test-block-direct")]
     let pairs = block_direct(pairs);
     gate.link(pairs.inbox());
-    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0 })
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0) })
 }
 
 impl GuestLinks {
@@ -287,6 +289,13 @@ impl GuestLinks {
         if released != self.released {
             self.released = released;
             event(&format!("p2p via released={released}"));
+        }
+        // Gameplay this guest carries as a volunteer: one count-only line per change; the
+        // count lines of the links bound how often (Ruling 1006 B8).
+        let forwarded = self.pairs.stream_forwarded();
+        if forwarded != self.forwarded && (forwarded.1 != self.forwarded.1 || forwarded.2 != self.forwarded.2 || forwarded.0 >= self.forwarded.0.saturating_add(256)) {
+            self.forwarded = forwarded;
+            event(&format!("p2p via stream forwarded={} budget_dropped={} send_dropped={}", forwarded.0, forwarded.1, forwarded.2));
         }
         // R828 ACK-path trace: each link's ACK-wait lines and rate-bounded counts.
         self.pairs.ack_trace(now_ms(), &mut |line| event(line));
@@ -1022,6 +1031,9 @@ impl Attempt {
     /// no link yet are introduced. `send` queues one message for one member on the
     /// reliable room channel, and sends away a member it cannot queue for or is given no
     /// message for.
+    /// Ruling 1007 4: the room transport's round trip to each seated member, for the relay pass.
+    pub(super) fn round_trips(&mut self, rtt: &mut dyn FnMut(SocketAddrV4) -> u16) { self.hub.round_trips(rtt); }
+
     pub(super) fn announce(&mut self, budget: &crate::reliable::Budget, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
         // A room that was handed over to this host: a member that stayed and did not come
         // back within its twenty seconds has no seat any more.

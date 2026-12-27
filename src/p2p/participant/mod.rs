@@ -184,6 +184,15 @@ impl Participant {
         self.forward.as_deref_mut().is_some_and(|forward| forward.receive(links, from, datagram))
     }
 
+    /// Ruling 1006 C1: a class Stream envelope goes on at once (`Forward::forward_stream`).
+    #[inline(never)]
+    pub(crate) fn forward_stream(&mut self, links: &mut dyn Legs, from: SocketAddrV4, datagram: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        self.forward.as_deref_mut().is_some_and(|forward| forward.forward_stream(links, from, datagram, now, send))
+    }
+
+    /// The forwarder's stream counts (forwarded, over the allowance, refused by the socket).
+    pub(crate) fn stream_forwarded(&self) -> (u64, u64, u64) { self.forward.as_deref().map_or((0, 0, 0), Forward::stream_stats) }
+
     /// After `turn`, before recovery: the forwarder's queued envelopes go on. How many were sent.
     #[inline(never)]
     pub(crate) fn relay_turn(&mut self, links: &mut dyn Legs, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> usize {

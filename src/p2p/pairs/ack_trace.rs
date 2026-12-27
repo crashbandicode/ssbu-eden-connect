@@ -74,15 +74,23 @@ pub(crate) struct StreamCounts {
     pub(crate) acks: u32,
     /// The core's hold count for this pair (`stream_holds`), read when the line is written.
     pub(crate) holds: u32,
+    /// Ruling 1006 B8: copies sealed for this pair's volunteer route (DATA only).
+    pub(crate) via_sent: u32,
+    /// Copies that came by the volunteer and were handed to the room (DATA only).
+    pub(crate) via_received: u32,
+    /// Copies this end did not seal for the volunteer because its own allowance was spent
+    /// (the core's count, read on the worker's turn); they went by the hub.
+    pub(crate) via_budget: u32,
 }
 
 /// `p2p links stream link=<i|host> sent=.. received=.. missing=.. late=.. hub=.. single=..
-/// stalls=.. acks=.. holds=..`, cumulative. No address, identity or payload.
+/// stalls=.. acks=.. holds=.. via_sent=.. via_received=.. via_budget=..`, cumulative. No address,
+/// identity or payload.
 pub(crate) fn stream_line(link: Option<usize>, c: &StreamCounts) -> String {
     let link = link.map_or_else(|| "host".to_owned(), |index| index.to_string());
     format!(
-        "p2p links stream link={link} sent={} received={} missing={} late={} hub={} single={} stalls={} acks={} holds={}",
-        c.sent, c.received, c.missing, c.late, c.hub, c.single, c.stalls, c.acks, c.holds,
+        "p2p links stream link={link} sent={} received={} missing={} late={} hub={} single={} stalls={} acks={} holds={} via_sent={} via_received={} via_budget={}",
+        c.sent, c.received, c.missing, c.late, c.hub, c.single, c.stalls, c.acks, c.holds, c.via_sent, c.via_received, c.via_budget,
     )
 }
 
@@ -298,8 +306,8 @@ mod tests {
         trace.line(Some(0), 1_001, &mut |text| lines.push(text.to_owned()));
         trace.line(None, 6_000, &mut |text| lines.push(text.to_owned()));
         assert_eq!(lines, [
-            "p2p links stream link=0 sent=0 received=0 missing=4 late=3 hub=0 single=0 stalls=0 acks=0 holds=0",
-            "p2p links stream link=host sent=3 received=0 missing=4 late=3 hub=0 single=0 stalls=0 acks=2 holds=1",
+            "p2p links stream link=0 sent=0 received=0 missing=4 late=3 hub=0 single=0 stalls=0 acks=0 holds=0 via_sent=0 via_received=0 via_budget=0",
+            "p2p links stream link=host sent=3 received=0 missing=4 late=3 hub=0 single=0 stalls=0 acks=2 holds=1 via_sent=0 via_received=0 via_budget=0",
         ]);
         assert!(lines.iter().all(|text| !text.contains("refus")));
     }

@@ -14,7 +14,9 @@
 //! Bounds here: the forwarder runs on the room worker, inside the pass's existing read budget
 //! (the inbox keeps at most 32 datagrams a pass, envelopes included), after the pass's own
 //! gameplay, acknowledgements and hand-over work, and sends at most `PER_PASS` forwarded
-//! datagrams a pass for each grant. It never sends from the receive path.
+//! datagrams a pass for each grant. It never sends from the receive path, with one exception
+//! (Ruling 1006 C1): a class Stream envelope goes on, unqueued, on the pass that read it
+//! (`forward_stream`), within the core's own stream allowance.
 //!
 //! It stops at once and locally, whatever notice did or did not arrive: setting Off clears the
 //! grant and the queue; a roster or consent the grant no longer matches, a leg that is no longer
@@ -124,6 +126,30 @@ impl Forward {
             if self.relay.receive((&roster, consent), legs, from, datagram, standby) { return true; }
         }
         false
+    }
+
+    /// Ruling 1006 B7/C1: a class Stream envelope from an endpoint of the current grant goes on
+    /// to the other endpoint on the pass that read it: the core opens, charges its own stream
+    /// allowance and re-seals it in one call, and nothing is queued. The one exception to
+    /// "never sends from the receive path"; not counted in `PER_PASS`. Whether one went out.
+    #[inline(never)]
+    pub(crate) fn forward_stream(&mut self, links: &mut dyn Legs, from: SocketAddrV4, datagram: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        let (Some(consent), Some(roster)) = (self.consent, links.roster()) else { return false };
+        let Some(members) = self.relay.forwarding_members(false) else { return false };
+        // A leg that is no longer live and proved ends the grant, as the core would.
+        let Some(legs) = links.legs(members) else {
+            self.relay.clear();
+            return false;
+        };
+        let Self { relay, out, .. } = self;
+        relay.forward_stream((&roster, consent), legs, (from, datagram), now, &mut out[..], |to, frame| send(Path::Via(to), frame)).is_some()
+    }
+
+    /// The core's stream forwarding counts: forwarded, dropped over the allowance, dropped by
+    /// the socket.
+    pub(crate) fn stream_stats(&self) -> (u64, u64, u64) {
+        let stats = self.relay.stream_stats();
+        (stats.forwarded, stats.budget_dropped, stats.send_dropped)
     }
 
     /// Once per pass, after the member's own room work: up to `PER_PASS` queued envelopes of each

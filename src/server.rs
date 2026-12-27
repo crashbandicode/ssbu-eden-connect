@@ -967,6 +967,14 @@ impl<S: Socket> Server<S> {
             self.delivery.notes.push(note);
         }
     }
+    /// Ruling 1007 4: the transport's round trip to the connected member at `address`, in
+    /// milliseconds as ENet keeps it; 0 when there is none.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub fn round_trip(&mut self, address: &S::Address) -> u16 where S::Address: PartialEq {
+        self.host.peers_mut()
+            .find(|peer| peer.connected() && peer.address().as_ref() == Some(address))
+            .map_or(0, |peer| u16::try_from(peer.round_trip_time().as_millis()).unwrap_or(u16::MAX))
+    }
     pub fn send_room(&mut self, w: &[u8]) -> bool {
         let sent = self.route(None, w).is_some();
         if !sent && w.starts_with(&[6, 5]) {

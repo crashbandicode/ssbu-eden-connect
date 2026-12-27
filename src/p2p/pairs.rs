@@ -426,6 +426,9 @@ struct Seat {
     return_greeting: Option<Box<ReturnGreeting>>,
     /// The relay consent snapshot this member was last told (participant relay, step S3).
     consent: Option<Consent>,
+    /// Ruling 1007 4: the room transport's round trip to this member, as ENet keeps it (0:
+    /// no sample yet).
+    rtt_ms: u16,
 }
 
 /// The host's side: one control channel per guest that joined the room.
@@ -636,7 +639,7 @@ impl Hub {
     pub(crate) fn seated_with_report(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>, local: Option<SocketAddrV4>) -> Option<Id> {
         if self.seats.len() == LINKS || self.seats.iter().any(|held| held.seat == seat) { return None; }
         let member = control.grant().member;
-        self.seats.push(Seat { seat, member, address, local, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, return_greeting: None, consent: None });
+        self.seats.push(Seat { seat, member, address, local, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, return_greeting: None, consent: None, rtt_ms: 0 });
         Some(member)
     }
 
@@ -1516,6 +1519,12 @@ impl Hub {
     /// the map of room addresses; every two members that have no link yet are introduced.
     /// `send` queues one message for one member on the room's reliable channel, in the
     /// order given, and sends that member away when it cannot, or when it is given none.
+    /// Ruling 1007 4: the room transport's current round trip to each seated member, by the
+    /// address the host hears it at (0: none), for the coordinator's next relay pass.
+    pub(crate) fn round_trips(&mut self, rtt: &mut dyn FnMut(SocketAddrV4) -> u16) {
+        for seat in &mut self.seats { seat.rtt_ms = rtt(seat.address); }
+    }
+
     pub(crate) fn announce(&mut self, budget: &crate::reliable::Budget, generation: Option<u64>, own: Ipv4Addr, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Announced {
         let mut done = Announced::default();
         // The cohort of a hand-over is the room's last roster under this creator.
@@ -1654,14 +1663,14 @@ impl Hub {
                 message
             })
         }
-        let (mut seated, mut count) = ([[0; MEMBER_ID]; LINKS], 0);
+        let (mut seated, mut rtt, mut count) = ([[0; MEMBER_ID]; LINKS], [([0; MEMBER_ID], 0); LINKS], 0);
         for seat in seats.iter().filter(|seat| current(seat)) {
-            seated[count] = seat.member;
+            (seated[count], rtt[count]) = (seat.member, (seat.member, seat.rtt_ms));
             count += 1;
         }
         // Selection first: a grant it drops that a member holds is released in the pool and
         // leaves a notice for all three of its members (the coordinator's own release).
-        coordinator.select(&seated[..count], entropy);
+        coordinator.select(&seated[..count], &rtt[..count], entropy);
         // Step S7: the releases the pool applied (a member's, told to the grant's other two;
         // the coordinator's, told to all three), sealed before any grant of this pass, so on
         // each ordered control a release comes before any newer grant. A notice that does not
@@ -1745,6 +1754,12 @@ impl Inbox {
             if !transit || queue.held.len() + queue.transit.len() >= HELD {
                 return false;
             }
+            // Ruling 1006 C1: gameplay a volunteer carries goes on with the pass's own reads
+            // (`direct`), not on the spare pass that serves the transit lane.
+            if datagram.get(6) == Some(&(FrameClass::Stream as u8)) {
+                queue.held.push_back((from, datagram.into()));
+                return true;
+            }
             queue.transit.push_back((from, datagram.into()));
             true
         });
@@ -1824,9 +1839,12 @@ impl Inbox {
     fn watch(&self, pairs: [Id; LINKS], nonces: [Nonce; NONCES]) {
         if let Ok(mut queue) = self.0.queue.try_lock() {
             (queue.pairs, queue.nonces) = (pairs, nonces);
+            let forwarded = queue.forwarded;
             queue.held.retain(|(_, datagram)| {
                 if participant::envelope(datagram) {
-                    let keep = nonces.iter().any(|known| *known != [0; 16] && known[..] == datagram[8..24]);
+                    // An endpoint's own envelope, or a Stream envelope kept for forwarding.
+                    let keep = nonces.iter().any(|known| *known != [0; 16] && known[..] == datagram[8..24])
+                        || forwarded.iter().flatten().any(|(grant, _)| grant[..] == datagram[8..24]);
                     if !keep { self.0.dropped.fetch_add(1, Relaxed); }
                     return keep;
                 }
@@ -2736,6 +2754,12 @@ impl Pairs {
             link.stream.line(Some(index), now, line);
         }
         self.stream.line(None, now, line);
+    }
+
+    /// Ruling 1006 B8: this guest's forwarder's stream counts (forwarded, over the allowance,
+    /// refused by the socket).
+    pub(crate) fn stream_forwarded(&self) -> (u64, u64, u64) {
+        self.participant.as_deref().map_or((0, 0, 0), Participant::stream_forwarded)
     }
 
     /// The relay envelopes this guest's inbox dropped so far.
@@ -3800,6 +3824,10 @@ impl Pairs {
                     if let Some(n) = Self::relay_in(party, roster.as_ref(), links, (from, &datagram), (&mut frame[..], &mut packet[..]), (mail, succession, declined), (own, now), send) {
                         return Some(&packet[..n]);
                     }
+                } else if datagram.get(6) == Some(&(FrameClass::Stream as u8)) {
+                    // Ruling 1006 C1: a volunteer forwards gameplay on the pass that read it;
+                    // what the core refuses is counted there.
+                    party.forward_stream(&mut LinkLegs { links: &mut links[..], roster: *roster }, from, &datagram, now, send);
                 } else if !party.receive(from, &datagram) {
                     inbox.missed();
                 }
@@ -3949,17 +3977,20 @@ impl Pairs {
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
         let (me, creator) = (self.member(), roster.coordinator());
-        let Self { links, map, frame, packet, stream, .. } = self;
+        // Ruling 1006 A2: a volunteer carries only outside a hand-over and a leave (the fence).
+        let fenced = self.handing_over() || self.leaving;
+        let Self { links, map, frame, packet, stream, participant: party, .. } = self;
         for member in roster.members().iter().filter(|member| **member != me) {
             // `copies` checked the map and the packet; neither fails here.
             let (Some(address), Some(copy)) = (address_of(map, member), packet.get_mut(..wire.len())) else { return Some(false) };
             copy.copy_from_slice(wire);
             if !RoomAddressing::readdress(copy, address, false) { return Some(false); }
-            let Some(link) = links.iter_mut().find(|link| link.member == *member && *member != creator) else {
+            let Some(index) = links.iter().position(|link| link.member == *member && *member != creator) else {
                 if !send(Path::Room, copy) { return Some(false); }
                 bump(&mut stream.counts.hub);
                 continue;
             };
+            let link = &mut links[index];
             if link.direct && !link.ended {
                 if let Some((to, n)) = link.session.seal_stream(copy, &mut frame[..], now) {
                     bump(&mut link.stream.counts.sent);
@@ -3970,10 +4001,41 @@ impl Pairs {
                     continue;
                 }
             }
+            // Ruling 1006 A2: otherwise the pair's existing proved volunteer route.
+            if !fenced && party.as_deref_mut().is_some_and(|party| Self::via_stream(party, &roster, links, member, copy, now, send)) { continue; }
             if !send(Path::Room, copy) { return Some(false); }
-            bump(&mut link.stream.counts.hub);
+            bump(&mut links[index].stream.counts.hub);
         }
         Some(true)
+    }
+
+    /// Ruling 1006 A2 / C1: a gameplay copy for `member` through the pair's existing
+    /// participant-relay route, sealed on its stream lane and wrapped as class Stream. Whether
+    /// the core sealed it: then that is the copy's one route (a socket that does not take it
+    /// loses it). Not when the route is not proved and carrying, the core holds it, or this
+    /// end's allowance is spent: the copy then goes by the hub.
+    fn via_stream(party: &mut Participant, roster: &Roster, links: &mut [Link], member: &Id, copy: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        let consent = party.consent();
+        let Some(carrier) = party.carrying(member).and_then(|slot| party.carrier(slot)) else { return false };
+        let Some((far, relay)) = carrier.route().filter(|(far, _)| far == member) else { return false };
+        let Some((pair, leg)) = ends(links, &far, &relay) else { return false };
+        let Some((to, wire)) = carrier.seal_stream((&mut pair.session, &mut leg.session), (roster, consent), copy, now) else { return false };
+        bump(&mut pair.stream.counts.via_sent);
+        if leg.permits(to, false) { send(Path::Via(to), wire); }
+        true
+    }
+
+    /// Ruling 1007 6(c): the stream feedback for frames that came by a volunteer goes back by
+    /// it, after the pass's sends (the core spaces it and sends the hold's probes).
+    fn via_stream_ack(party: &mut Participant, roster: Option<Roster>, links: &mut [Link], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        let (consent, Some(roster)) = (party.consent(), roster) else { return };
+        let Some(carrier) = party.carrier(0) else { return };
+        let Some((far, relay)) = carrier.route() else { return };
+        let Some((pair, leg)) = ends(links, &far, &relay) else { return };
+        pair.stream.counts.via_budget = u32::try_from(carrier.stream_budget_dropped()).unwrap_or(u32::MAX);
+        let Some((to, wire)) = carrier.stream_ack((&mut pair.session, &mut leg.session), (&roster, consent), now) else { return };
+        bump(&mut pair.stream.counts.acks);
+        if leg.permits(to, false) { send(Path::Via(to), wire); }
     }
 
     /// A room packet for the link at `index`, on the host path: sealed once and kept by the
@@ -4006,6 +4068,7 @@ impl Pairs {
         let quiet = self.recovery_held(now);
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
+        let roster = self.roster;
         let Self { links, frame, participant: party, .. } = self;
         for link in links.iter_mut() {
             if !quiet && !link.ended && now >= link.probe_at && (link.candidates.iter().any(Option::is_some) || link.local.as_ref().is_some_and(|hint| hint.permits(hint.endpoint, false))) {
@@ -4103,6 +4166,8 @@ impl Pairs {
                 }
             }
         }
+        // Ruling 1007 6(c): feedback for what a volunteer carried, by that volunteer.
+        if let Some(party) = party.as_deref_mut() { Self::via_stream_ack(party, roster, links, now, send); }
     }
 
     /// After the pass's datagrams, acknowledgements and hand-over work, before recovery: the
@@ -4303,6 +4368,19 @@ impl Pairs {
         let carrier = party.carrier(slot)?;
         let (far, relay) = carrier.route()?;
         let (roster, (pair, leg)) = (roster?, ends(links, &far, &relay)?);
+        // Ruling 1006 B3: gameplay through the volunteer, only on the current grant (never an
+        // unpromoted standby); handed on like a stream copy that came straight. Its receipt is
+        // no direct evidence (the core's rule).
+        if datagram.get(6) == Some(&(FrameClass::Stream as u8)) {
+            if slot != 0 {
+                carrier.rejected = carrier.rejected.saturating_add(1);
+                return None;
+            }
+            let n = carrier.open_stream((&mut pair.session, &mut leg.session), (roster, consent), (from, datagram, now), (&mut frame[..], &mut packet[..]))?;
+            let n = pair.streamed(&frame[..], packet, n, own)?;
+            bump(&mut pair.stream.counts.via_received);
+            return Some(n);
+        }
         let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
         let opened = carrier.open(ends, now, from, datagram, frame)?;
         // Step S8a: what the standby path opened is a hand-over's bare shadow or drain frame,
@@ -4530,6 +4608,15 @@ mod tests {
         checks: usize,
         /// Ruling 1002: the room packets the host routed to its own game.
         host_got: Vec<Vec<u8>>,
+        /// Ruling 1003/1006 operator row: direct datagrams take `lag` ms one way, plus up to
+        /// `jitter` ms, and `loss` per mille are lost (0: delivered at once, as before).
+        lag: u64,
+        jitter: u64,
+        loss: u32,
+        /// Datagrams on their way: when they land, who sent them, where to.
+        late: Vec<(u64, usize, SocketAddrV4, Vec<u8>)>,
+        /// The lag's own pseudo-random state.
+        dice: u32,
     }
 
     /// Entropy for a test's recovery probes: never the same bytes twice in a thread.
@@ -4561,7 +4648,7 @@ mod tests {
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
-                topology: None, recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(),
+                topology: None, recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(), lag: 0, jitter: 0, loss: 0, late: Vec::new(), dice: 0x2545_f491,
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == 4));
@@ -4699,6 +4786,13 @@ mod tests {
                             self.lose -= 1;
                             continue;
                         }
+                        if self.lag != 0 {
+                            let (roll, wobble) = (self.roll(), self.roll());
+                            if roll % 1_000 < self.loss { continue; }
+                            let at = self.now + self.lag + u64::from(wobble) % (self.jitter + 1);
+                            self.late.push((at, from, to, frame));
+                            continue;
+                        }
                         self.direct += 1;
                         let (now, member) = (self.now, &mut self.members[index]);
                         assert!(member.pairs.inbox().offer(socket, &frame));
@@ -4744,8 +4838,38 @@ mod tests {
             quiet
         }
 
+        /// The next pseudo-random number of the lag.
+        fn roll(&mut self) -> u32 {
+            let mut x = self.dice;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.dice = x;
+            x
+        }
+
+        /// The datagrams whose time has come land, each read on its receiver's pass as the
+        /// socket's gate would keep it; what they cause goes out with the lag again.
+        fn land(&mut self) {
+            let now = self.now;
+            let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late).into_iter().partition(|(at, ..)| *at <= now);
+            self.late = rest;
+            for (_, from, to, frame) in due {
+                let socket = self.members[from].socket;
+                let Some(index) = self.members.iter().position(|member| member.socket == to) else { continue };
+                self.direct += 1;
+                let (mut replies, member) = (Vec::new(), &mut self.members[index]);
+                assert!(member.pairs.inbox().offer(socket, &frame));
+                while let Some(got) = member.pairs.direct(now, &mut noise, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec) {
+                    member.got.push(got);
+                }
+                self.deliver(index, replies);
+            }
+        }
+
         /// Every member's worker pass at this moment. Whether none had anything to send.
         fn pass(&mut self) -> bool {
+            self.land();
             let mut quiet = true;
             for index in 0..self.members.len() { quiet &= self.turn(index); }
             quiet
@@ -6107,6 +6231,9 @@ mod tests {
 
     /// Rulings 1003 B and 1004 A/B: loss and delay keep a healthy direct path.
     mod loss_rules;
+
+    /// Ruling 1006 (G7): gameplay through a consenting guest.
+    mod relay_stream;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

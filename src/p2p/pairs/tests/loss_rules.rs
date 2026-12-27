@@ -151,3 +151,60 @@ fn a_cut_under_the_stream_moves_it_to_the_host_by_270_ms_and_ends_the_path_by_52
         assert_eq!(count(&room.host_got), 1);
     }
 }
+
+/// How often each game frame (by its unique body) reached the room packets in `got`.
+fn tally(got: &[Vec<u8>]) -> std::collections::HashMap<Vec<u8>, usize> {
+    let mut seen = std::collections::HashMap::new();
+    for wire in got {
+        if let Some((_, body)) = Route::read(wire) { *seen.entry(body.to_vec()).or_insert(0) += 1; }
+    }
+    seen
+}
+
+/// The operator's case (Ruling 1003, 1006): a 300 ms round trip with 24 ms of jitter and
+/// 0.5 % loss on every direct path, every guest streaming at 62/s and sending one-to-one
+/// packets at 4/s, for a minute of clock time: no fall-back, no frame twice.
+#[test]
+fn a_300_ms_round_trip_with_jitter_and_loss_keeps_every_path_direct_for_a_minute() {
+    let mut room = Room::of(3);
+    room.settle();
+    assert_eq!(room.links(), [(2, 2), (2, 2), (2, 2)]);
+    (room.lag, room.jitter, room.loss) = (150, 12, 5);
+    let start = room.now;
+    let (mut frames, mut one_to_one, mut n) = (Vec::new(), Vec::new(), 0u32);
+    while room.now < start + 60_000 {
+        room.now += 16;
+        n += 1;
+        for from in 0..3 {
+            let frame = room.broadcast(from, &[&[0x5a, from as u8][..], &n.to_be_bytes()[..]].concat());
+            room.stream(from, &frame);
+            frames.push((from, frame));
+        }
+        if n.is_multiple_of(16) {
+            for (from, to) in [(0, 1), (1, 2), (2, 0)] {
+                let packet = room.packet(from, to, &[&[0xee, from as u8][..], &n.to_be_bytes()[..]].concat());
+                assert!(room.send(from, &packet));
+                one_to_one.push((to, packet));
+            }
+        }
+        room.pass();
+    }
+    for _ in 0..60 { room.now += 16; room.pass(); }
+    for member in &room.members {
+        for link in &member.pairs.links {
+            assert_eq!((link.trace.counts.fallbacks, link.stream.counts.stalls), (0, 0), "{:?} {:?}", link.trace.counts, link.stream.counts);
+        }
+    }
+    assert_eq!(room.links(), [(2, 2), (2, 2), (2, 2)]);
+    let seen: Vec<_> = room.members.iter().map(|member| tally(&member.got)).collect();
+    for (from, frame) in &frames {
+        let body = Route::read(frame).unwrap().1.to_vec();
+        for (at, seen) in seen.iter().enumerate().filter(|(at, _)| at != from) {
+            assert!(seen.get(&body).copied().unwrap_or(0) <= 1, "member {at} got a frame of {from} twice");
+        }
+    }
+    // One-to-one packets are reliable: each exactly once.
+    for (to, packet) in &one_to_one {
+        assert_eq!(room.members[*to].got.iter().filter(|wire| *wire == packet).count(), 1);
+    }
+}
