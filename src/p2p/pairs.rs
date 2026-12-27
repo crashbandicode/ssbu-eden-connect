@@ -1521,6 +1521,7 @@ impl Hub {
     /// order given, and sends that member away when it cannot, or when it is given none.
     /// Ruling 1007 4: the room transport's current round trip to each seated member, by the
     /// address the host hears it at (0: none), for the coordinator's next relay pass.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn round_trips(&mut self, rtt: &mut dyn FnMut(SocketAddrV4) -> u16) {
         for seat in &mut self.seats { seat.rtt_ms = rtt(seat.address); }
     }

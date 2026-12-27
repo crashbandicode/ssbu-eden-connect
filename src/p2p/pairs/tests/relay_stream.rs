@@ -1,7 +1,8 @@
 //! Ruling 1006 (G7) with Ruling 1007: a consenting guest carries the gameplay of a pair that
 //! cannot go direct. B (0) and D (2) are relayed through C (1) (`relay_through_c`); B–C and
 //! C–D are direct. Rows on real rooms: every copy for D through C and none through the host;
-//! the hand-over fence; the volunteer leaving mid-stream; B's own allowance spent.
+//! the hand-over fence; the volunteer leaving mid-stream; B's own allowance spent; the hub
+//! round trips reach the coordinator.
 
 use super::release::relay_through_c;
 use super::*;
@@ -40,7 +41,9 @@ fn a_relayed_pairs_gameplay_goes_through_the_volunteer_once_and_never_through_th
     let to_d = counts(&room, B, D);
     assert_eq!((to_d.via_sent, to_d.hub), (40, 0), "{to_d:?}");
     assert_eq!(counts(&room, D, B).via_received, 40);
-    assert_eq!(room.members[C].pairs.stream_forwarded().0, 40);
+    // C forwarded the 40 copies and the feedback both ways, each once.
+    let feedback = counts(&room, D, B).acks + counts(&room, B, D).acks;
+    assert_eq!(room.members[C].pairs.stream_forwarded(), (40 + u64::from(feedback), 0, 0));
     // The relayed pair stays on the host path: its receipt is no direct evidence.
     assert!(room.members[B].pairs.links.iter().any(|link| link.member == room.members[D].id && link.on_host()));
 }
@@ -71,8 +74,9 @@ fn the_volunteer_leaving_mid_stream_moves_the_copies_to_the_host_and_none_arrive
     }
     for frame in &sent { assert!(arrived(&room, d, frame) <= 1); }
     for frame in &sent[10..] { assert_eq!(arrived(&room, d, frame), 1); }
+    // With C gone B has no direct guest pair: the frames are the one hub broadcast (R1002 C2).
     let to_d = counts(&room, B, d);
-    assert_eq!((to_d.via_sent, to_d.hub), (10, 10), "{to_d:?}");
+    assert_eq!((to_d.via_sent, to_d.hub, to_d.single), (10, 0, 10), "{to_d:?}");
 }
 
 #[test]
@@ -94,4 +98,16 @@ fn a_spent_allowance_sends_the_copy_through_the_host_and_one_to_one_still_flows(
     assert!(room.send(B, &packet));
     super::release::pump(&mut room);
     assert_eq!(room.members[D].got.last(), Some(&packet));
+}
+
+/// Ruling 1007 4: the host's round trip to each seated member is kept on its seat for the
+/// relay pass, which hands the endpoints' figures to the core's bound (tested in the core).
+#[test]
+fn the_hosts_round_trips_reach_the_coordinators_relay_pass() {
+    let mut room = hub_pair();
+    let sockets: Vec<_> = room.members.iter().map(|member| member.socket).collect();
+    room.hub.round_trips(&mut |address| if sockets.contains(&address) { 40 } else { 0 });
+    assert!(room.hub.seats.iter().all(|seat| seat.rtt_ms == 40));
+    room.hub.round_trips(&mut |_| 0);
+    assert!(room.hub.seats.iter().all(|seat| seat.rtt_ms == 0));
 }

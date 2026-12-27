@@ -85,15 +85,17 @@ fn a_mixed_room_sends_straight_where_the_pair_is_direct_and_through_the_host_els
 }
 
 #[test]
-fn a_granted_relay_never_carries_a_stream_copy() {
-    // B–D on the host path with a proved relay route through C; B–C direct.
+fn a_granted_relay_carries_the_relayed_pairs_copy_and_the_creator_gets_its_own() {
+    // B–D on the host path with a proved relay route through C; B–C direct. Ruling 1006
+    // replaced R1002's relay exclusion: D's copy goes by the volunteer, the creator's by the
+    // host, C's straight.
     let mut room = relay_through_c(hub_pair());
     let carried = room.forwarded;
     let sent = room.broadcast(B, b"frame");
     let (now, mut out) = (room.now, Vec::new());
     assert_eq!(room.members[B].pairs.route(&sent, now, &mut |path, frame| { out.push(wire_of(path, frame)); true }), Some(true));
-    assert!(!out.iter().any(|wire| matches!(wire, Wire::Direct(_, frame) if participant::envelope(frame))), "no relay envelope");
-    assert_eq!(out.iter().filter(|wire| matches!(wire, Wire::Room(_))).count(), 2, "D's copy and the creator's");
+    assert_eq!(out.iter().filter(|wire| matches!(wire, Wire::Direct(_, frame) if participant::envelope(frame))).count(), 1, "D's copy by the volunteer");
+    assert_eq!(out.iter().filter(|wire| matches!(wire, Wire::Room(_))).count(), 1, "the creator's copy");
     room.deliver(B, out);
     once(&room, &sent, Some(C));
     once(&room, &sent, Some(D));
