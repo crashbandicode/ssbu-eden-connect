@@ -1625,6 +1625,19 @@ mod tests {
 
     // Switch events.log 60228788: `close.kept[registry=1]` after a quickplay match.
     #[test]
+    fn sw1_busy_registry_still_checks_the_parent_of_a_child() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let parent = r.register(stock, Handle::Client(1)).unwrap();
+        let other = r.register(stock, Handle::Client(2)).unwrap();
+        let child = r.derive(&r.io(parent).unwrap(), Handle::TlsContext(3)).unwrap();
+        let _held = r.lock().unwrap();
+        assert!(r.close_by_game(child, Some(other)).is_err());
+        r.close_by_game(child, Some(parent)).unwrap().finish(true);
+    }
+
+    #[test]
     fn sw1_park_waits_for_native_result_even_after_the_last_use_returns() {
         let r = Registry::new();
         let stock = visit(ServiceId::Nintendo, 1);
