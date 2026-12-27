@@ -734,6 +734,10 @@ impl PairSession {
         if self.direct_ended && self.transport.endpoint().is_some() {
             self.end_direct();
         }
+        // An unanswered offer cannot be answered under the new keys. Its
+        // sender offers again; a peer that already committed ingress to it
+        // takes the newer offer in `accept_offer`.
+        self.transport.term_installed();
         self.traffic_term = term;
         self.live_roster = roster;
     }
@@ -1530,6 +1534,165 @@ mod tests {
         assert_eq!(b.open(Transport::Direct(a_addr), &game[..len], &mut out), Some(PairPacket::Data(6)));
         owner_b.remove(scope.members[0]);
         assert!(b.seal_data(b"gone", &mut game).is_none());
+    }
+
+    /// A signed planned hand-over of the `pair()` room: the chair leaves and
+    /// both members follow. Both drains and both installs are the real ones.
+    /// The returned owners keep the adopted pair alive.
+    fn install_next_term(a: &mut PairSession, b: &mut PairSession, control: &Arc<()>) -> [RetainedPairs; 2] {
+        use super::super::{
+            authority::{AuthorityRoster, Voter},
+            migration::{MemberRoute, MigrationState},
+            planned_handover::{PlannedHandover, Preparation, Retirement},
+        };
+
+        let scope = a.identity();
+        let chair_id = [4; 16];
+        let voter = |id: [u8; 16]| {
+            Voter::new(scope.room, id, &mut |out: &mut [u8]| { out.fill(id[0]); Ok(()) }).unwrap()
+        };
+        let chair = voter(chair_id);
+        let a_voter = voter(scope.members[0]);
+        let b_voter = voter(scope.members[1]);
+        let old = AuthorityRoster::new(scope.room, 4, &[chair.identity(), a_voter.identity(), b_voter.identity()]).unwrap();
+        let survivors = AuthorityRoster::new(scope.room, 5, &[a_voter.identity(), b_voter.identity()]).unwrap();
+        let mut map = [None; 8];
+        for (slot, (i, member)) in map.iter_mut().zip([chair_id, scope.members[0], scope.members[1]].into_iter().enumerate()) {
+            *slot = Some(MemberRoute { member, virtual_ip: Ipv4Addr::new(127, 0, 0, i as u8 + 1) });
+        }
+        let mut snapshot = MigrationState::new((scope.room, 3, 4), 4, None, map).unwrap();
+        snapshot.planned_chair = Some(chair_id);
+        snapshot.restrict_to_planned();
+        snapshot.bind_cohort(old.fingerprint(), Arc::downgrade(control));
+        let mut follower_snapshot = MigrationState::decode(&snapshot.encode()).unwrap();
+        follower_snapshot.planned_chair = Some(chair_id);
+        follower_snapshot.bind_cohort(old.fingerprint(), Arc::downgrade(control));
+        let plan = PlannedHandover { predecessor: &old, survivors: &survivors, candidate: scope.members[0], manifest: [14; 32] };
+        let body = plan.retirement_body(&snapshot, &chair).unwrap();
+        let prepare = Preparation::sign(body, &chair);
+        let retire = Retirement::sign(body, &chair);
+        let mut owner_a = RetainedPairs::prepare(&snapshot, &plan, &prepare).unwrap();
+        let mut owner_b = RetainedPairs::prepare(&follower_snapshot, &plan, &prepare).unwrap();
+
+        assert!(a.begin_handover(&owner_a) && b.begin_handover(&owner_b));
+        let mut marker = [0; PAIR_OVERHEAD + ACK_BYTES];
+        fn send(from: &mut PairSession, to: &mut PairSession, wire: &mut [u8]) {
+            let (mark, len) = from.handover_frame(wire).unwrap();
+            assert!(from.handover_queued(mark));
+            assert!(to.receive_handover(&wire[..len]));
+        }
+        for _ in 0..2 {
+            send(a, b, &mut marker);
+            send(b, a, &mut marker);
+        }
+        assert!(a.handover_drained() && b.handover_drained());
+        assert!(owner_a.accept_retirement(&snapshot, &plan, &retire));
+        assert!(owner_b.accept_retirement(&follower_snapshot, &plan, &retire));
+        assert!(a.install_handover(&mut owner_a) && b.install_handover(&mut owner_b));
+        [owner_a, owner_b]
+    }
+
+    // P2-1. B sealed its ACCEPT in the old term and so committed its ingress,
+    // but the ACCEPT reaches A only after both ends installed the next term.
+    #[test]
+    fn accepted_offer_without_its_ack_cuts_over_again_after_a_term_change() {
+        exercise_offer_across_term_change(true);
+    }
+
+    // The same order of events when the old hub never delivered the OFFER.
+    #[test]
+    fn undelivered_offer_is_written_again_after_a_term_change() {
+        exercise_offer_across_term_change(false);
+    }
+
+    fn exercise_offer_across_term_change(accepted: bool) {
+        let (mut a, mut b, control) = pair();
+        let a_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let b_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8);
+        let probe = a.probe(1).unwrap();
+        let answer = b.receive_probe(a_addr, &probe, 2).unwrap().reply.unwrap();
+        let confirm = a.receive_probe(b_addr, &answer, 3).unwrap().reply.unwrap();
+        let confirmed = b.receive_probe(a_addr, &confirm, 4).unwrap().reply.unwrap();
+        assert!(a.receive_probe(b_addr, &confirmed, 5).unwrap().established.is_some());
+        let mut wire = [0; 96];
+        let mut plain = [0; 64];
+
+        // B to A is committed on both ends and has carried data.
+        install_direct_for_rtt(&mut b, &mut a, &mut wire, &mut plain);
+        let (path, len) = b.seal_data(b"b1", &mut wire).unwrap();
+        assert_eq!(path, Transport::Direct(a_addr));
+        assert_eq!(a.open(Transport::Direct(b_addr), &wire[..len], &mut plain), Some(PairPacket::Data(2)));
+        let (path, len) = a.delivery_ack(&mut wire).unwrap();
+        assert_eq!(path, Transport::Direct(b_addr));
+        assert_eq!(b.open(Transport::Direct(a_addr), &wire[..len], &mut plain),
+            Some(PairPacket::DeliveryAcknowledged(1)));
+
+        // A to B is on the hub. A offers; B's answer is still on the old hub.
+        let (path, len) = a.seal_data(b"a1", &mut wire).unwrap();
+        assert_eq!(path, Transport::Hub);
+        assert_eq!(b.open(Transport::Hub, &wire[..len], &mut plain), Some(PairPacket::Data(2)));
+        let mut old_offer = [0; 96];
+        let offer_len = a.offer_direct(&mut old_offer).unwrap();
+        let mut old_accept = [0; 96];
+        let mut accept_len = 0;
+        if accepted {
+            let Some(PairPacket::AcceptedOffer(offer)) = b.open(Transport::Hub, &old_offer[..offer_len], &mut plain)
+            else { panic!("proved route rejected") };
+            accept_len = b.acknowledge_direct(offer, &mut old_accept).unwrap();
+        }
+        assert_eq!(b.transport.incoming_direct(), accepted);
+        assert!(!a.transport.outgoing_direct());
+
+        let _owners = install_next_term(&mut a, &mut b, &control);
+        assert_eq!((a.identity().coordinator_generation, b.identity().coordinator_generation), (4, 4));
+
+        // Nothing sealed for the old term opens in the new one, in either order.
+        assert!(a.open(Transport::Hub, &old_accept[..accept_len.max(PAIR_OVERHEAD + SWITCH_BYTES)], &mut plain).is_none());
+        assert!(b.open(Transport::Hub, &old_offer[..offer_len], &mut plain).is_none());
+        assert!(!a.transport.outgoing_direct());
+
+        // The committed direction keeps its path and its order.
+        let (path, len) = b.seal_data(b"b2", &mut wire).unwrap();
+        assert_eq!(path, Transport::Direct(a_addr));
+        assert_eq!(a.open(Transport::Direct(b_addr), &wire[..len], &mut plain), Some(PairPacket::Data(2)));
+        assert_eq!(&plain[..2], b"b2");
+        assert!(a.open(Transport::Direct(b_addr), &wire[..len], &mut plain).is_none());
+
+        // A's data stays ordered on the hub until a new-term cutover.
+        let mut hub = [0; 96];
+        let (path, hub_len) = a.seal_data(b"a2", &mut hub).unwrap();
+        assert_eq!(path, Transport::Hub);
+        assert!(b.open(Transport::Direct(a_addr), &hub[..hub_len], &mut plain).is_none());
+        assert_eq!(b.open(Transport::Hub, &hub[..hub_len], &mut plain), Some(PairPacket::Data(2)));
+        assert_eq!(&plain[..2], b"a2");
+
+        // A writes a new offer for the new term, B answers it, A goes direct.
+        let len = a.offer_direct(&mut wire).expect("the old-term offer still blocks a new one");
+        assert_ne!(&wire[..len], &old_offer[..offer_len]);
+        let Some(PairPacket::AcceptedOffer(offer)) = b.open(Transport::Hub, &wire[..len], &mut plain)
+        else { panic!("the old-term ingress still blocks the new offer") };
+        assert_eq!(offer.first_sequence, 3);
+        assert!(!b.transport.incoming_direct());
+        let len = b.acknowledge_direct(offer, &mut wire).unwrap();
+        assert!(a.open(Transport::Hub, &old_accept[..accept_len.max(PAIR_OVERHEAD + SWITCH_BYTES)], &mut plain).is_none());
+        assert_eq!(a.open(Transport::Hub, &wire[..len], &mut plain), Some(PairPacket::DirectActive));
+        assert!(a.open(Transport::Hub, &wire[..len], &mut plain).is_none());
+        assert!(a.transport.both_direct() && b.transport.both_direct());
+        assert!(!a.direct_ended && !b.direct_ended);
+        assert!(a.offer_direct(&mut wire).is_none() && b.offer_direct(&mut wire).is_none());
+
+        let (path, len) = a.seal_data(b"a3", &mut wire).unwrap();
+        assert_eq!(path, Transport::Direct(b_addr));
+        assert_eq!(b.open(Transport::Direct(a_addr), &wire[..len], &mut plain), Some(PairPacket::Data(2)));
+        assert_eq!(&plain[..2], b"a3");
+        // No duplicate on either carrier, and the earlier hub frame stays spent.
+        assert!(b.open(Transport::Direct(a_addr), &wire[..len], &mut plain).is_none());
+        assert!(b.open(Transport::Hub, &wire[..len], &mut plain).is_none());
+        assert!(b.open(Transport::Hub, &hub[..hub_len], &mut plain).is_none());
+        let (path, len) = b.seal_data(b"b3", &mut wire).unwrap();
+        assert_eq!(path, Transport::Direct(a_addr));
+        assert_eq!(a.open(Transport::Direct(b_addr), &wire[..len], &mut plain), Some(PairPacket::Data(2)));
+        assert_eq!(&plain[..2], b"b3");
     }
 
     #[test]

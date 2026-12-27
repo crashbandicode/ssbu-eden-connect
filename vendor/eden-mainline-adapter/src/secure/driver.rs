@@ -67,7 +67,7 @@ impl LanConfig {
         Ipv4Addr::from(u32::from(self.own) | !self.mask)
     }
 
-    fn permits(self, ip: Ipv4Addr) -> bool {
+    pub(super) fn permits(self, ip: Ipv4Addr) -> bool {
         let address = u32::from(ip);
         let own = u32::from(self.own);
         let local = address & !self.mask;
@@ -384,6 +384,7 @@ pub struct SecureRendezvous {
     previous_trials: [Option<Route>; CANDIDATES + 1],
     guest_full: bool,
     grant_required: bool,
+    local_endpoint_reports: bool,
     discovered: bool,
     monotonic: u64,
     incompatible_frames: u32,
@@ -767,6 +768,7 @@ impl SecureRendezvous {
             previous_trials: [None; CANDIDATES + 1],
             guest_full: false,
             grant_required: false,
+            local_endpoint_reports: false,
             discovered: false,
             monotonic: now_ms,
             incompatible_frames: 0,
@@ -1722,6 +1724,32 @@ impl SecureRendezvous {
     ) -> bool {
         self.admission_dispatch_allowed(now) && !self.paused
             && self.host.as_mut().is_some_and(|host| host.verify_attach(seat, peer, now, challenge, join_fields, proof))
+    }
+
+    /// Enable the optional attached-member report before the first tick.
+    /// The coordinator may broker it without a local interface of its own.
+    pub fn enable_local_endpoint_reports(&mut self) -> bool {
+        if self.ticked {
+            return false;
+        }
+        self.local_endpoint_reports = true;
+        if let Some(host) = &mut self.host {
+            host.enable_local_endpoint_reports();
+        }
+        true
+    }
+
+    /// Validate the original Join proof over the old fields followed by the
+    /// complete optional sealed trailer. Report errors cannot consume a seat
+    /// attachment or commit a control sequence.
+    pub fn verify_attach_with_local_endpoint(
+        &mut self, seat: super::SeatId, peer: SocketAddrV4, now: u64,
+        challenge: &[u8; 16], join: (&[u8], usize), proof: &[u8; 32],
+    ) -> Option<Option<SocketAddrV4>> {
+        if self.paused || !self.admission_dispatch_allowed(now) {
+            return None;
+        }
+        self.host.as_mut()?.verify_attach_with_local_endpoint(seat, peer, now, challenge, join, proof)
     }
 
     pub fn take_seat_control(&mut self, seat: super::SeatId, now: u64)
@@ -3001,7 +3029,7 @@ impl SecureRendezvous {
                     free + 1
                 };
                 let keys = guest_keys(route).expect("eligible guest route");
-                let retry = Guest::for_attempt(route.endpoint, keys, PREVIOUS, now, self.join_group, entropy)
+                let retry = Guest::for_attempt(route.endpoint, keys, PREVIOUS, now, self.join_group, entropy, self.local_endpoint_reports)
                     .map_err(entropy_error)?;
                 self.previous_trials[index] = Some(route);
                 if self.selected == Some(route) {
@@ -3065,7 +3093,7 @@ impl SecureRendezvous {
             }
             let guest = if self.host.is_none() {
                 let keys = guest_keys(route).expect("eligible guest route");
-                Some(Guest::for_attempt(route.endpoint, keys, CURRENT, now, self.join_group, entropy)
+                Some(Guest::for_attempt(route.endpoint, keys, CURRENT, now, self.join_group, entropy, self.local_endpoint_reports)
                     .map_err(entropy_error)?)
             } else {
                 None
@@ -3164,7 +3192,7 @@ impl SecureRendezvous {
         let destination = SocketAddrV4::new(lan.broadcast(), HOST_LAN_PORT);
         if self.lan_solicit_available {
             self.lan_solicit_available = false;
-            self.lan_solicit = Some(Box::new(Guest::for_attempt(destination, &self.current, CURRENT, now, self.join_group, entropy)
+            self.lan_solicit = Some(Box::new(Guest::for_attempt(destination, &self.current, CURRENT, now, self.join_group, entropy, self.local_endpoint_reports)
                 .map_err(entropy_error)?));
         }
         let Some(guest) = self.lan_solicit.as_mut() else {
@@ -4546,6 +4574,9 @@ mod cold_gate;
 ))]
 pub mod witness_fixture;
 
+#[cfg(test)]
+mod planned_fixtures;
+
 #[cfg(any(test, all(
     feature = "host-test-fixtures",
     debug_assertions,
@@ -4559,6 +4590,3 @@ pub mod recertification_fixture;
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 )))]
 pub mod private_transfer_fixture;
-
-#[cfg(test)]
-mod planned_fixtures;

@@ -1066,7 +1066,7 @@ impl EndpointPath {
 }
 
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[cfg(all(feature = "host-test-fixtures", any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn direct_test_matches(value: &str, members: [MemberId; 2]) -> bool {
     fn member(value: &str) -> Option<MemberId> {
         if value.len() != 32 || !value.is_ascii() {
@@ -1085,14 +1085,15 @@ fn direct_test_matches(value: &str, members: [MemberId; 2]) -> bool {
     })
 }
 
-/// Desktop-only fixture input. Read at pair creation. Never logs the value.
+/// Desktop fixture input, compiled only with `host-test-fixtures`. A product
+/// build never reads the environment. Read at pair creation. Never logs the value.
 pub(super) fn blocks_direct(_members: [MemberId; 2]) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[cfg(all(feature = "host-test-fixtures", any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         std::env::var("EDEN_P2P_TEST_BLOCK_DIRECT_PAIR")
             .is_ok_and(|value| direct_test_matches(&value, _members))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(not(all(feature = "host-test-fixtures", any(target_os = "linux", target_os = "windows", target_os = "macos"))))]
     {
         false
     }
@@ -1756,8 +1757,53 @@ mod tests {
         assert!(!a_pair.awaiting_delivery());
     }
 
+    #[cfg(not(feature = "host-test-fixtures"))]
+    const DIRECT_BLOCK_VARIABLE: &str = "EDEN_P2P_TEST_BLOCK_DIRECT_PAIR";
+    #[cfg(not(feature = "host-test-fixtures"))]
+    const PROBE_REPORT: &str = "direct-block probe: the variable selects this pair";
+
+    #[cfg(not(feature = "host-test-fixtures"))]
+    fn selected_pair() -> String {
+        let render = |member: MemberId| -> String {
+            member.iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        format!("{}:{}", render(A), render(B))
+    }
+
+    // The parent test below runs this in a child process whose environment
+    // selects the pair. Run on its own it only reads the environment it was
+    // given, and it holds for any value: a build without the feature never
+    // reads the variable. It reports when the selecting value is present.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[cfg(not(feature = "host-test-fixtures"))]
+    fn direct_block_child_probe() {
+        if std::env::var(DIRECT_BLOCK_VARIABLE).is_ok_and(|value| value == selected_pair()) {
+            println!("{PROBE_REPORT}");
+        }
+        assert_eq!([blocks_direct([A, B]), blocks_direct([B, A])], [false, false]);
+    }
+
+    // The process environment of this parallel test binary is never changed.
+    // The selecting value exists only in the child, which runs the one probe.
+    #[test]
+    #[cfg(not(feature = "host-test-fixtures"))]
+    fn product_build_ignores_the_direct_block_variable() {
+        let module = module_path!().split_once("::").expect("crate prefix").1;
+        let probe = format!("{module}::direct_block_child_probe");
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+            .args([probe.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(DIRECT_BLOCK_VARIABLE, selected_pair())
+            .output()
+            .expect("start the test binary as a child");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "the probe failed in the child:\n{stdout}");
+        assert!(stdout.contains("running 1 test"), "the child did not run exactly the probe:\n{stdout}");
+        assert!(stdout.contains(PROBE_REPORT), "the probe did not see the selecting value:\n{stdout}");
+        assert!(stdout.contains("test result: ok. 1 passed; 0 failed"), "the probe did not pass:\n{stdout}");
+    }
+
+    #[test]
+    #[cfg(all(feature = "host-test-fixtures", any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     fn desktop_direct_block_matches_only_the_selected_unordered_pair() {
         let render = |member: MemberId| -> String {
             member.iter().map(|byte| format!("{byte:02x}")).collect()

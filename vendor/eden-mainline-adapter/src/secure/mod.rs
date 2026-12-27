@@ -41,18 +41,6 @@ pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostD
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub use driver::witness_fixture;
-#[cfg(all(
-    feature = "host-test-fixtures",
-    debug_assertions,
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-pub use driver::recertification_fixture;
-#[cfg(all(
-    feature = "host-test-fixtures",
-    debug_assertions,
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-pub use driver::private_transfer_fixture;
 pub use guest::Guest;
 pub use host::{Attachment, Authenticated, ConfirmationReplay, Host};
 pub use keys::{
@@ -67,3 +55,19 @@ pub use seats::{SeatCounts, SeatId};
 pub(crate) use marks::Observer;
 pub use routing::{RoutingStart, ROUTING_CACHE_MAX};
 pub use wire::{Packet, PACKET_LEN};
+
+pub mod local_pair;
+
+#[cfg(all(
+    feature = "host-test-fixtures",
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use driver::recertification_fixture;
+
+#[cfg(all(
+    feature = "host-test-fixtures",
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use driver::private_transfer_fixture;

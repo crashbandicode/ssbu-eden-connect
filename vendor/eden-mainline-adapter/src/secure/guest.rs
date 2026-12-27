@@ -71,21 +71,27 @@ impl Guest {
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Self, HandshakeError> {
-        Ok(Self::with_nonce(peer, keys, slot, now_ms, nonce(entropy)?))
+        Ok(Self::with_nonce(peer, keys, slot, now_ms, nonce(entropy)?, false))
     }
 
     pub(super) fn for_attempt(
         peer: SocketAddrV4, keys: &EpochSecret, slot: u8, now: u64, group: JoinGroup,
-        entropy: &mut impl Entropy,
+        entropy: &mut impl Entropy, local_endpoint_report: bool,
     ) -> Result<Self, HandshakeError> {
         let mut route_nonce = nonce(entropy)?;
         route_nonce[..group.len()].copy_from_slice(&group);
-        Ok(Self::with_nonce(peer, keys, slot, now, route_nonce))
+        Ok(Self::with_nonce(peer, keys, slot, now, route_nonce, local_endpoint_report))
     }
 
-    fn with_nonce(peer: SocketAddrV4, keys: &EpochSecret, slot: u8, now_ms: u64, value: Nonce) -> Self {
+    fn with_nonce(
+        peer: SocketAddrV4, keys: &EpochSecret, slot: u8, now_ms: u64, value: Nonce,
+        local_endpoint_report: bool,
+    ) -> Self {
         let mut context = Context::fresh(keys.epoch(), value);
         context.slot = slot;
+        if local_endpoint_report {
+            context.guest_offer |= super::wire::LOCAL_ENDPOINT_REPORT;
+        }
         Self {
             peer,
             context,
@@ -137,7 +143,10 @@ impl Guest {
         if !self.correlated_challenge(peer, frame, keys, now) {
             return Ok(None);
         }
-        let mut direct = Self::for_attempt(peer, keys, self.context.slot, now, join_group(self.context.guest), entropy)?;
+        let mut direct = Self::for_attempt(
+            peer, keys, self.context.slot, now, join_group(self.context.guest), entropy,
+            self.context.guest_offer & super::wire::LOCAL_ENDPOINT_REPORT != 0,
+        )?;
         direct.sends = self.sends;
         direct.until = self.until;
         direct.alternate_confirmation_allowed = false;
@@ -381,7 +390,7 @@ impl Guest {
             }
             let key = confirm(output, frame.body, keys, self.context);
             if let Some(control) = &mut self.control {
-                control.verified = Some(Authenticated { peer, key: key?, grant: None, member_control_taken: false });
+                control.verified = Some(Authenticated::new(peer, key?, self.context.local_endpoint_report()));
                 if let Some((from, bytes)) = control.early.take() {
                     self.receive_control(from, &bytes, now_ms);
                 }
@@ -389,7 +398,7 @@ impl Guest {
                 if !alternate || key.is_ok() {
                     self.step = Step::Closed;
                 }
-                self.admitted = Some(Authenticated { peer, key: key?, grant: None, member_control_taken: false });
+                self.admitted = Some(Authenticated::new(peer, key?, false));
             }
         }
         Ok(())

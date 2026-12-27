@@ -201,6 +201,29 @@ uint32_t eden_room_m1_occupancy(eden_room_v3_handle*, uint64_t now_ms, eden_room
 uint32_t eden_room_m1_seat(eden_room_v3_handle*, uint64_t seat, uint32_t action, uint64_t now_ms);
 /* The application associates a fresh challenge with exactly one connection.
    The Join bytes exclude its proof. Verification consumes the proof on success. */
+/** Optional local endpoint on the first authenticated Join. Enable before the first tick.
+ * On a guest, enable only when the physical room tuple and its LAN are known.
+ * A coordinator may enable even when it has no eligible LAN of its own. */
+#define EDEN_ROOM_LOCAL_REPORT_BYTES 38u
+uint32_t eden_room_enable_local_reports(eden_room_v3_handle*);
+/** With the guest handle after socket take and before taking its member control.
+ * NO_RESULT = legacy Join; OK = append the complete report to its signed fields (before the proof).
+ * A negotiated report can only be sealed once. */
+uint32_t eden_room_local_report_seal(eden_room_v3_handle*, eden_dht_endpoint local,
+                                    uint8_t out[EDEN_ROOM_LOCAL_REPORT_BYTES]);
+/** Validate the full signed fields and the exact report length (0 or 38).
+ * OK with a zero endpoint indicates legacy Join. The verifier consumes the attach only on success. */
+uint32_t eden_room_verify_attach_with_local_report(eden_room_v3_handle*, uint64_t seat,
+    eden_dht_endpoint peer, uint64_t now_ms, const uint8_t challenge[16],
+    const uint8_t* signed_fields, size_t len, size_t report_len, const uint8_t proof[32],
+    eden_dht_endpoint* local);
+uint32_t eden_room_local_pair_candidate(eden_dht_endpoint own_observed,
+    eden_dht_endpoint other_observed, eden_dht_endpoint own_local, eden_dht_endpoint other_local,
+    eden_dht_endpoint* candidate);
+/** Call for the appended candidate only, using the current physical interface.
+ * The caller also excludes all its other local interface addresses. */
+uint32_t eden_room_local_pair_candidate_allowed(eden_dht_endpoint own,
+    const uint8_t mask[4], const uint8_t gateway[4], eden_dht_endpoint candidate);
 uint32_t eden_room_m1_verify_attach(eden_room_v3_handle*, uint64_t seat, eden_dht_endpoint peer,
     uint64_t now_ms, const uint8_t (*challenge)[16], const uint8_t* join, size_t len,
     const uint8_t (*proof)[32]);

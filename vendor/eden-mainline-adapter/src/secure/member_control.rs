@@ -44,6 +44,8 @@ pub const PLANNED_VOTER_ROSTER_FRAME_LEN: usize = VOTER_ROSTER_FRAME_LEN + ATTEM
 const ROSTER_BYTES: usize = 8 + 16 + MAX_ROOM_MEMBERS * 16;
 pub(super) const MAX_LIFETIME_MS: u32 = 12_000;
 pub const CONTROL_OVERHEAD: usize = HEADER_BYTES + TAG_BYTES;
+const LOCAL_ENDPOINT_KIND: u8 = 20;
+pub const LOCAL_ENDPOINT_REPORT_BYTES: usize = CONTROL_OVERHEAD + 6;
 pub const CONTROL_PAYLOAD_MAX: usize = 1_024;
 pub const PAIR_CANDIDATES_MAX: usize = 4;
 
@@ -379,6 +381,7 @@ pub struct MemberControl {
     grant: Grant,
     side: MemberSide,
     authority: Option<(SeatId, Weak<Mutex<ActiveMembers>>)>,
+    local_endpoint_report: bool,
     tx: u64,
     rx: u64,
     send: Zeroizing<[u8; 32]>,
@@ -434,6 +437,7 @@ impl MemberControl {
             grant,
             side,
             authority: None,
+            local_endpoint_report: false,
             tx: 0,
             rx: 0,
             send,
@@ -1283,6 +1287,53 @@ impl MemberControl {
             return None;
         }
         self.introduced.iter().position(|&member| member == [0; 16])
+    }
+
+    pub(super) fn with_local_endpoint_report(mut self, enabled: bool) -> Self {
+        self.local_endpoint_report = enabled;
+        self
+    }
+
+    pub(super) fn expects_local_endpoint_report(&self) -> bool {
+        self.local_endpoint_report
+    }
+
+    /// The first member-to-coordinator record is carried only in the
+    /// challenge-bound application Join. It must precede the live control.
+    pub(super) fn seal_local_endpoint(
+        &mut self, endpoint: SocketAddrV4,
+    ) -> Option<[u8; LOCAL_ENDPOINT_REPORT_BYTES]> {
+        if self.side != MemberSide::Member || !self.local_endpoint_report || self.tx != 0
+            || !super::local_pair::valid_endpoint(endpoint)
+        {
+            return None;
+        }
+        let mut body = Zeroizing::new([0; 6]);
+        body[..4].copy_from_slice(&endpoint.ip().octets());
+        body[4..].copy_from_slice(&endpoint.port().to_be_bytes());
+        let mut wire = [0; LOCAL_ENDPOINT_REPORT_BYTES];
+        self.seal(LOCAL_ENDPOINT_KIND, &body[..], &mut wire)?;
+        Some(wire)
+    }
+
+    /// Call only after verifying the Join's proof over the sealed trailer.
+    /// A failed open leaves the incoming sequence available for a valid Join.
+    pub(super) fn open_local_endpoint(&mut self, wire: &[u8]) -> Option<SocketAddrV4> {
+        if self.side != MemberSide::Coordinator || !self.local_endpoint_report || self.rx != 0
+            || self.authority.is_some()
+        {
+            return None;
+        }
+        let mut body = Zeroizing::new([0; 6]);
+        let sequence = self.open(wire, LOCAL_ENDPOINT_KIND, &mut body[..])?;
+        let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&body[..4]).ok()?);
+        let port = u16::from_be_bytes(body[4..].try_into().ok()?);
+        let endpoint = SocketAddrV4::new(ip, port);
+        if sequence != 1 || !super::local_pair::valid_endpoint(endpoint) {
+            return None;
+        }
+        self.rx = sequence;
+        Some(endpoint)
     }
 
     fn seal(&mut self, kind: u8, payload: &[u8], output: &mut [u8]) -> Option<usize> {
@@ -2872,3 +2923,6 @@ mod tests {
         assert!(hub.seal_introduction(&intro, &mut frame).is_none());
     }
 }
+
+#[cfg(test)]
+mod home_path_tests;

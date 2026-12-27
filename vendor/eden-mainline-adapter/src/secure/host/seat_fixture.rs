@@ -26,8 +26,16 @@ fn offer(
     group: JoinGroup,
     now: u64,
 ) -> Visit {
+    offer_with_report(host, keys, entropy, route, group, now, false)
+}
+
+fn offer_with_report(
+    host: &mut Host, keys: &EpochSecret, entropy: &mut impl Entropy,
+    route: u8, group: JoinGroup, now: u64, local_report: bool,
+) -> Visit {
     let source = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, route), 10_001);
-    let mut guest = Guest::for_attempt(INCUMBENT, keys, CURRENT, now, group, entropy).unwrap();
+    let mut guest = Guest::for_attempt(INCUMBENT, keys, CURRENT, now, group, entropy, local_report)
+        .unwrap();
     let hello = outbound(&mut guest, now);
     let nonce = Frame::parse(&hello).unwrap().context.guest;
     let challenge = host.receive(source, &hello, keys, now, entropy).unwrap().unwrap();
@@ -206,4 +214,71 @@ fn a_surviving_sibling_cannot_use_another_groups_reservation() {
     counts(&mut host, 2, 1, 1, now);
     admit(&mut host, &keys, &mut entropy, unrelated, now + 1);
     counts(&mut host, 2, 2, 0, now + 1);
+}
+
+
+#[test]
+fn sh1_local_report_is_required_only_when_negotiated_and_bound_to_the_attach() {
+    let code = RoomCode::parse([b'1'; 8]).unwrap();
+    let keys = Workspace::allocate().unwrap().derive(&code, 10).unwrap();
+    let endpoint = SocketAddrV4::new(Ipv4Addr::new(192, 168, 50, 12), 30_001);
+    let challenge = [5; 16];
+    let base_join = b"room application fields";
+    for (host_supports, guest_supports) in [(true, false), (false, true), (true, true)] {
+        let mut seed = 0u8;
+        let mut entropy = |bytes: &mut [u8]| {
+            seed = seed.wrapping_add(1);
+            bytes.fill(seed);
+            Ok(())
+        };
+        let mut host = Host::with_capacity(0, &mut entropy, 4).unwrap();
+        if host_supports {
+            host.enable_local_endpoint_reports();
+        }
+        let mut visit = offer_with_report(&mut host, &keys, &mut entropy, 2, [3; 8], 0, guest_supports);
+        let confirm = outbound(&mut visit.guest, 0);
+        let reply = host.receive(visit.source, &confirm, &keys, 0, &mut entropy).unwrap().unwrap();
+        visit.guest.receive(INCUMBENT, &reply, &keys, 0, &mut entropy).unwrap();
+        let grant = host.control_reply(visit.source, &reply).unwrap();
+        visit.guest.receive(INCUMBENT, grant, &keys, 0, &mut entropy).unwrap();
+        let mut auth = visit.guest.take_admitted().unwrap();
+        let (seat, _) = host.take_confirmed_seat(visit.source, &reply).unwrap();
+
+        let required = host_supports && guest_supports;
+        assert_eq!(auth.expects_local_endpoint_report(), required);
+        let legacy_proof = auth.attach_proof(&challenge, base_join).unwrap();
+        if !required {
+            assert!(auth.seal_local_endpoint(endpoint).is_none());
+            assert!(host.verify_attach(seat, visit.source, 0, &challenge, base_join, &legacy_proof));
+            assert!(host.commit_seat(seat, 0));
+            continue;
+        }
+
+        let report = auth.seal_local_endpoint(endpoint).unwrap();
+        assert!(auth.seal_local_endpoint(endpoint).is_none());
+        assert!(!host.verify_attach(seat, visit.source, 0, &challenge, base_join, &legacy_proof));
+        let mut fields = base_join.to_vec();
+        fields.extend_from_slice(&report);
+        let proof = auth.attach_proof(&challenge, &fields).unwrap();
+        assert!(host.verify_attach_with_local_endpoint(
+            seat, visit.source, 0, &challenge, (&fields, report.len()), &legacy_proof,
+        ).is_none());
+        let last = fields.len() - 1;
+        fields[last] ^= 1;
+        let bad_proof = auth.attach_proof(&challenge, &fields).unwrap();
+        assert!(host.verify_attach_with_local_endpoint(
+            seat, visit.source, 0, &challenge, (&fields, report.len()), &bad_proof,
+        ).is_none());
+        fields[last] ^= 1;
+        let seen = host.verify_attach_with_local_endpoint(
+            seat, visit.source, 0, &challenge, (&fields, report.len()), &proof,
+        );
+        assert!(seen == Some(Some(endpoint)));
+        assert!(host.verify_attach_with_local_endpoint(
+            seat, visit.source, 0, &challenge, (&fields, report.len()), &proof,
+        ).is_none());
+        assert!(host.commit_seat(seat, 0));
+        assert!(host.take_seat_control(seat, 0).is_some());
+        assert!(auth.take_member_control().is_some());
+    }
 }

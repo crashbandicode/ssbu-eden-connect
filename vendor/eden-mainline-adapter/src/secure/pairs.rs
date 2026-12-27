@@ -458,6 +458,7 @@ pub struct PairTransport {
     outgoing: Option<Cutover>,
     incoming: Option<Cutover>,
     awaiting_ack: Option<Cutover>,
+    inherited_ingress: bool,
     last_offer: u64,
     last_peer_offer: u64,
     last_send: u64,
@@ -473,6 +474,7 @@ impl PairTransport {
             outgoing: None,
             incoming: None,
             awaiting_ack: None,
+            inherited_ingress: false,
             last_offer: 0,
             last_peer_offer: 0,
             last_send: 0,
@@ -529,11 +531,16 @@ impl PairTransport {
         if self.proved.is_none() || offer.first_sequence == 0 {
             return false;
         }
-        if self.incoming.is_some() || self.awaiting_ack.is_some()
-            || offer.incarnation <= self.last_peer_offer
+        if self.incoming.is_some() && !self.inherited_ingress
+            || self.awaiting_ack.is_some() || offer.incarnation <= self.last_peer_offer
         {
             return false;
         }
+        // Only an ingress carried from the previous term can be replaced
+        // without a FALLBACK. Its ACK might never have reached the peer;
+        // leave hub ingress open while the new cutover is acknowledged.
+        self.incoming = None;
+        self.inherited_ingress = false;
         self.last_peer_offer = offer.incarnation;
         self.awaiting_ack = Some(offer);
         true
@@ -586,6 +593,16 @@ impl PairTransport {
         self.allows_data(seq, transport) && self.receive.accept(seq)
     }
 
+    /// Switch controls are sealed for one coordinator term. An offer whose
+    /// ACK has not been opened, or has not been sealed, when the next term
+    /// installs can never complete. Forget both halves so either end can
+    /// offer again. The proved route and committed directions stay.
+    pub(super) fn term_installed(&mut self) {
+        self.pending = None;
+        self.awaiting_ack = None;
+        self.inherited_ingress = self.incoming.is_some();
+    }
+
     /// A route failure retains send order and the receive deduplication
     /// window. A caller can resend an in-flight frame over the hub unchanged.
     pub fn route_failed(&mut self) {
@@ -594,12 +611,36 @@ impl PairTransport {
         self.outgoing = None;
         self.incoming = None;
         self.awaiting_ack = None;
+        self.inherited_ingress = false;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_inherited_ingress_accepts_a_replacement_without_fallback() {
+        let identity = PairIdentity {
+            room: [1; 16],
+            pair: [2; 16],
+            members: [[3; 16], [4; 16]],
+            coordinator_generation: 1,
+            roster_generation: 1,
+        };
+        let mut receiver = PairTransport::new(identity);
+        receiver.proved = Some(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 8));
+        let first = Cutover { incarnation: 1, first_sequence: 1 };
+        let replacement = Cutover { incarnation: 2, first_sequence: 2 };
+        let later = Cutover { incarnation: 3, first_sequence: 3 };
+
+        assert!(receiver.accept_offer(first) && receiver.ack_sealed(first));
+        assert!(!receiver.accept_offer(replacement));
+        receiver.term_installed();
+        assert!(!receiver.accept_offer(first));
+        assert!(receiver.accept_offer(replacement) && receiver.ack_sealed(replacement));
+        assert!(!receiver.accept_offer(later));
+    }
 
     #[test]
     fn delayed_hub_retry_survives_a_full_window() {

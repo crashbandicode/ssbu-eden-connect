@@ -17,6 +17,13 @@ pub(super) const MAGIC: &[u8; 5] = b"EDP3\x06";
 // Bind the wire revision and both offers into the authenticated transcript.
 const AUTH_DOMAIN: &[u8; 5] = MAGIC;
 pub(super) const CAPABILITIES: u32 = 1 << 8;
+pub(super) const LOCAL_ENDPOINT_REPORT: u32 = 1;
+
+impl Context {
+    pub fn local_endpoint_report(self) -> bool {
+        self.guest_offer & self.host_offer & LOCAL_ENDPOINT_REPORT != 0
+    }
+}
 
 pub(super) fn capacity(offer: u32) -> Option<u8> {
     let count = ((offer >> 16) & 15) as u8;

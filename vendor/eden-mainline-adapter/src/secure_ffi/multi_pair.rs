@@ -891,15 +891,3 @@ pub unsafe extern "C" fn eden_room_m3b_handover_check_pending(
     let (Some(pair), Some(ask)) = (unsafe { pair.as_ref() }, unsafe { ask.as_ref() }) else { return INVALID };
     if pair.handover_reachability_pending(ask, now) { OK } else { NO_RESULT }
 }
-
-#[cfg(all(
-    test,
-    feature = "host-test-fixtures",
-    debug_assertions,
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-impl PairResult {
-    pub(super) fn leave_fixture_result(&self) -> (u32, usize, std::net::SocketAddrV4) {
-        (self.kind, self.bytes as usize, self.endpoint.into())
-    }
-}

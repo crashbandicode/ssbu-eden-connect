@@ -1898,11 +1898,3 @@ pub unsafe extern "C" fn eden_room_m3b_staying_pairs_commit(
         }
     })
 }
-
-#[cfg(all(
-    test,
-    feature = "host-test-fixtures",
-    debug_assertions,
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-mod leave_fixtures;

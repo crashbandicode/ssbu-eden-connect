@@ -71,10 +71,38 @@ pub struct Authenticated {
     pub peer: SocketAddrV4,
     pub(crate) key: Zeroizing<[u8; 32]>,
     pub(crate) grant: Option<Box<(Grant, AttachProof)>>,
-    pub(crate) member_control_taken: bool,
+    member_control_taken: bool,
+    local_endpoint_report: bool,
+    pending_control: Option<Box<MemberControl>>,
 }
 
 impl Authenticated {
+    pub(super) fn new(peer: SocketAddrV4, key: Zeroizing<[u8; 32]>, local_endpoint_report: bool) -> Self {
+        Self {
+            peer, key, grant: None, member_control_taken: false, local_endpoint_report,
+            pending_control: None,
+        }
+    }
+
+    pub fn expects_local_endpoint_report(&self) -> bool {
+        self.local_endpoint_report
+    }
+
+    pub fn seal_local_endpoint(
+        &mut self, endpoint: SocketAddrV4,
+    ) -> Option<[u8; super::member_control::LOCAL_ENDPOINT_REPORT_BYTES]> {
+        if !self.local_endpoint_report || self.member_control_taken
+            || !super::local_pair::valid_endpoint(endpoint)
+        {
+            return None;
+        }
+        let grant = *self.grant()?;
+        let control = self.pending_control.get_or_insert_with(|| Box::new(
+            MemberControl::new(grant, &self.key, MemberSide::Member).with_local_endpoint_report(true),
+        ));
+        control.seal_local_endpoint(endpoint)
+    }
+
     pub fn grant(&self) -> Option<&Grant> {
         self.grant.as_ref().map(|grant| &grant.0)
     }
@@ -85,11 +113,16 @@ impl Authenticated {
 
     /// Transfer the control channel once after the application Join succeeds.
     pub fn take_member_control(&mut self) -> Option<Box<MemberControl>> {
+        if self.local_endpoint_report && self.pending_control.is_none() {
+            return None;
+        }
         let grant = *self.grant()?;
         if std::mem::replace(&mut self.member_control_taken, true) {
             return None;
         }
-        Some(Box::new(MemberControl::new(grant, &self.key, MemberSide::Member)))
+        Some(self.pending_control.take().unwrap_or_else(|| Box::new(
+            MemberControl::new(grant, &self.key, MemberSide::Member),
+        )))
     }
 
     pub fn session_key(&self) -> &[u8; 32] {
@@ -145,6 +178,7 @@ pub struct Host {
     hello_credit: u64,
     duplicate_join_groups: u32,
     room_full: Option<RoomFullCounts>,
+    local_endpoint_reports: bool,
 }
 
 impl Host {
@@ -198,6 +232,7 @@ impl Host {
             hello_credit: HELLO_BURST,
             duplicate_join_groups: 0,
             room_full: None,
+            local_endpoint_reports: false,
         })
     }
 
@@ -384,6 +419,9 @@ impl Host {
                 context.host = nonce(entropy)?;
                 let capacity = self.seats.as_ref().map_or(0, |seats| seats.counts().capacity);
                 context.host_offer = CAPABILITIES | (u32::from(capacity) << 16);
+                if capacity != 0 && self.local_endpoint_reports {
+                    context.host_offer |= context.guest_offer & super::wire::LOCAL_ENDPOINT_REPORT;
+                }
                 context.cookie = cookie(
                     &self.cookie_key, source, context, invite.serial, now / COOKIE_SLOT_MS,
                 );
@@ -589,7 +627,10 @@ impl Host {
             };
             let (wire, credential) = control::seal(grant, &key, &flight);
             if credential.is_some() {
-                member_control = Some(Box::new(MemberControl::new(grant, &key, MemberSide::Coordinator)));
+                member_control = Some(Box::new(
+                    MemberControl::new(grant, &key, MemberSide::Coordinator)
+                        .with_local_endpoint_report(id.context.local_endpoint_report()),
+                ));
             }
             decision = Some(wire);
             attach = credential;
@@ -638,12 +679,7 @@ impl Host {
             return None;
         }
         let mut done = self.completed.swap_remove(0);
-        let authenticated = Authenticated {
-            peer,
-            key: done.key.take()?,
-            grant: None,
-            member_control_taken: false,
-        };
+        let authenticated = Authenticated::new(peer, done.key.take()?, false);
         Some((authenticated, done.replay))
     }
 
@@ -662,7 +698,7 @@ impl Host {
             .find(|done| done.id.source == peer && done.replay.response == *reply)?;
         let seat = done.seat?;
         let key = done.key.take()?;
-        Some((seat, Authenticated { peer, key, grant: None, member_control_taken: false }))
+        Some((seat, Authenticated::new(peer, key, false)))
     }
 
     pub fn control_reply(&self, peer: SocketAddrV4, sent: &Packet) -> Option<&[u8; GRANT_BYTES]> {
@@ -674,16 +710,38 @@ impl Host {
         &mut self, seat: SeatId, peer: SocketAddrV4, now: u64, challenge: &[u8; 16],
         join_fields: &[u8], proof: &[u8; 32],
     ) -> bool {
+        self.verify_attach_with_local_endpoint(seat, peer, now, challenge, (join_fields, 0), proof).is_some()
+    }
+
+    pub(super) fn enable_local_endpoint_reports(&mut self) {
+        self.local_endpoint_reports = true;
+    }
+
+    pub(super) fn verify_attach_with_local_endpoint(
+        &mut self, seat: SeatId, peer: SocketAddrV4, now: u64, challenge: &[u8; 16],
+        (join_fields, trailer_len): (&[u8], usize), proof: &[u8; 32],
+    ) -> Option<Option<SocketAddrV4>> {
         self.tick(now);
-        let Some(done) = self.completed.iter_mut()
-            .find(|done| done.seat == Some(seat) && done.id.source == peer)
-        else { return false; };
-        if !done.attach.as_ref().is_some_and(|credential| credential.check(challenge, join_fields, proof)) {
-            return false;
+        let done = self.completed.iter_mut()
+            .find(|done| done.seat == Some(seat) && done.id.source == peer)?;
+        if !done.attach.as_ref()?.check(challenge, join_fields, proof) {
+            return None;
         }
+        let control = done.member_control.as_mut()?;
+        let local = match (control.expects_local_endpoint_report(), trailer_len) {
+            (false, 0) => None,
+            (true, super::member_control::LOCAL_ENDPOINT_REPORT_BYTES) => {
+                let base_len = join_fields.len().checked_sub(trailer_len)?;
+                if base_len == 0 {
+                    return None;
+                }
+                Some(control.open_local_endpoint(join_fields.get(base_len..)?)?)
+            }
+            _ => return None,
+        };
         done.attach = None;
         done.proof_used = true;
-        true
+        Some(local)
     }
 
     pub fn next_attachment(&mut self) -> Option<Attachment> {
