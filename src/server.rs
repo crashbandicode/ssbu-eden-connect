@@ -2489,7 +2489,7 @@ mod tests {
     mod promotion {
         use super::*;
         use crate::client::{Client, Links, State};
-        use crate::p2p::pairs::standby::tests::{wires, Wire};
+        use crate::p2p::pairs::standby::{tests::{wires, Wire}, StandbyHost};
         use std::net::{Ipv4Addr, SocketAddrV4};
 
         const SEATS: RoomSeats = RoomSeats::BY_CODE;
@@ -2727,6 +2727,77 @@ mod tests {
             assert!(!matches!(second.state, State::Joined(_)));
             assert_eq!(room.occupancy().to_string(), "2/4");
             assert_eq!(room.delivery.turned[Turned::Superseded as usize], 0);
+        }
+
+        /// What the runtime does for a follower when the member it follows took the room
+        /// (`runtime::moved`): its standby transport goes to `StandbyHost::follow`, and
+        /// unless that gives the room connection, the follower returns over a new
+        /// connection on its room socket, from the same proved address.
+        fn follow(standby: StandbyHost<Wire>, room: Wire, to: SocketAddrV4, nick: &str, own: Ipv4Addr) -> Client<Wire> {
+            let mut next = match standby.follow(to, nick, own) {
+                Some(Ok(client)) => client,
+                Some(Err(reason)) => panic!("{reason}"),
+                None => Client::returning(room, to, nick, own).unwrap(),
+            };
+            next.links = Some(Box::new(Stays(0)));
+            next
+        }
+
+        /// C15 (R897): an Eden successor closes its standby leg at the planned removal and
+        /// takes each follower back over a new connection only. The follower's standby
+        /// transport is still connected at succession: it must return over a second
+        /// connection and be admitted, not wait on the closed leg until `unreachable`.
+        #[test]
+        fn a_follower_returns_over_a_new_connection_to_a_successor_that_closed_its_standby_leg() {
+            let (sa, c) = (at(21), at(23));
+            let [wsa, wc]: [Wire; 2] = wires(&[(sa, &[c][..]), (c, &[sa][..])]).try_into().ok().unwrap();
+            let (candidate, follower) = standing(wc.clone(), wsa.clone(), c);
+            // The standby leg goes without a word; the room is a new server on the same
+            // address that holds the member's seat for its return.
+            drop(candidate);
+            let mut room = Server::standby_for(wc, 1, SEATS).unwrap().promoted(24872, "Taker", SEATS, [192, 168, 1, 3]).unwrap();
+            let mut held = Held { require_key: true, seats: vec![(7, sa)], returning: vec![(7, [192, 168, 1, 2])], ..Held::default() };
+            let own = Ipv4Addr::new(192, 168, 1, 2);
+            let mut back = follow(StandbyHost::Follower(Box::new(follower), [3; MEMBER_ID]), wsa, c, "Guest0", own);
+            let began = Instant::now();
+            while !matches!(back.state, State::Joined(_) | State::End(_)) && began.elapsed() < Duration::from_secs(6) {
+                turn(&mut room, &mut held, &mut [&mut back], &mut Count::default(), false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(back.state, State::Joined(own));
+            assert_eq!(room.occupancy().to_string(), "2/4");
+            assert_eq!((held.proved.as_slice(), room.delivery.rejected), (&[7][..], 0));
+        }
+
+        /// r856: two followers of an SSC successor that promoted its standby server, whose
+        /// standing connections it challenged, are both admitted again.
+        #[test]
+        fn followers_of_an_ssc_successor_that_promoted_its_standby_server_are_admitted() {
+            let (sa, sb, c) = (at(21), at(22), at(23));
+            let [wsa, wsb, wc]: [Wire; 3] = wires(&[(sa, &[c][..]), (sb, &[c][..]), (c, &[sa, sb][..])]).try_into().ok().unwrap();
+            let mut candidate = Server::standby_for(wc, 2, SEATS).unwrap();
+            let mut followers = [&wsa, &wsb].map(|wire| Client::standby_for(wire.clone(), c, SEATS).unwrap());
+            for _ in 0..16 {
+                for follower in followers.iter_mut() { follower.tick_standby(&mut |_| ()); }
+                candidate.tick_standby(&mut |_, _| ());
+            }
+            assert!(followers.iter().all(|follower| follower.state == State::Admitting));
+            let mut room = candidate.promoted(24872, "Taker", SEATS, [192, 168, 1, 3]).unwrap();
+            let mut held = Held { require_key: true, seats: vec![(7, sa), (8, sb)], returning: vec![(7, [192, 168, 1, 2]), (8, [192, 168, 1, 4])], ..Held::default() };
+            // The new host challenges both standing connections; each standby transport reads it.
+            turn(&mut room, &mut held, &mut [], &mut Count::default(), false);
+            for follower in followers.iter_mut() { follower.tick_standby(&mut |_| ()); }
+            let [fa, fb] = followers;
+            let (own_a, own_b) = (Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(192, 168, 1, 4));
+            let mut a = follow(StandbyHost::Follower(Box::new(fa), [3; MEMBER_ID]), wsa, c, "Guest0", own_a);
+            let mut b = follow(StandbyHost::Follower(Box::new(fb), [3; MEMBER_ID]), wsb, c, "Guest1", own_b);
+            for _ in 0..64 {
+                turn(&mut room, &mut held, &mut [&mut a, &mut b], &mut Count::default(), true);
+                if [&a, &b].iter().all(|guest| matches!(guest.state, State::Joined(_) | State::End(_))) { break; }
+            }
+            assert_eq!((a.state, b.state), (State::Joined(own_a), State::Joined(own_b)));
+            assert_eq!(room.occupancy().to_string(), "3/4");
+            assert_eq!((held.proved.len(), room.delivery.rejected), (2, 0));
         }
 
         #[test]
