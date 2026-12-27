@@ -68,17 +68,18 @@ pub(super) fn open_failed(kind: io::ErrorKind, os: Option<i32>) -> String {
 
 /// What a park still waited for when the switch limit ran out. `phase` is the park
 /// phase number, `inventory` the old owner's census (sends sealed, sockets, TLS
-/// objects, clients), `native` the owner tick's witness bits (0: the tick took no sample).
+/// objects, clients), `workers_drained` whether its transport workers drained (1: none
+/// left), `native` the owner tick's witness bits (0: the tick took no sample).
 pub(super) fn park_timeout(
     phase: u32, inventory: Option<(bool, usize, usize, usize)>, workers_drained: bool, native: u32,
 ) -> String {
-    let workers = u8::from(workers_drained);
+    let drained = u8::from(workers_drained);
     match inventory {
         Some((sealed, sockets, tls, clients)) => format!(
-            "park_timeout phase={phase} sealed={} sockets={sockets} tls={tls} clients={clients} workers={workers} native={native:#x}",
+            "park_timeout phase={phase} sealed={} sockets={sockets} tls={tls} clients={clients} workers_drained={drained} native={native:#x}",
             u8::from(sealed)
         ),
-        None => format!("park_timeout phase={phase} inventory=unknown workers={workers} native={native:#x}"),
+        None => format!("park_timeout phase={phase} inventory=unknown workers_drained={drained} native={native:#x}"),
     }
 }
 
