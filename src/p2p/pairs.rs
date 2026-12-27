@@ -6269,6 +6269,31 @@ mod tests {
         assert!(inbox.transit().is_none() && inbox.take().is_none());
     }
 
+    /// Ruling 1006 C1: the gameplay envelopes this member carries wait in the pass's own lane,
+    /// and stay what transit always was there: our own packets take their place, never the
+    /// reverse.
+    #[test]
+    fn a_volunteers_own_packets_displace_the_gameplay_it_carries() {
+        let at = |last: u8| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), 40_000);
+        let (x, y) = (at(1), at(2));
+        let (grant, own) = ([5; 16], [7; 16]);
+        let inbox = Inbox::new();
+        inbox.watch([[0; MEMBER_ID]; LINKS], [own, [0; 16]]);
+        inbox.relay_from([Some((grant, [Some(x), Some(y)])), None]);
+        let mut carried = envelope(grant);
+        carried[6] = FrameClass::Stream as u8;
+        for _ in 0..HELD { assert!(inbox.offer_relay(x, &carried)); }
+        assert!(!inbox.offer_relay(x, &carried), "the pass is full for what it carries");
+        let dropped = inbox.relay_dropped();
+        // Our own envelope still gets in; one carried envelope makes room for it, counted.
+        assert!(inbox.offer_relay(stranger(), &envelope(own)), "carried gameplay kept our own packet out");
+        assert_eq!(inbox.relay_dropped(), dropped + 1);
+        let mut kept = Vec::new();
+        while let Some((_, datagram)) = inbox.take() { kept.push(datagram.to_vec()); }
+        assert_eq!(kept.len(), HELD);
+        assert_eq!(kept.iter().filter(|datagram| **datagram == envelope(own)).count(), 1);
+    }
+
     #[test]
     fn a_relay_envelope_under_an_unknown_nonce_is_dropped_and_counted() {
         let inbox = Inbox::new();
