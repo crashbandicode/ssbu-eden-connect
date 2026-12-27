@@ -829,6 +829,10 @@ impl PairSession {
             && self.stream.state.stalled(now_ms)
     }
 
+    /// STUB of the R1003 B1 contract (21:46Z) for the SSC caller only; the B1 revendor
+    /// replaces it. No progress sample yet.
+    pub fn stream_last_progress(&self) -> Option<u64> { None }
+
     fn stream_route_live(&self) -> bool {
         !self.blocked_direct && !self.direct_ended && self.peer.strong_count() != 0
     }
