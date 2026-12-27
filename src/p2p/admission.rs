@@ -120,6 +120,14 @@ impl<C> Default for Permit<C> {
 }
 
 impl<C: AdmissionClock> Permit<C> {
+    /// Activation keeps the driver closed until a later observation of this visit.
+    /// Start its cached eligibility at the same value as the driver.
+    pub fn after_activation(now: u64) -> (Self, bool) {
+        let mut permit = Self::default();
+        permit.revoke(now);
+        (permit, false)
+    }
+
     /// One sample at `now` of `word` (an `Observation`) for the room of `visit`.
     pub fn sample(&mut self, word: u64, visit: u64, now: u64) -> bool {
         if self.last != 0 && (now < self.last || now - self.last > C::DISCONTINUITY) {
@@ -182,6 +190,21 @@ mod tests {
         fn now() -> u64 { NOW.load(Relaxed) }
         fn observation() -> u64 { SCENE.read() }
         fn code_screen() -> u64 { DRAWN.load(Relaxed) }
+    }
+
+    #[test]
+    fn successor_forwards_the_first_positive_waiting_sample() {
+        let (mut permit, mut cached) = Permit::after_activation(SECOND - FRAME);
+        assert!(!permit.sample(seen(VISIT, SECOND - FRAME), VISIT, SECOND - FRAME));
+        let mut updates = Vec::new();
+        for tick in [SECOND, SECOND + FRAME, SECOND + 2 * FRAME] {
+            let wanted = permit.sample(seen(VISIT, tick), VISIT, tick);
+            if wanted != cached {
+                updates.push(wanted);
+                cached = wanted;
+            }
+        }
+        assert_eq!(updates, [true], "the core stays fenced until it receives this edge");
     }
 
     #[test]

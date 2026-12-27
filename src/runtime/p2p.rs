@@ -909,6 +909,7 @@ impl Attempt {
         }
         if !room.activate_planned(manifest, &installed, activate_at) { return Err("activate"); }
         hub.activated();
+        let (permit, eligible) = crate::p2p::admission::Permit::after_activation(Scene::now());
         // The exact cohort the members that stayed certified goes on being certified.
         let certified = hub.certify_successor(&mut Leaving { room: &mut *room, utc_ms });
         event(&format!("p2p certification start=successor enabled={}", u8::from(certified)));
@@ -922,7 +923,7 @@ impl Attempt {
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub, stopped: false, leaving: None,
             own, capacity, showing, began: 0, exit: false,
-            permit: Default::default(), eligible: true, hosted: true,
+            permit, eligible, hosted: true,
         }))
     }
 
