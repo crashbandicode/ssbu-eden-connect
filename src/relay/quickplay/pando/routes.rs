@@ -489,6 +489,26 @@ mod tests {
         assert_eq!(routes.stream(OWNER, "203.0.113.10", 60001).map(|s| s.address), Some(SocketAddrV4::new(AUTH, 60001)));
     }
 
+    #[test]
+    fn the_reply_port_stays_stream_only_during_station_publication() {
+        let routes = PandoRoutes::new();
+        let host = Ipv4Addr::new(203, 0, 114, 20);
+        let guest = Ipv4Addr::LOCALHOST;
+        assert!(routes.publish(OWNER, host, [host, Ipv4Addr::UNSPECIFIED]));
+        let port = 60002;
+        let target = SocketAddrV4::new(host, port);
+        assert_eq!(routes.record_mapped_handoff(OWNER, guest, port), Some(1));
+        assert_eq!(routes.datagram(OWNER, target), None);
+
+        // Pause the actual station writer between claim and publication.
+        let next = routes.begin_station(routes.revision.load(Acquire), 2).unwrap();
+        assert_eq!(routes.datagram(OWNER, target), None);
+        assert!(routes.finish_station(OWNER, next, guest, port, true));
+        assert_eq!(routes.datagram(OWNER, target), None);
+        assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::UNSPECIFIED, 0), None);
+        assert_eq!(routes.datagram(OWNER, target), Some(target));
+    }
+
     /// P2 C19 (operator 2026-12-27): the authenticated reply's own non-zero port is taken only
     /// where the station's destination is the visit's pinned host: a mapped local literal (its
     /// streams go to the auth route address) or the pinned public literal itself. Any other
@@ -510,13 +530,14 @@ mod tests {
             let url = format!("https://10.0.5.7:{port}/");
             assert_eq!(routes.stream_url(OWNER, &url), Some(Stream { address: SocketAddrV4::new(host, port), station: generation }));
             assert_eq!(routes.stream(OWNER, "10.0.5.7", SECURE_PORT), None, "only the reply's port");
-            assert!(routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)));
+            assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)));
             assert!(!routes.admits_datagram(OWNER, host, port), "Secure stays stream-only");
             assert!(!routes.admits_datagram(OWNER, guest, port));
             // The pinned public literal on the reply's port is the same host.
             generation += 1;
             assert_eq!(routes.record_handoff(OWNER, host, port), Some(generation), "{port}");
             assert_eq!(routes.secure(OWNER), Some(Secure { ip: host, guest: host, port, generation }));
+            assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)));
             // Any other host on the reply's port closes and revokes the station.
             assert_eq!(routes.record_handoff(OWNER, elsewhere, port), None);
             assert_eq!(routes.secure(OWNER), None);
