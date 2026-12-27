@@ -7,8 +7,8 @@
 //! platform (19 paired reads, Ruling 990 C): capital = Eden, small = Switch.
 //!
 //! Where SSC runs comes from three read-only facts (Ruling 1000): Eden if any says emulator,
-//! Switch only if all three say console, otherwise not detected; nothing is reported then
-//! until the player chooses. The player's choice (Auto, Eden, Switch) is a small file in SSC's card folder
+//! otherwise Switch (Ruling 1003 D2). Until they are read Auto is "not detected" and nothing is
+//! reported unless the player chose. The player's choice (Auto, Eden, Switch) is a small file in SSC's card folder
 //! and wins over the detection.
 use super::{Answer, Session, USER_AGENT};
 use crate::https::Scratch;
@@ -74,11 +74,10 @@ impl Fact {
     }
 }
 
-/// Ruling 1000: Eden if any fact says emulator, Switch only if all three say console.
+/// Ruling 1003 D2: Eden if any fact says emulator, otherwise Switch. "Not detected" is only the
+/// state before the facts are read.
 pub(crate) fn detect(facts: [Fact; 3]) -> Detected {
-    if facts.contains(&Fact::Emulator) { Detected::Eden }
-    else if facts == [Fact::Console; 3] { Detected::Switch }
-    else { Detected::Unknown }
+    if facts.contains(&Fact::Emulator) { Detected::Eden } else { Detected::Switch }
 }
 
 /// The three verdicts, A, B and C.
@@ -248,31 +247,60 @@ impl Default for Shown {
     fn default() -> Self { Self::new() }
 }
 
+/// Ruling 1003 D2: a report that failed or never started is due again after this long; a
+/// change is still reported at once.
+pub(crate) const RETRY_S: u64 = 30;
+
 /// When the visit's helper reports: at once on arrival and on a change, then every 60 s; one
-/// status 0 on leaving, or when nothing is to be shown any more, if a report was sent.
+/// status 0 when nothing is to be shown any more, if a report was sent.
 #[derive(Debug, Default)]
-pub(crate) struct Schedule { sent: Option<Platform>, next_at: u64 }
+pub(crate) struct Schedule {
+    /// What the site was last told and took: a report counts only once it went out.
+    sent: Option<Platform>,
+    next_at: u64,
+    /// The last report that did not go out, and when it is due again.
+    missed: Option<(Report, u64)>,
+}
 
 impl Schedule {
-    pub(crate) const fn new() -> Self { Self { sent: None, next_at: 0 } }
+    pub(crate) const fn new() -> Self { Self { sent: None, next_at: 0, missed: None } }
 
     /// The report due now, if any. `wanted` is `Shown::platform`. The visit passes `leaving`
     /// false and starts no report during a park (`pando_visit::renew`); `leaving` is a park, a switch
-    /// or a sign-out under way.
+    /// or a sign-out under way. Nothing changes here: `outcome` records what became of it.
     pub(crate) fn due(&mut self, now: u64, wanted: Option<Platform>, leaving: bool) -> Option<Report> {
-        match (leaving, wanted) {
-            (true, _) | (false, None) => self.sent.take().map(|_| Report::Offline),
-            (false, Some(platform)) if self.sent != Some(platform) || now >= self.next_at => {
-                self.sent = Some(platform);
-                self.next_at = now.saturating_add(PERIOD_S);
-                Some(Report::Playing(platform))
+        let report = match (wanted.filter(|_| !leaving), self.sent) {
+            (Some(platform), Some(sent)) if platform == sent => {
+                if now < self.next_at { return None; }
+                Report::Playing(platform)
             }
-            _ => None,
+            (Some(platform), _) => Report::Playing(platform),
+            (None, Some(_)) => Report::Offline,
+            (None, None) => return None,
+        };
+        match self.missed {
+            Some((missed, at)) if missed == report && now < at => None,
+            _ => Some(report),
         }
     }
 
-    /// What became of a report `due` gave.
-    pub(crate) fn outcome(&mut self, _now: u64, _report: Report, _delivery: Delivery) {}
+    /// What became of a report `due` gave: sent, it is what the site holds; failed or not
+    /// started, it is due again after `RETRY_S`.
+    pub(crate) fn outcome(&mut self, now: u64, report: Report, delivery: Delivery) {
+        match delivery {
+            Delivery::Sent => {
+                self.missed = None;
+                match report {
+                    Report::Playing(platform) => {
+                        self.sent = Some(platform);
+                        self.next_at = now.saturating_add(PERIOD_S);
+                    }
+                    Report::Offline => self.sent = None,
+                }
+            }
+            Delivery::Failed | Delivery::NotStarted => self.missed = Some((report, now.saturating_add(RETRY_S))),
+        }
+    }
 }
 
 /// What became of one report.

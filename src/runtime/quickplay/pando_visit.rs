@@ -4,7 +4,7 @@
 //! `relay::quickplay::pando::visit`; no line here names a host, account or address.
 use super::{BoundService, ServiceId};
 use crate::helper::Runner;
-use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}, presence::{detect, Fact, Report, Schedule, Verdicts, SHOWN}, Answer};
+use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}, presence::{detect, Delivery, Fact, Report, Schedule, Verdicts, SHOWN}, Answer};
 use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage, STREAM_NOTES}, RouteSet, StationClass};
 use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
 
@@ -136,6 +136,10 @@ fn renew(bound: BoundService, key: u64) {
             }
             // Ruling 994 A: the class of the report and of its answer only.
             Some((_, Job::Presence(report, answer))) => {
+                // Ruling 1003 D2: only a report the site took counts as sent; any other is due
+                // again after 30 s.
+                let delivery = if matches!(answer, Answer::Ok(())) { Delivery::Sent } else { Delivery::Failed };
+                visit.presence.outcome(now, report, delivery);
                 let line = presence_line(report, &answer);
                 crate::runtime::event(line);
             }
@@ -168,11 +172,13 @@ fn renew(bound: BoundService, key: u64) {
     if jobs.is_none() && !parking {
         if let Some(report) = visit.presence.due(now, SHOWN.platform(), false) {
             let serial = super::super::https_probe::trial_serial();
-            if let (Some(account), Some(host)) = (super::pando_account_visit(), super::account::pando_auth(bound)) {
+            let started = if let (Some(account), Some(host)) = (super::pando_account_visit(), super::account::pando_auth(bound)) {
                 jobs.start("ssc-pando-renew", Some(64 * 1024), move || {
                     (key, Job::Presence(report, super::super::https_probe::pando_visit_presence(account, serial, report, host)))
-                });
-            }
+                })
+            } else { false };
+            // A report that could not start never went out: due again after 30 s.
+            if !started { visit.presence.outcome(now, report, Delivery::NotStarted); }
         }
     }
     // Ruling 987 C: Pando's counts, only at Main or in our menu (never searching, in an arena,
