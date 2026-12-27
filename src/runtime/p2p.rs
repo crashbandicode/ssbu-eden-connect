@@ -314,10 +314,10 @@ impl crate::client::Links for GuestLinks {
 
     fn holds(&self, route: crate::proxy::Route) -> bool { self.pairs.holds(route) }
 
-    fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> {
+    fn route(&mut self, wire: &[u8], room: &dyn Fn(usize, usize) -> bool, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> {
         let Self { pairs, socket, visit, message, .. } = self;
         let mut carry = Self::carry(socket, *visit, message, send);
-        pairs.route(wire, now_ms(), &mut carry)
+        pairs.route_within(wire, now_ms(), room, &mut carry)
     }
 
     fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) {

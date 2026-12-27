@@ -218,3 +218,27 @@ fn a_stream_copy_is_handed_to_the_room_only_from_its_member_and_to_this_guest() 
     }
     assert_eq!(counts(&room, 1, 0).received, 1);
 }
+
+/// Ruling 1005 B: the split is decided before any copy, on the host queue's half budget with a
+/// hub copy for every other member; without that room the whole frame is the one broadcast.
+#[test]
+fn a_frame_is_split_only_while_the_host_queue_keeps_half_its_budget() {
+    let mut room = all_direct();
+    let sent = room.broadcast(0, b"no room");
+    let (now, mut out) = (room.now, Vec::new());
+    let asked = std::cell::Cell::new(None);
+    let full = |count: usize, len: usize| { asked.set(Some((count, len))); false };
+    assert_eq!(room.members[0].pairs.route_within(&sent, now, &full, &mut |path, frame| { out.push(wire_of(path, frame)); true }), None);
+    assert!(out.is_empty(), "nothing sealed or queued");
+    assert_eq!(asked.get(), Some((2, sent.len())));
+    assert_eq!(room.members[0].pairs.stream.counts.single, 1);
+    room.routed(0, sent.clone());
+    for to in [Some(1), Some(2), None] { assert_eq!(arrivals(&room, to, &sent), [(Ipv4Addr::BROADCAST, true)]); }
+    // With room, the next frame is split.
+    let sent = room.broadcast(0, b"room");
+    let (now, mut out) = (room.now, Vec::new());
+    let len = sent.len();
+    assert_eq!(room.members[0].pairs.route_within(&sent, now, &|count, at| count == 2 && at == len, &mut |path, frame| { out.push(wire_of(path, frame)); true }), Some(true));
+    room.deliver(0, out);
+    for to in [Some(1), Some(2), None] { once(&room, &sent, to); }
+}

@@ -3841,10 +3841,17 @@ impl Pairs {
     /// is; one too large for a pair frame does too, once everything the link sent before
     /// it and has no acknowledgement for is on its way through the host. Otherwise whether
     /// it was sent. A frame the host's queue did not take is never passed by a newer one.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn route(&mut self, wire: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<bool> {
+        self.route_within(wire, now, &|_, _| true, send)
+    }
+
+    /// As `route`. `room(count, len)`: whether the host's reliable queue keeps room for
+    /// `count` more packets of `len` bytes within half of its budget (Ruling 1005 B).
+    pub(crate) fn route_within(&mut self, wire: &[u8], now: u64, room: &dyn Fn(usize, usize) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<bool> {
         if wire.first() != Some(&PACKET) { return None; }
         let route = RoomAddressing::endpoints(wire)?;
-        if route.broadcast { return self.stream(wire, now, send); }
+        if route.broadcast { return self.stream(wire, now, room, send); }
         let index = self.links.iter().position(|link| link.address == Some(*route.to.ip()))?;
         // A link on the host path whose pair holds a proved relay route (step S4). A link
         // on its direct route never takes this branch.
@@ -3925,9 +3932,16 @@ impl Pairs {
     /// with the member's room address and the flag cleared. None leaves the broadcast to the
     /// host as it is, once (`copies`). Otherwise whether the host's queue took every hub copy;
     /// a stream copy the socket did not take is lost like a lost datagram.
+    ///
+    /// Ruling 1005 B: decided before the first copy is sealed or queued, so a frame is never
+    /// half split: it is split only while the host's queue, with a hub copy for every other
+    /// member added (the most the frame can take: a held pair's copy goes through the host
+    /// too), stays within half of its budget (`room`). Otherwise it is the one broadcast. A
+    /// hub copy the queue refuses ends the visit, as the broadcast it replaces would.
     #[inline(never)]
-    fn stream(&mut self, wire: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<bool> {
-        let Some(roster) = self.copies(wire.len()) else {
+    fn stream(&mut self, wire: &[u8], now: u64, room: &dyn Fn(usize, usize) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<bool> {
+        let split = self.copies(wire.len()).filter(|roster| room(roster.members().len().saturating_sub(1), wire.len()));
+        let Some(roster) = split else {
             bump(&mut self.stream.counts.single);
             for link in &mut self.links { bump(&mut link.stream.counts.single); }
             return None;

@@ -1380,7 +1380,7 @@ mod tests {
             Ok(())
         }
         fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
         fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
         fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
         fn leave(&mut self) -> bool { self.leaves }
@@ -1892,7 +1892,7 @@ mod tests {
                 Ok(())
             }
             fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-            fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+            fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
             fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) {
                 if !self.1 { self.1 = send(&[CONTROL_MESSAGE, 9, 9]); }
             }
@@ -2000,7 +2000,7 @@ mod tests {
             Ok(())
         }
         fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
         fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
         fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
     }
@@ -2583,7 +2583,7 @@ mod tests {
                 Ok(())
             }
             fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-            fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+            fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
             fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
             fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
             fn returned(&mut self) -> Option<Box<[u8]>> { (self.0 == 2).then(|| { self.0 = 3; b"mine"[..].into() }) }

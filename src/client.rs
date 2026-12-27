@@ -84,8 +84,9 @@ pub trait Links {
     /// Leave a proxy datagram in the worker's FIFO while its pair changes terms.
     fn holds(&self, _route: crate::proxy::Route) -> bool { false }
     /// A room packet this guest sends. None when no link takes it; otherwise whether it
-    /// was sent.
-    fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool>;
+    /// was sent. `room(count, len)`: whether the host's reliable queue keeps room for
+    /// `count` more packets of `len` bytes within half of its budget (Ruling 1005 B).
+    fn route(&mut self, wire: &[u8], room: &dyn Fn(usize, usize) -> bool, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool>;
     /// Once per worker pass.
     fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool);
     /// Transit traffic only. No reliable room queue or game-thread callback.
@@ -402,7 +403,7 @@ impl<S: Socket> Client<S> {
     /// that nothing fills: the visit ends.
     fn linked(&mut self, wire:&[u8]) -> Option<bool> {
         let (links,budget,peer,mut unsent)=(self.links.as_mut()?,&self.budget,self.host.peers_mut().next()?,false);
-        let sent=links.route(wire,&mut |message| offer(budget,peer,message,&mut unsent));
+        let sent=links.route(wire,&|count,len| budget.half_holds(count,len),&mut |message| offer(budget,peer,message,&mut unsent));
         if unsent {self.state=State::End("send_failed");}
         sent
     }
@@ -661,7 +662,7 @@ impl<S: Socket> Client<S> {
         fn capacity(&self) -> u8 { model::RoomSeats::BY_CODE.get() }
         fn control(&mut self, _: Ipv4Addr, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> { Ok(()) }
         fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
         fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
         fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
         fn report(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> bool {
@@ -680,7 +681,7 @@ impl<S: Socket> Client<S> {
             Ok(())
         }
         fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
         fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
         fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
     }
