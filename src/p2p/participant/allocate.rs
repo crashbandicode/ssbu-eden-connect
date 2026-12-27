@@ -266,6 +266,8 @@ pub(crate) struct Routes {
     /// more than the bound, and the last such pair's sums (refused, selected; 0 = none).
     pub(crate) rtt_refused: u32,
     pub(crate) rtt_sums: (u32, u32),
+    /// The sums last written to the log (Ruling 1011 C3).
+    rtt_shown: (u32, u32),
 }
 
 /// The open reachability collection (Ruling 814): the core's reports for it, and which
@@ -283,7 +285,7 @@ impl Routes {
         Self {
             evidence: Evidence::default(), fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
             reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, opened: None, asking: None, collections: 0, asked: 0, reached: 0,
-            released: 0, unreleased: 0, notices: [None, None, None], untold: 0, hub_rtt: [([0; 16], 0); MEMBERS], rtt_refused: 0, rtt_sums: (0, 0),
+            released: 0, unreleased: 0, notices: [None, None, None], untold: 0, hub_rtt: [([0; 16], 0); MEMBERS], rtt_refused: 0, rtt_sums: (0, 0), rtt_shown: (0, 0),
         }
     }
 
@@ -630,11 +632,19 @@ impl consent::Coordinator {
 
     /// The allocation slots in use (at most the pool's own three).
     pub(crate) fn allocations(&self) -> usize { self.routes.granted.len() }
+
+    /// Ruling 1011 C3: the sums (lowest candidate sum the bound excluded, chosen sum) of the
+    /// last pair the round-trip bound left on the creator's path, once per new pair of sums.
+    pub(crate) fn hub_rtt_kept(&mut self) -> Option<(u32, u32)> {
+        let sums = self.routes.rtt_sums;
+        (sums != (0, 0) && sums != self.routes.rtt_shown).then(|| { self.routes.rtt_shown = sums; sums })
+    }
 }
 
 #[cfg(test)]
 impl consent::Coordinator {
     pub(crate) fn routes(&self) -> &Routes { &self.routes }
+    pub(crate) fn routes_mut(&mut self) -> &mut Routes { &mut self.routes }
     /// Fix the pool clock at `now` (report pacing is the core's, on this clock).
     pub(crate) fn at(&mut self, now: u64) { self.routes.fixed = Some(now); }
 }

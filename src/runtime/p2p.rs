@@ -1048,6 +1048,10 @@ impl Attempt {
         if done != Announced::default() {
             event(&format!("p2p roster members={} introduced={} unsent={}", done.rosters, done.introductions, done.failed));
         }
+        // Ruling 1011 C3: a pair the round-trip bound left on this host's path, by its sums.
+        if let Some((rejected, selected)) = self.hub.hub_rtt_kept() {
+            event(&format!("p2p relay hub_rtt rejected_sum_ms={rejected} selected_sum_ms={selected}"));
+        }
     }
 
     /// The creator begins to hand its room over to the members that stay. False when the
