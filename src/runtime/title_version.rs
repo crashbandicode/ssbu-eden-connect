@@ -20,7 +20,7 @@
 //! word, or at most five with its relocated `bl` and `cbz`) is safe, and it starts past
 //! Deluxe's 28-byte entry check (0x37a28a0..0x37a28bb). Every text of the game passes here:
 //! one load of the first byte and back, unless it can begin "Ver." or "Smash Ver.".
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
 
@@ -32,9 +32,10 @@ const SITE: usize = 0x37a28bc;
 /// SSC's other site guards: the instructions the site and the pointer depend on.
 const WINDOW: (usize, u32) = (0x37a28b4, 0x387a_06b5);
 
-/// The string handed on. It outlives the function's reading of it (static); written with
-/// relaxed byte stores, so two title texts at once are no data race, only a mixed line.
-static TEXT: [AtomicU8; CAPACITY] = [const { AtomicU8::new(0) }; CAPACITY];
+/// The string handed on: made once at install on the heap and never freed, so it outlives
+/// the function's reading of it (no .bss beyond this pointer). Written with relaxed byte
+/// stores, so two title texts at once are no data race, only a mixed line.
+static TEXT: AtomicPtr<[AtomicU8; CAPACITY]> = AtomicPtr::new(std::ptr::null_mut());
 
 #[skyline::hook(offset = 0x37a28bc, inline)]
 unsafe fn ssc_title_version(ctx: &mut InlineCtx) {
@@ -45,8 +46,9 @@ unsafe fn ssc_title_version(ctx: &mut InlineCtx) {
     let Some(n) = (unsafe { read(string, &mut text) }) else { return };
     let mut line = [0u8; CAPACITY];
     let Some(length) = compose(&text[..n], &mut line) else { return };
-    for (slot, byte) in TEXT.iter().zip(&line[..length]) { slot.store(*byte, Ordering::Relaxed); }
-    ctx.registers[20].set_x(TEXT.as_ptr() as u64);
+    let Some(out) = (unsafe { TEXT.load(Ordering::Acquire).as_ref() }) else { return };
+    for (slot, byte) in out.iter().zip(&line[..length]) { slot.store(*byte, Ordering::Relaxed); }
+    ctx.registers[20].set_x(out.as_ptr() as u64);
 }
 
 /// Installs the hook when the window still holds the 13.0.5 instructions. False, and no line,
@@ -56,6 +58,8 @@ pub(super) fn install() -> bool {
     let window = unsafe { std::slice::from_raw_parts((base + WINDOW.0) as *const u8, 64) };
     if crate::site_guard::first_window_mismatch(window, &[(0, WINDOW.1)]).is_some() { return false; }
     const _: () = assert!(SITE >= WINDOW.0 + 8 && SITE < WINDOW.0 + 64);
+    let out: &'static [AtomicU8; CAPACITY] = Box::leak(Box::new([const { AtomicU8::new(0) }; CAPACITY]));
+    TEXT.store((out as *const [AtomicU8; CAPACITY]).cast_mut(), Ordering::Release);
     skyline::install_hooks!(ssc_title_version);
     true
 }

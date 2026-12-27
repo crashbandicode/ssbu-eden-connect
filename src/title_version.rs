@@ -100,7 +100,11 @@ mod tests {
     fn a_null_pointer_other_text_and_an_unterminated_run_are_not_read_further() {
         let mut buf = [0; CAPACITY];
         assert_eq!(unsafe { read(std::ptr::null(), &mut buf) }, None);
-        assert_eq!(unsafe { read(c"Settings".as_ptr().cast(), &mut buf) }, None);
+        // One load for a first byte no version string starts with; "Settings" is read, and
+        // `compose` leaves it unchanged.
+        assert_eq!(unsafe { read(c"Options".as_ptr().cast(), &mut buf) }, None);
+        assert_eq!(unsafe { read(c"Settings".as_ptr().cast(), &mut buf) }, Some(8));
+        assert_eq!(compose(&buf[..8], &mut [0; CAPACITY]), None);
         assert_eq!(unsafe { read(c"Ver. 13.0.5".as_ptr().cast(), &mut buf) }, Some(11));
         assert_eq!(&buf[..11], b"Ver. 13.0.5");
         let mut long = vec![b'V'; CAPACITY];
