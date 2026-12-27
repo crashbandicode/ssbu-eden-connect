@@ -3368,7 +3368,7 @@ impl Pairs {
         // Only an installed server may invite it to do so. As for Link::say,
         // offer the same sealed bytes via the old hub on a direct send error.
         for (member, path, frame) in succession.invitations.drain(..) {
-            if !matches!(path, Transport::Direct(to) if self.links.iter().find(|link| link.member == member).is_none_or(|link| link.permits(to, false)) && send(Path::Direct(to), &frame)) {
+            if !matches!(path, Transport::Direct(to) if self.links.iter().find(|link| link.member == member).is_some_and(|link| link.send_direct(to, &frame, send))) {
                 send(Path::Hub(&member), &frame);
             }
         }
