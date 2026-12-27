@@ -142,6 +142,34 @@ fn pando_worker() -> bool {
         WEBSOCKETS.pinned_station(thread))
 }
 
+/// Any running Pando WebSocket on this thread, current station or not: its TLS may have had
+/// verification cleared at setup, so its handshake is always key-pinned (P2 C22).
+fn pando_websocket() -> bool {
+    WEBSOCKETS.current(thread()).is_some_and(|(key, _)| key.pando())
+}
+
+/// P2 C22: the same native handshake (the title's own call, with its certificate buffer when it
+/// supplied one); then the server certificate's public key must be the Pando host's pinned key,
+/// else the handshake fails as a pin mismatch and curl closes the connection. Counted by class
+/// (one relaxed add); no lock, no log text.
+unsafe fn pando_handshake(conn: *mut c_void, size: *mut u32, count: *mut u32) -> u32 {
+    use crate::relay::quickplay::pando::{key_pin, visit::{StreamNote, STREAM_NOTES}};
+    let checked = std::cell::Cell::new(None);
+    let rc = unsafe {
+        sdk::retail_checked_handshake(conn, size, count, &|der| {
+            let pinned = key_pin::key_pinned(der, crate::https::store::digest);
+            checked.set(Some(pinned));
+            pinned
+        })
+    };
+    match checked.get() {
+        Some(true) => STREAM_NOTES.note(StreamNote::TlsKey),
+        Some(false) => STREAM_NOTES.note(StreamNote::TlsKeyMismatch),
+        None => {}
+    }
+    rc
+}
+
 unsafe extern "C" fn reject_context(_: usize, _: *mut c_void, _: usize) -> u32 {
     CURL_CERT_ERROR
 }
@@ -288,6 +316,9 @@ unsafe fn resumption(ctx: &mut InlineCtx) {
 }
 
 pub(super) unsafe fn handshake(original: Handshake, conn: *mut c_void, size: *mut u32, count: *mut u32) -> u32 {
+    if crate::runtime::quickplay::private_selected_this_boot() && pando_websocket() {
+        return unsafe { pando_handshake(conn, size, count) };
+    }
     if !crate::runtime::quickplay::private_selected_this_boot() || !fixed_worker() && fixed_names::selected().is_none() {
         return unsafe { original(conn, size, count) };
     }

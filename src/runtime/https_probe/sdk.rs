@@ -564,14 +564,18 @@ fn with_connection<T>(
 // handshake must present the fixed receiver's provisioned public leaf.
 unsafe fn pinned_handshake(connection: *mut Connection, buffer: &mut [u8], pin: &[u8; 32],
     size: &mut u32, count: &mut u32) -> u32 {
+    unsafe { checked_handshake(connection, buffer, &|der| crate::https::store::digest(der) == *pin, size, count) }
+}
+
+// The SSL service can report the total number of certificates even when
+// the caller requested only the raw leaf. `check` sees what it returned.
+unsafe fn checked_handshake(connection: *mut Connection, buffer: &mut [u8], check: &dyn Fn(&[u8]) -> bool,
+    size: &mut u32, count: &mut u32) -> u32 {
     *size = 0;
     *count = 0;
     let rc = unsafe { handshake_certificate(connection, size, count, buffer.as_mut_ptr(), buffer.len() as u32) };
     if rc != 0 { return rc; }
-    // The SSL service can report the total number of certificates even when
-    // the caller requested only the raw leaf. The digest covers that leaf.
-    if *count > 0 && buffer.get(..*size as usize).is_some_and(|der|
-        !der.is_empty() && crate::https::store::digest(der) == *pin) {
+    if *count > 0 && buffer.get(..*size as usize).is_some_and(|der| !der.is_empty() && check(der)) {
         return 0;
     }
     *size = 0;
@@ -584,17 +588,24 @@ unsafe fn pinned_handshake(connection: *mut Connection, buffer: &mut [u8], pin: 
 /// that requested no certificate retains its empty outputs.
 pub(in crate::runtime) unsafe fn retail_pinned_handshake(conn: *mut std::ffi::c_void,
     size: *mut u32, count: *mut u32, pin: &[u8; 32]) -> u32 {
+    unsafe { retail_checked_handshake(conn, size, count, &|der| crate::https::store::digest(der) == *pin) }
+}
+
+/// `retail_pinned_handshake` with any check of the returned certificate (P2 C22: the Pando
+/// key pin). The same native call; a failed check closes as a pin mismatch does.
+pub(in crate::runtime) unsafe fn retail_checked_handshake(conn: *mut std::ffi::c_void,
+    size: *mut u32, count: *mut u32, check: &dyn Fn(&[u8]) -> bool) -> u32 {
     if conn.is_null() || size.is_null() || count.is_null() { return 0xbca7b; }
     let storage = conn.cast::<u8>();
     let pointer = unsafe { storage.add(24).cast::<*mut u8>().read() };
     let capacity = unsafe { storage.add(32).cast::<u32>().read() };
     if !pointer.is_null() && capacity != 0 {
         let buffer = unsafe { std::slice::from_raw_parts_mut(pointer, capacity as usize) };
-        return unsafe { pinned_handshake(conn.cast(), buffer, pin, &mut *size, &mut *count) };
+        return unsafe { checked_handshake(conn.cast(), buffer, check, &mut *size, &mut *count) };
     }
     unsafe { *size = 0; *count = 0; }
     let mut buffer = vec![0; crate::https::BODY_LIMIT];
-    unsafe { pinned_handshake(conn.cast(), &mut buffer, pin, &mut 0, &mut 0) }
+    unsafe { checked_handshake(conn.cast(), &mut buffer, check, &mut 0, &mut 0) }
 }
 
 /// Editor-side pre-entry handshake. The numeric target and verification name

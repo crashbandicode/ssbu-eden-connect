@@ -10,6 +10,7 @@
 //!
 //! Written from public facts only. No code, structure or comment of any
 //! GPL or AGPL Pando client is used.
+pub mod key_pin;
 pub mod routes;
 pub mod visit;
 

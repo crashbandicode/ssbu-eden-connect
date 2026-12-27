@@ -221,6 +221,10 @@ pub enum StreamNote {
     /// curl's parser got this visit's current endpoint, but the running WebSocket pinned
     /// another station (or none) at its start (P2 C17).
     Pin,
+    /// P2 C22: the visit WebSocket's TLS handshake gave the pinned Pando key, or another
+    /// key and the connection closed (`key_pin`).
+    TlsKey,
+    TlsKeyMismatch,
     /// P2 C18: the game's native TCP connect (Main+0x1bdbcc) under the visit stops; its target
     /// is the current Secure station's literal on its port, or anything else.
     TcpSecure,
@@ -246,7 +250,8 @@ impl StreamNote {
                                 Self::SecureExhausted, Self::SecureVisit, Self::SecureHost,
                                 Self::SecureOwner, Self::StationKept, Self::StationKeptLocal,
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
-                                Self::Connect, Self::Pin, Self::TcpSecure, Self::TcpOther,
+                                Self::Connect, Self::Pin, Self::TlsKey, Self::TlsKeyMismatch,
+                                Self::TcpSecure, Self::TcpOther,
                                 Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName,
                                 Self::DatagramGame, Self::DatagramVisit, Self::DatagramAddress];
 
@@ -278,6 +283,8 @@ impl StreamNote {
             Self::Station => "pando stream ended reason=station",
             Self::Connect => "pando stream ended reason=connect",
             Self::Pin => "pando stream ended reason=pin",
+            Self::TlsKey => "pando tls key pinned",
+            Self::TlsKeyMismatch => "pando tls ended reason=key",
             Self::TcpSecure => "pando tcp ended reason=secure",
             Self::TcpOther => "pando tcp ended reason=other",
             Self::NatPrimary => "pando nat route=primary",
@@ -315,7 +322,7 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 35;
+pub const NOTE_CLASSES: usize = 37;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
