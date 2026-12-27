@@ -151,10 +151,17 @@ pub(super) fn device_close<'a>(
     row: Option<Option<Ticket>>,
     mirror: impl FnOnce() -> Lookup,
 ) -> Result<GameClose<'a>, Kept> {
-    let _ = mirror;
+    let missing = Kept { reason: 1, errno: 107, fault: None };
     match row {
-        None => Err(Kept { reason: 0, errno: 11, fault: None }),
-        Some(None) => Err(Kept { reason: 1, errno: 107, fault: None }),
+        None => match mirror() {
+            Lookup::Serial(serial) => registry
+                .close_serial_by_game(serial)
+                .ok_or(Kept { reason: 2, errno: 107, fault: None }),
+            // A mirror slot mid-write: its writer holds the table this instant.
+            Lookup::Busy => Err(Kept { reason: 0, errno: 11, fault: None }),
+            Lookup::Absent | Lookup::Mismatch => Err(missing),
+        },
+        Some(None) => Err(missing),
         Some(Some(ticket)) => registry
             .close_by_game(ticket, None)
             .map_err(|_| Kept { reason: 2, errno: 11, fault: Some(ticket.owner()) }),
@@ -186,6 +193,8 @@ mod tests {
         device_close(&registry, None, || serials.lookup(native, 6))
             .expect("close beside the device table is made")
             .finish(true);
+        // Later device-table holders clear exactly these rows.
+        assert!(registry.retired_by_game(receiving) && registry.retired_by_game(unlisted));
         assert!(registry.allows(stock), "no fault");
         assert!(registry.io_owner(stock).is_ok());
         assert!(matches!(registry.io(receiving), Err(Error::Stale)));
