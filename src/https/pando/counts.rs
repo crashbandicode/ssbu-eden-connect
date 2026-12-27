@@ -183,4 +183,31 @@ mod tests {
         let mut next = Poll::new();
         assert!(next.due(163, true, false));
     }
+
+    /// Ruling 996 D, read from the Switch-only sources. A site that answers slowly or not at all
+    /// never holds a park, a switch or a sign-in: the request asks no resolver (a blocked lookup
+    /// holds the park's permit until it returns, and the lookup helper is shared with the
+    /// account jobs) and goes to the address the visit pinned at its selection; none starts
+    /// while a park is under way, and an answer that comes back during one is not shown. And
+    /// none outlives Main: a request still out when the game leaves the menu ends there.
+    #[test]
+    fn the_request_holds_no_park_and_ends_when_the_game_leaves_main() {
+        let account = include_str!("../../runtime/https_probe/pando_account.rs");
+        let body = &account[account.find("pub(in crate::runtime) fn visit_counts(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(!body.contains("resolve"), "no lookup in the counts request");
+        assert!(body.contains("SocketAddrV4::new(host, 443)"), "the visit's pinned address");
+        assert!(body.contains("a.at_main = true;"), "ends when the game leaves Main");
+        let probe = include_str!("../../runtime/https_probe.rs");
+        let check = &probe[probe.find("fn check(&self) -> io::Result<()> {").unwrap()..];
+        let check = &check[..check.find("\n    }\n").unwrap()];
+        assert!(check.contains("if self.at_main && !super::local_scene::main_menu() {"));
+        let visit = include_str!("../../runtime/quickplay/pando_visit.rs");
+        let renew = &visit[visit.find("fn renew(").unwrap()..visit.find("pub(super) fn retired(").unwrap()];
+        assert!(renew.contains("super::account::pando_auth(bound)"), "the pinned address comes from the visit's routes");
+        assert!(renew.contains("let parking = super::teardown::park_phase_number() != 0;"));
+        assert!(renew.contains("counts.filter(|_| !parking)"), "an answer during a park is not shown");
+        assert!(renew.contains("visit.counts.due(now, crate::runtime::local_scene::main_menu(), parking)"),
+                "no request while a park is under way");
+    }
 }
