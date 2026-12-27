@@ -1918,6 +1918,8 @@ struct Link {
     strikes: u8,
     /// The newest frame a timeout put on the host path as well.
     hedged: u64,
+    /// Ruling 1003 B2/B3, 1004 A1: when the wait that gave the first strike began.
+    struck: u64,
     /// R828 ACK-path trace: written here, read by no decision.
     trace: AckTrace,
     /// Ruling 1002 C6: this link's game broadcast stream counts.
@@ -1960,14 +1962,24 @@ impl Link {
     /// goes through the host, unchanged and oldest first, and the route stays. The
     /// member's delivery watermark drops whichever copy arrives second. A copy the host's
     /// queue does not take ends the copies; a fall-back resends everything anyway.
-    fn hedge(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
-        let delivered = self.delivered;
-        (self.strikes, self.hedged, self.waiting) = (self.strikes.saturating_add(1), delivered, Some(now));
+    ///
+    /// Ruling 1003 B2 / 1004 A: the wait stops here; only a frame that then goes straight,
+    /// and only straight, starts it again (`route`), or a window still full at the next
+    /// deadline (`tick`). A round copies only frames above `hedged`: the host's ordered
+    /// channel already carries the earlier ones. `since` is when the wait began.
+    fn hedge(&mut self, since: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        let (delivered, floor) = (self.delivered, self.delivered.max(self.hedged));
+        (self.strikes, self.hedged, self.struck, self.waiting) = (self.strikes.saturating_add(1), floor, since, None);
         self.sent.retain(|kept| sequence_of(kept) > delivered);
-        for kept in &self.sent {
+        for kept in self.sent.iter().filter(|kept| sequence_of(kept) > floor) {
             if !send(Path::Hub(&self.member), &kept[..]) { break; }
             self.hedged = sequence_of(kept);
         }
+    }
+
+    /// Ruling 1004 A4: a hand-over that installs or cancels starts the strikes over.
+    pub(super) fn clear_strike(&mut self) {
+        (self.strikes, self.hedged, self.struck, self.waiting) = (0, 0, 0, None);
     }
 
 
@@ -2953,7 +2965,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, trace: AckTrace::default(), stream: StreamTrace::default() });
+            self.links.push(Link { member, address, session, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default() });
         }
         self.watch();
         Ok(())
@@ -3844,13 +3856,29 @@ impl Pairs {
         }
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
+        let draining = self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&self.links[index].member));
         let Self { links, frame, .. } = self;
         let link = &mut links[index];
         if wire.len() > PAIR_PAYLOAD_MAX {
             if link.session.awaiting_delivery() && !link.fall_back(&mut frame[..], send) { return Some(false); }
             return None;
         }
-        // A ninth packet without an acknowledgement, or earlier ones the host has yet to take.
+        // Ruling 1004 B: a ninth and later packet while eight wait for an acknowledgement on
+        // a direct path goes on the pair's stream lane, sealed, straight and once; the path
+        // stays direct and no order is promised (UDP to the game). One the lane does not take
+        // (hold, stall) is dropped and counted, as a UDP packet may be. A hand-over's send
+        // block and a drain keep the fall-back, as does a prefix the host has yet to take.
+        if link.session.send_blocked() && link.direct && !link.ended && !draining && !link.session.handover_pending() {
+            let Some((to, n)) = link.session.seal_stream(wire, &mut frame[..], now) else {
+                bump(&mut link.trace.counts.window_dropped);
+                return Some(true);
+            };
+            bump(&mut link.trace.counts.window_streamed);
+            #[cfg(feature = "test-block-direct")]
+            if link.blocked(peer) { return Some(true); }
+            link.send_direct(to, &frame[..n], send);
+            return Some(true);
+        }
         if link.session.send_blocked() && !link.fall_back(&mut frame[..], send) { return Some(false); }
         let Some((path, n)) = link.session.seal_data(wire, &mut frame[..]) else { return Some(false) };
         Some(match path {
@@ -4024,9 +4052,23 @@ impl Pairs {
                 if !link.fall_back(&mut frame[..], send) { return; }
                 continue;
             }
-            // The drain owns delivery progress until install or cancellation.
-            // Keep acknowledging old data, but a delayed ACK cannot revoke its route.
-            if on_host || (link.strikes == 0 && !link.session.awaiting_delivery())
+            // Ruling 1003 B3: stream progress since the struck wait began shows that the pair
+            // carries both ways (the figure is clamped to what this end sent): no strike.
+            if link.strikes != 0 && link.session.stream_last_progress().is_some_and(|at| at >= link.struck) {
+                (link.strikes, link.waiting) = (0, None);
+            }
+            // Ruling 1004 A1: a window still full at the deadline after the first is the
+            // second strike, timed from the first deadline.
+            let full = link.strikes != 0 && link.direct && !link.ended && link.session.send_blocked() && !link.session.handover_pending();
+            if full && link.waiting.is_none() { link.waiting = Some(link.struck.saturating_add(ACK_WAIT_MS)); }
+            // Ruling 1003 B2: otherwise, after a strike only a frame that went straight and
+            // only straight (sent after the copy round) can earn the second; with none
+            // outstanding the wait stops and the strike stays for the next such frame.
+            let straight = link.strikes == 0 || full || link.sent.iter().any(|kept| sequence_of(kept) > link.hedged);
+            // The drain owns delivery progress until install or cancellation, ahead of all of
+            // the above (Ruling 1004 A4). Keep acknowledging old data, but a delayed ACK
+            // cannot revoke its route.
+            if on_host || !straight || (link.strikes == 0 && !link.session.awaiting_delivery())
                 || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member)) {
                 link.waiting = None;
             } else if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS {
@@ -4039,7 +4081,8 @@ impl Pairs {
                 // R828 trace: what the wait looked like, before the hedge or fallback acts.
                 link.trace.waited(!hedge, link.delivered, link.waiting.unwrap_or(now), now);
                 if hedge {
-                    link.hedge(deadline, send);
+                    let since = link.waiting.unwrap_or(now);
+                    link.hedge(since, send);
                 } else if !link.fall_back(&mut frame[..], send) {
                     return;
                 }
@@ -5146,10 +5189,15 @@ mod tests {
             assert!(room.send(0, &packet));
         }
         // Pair-direct-hold: the first timeout copies through the host and
-        // keeps the routes; the second, with no direct evidence, gives them up.
+        // keeps the routes; the second, with no direct evidence, gives them up. Ruling 1003
+        // B2: the second needs a packet that went only straight after the copy round.
         room.now += ACK_WAIT_MS;
         room.pass();
         assert_eq!(room.members[0].pairs.links(), (all, all));
+        for to in 1..usize::from(guests) {
+            let packet = room.packet(0, to, b"lost again");
+            assert!(room.send(0, &packet));
+        }
         room.now += ACK_WAIT_MS;
         let at = room.now;
         room.pass();
@@ -5317,9 +5365,12 @@ mod tests {
         room.reach = false;
         let packet = room.packet(0, 1, b"again");
         assert!(room.send(0, &packet));
-        // Two timeouts (pair-direct-hold): a copy through the host, then back.
+        // Two timeouts (pair-direct-hold): a copy through the host, then back once a packet
+        // that went only straight is unanswered as well (Ruling 1003 B2).
         room.now += ACK_WAIT_MS;
         room.pass();
+        let packet = room.packet(0, 1, b"again, straight");
+        assert!(room.send(0, &packet));
         room.now += ACK_WAIT_MS;
         room.pass();
         assert_eq!(room.links(), [(1, 0), (1, 0)]);
@@ -5351,9 +5402,12 @@ mod tests {
             room.reach = false;
             let packet = room.packet(0, 1, b"lost");
             assert!(room.send(0, &packet));
-            // Two timeouts (pair-direct-hold): a copy through the host, then back.
+            // Two timeouts (pair-direct-hold): a copy through the host, then back once a
+            // packet that went only straight is unanswered as well (Ruling 1003 B2).
             room.now += ACK_WAIT_MS;
             room.pass();
+            let packet = room.packet(0, 1, b"lost, straight");
+            assert!(room.send(0, &packet));
             room.now += ACK_WAIT_MS;
             let again = room.now;
             room.pass();
@@ -5457,7 +5511,8 @@ mod tests {
         // The copy is acknowledged; that alone does not show the direct route carries.
         room.turn(1);
         assert_eq!(room.members[0].pairs.links[0].strikes, 1);
-        assert_eq!(room.members[0].pairs.links[0].waiting, Some(room.now));
+        // Ruling 1003 B2: nothing went straight since the copy round, so nothing is timed.
+        assert_eq!(room.members[0].pairs.links[0].waiting, None);
         // The next packet goes straight, is acknowledged straight, and the count starts over.
         let (forwarded, carried) = (room.forwarded, room.direct);
         assert!(room.send(0, &second));
@@ -5488,18 +5543,28 @@ mod tests {
         room.pass();
         assert_eq!(room.members[1].got, packets);
         assert_eq!(room.links(), [(1, 1), (1, 1)]);
-        // Its acknowledgements go straight and are lost: no evidence.
-        room.now = sent + 2 * ACK_WAIT_MS - 1;
+        // Its acknowledgements go straight and are lost: no evidence, but nothing that went
+        // only straight is outstanding, so the strike stays and nothing is timed.
+        room.now = sent + 3 * ACK_WAIT_MS;
         room.pass();
         assert_eq!(room.links(), [(1, 1), (1, 1)]);
-        room.now = sent + 2 * ACK_WAIT_MS;
+        // Ruling 1003 B2: a packet that went only straight, unanswered for a whole wait.
+        let (straight, sent) = (room.packet(0, 1, b"straight"), room.now);
+        assert!(room.send(0, &straight));
+        room.now = sent + ACK_WAIT_MS - 1;
+        room.pass();
+        assert_eq!(room.links(), [(1, 1), (1, 1)]);
+        room.now = sent + ACK_WAIT_MS;
         room.pass();
         assert_eq!(room.links(), [(1, 0), (1, 0)]);
-        // The fall-back resent the same frames through the host; the member took each once.
-        assert_eq!(room.members[1].got, packets);
+        // The fall-back resent what was unacknowledged through the host; the member took
+        // each once.
+        let mut expected = packets.clone();
+        expected.push(straight);
+        assert_eq!(room.members[1].got, expected);
         let after = room.packet(0, 1, b"after");
         assert!(room.send(0, &after));
-        assert_eq!(room.members[1].got.len(), 4);
+        assert_eq!(room.members[1].got.len(), 5);
         assert_eq!(room.members[1].got.last(), Some(&after));
     }
 
@@ -5592,8 +5657,9 @@ mod tests {
         assert_eq!(changes.len(), 1, "{changes:?}");
         let (at, links) = &changes[0];
         assert_eq!(links, &[(1, 0), (1, 0)]);
-        // Not on the first timeout; by the second.
-        assert!((2 * ACK_WAIT_MS..=2 * ACK_WAIT_MS + 2 * STEP_MS).contains(at), "{at}");
+        // Not on the first timeout; by the wait of the first packet sent only straight after
+        // it (Ruling 1003 B2), one traffic interval later at most.
+        assert!((2 * ACK_WAIT_MS..=2 * ACK_WAIT_MS + 4 * STEP_MS).contains(at), "{at}");
         // Nothing lost, doubled or reordered either way.
         assert_eq!(room.members[1].got, there);
         assert_eq!(room.members[0].got, back);
@@ -5614,32 +5680,46 @@ mod tests {
                 let next = room.packet(0, 1, b"still down");
                 assert!(room.send(0, &next));
             }
-            room.now = start + 2 * ACK_WAIT_MS - 1;
+            // The packet sent after the copy round is timed from its send (Ruling 1003 B2):
+            // still direct at the old second deadline; without it nothing is timed at all.
+            room.now = start + 2 * ACK_WAIT_MS;
             room.turn(1);
             room.turn(0);
             assert_eq!(room.links(), [(1, 1), (1, 1)]);
             room.now += 1;
+            room.turn(1);
             room.turn(0);
-            assert_eq!(room.links(), [(1, 0), (1, 0)]);
+            assert_eq!(room.links(), if more { [(1, 0), (1, 0)] } else { [(1, 1), (1, 1)] });
             assert_eq!(room.members[1].got.len(), 1 + usize::from(more));
+            if !more { assert_eq!((room.members[0].pairs.links[0].strikes, room.members[0].pairs.links[0].waiting), (1, None)); }
         }
     }
 
+    /// Ruling 1004 A1/B: a ninth packet after the copy round goes sealed on the stream lane
+    /// (lost here), nothing through the host; the window still full at the next deadline
+    /// is the second strike, and the fall-back puts nothing through the host twice.
     #[test]
-    fn a_ninth_frame_after_a_hedge_resends_the_window_at_most_once() {
+    fn a_ninth_frame_after_a_hedge_goes_on_the_stream_lane_and_the_full_window_is_the_second_strike() {
         let mut room = direct();
         room.reach = false;
+        let start = room.now;
         let packets: Vec<_> = (0..=DIRECT_WINDOW).map(|n| room.packet(0, 1, &[n as u8])).collect();
         for packet in &packets[..DIRECT_WINDOW] { assert!(room.send(0, packet)); }
-        room.now += ACK_WAIT_MS;
+        room.now = start + ACK_WAIT_MS;
         room.turn(0);
         let before = room.forwarded;
         assert!(room.send(0, &packets[DIRECT_WINDOW]));
-        // Fallback control, at most one resend of the window (the ACK of a hedge copy may
-        // have been lost on the direct leg), and the new data; the member takes each once.
-        // No ACK could arrive in this row. Zero resends would strand the prefix.
-        assert_eq!(room.forwarded - before, DIRECT_WINDOW + 2);
-        assert_eq!(room.members[1].got, packets);
+        assert_eq!(room.forwarded, before);
+        assert_eq!(room.members[0].pairs.links[0].trace.counts.window_streamed, 1);
+        assert_eq!(room.members[1].got, packets[..DIRECT_WINDOW]);
+        room.now = start + 2 * ACK_WAIT_MS - 1;
+        room.pass();
+        assert_eq!(room.links(), [(1, 1), (1, 1)]);
+        room.now = start + 2 * ACK_WAIT_MS;
+        room.pass();
+        assert_eq!(room.links(), [(1, 0), (1, 0)]);
+        // The ninth was a lost datagram; the eight arrived once.
+        assert_eq!(room.members[1].got, packets[..DIRECT_WINDOW]);
     }
 
     /// Ruling 828 conditions (b) and (c): a route that flaps. Each loss is one hedge, then a
@@ -5675,6 +5755,9 @@ mod tests {
             room.now += ACK_WAIT_MS;
             room.pass();
             assert_eq!(room.links(), [(1, 1), (1, 1)], "cycle {cycle}: one timeout keeps the route");
+            // Ruling 1003 B2: the second strike needs a packet that went only straight.
+            let packet = room.packet(0, 1, b"flap, straight");
+            assert!(room.send(0, &packet));
             room.now += ACK_WAIT_MS;
             room.pass();
             assert_eq!(room.links(), [(1, 0), (1, 0)], "cycle {cycle}");
@@ -5687,19 +5770,24 @@ mod tests {
             assert!(openings <= FAST_SENDS + STEADY_SENDS * span, "member {member}: {openings} openings in {span} windows; returns after {gaps:?} ms");
         }    }
 
+    /// Ruling 1004 B: with eight unacknowledged the ninth goes sealed on the pair's stream
+    /// lane, straight and once, and the path stays direct.
     #[test]
-    fn eight_unacknowledged_packets_send_the_ninth_and_all_before_it_through_the_host() {
+    fn eight_unacknowledged_packets_send_the_ninth_on_the_stream_lane_and_keep_the_path() {
         let mut room = direct();
         let packets: Vec<_> = (0..9u8).map(|n| room.packet(0, 1, &[n])).collect();
-        room.lose = usize::MAX;
+        room.lose = DIRECT_WINDOW;
         for packet in &packets[..8] { assert!(room.send(0, packet)); }
-        // Eight are out and none acknowledged. Until a ninth is sent or the wait ends,
-        // the route stays.
         room.pass();
         assert_eq!((room.members[0].pairs.links(), room.members[1].got.len()), ((1, 1), 0));
-        assert!(room.send(0, &packets[8]));
-        assert_eq!(room.members[1].got, packets);
-        assert_eq!(room.members[0].pairs.links(), (1, 0));
+        let (now, mut sent) = (room.now, Vec::new());
+        assert_eq!(room.members[0].pairs.route(&packets[8], now, &mut |path, frame| { sent.push(wire_of(path, frame)); true }), Some(true));
+        assert!(matches!(sent.as_slice(), [Wire::Direct(..)]), "one sealed datagram straight");
+        room.deliver(0, sent);
+        assert_eq!(room.members[1].got, packets[8..]);
+        assert_eq!(room.members[0].pairs.links(), (1, 1));
+        let counts = room.members[0].pairs.links[0].trace.counts;
+        assert_eq!((counts.window_streamed, counts.window_dropped), (1, 0));
     }
 
     #[test]
@@ -5708,25 +5796,30 @@ mod tests {
         let packets: Vec<_> = (0..9u8).map(|n| room.packet(0, 1, &[n])).collect();
         room.lose = usize::MAX;
         for packet in &packets[..8] { assert!(room.send(0, packet)); }
-        // The ninth sends the link back to the host. The host's queue takes the word of
-        // that and the first of the eight, and not the second.
+        // A packet too large for a pair frame sends the link back to the host (Ruling 1004
+        // B: a ninth no longer does). The host's queue takes the word of that and the first
+        // of the eight, and not the second.
+        let large = room.packet(0, 1, &[7; PAIR_PAYLOAD_MAX]);
         let (now, mut sent, mut asked) = (room.now, Vec::new(), 0);
-        let routed = room.members[0].pairs.route(&packets[8], now, &mut |path, frame| {
+        let routed = room.members[0].pairs.route(&large, now, &mut |path, frame| {
             asked += 1;
             if asked < 3 { sent.push(wire_of(path, frame)); }
             asked < 3
         });
-        // Nothing was tried behind the one that was not taken, and the ninth was not sent
-        // on any path.
+        // Nothing was tried behind the one that was not taken, and the large one was not
+        // sent on any path.
         assert_eq!((routed, asked, sent.len()), (Some(false), 3, 2));
         room.deliver(0, sent);
         assert_eq!(room.members[1].got, packets[..1]);
-        // A large packet for the same member does not pass the seven either.
-        let large = room.packet(0, 1, &[7; PAIR_PAYLOAD_MAX]);
+        // It does not pass the seven on a second try either.
         assert_eq!(room.members[0].pairs.route(&large, now, &mut |_, _| false), Some(false));
-        // Once the queue takes frames again, the seven go first, as they were sealed.
-        assert!(room.send(0, &packets[8]));
-        assert_eq!(room.members[1].got, packets);
+        // Once the queue takes frames again, the seven go first, as they were sealed, and the
+        // large one goes to the host as it is.
+        let mut sent = Vec::new();
+        assert_eq!(room.members[0].pairs.route(&large, now, &mut |path, frame| { sent.push(wire_of(path, frame)); true }), None);
+        room.deliver(0, sent);
+        room.routed(0, large.clone());
+        assert_eq!(room.members[1].got, [&packets[..8], &[large][..]].concat());
     }
 
     #[test]
@@ -5996,6 +6089,9 @@ mod tests {
 
     /// Ruling 1002 (G2): a guest's game broadcast, once per member by one route.
     mod stream;
+
+    /// Rulings 1003 B and 1004 A/B: loss and delay keep a healthy direct path.
+    mod loss_rules;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

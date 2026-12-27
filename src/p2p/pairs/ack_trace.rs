@@ -43,6 +43,11 @@ pub(crate) struct AckCounts {
     pub(crate) hedges: u32,
     /// ACK-timer fallbacks (route given up).
     pub(crate) fallbacks: u32,
+    /// Ruling 1004 B: packets sent on the stream lane while eight waited for an
+    /// acknowledgement on the direct path.
+    pub(crate) window_streamed: u32,
+    /// Ruling 1004 B: such packets the stream lane did not take, dropped.
+    pub(crate) window_dropped: u32,
 }
 
 /// Ruling 1002 C6: the game broadcast stream on one link (or, for `host`, the copies to the
@@ -212,16 +217,17 @@ impl AckTrace {
 
 /// `p2p links ack link=<i> data_out=.. open_new=.. open_dup=.. open_gap=.. open_other=..
 /// ack_out_direct=.. ack_out_hub=.. ack_out_relay=.. ack_in_adv=.. ack_in_same=..
-/// inbox_busy=.. inbox_full=.. hedges=.. fallbacks=..`, cumulative.
+/// inbox_busy=.. inbox_full=.. hedges=.. fallbacks=.. window_streamed=.. window_dropped=..`, cumulative.
 pub(crate) fn counts_line(index: usize, c: &AckCounts) -> String {
     let mut text = format!("p2p links ack link={index}");
-    let fields: [(&str, u32); 14] = [
+    let fields: [(&str, u32); 16] = [
         ("data_out", c.data_out), ("open_new", c.open_new), ("open_dup", c.open_dup),
         ("open_gap", c.open_gap), ("open_other", c.open_other),
         ("ack_out_direct", c.ack_out_direct), ("ack_out_hub", c.ack_out_hub),
         ("ack_out_relay", c.ack_out_relay), ("ack_in_adv", c.ack_in_adv),
         ("ack_in_same", c.ack_in_same), ("inbox_busy", c.inbox_busy),
         ("inbox_full", c.inbox_full), ("hedges", c.hedges), ("fallbacks", c.fallbacks),
+        ("window_streamed", c.window_streamed), ("window_dropped", c.window_dropped),
     ];
     for (name, value) in fields { let _ = write!(text, " {name}={value}"); }
     text
@@ -253,8 +259,8 @@ mod tests {
 
     #[test]
     fn the_lines_have_the_documented_fields_in_order_and_no_identity() {
-        let counts = AckCounts { data_out: 1, open_new: 2, open_dup: 3, open_gap: 4, open_other: 5, ack_out_direct: 6, ack_out_hub: 7, ack_out_relay: 8, ack_in_adv: 9, ack_in_same: 10, inbox_busy: 11, inbox_full: 12, hedges: 13, fallbacks: 14 };
-        assert_eq!(counts_line(0, &counts), "p2p links ack link=0 data_out=1 open_new=2 open_dup=3 open_gap=4 open_other=5 ack_out_direct=6 ack_out_hub=7 ack_out_relay=8 ack_in_adv=9 ack_in_same=10 inbox_busy=11 inbox_full=12 hedges=13 fallbacks=14");
+        let counts = AckCounts { data_out: 1, open_new: 2, open_dup: 3, open_gap: 4, open_other: 5, ack_out_direct: 6, ack_out_hub: 7, ack_out_relay: 8, ack_in_adv: 9, ack_in_same: 10, inbox_busy: 11, inbox_full: 12, hedges: 13, fallbacks: 14, window_streamed: 15, window_dropped: 16 };
+        assert_eq!(counts_line(0, &counts), "p2p links ack link=0 data_out=1 open_new=2 open_dup=3 open_gap=4 open_other=5 ack_out_direct=6 ack_out_hub=7 ack_out_relay=8 ack_in_adv=9 ack_in_same=10 inbox_busy=11 inbox_full=12 hedges=13 fallbacks=14 window_streamed=15 window_dropped=16");
         let wait = AckWait { fallback: false, sent: 41, acked: 39, out_ms: Some(12), in_ms: None, newer_out: true, age_ms: 251 };
         assert_eq!(wait_line(1, &wait), "p2p links ack_wait link=1 at=hedge sent=41 acked=39 out_ms=12 in_ms=none newer_out=1 age_ms=251");
         let fallback = AckWait { fallback: true, newer_out: false, in_ms: Some(0), ..wait };
@@ -316,7 +322,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         trace.lines(0, (0, 1), 6_000, &mut |text| lines.push(text.to_owned()));
         assert_eq!(lines.len(), 3);
-        assert!(lines[2].ends_with("inbox_busy=0 inbox_full=1 hedges=1 fallbacks=0"), "{}", lines[2]);
+        assert!(lines[2].ends_with("inbox_busy=0 inbox_full=1 hedges=1 fallbacks=0 window_streamed=0 window_dropped=0"), "{}", lines[2]);
         // Nothing moved: no line.
         trace.lines(0, (0, 1), 11_000, &mut |text| lines.push(text.to_owned()));
         assert_eq!(lines.len(), 3);
