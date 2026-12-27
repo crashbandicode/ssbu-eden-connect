@@ -29,9 +29,9 @@ pub const SCHEMA_ID: u32 = 17;
 pub const VERSION: u32 = 1;
 /// A changed block is published at most this often.
 pub const INTERVAL_MS: u64 = 250;
-/// The longest block (every counter at `u64::MAX`, the longest names) is 1832
+/// The longest block (every counter at `u64::MAX`, the longest names) is 1874
 /// bytes, so the 512 bytes of `ssc.mode/1` do not hold it. The bridge accepts 2048.
-pub const MAX_PAYLOAD: usize = 1840;
+pub const MAX_PAYLOAD: usize = 1880;
 /// Counts of a relay PONG older than this are no longer shown: the relay's own lease.
 pub const ONLINE_MAX_AGE_MS: u64 = 10_000;
 /// The Online banner gives way to the counts every other period of this length.

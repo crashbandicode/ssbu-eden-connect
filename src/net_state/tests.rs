@@ -433,7 +433,7 @@ fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
         if length(&Snapshot { worker: *state, ..worst }) > length(&worst) { worst = Snapshot { worker: *state, ..worst }; }
     }
     let longest = length(&worst);
-    assert_eq!(longest, 1832);
+    assert_eq!(longest, 1874);
     assert!(longest <= MAX_PAYLOAD && MAX_PAYLOAD - longest < 16);
     // ssc.mode/1 keeps 512; the bridge takes up to 2048.
     const { assert!(MAX_PAYLOAD > 512 && MAX_PAYLOAD < 2048) };

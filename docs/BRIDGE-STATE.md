@@ -58,8 +58,8 @@ request (L3, or X and Y held: see below).
 
 What SSC decided about the network path (Operator Ruling 168). Published
 when any value differs from the last published block, at most every 250 ms.
-The longest possible block is 1832 bytes (every counter at the largest u64, the
-longest names), so this block has its own cap of 1840 bytes; `ssc.mode/1` keeps
+The longest possible block is 1874 bytes (every counter at the largest u64, the
+longest names), so this block has its own cap of 1880 bytes; `ssc.mode/1` keeps
 512. A block that would not fit is not published (never cut); the room worker
 counts it and logs the first one.
 
