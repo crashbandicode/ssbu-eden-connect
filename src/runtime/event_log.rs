@@ -610,13 +610,15 @@ mod tests {
     fn park_timeout_names_the_phase_the_census_and_the_native_witnesses() {
         assert_eq!(
             park_timeout(1, Some((false, 3, 1, 2)), false, 0x8000_0080),
-            "park_timeout phase=1 sealed=0 sockets=3 tls=1 clients=2 workers=0 native=0x80000080"
+            "park_timeout phase=1 sealed=0 sockets=3 tls=1 clients=2 workers_drained=0 native=0x80000080"
         );
+        // C24: the field is whether the transport workers drained, not a count of live
+        // workers; C23's `workers=1` (drained) was read as one live worker.
         assert_eq!(
             park_timeout(8, Some((true, 0, 0, 0)), true, 0),
-            "park_timeout phase=8 sealed=1 sockets=0 tls=0 clients=0 workers=1 native=0x0"
+            "park_timeout phase=8 sealed=1 sockets=0 tls=0 clients=0 workers_drained=1 native=0x0"
         );
-        assert_eq!(park_timeout(2, None, true, 1), "park_timeout phase=2 inventory=unknown workers=1 native=0x1");
+        assert_eq!(park_timeout(2, None, true, 1), "park_timeout phase=2 inventory=unknown workers_drained=1 native=0x1");
     }
 
     #[test]
