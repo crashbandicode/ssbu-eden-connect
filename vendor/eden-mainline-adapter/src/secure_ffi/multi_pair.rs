@@ -667,6 +667,8 @@ unsafe fn open_pair_packet(
         PairPacket::Fallback => (4, 0, 0, 0),
         PairPacket::DeliveryAcknowledged(delivered) => (5, 0, delivered, 0),
         PairPacket::Authority(len) => (6, len as u32, 0, 0),
+        // STUB (SSC G2 only, replaced by the G1 revendor).
+        PairPacket::Stream(len) => (7, len as u32, 0, 0),
     };
     unsafe {
         result.write(PairResult {

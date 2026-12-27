@@ -69,6 +69,8 @@ pub enum PairPacket {
     Fallback,
     DeliveryAcknowledged(u64),
     Authority(usize),
+    /// STUB (SSC G2 only, replaced by the G1 revendor): an opened stream frame, kind 9.
+    Stream(usize),
 }
 
 /// One instance per negotiated pair. Both members keep the hub connection
@@ -524,6 +526,16 @@ impl PairSession {
             .map_or(Transport::Hub, Transport::Direct);
         Some((path, size))
     }
+
+    /// STUB of the R1002 G1 contract (SSC G2 only; the G1 revendor replaces this file):
+    /// never direct, so every stream copy takes the hub.
+    pub fn seal_stream(&mut self, _room_packet: &[u8], _output: &mut [u8], _now_ms: u64) -> Option<(SocketAddrV4, usize)> { None }
+
+    /// STUB of the R1002 G1 contract: no feedback due.
+    pub fn stream_ack(&mut self, _output: &mut [u8], _now_ms: u64) -> Option<(SocketAddrV4, usize)> { None }
+
+    /// STUB of the R1002 G1 contract: never stalled.
+    pub fn stream_stalled(&self, _now_ms: u64) -> bool { false }
 
     pub fn seal_data(&mut self, payload: &[u8], output: &mut [u8]) -> Option<(Transport, usize)> {
         if self.peer.strong_count() == 0 || payload.is_empty()
