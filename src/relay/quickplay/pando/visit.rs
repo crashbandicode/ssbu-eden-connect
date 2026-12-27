@@ -180,36 +180,26 @@ pub enum StreamNote {
     /// P2 C18: that station's literal was local, so its streams go to the visit's auth route
     /// address on the handed-over port (counted together with its form).
     SecureMapped,
-    /// P2 C19: that station's port is the authenticated reply's, not the native Secure port;
-    /// the table took it only because the station's destination is the visit's pinned host
-    /// (counted together with its form; the port itself is never logged).
-    SecurePortReply,
     /// The `secure_station` hook recorded nothing (the previous station is revoked): no station
     /// or address; text that is not a StationURL; an address that is a name (never looked up);
-    /// port 0 or none; not global unicast; or no live login of this visit, or the table declined.
+    /// or no live login of this visit, or the table declined. P2 C22: port and literal class
+    /// are not checked (Ruling 890).
     SecureMissing,
     SecureMalformed,
     SecureName,
-    SecurePortZero,
-    /// P2 C20b: C19's single `port` class is split by the table check that closed the
-    /// handoff (`routes::HandoffMiss`): the auth port; a mapped request whose literal is
-    /// global or the auth address; no auth route; another station write in flight; no
-    /// generation left; the table not this visit's.
-    SecureAuthPort,
-    SecureClass,
+    /// P2 C20b: the table check that closed the handoff (`routes::HandoffMiss`): no auth
+    /// route; another station write in flight; no generation left; the table not this
+    /// visit's. P2 C22: no port or literal-class check is left (Ruling 890).
     SecureAuthRoute,
     SecureBusy,
     SecureExhausted,
     SecureVisit,
     /// A public literal, on any port, that is not the visit's pinned auth host.
     SecureHost,
-    SecureUnusable,
     /// No live login of this visit, before the read or after the record.
     SecureOwner,
-    /// The station parser got a literal this visit's table does not route (P2 C17).
-    StationLiteral,
-    /// The station parser kept the native conversion of a global-unicast literal during the
-    /// live login (P2 C17); not a route.
+    /// The station parser kept the native conversion of a global-unicast literal (P2 C17);
+    /// not a route. P2 C22: every literal keeps its native conversion, as the reference does.
     StationKept,
     /// P2 C18: the same for a local unicast literal (as EdenNso keeps every literal; the
     /// Register reply carries the seat's own local station). Not a route.
@@ -250,11 +240,11 @@ pub enum StreamNote {
 
 impl StreamNote {
     pub const ALL: [Self; NOTE_CLASSES] = [Self::NameMapped, Self::StationAuth, Self::StationName, Self::Auth,
-                                Self::SecureCache, Self::SecureText, Self::SecureMapped, Self::SecurePortReply,
-                                Self::SecureMissing, Self::SecureMalformed, Self::SecureName, Self::SecurePortZero,
-                                Self::SecureAuthPort, Self::SecureClass, Self::SecureAuthRoute, Self::SecureBusy,
-                                Self::SecureExhausted, Self::SecureVisit, Self::SecureHost, Self::SecureUnusable,
-                                Self::SecureOwner, Self::StationLiteral, Self::StationKept, Self::StationKeptLocal,
+                                Self::SecureCache, Self::SecureText, Self::SecureMapped,
+                                Self::SecureMissing, Self::SecureMalformed, Self::SecureName,
+                                Self::SecureAuthRoute, Self::SecureBusy,
+                                Self::SecureExhausted, Self::SecureVisit, Self::SecureHost,
+                                Self::SecureOwner, Self::StationKept, Self::StationKeptLocal,
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TcpSecure, Self::TcpOther,
                                 Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName,
@@ -269,21 +259,15 @@ impl StreamNote {
             Self::SecureCache => "pando secure handoff form=cache",
             Self::SecureText => "pando secure handoff form=text",
             Self::SecureMapped => "pando secure handoff form=mapped",
-            Self::SecurePortReply => "pando secure handoff port=reply",
             Self::SecureMissing => "pando secure handoff ended reason=missing",
             Self::SecureMalformed => "pando secure handoff ended reason=malformed",
             Self::SecureName => "pando secure handoff ended reason=name",
-            Self::SecurePortZero => "pando secure handoff ended reason=port_zero",
-            Self::SecureAuthPort => "pando secure handoff ended reason=auth_port",
-            Self::SecureClass => "pando secure handoff ended reason=class",
             Self::SecureAuthRoute => "pando secure handoff ended reason=auth_route",
             Self::SecureBusy => "pando secure handoff ended reason=busy",
             Self::SecureExhausted => "pando secure handoff ended reason=exhausted",
             Self::SecureVisit => "pando secure handoff ended reason=visit",
             Self::SecureHost => "pando secure handoff ended reason=host",
-            Self::SecureUnusable => "pando secure handoff ended reason=unusable",
             Self::SecureOwner => "pando secure handoff ended reason=owner",
-            Self::StationLiteral => "pando station ended reason=literal",
             Self::StationKept => "pando station kept literal",
             Self::StationKeptLocal => "pando station kept local",
             Self::Secure => "pando stream route=secure",
@@ -314,9 +298,6 @@ impl StreamNote {
         match miss {
             M::Visit => Self::SecureVisit,
             M::AuthRoute => Self::SecureAuthRoute,
-            M::PortZero => Self::SecurePortZero,
-            M::AuthPort => Self::SecureAuthPort,
-            M::Class => Self::SecureClass,
             M::Host => Self::SecureHost,
             M::Busy => Self::SecureBusy,
             M::Exhausted => Self::SecureExhausted,
@@ -334,7 +315,7 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 41;
+pub const NOTE_CLASSES: usize = 35;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -534,23 +515,20 @@ mod tests {
         let notes = StreamNotes::new();
         let mut shown = notes.snapshot();
         let mut lines = Vec::new();
-        for note in [StreamNote::Secure, StreamNote::StationLiteral, StreamNote::SecureOwner, StreamNote::SecureUnusable,
+        for note in [StreamNote::Secure, StreamNote::SecureOwner,
                      StreamNote::SecureHost, StreamNote::SecureVisit, StreamNote::SecureExhausted, StreamNote::SecureBusy,
-                     StreamNote::SecureAuthRoute, StreamNote::SecureClass, StreamNote::SecureAuthPort,
-                     StreamNote::SecurePortZero, StreamNote::SecureName, StreamNote::SecureMalformed,
+                     StreamNote::SecureAuthRoute, StreamNote::SecureName, StreamNote::SecureMalformed,
                      StreamNote::SecureMissing, StreamNote::SecureText, StreamNote::SecureCache, StreamNote::Auth] {
             notes.note(note);
         }
         notes.report(&mut shown, |l| lines.push(l));
         assert_eq!(lines, ["pando stream route=auth", "pando secure handoff form=cache", "pando secure handoff form=text",
                            "pando secure handoff ended reason=missing", "pando secure handoff ended reason=malformed",
-                           "pando secure handoff ended reason=name", "pando secure handoff ended reason=port_zero",
-                           "pando secure handoff ended reason=auth_port", "pando secure handoff ended reason=class",
+                           "pando secure handoff ended reason=name",
                            "pando secure handoff ended reason=auth_route", "pando secure handoff ended reason=busy",
                            "pando secure handoff ended reason=exhausted", "pando secure handoff ended reason=visit",
-                           "pando secure handoff ended reason=host",
-                           "pando secure handoff ended reason=unusable", "pando secure handoff ended reason=owner",
-                           "pando station ended reason=literal", "pando stream route=secure"]);
+                           "pando secure handoff ended reason=host", "pando secure handoff ended reason=owner",
+                           "pando stream route=secure"]);
     }
 
     /// P2 C17, read from the Switch-only hook source: the Pando Secure arm.
@@ -574,15 +552,15 @@ mod tests {
         assert!(body[after..].contains("account::pando_revoke_handoff(bound, generation)"));
         // Either form goes through the one pure classifier; every outcome is counted once.
         assert!(body.contains("pando::secure_endpoint(cache, text)"));
-        assert_eq!(body.matches("pando_station_note(").count(), 3);
+        assert_eq!(body.matches("pando_station_note(").count(), 2);
         // P2 C18: a local literal records through the mapped arm only, with the game's own
         // literal and port (the table supplies the destination); `form=mapped` is counted only
         // with a recorded form, never with a close.
         assert!(body.contains("let recorded = if mapped { account::pando_record_mapped_secure(bound, ip, port) }"));
         assert!(body.contains("let taken = matches!(note, StreamNote::SecureCache | StreamNote::SecureText);"));
         assert!(body.contains("if mapped && taken { pando_station_note(StreamNote::SecureMapped); }"));
-        // P2 C19: `port=reply` only with a taken station whose port is not the native one.
-        assert!(body.contains("if taken && port != crate::relay::quickplay::pando::routes::SECURE_PORT {\n        pando_station_note(StreamNote::SecurePortReply);"));
+        // P2 C22 (Ruling 890): no port test in the hook (the C19 `port=reply` class is gone).
+        assert!(!body.contains("SECURE_PORT") && !body.contains("port != "));
         assert!(!body.contains("pando_secure(") && !body.contains(".auth("), "the hook never picks an address");
         // P2 C20b: a declined handoff takes the class of the table check that closed it while
         // the login is live, else the lost login; the class comes after the revoke.
@@ -605,19 +583,15 @@ mod tests {
         // A literal the table does not route is counted at the station parser.
         let parser = &names[names.find("unsafe fn station_ip(").unwrap()..names.find("// Both callers of the numeric parser").unwrap()];
         let literal = &parser[parser.find("account::pando_convert(visit, ip)").unwrap()..parser.find("// A name (P2 C16)").unwrap()];
-        assert!(literal.contains("StreamNote::StationLiteral"));
-        // A literal the table does not route keeps its native conversion only when it is global
-        // unicast and this visit's login is live; it is never added to the table there.
-        let kept = literal.find("if crate::relay::quickplay::pando::global_unicast(ip) && pando_login() == Some(visit) {").unwrap();
-        assert!(kept < literal.find("StreamNote::StationKept").unwrap());
-        assert!(literal[kept..].find("} else {").unwrap() < literal.find("ctx.registers[0].set_x(0);").unwrap());
-        assert!(!literal.contains("record_"));
+        // P2 C22 (Ruling 890): every literal keeps its native conversion, as the reference
+        // leaves the parser alone; global unicast and the rest are counted apart. Nothing in
+        // the literal arm fails the conversion or adds to the table.
+        let kept = literal.find("if crate::relay::quickplay::pando::global_unicast(ip) {").unwrap();
+        assert!(kept < literal.find("StreamNote::StationKept\n").unwrap());
+        assert!(literal.find("StreamNote::StationKept\n").unwrap() < literal.find("StreamNote::StationKeptLocal").unwrap());
+        assert!(!literal.contains("set_x(") && !literal.contains("record_") && !literal.contains("StationLiteral"));
         // P2 C21: a kept literal is the game's own; nothing admits or gates it.
         assert!(!parser.contains("admit_peer") && !parser.contains("account::pando_secure(visit)"));
-        // P2 C18: a local unicast literal is kept too, during the live login only, counted apart.
-        let local = literal.find("} else if crate::relay::quickplay::pando::routes::local(ip) && pando_login() == Some(visit) {").unwrap();
-        assert!(kept < local && local < literal.find("StreamNote::StationKeptLocal").unwrap());
-        assert!(literal.find("StreamNote::StationKeptLocal").unwrap() < literal.find("ctx.registers[0].set_x(0);").unwrap());
         // curl's parser names a stale pin separately from an unknown endpoint.
         let curl = &names[names.find("unsafe fn curl_owner_ip(").unwrap()..names.find("unsafe fn curl_parent_ip(").unwrap()];
         assert!(curl.contains("None => return stop(StreamNote::Pin),"));
@@ -655,13 +629,13 @@ mod tests {
         let mut shown = notes.snapshot();
         let mut lines = Vec::new();
         for note in [StreamNote::DatagramAddress, StreamNote::DatagramVisit, StreamNote::DatagramGame, StreamNote::NatPrimary, StreamNote::TcpOther,
-                     StreamNote::TcpSecure, StreamNote::Secure, StreamNote::StationKeptLocal, StreamNote::SecurePortReply,
+                     StreamNote::TcpSecure, StreamNote::Secure, StreamNote::StationKeptLocal,
                      StreamNote::SecureMapped, StreamNote::SecureText, StreamNote::Auth] {
             notes.note(note);
         }
         notes.report(&mut shown, |l| lines.push(l));
         assert_eq!(lines, ["pando stream route=auth", "pando secure handoff form=text", "pando secure handoff form=mapped",
-                           "pando secure handoff port=reply", "pando station kept local", "pando stream route=secure", "pando tcp ended reason=secure",
+                           "pando station kept local", "pando stream route=secure", "pando tcp ended reason=secure",
                            "pando tcp ended reason=other", "pando nat route=primary", "pando datagram route=game",
                            "pando datagram ended reason=visit", "pando datagram ended reason=address"]);
     }

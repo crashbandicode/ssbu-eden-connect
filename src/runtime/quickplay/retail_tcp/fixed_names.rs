@@ -99,8 +99,8 @@ unsafe fn station_text<'a>(station: *const u8) -> Option<&'a [u8]> {
 /// The Pando arm of `secure_station`: the handed-over endpoint becomes the visit's next
 /// station generation. P2 C17: the numeric cache when it is filled, else the StationURL text
 /// (the game's numeric cache can still be empty here, as at the Auth handoff), only while this
-/// visit's login is live (checked before the read and after the record), and only a
-/// global-unicast IPv4 literal on a non-zero port; a name is never looked up. Each outcome is
+/// visit's login is live (checked before the read and after the record); any IPv4 literal on
+/// any port (P2 C22: the table's identity check is the only test); a name is never looked up. Each outcome is
 /// counted by class (one relaxed add); the editor pass writes the lines.
 unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
     use crate::relay::quickplay::pando::visit::StreamNote;
@@ -138,10 +138,6 @@ unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
     let taken = matches!(note, StreamNote::SecureCache | StreamNote::SecureText);
     pando_station_note(note);
     if mapped && taken { pando_station_note(StreamNote::SecureMapped); }
-    // P2 C19: the table took the reply's own port (pinned host only). Counted, never logged.
-    if taken && port != crate::relay::quickplay::pando::routes::SECURE_PORT {
-        pando_station_note(StreamNote::SecurePortReply);
-    }
 }
 
 static STATION_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -242,17 +238,14 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
         .then(|| Ipv4Addr::from((ctx.registers[8].x() as u32).to_ne_bytes()));
     if let Some(visit) = pando {
         if let Some(ip) = native {
-            // P2 C21: a literal the game keeps during the live login keeps its native
-            // conversion; it is the game's own address, not a route and not a gate.
+            // P2 C21/C22: every literal keeps its native conversion (the reference leaves the
+            // parser alone); it is the game's own address, not a route and not a gate.
             if !matches!(account::pando_convert(visit, ip), Conversion::Route(_)) {
-                if crate::relay::quickplay::pando::global_unicast(ip) && pando_login() == Some(visit) {
-                    pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKept);
-                } else if crate::relay::quickplay::pando::routes::local(ip) && pando_login() == Some(visit) {
-                    pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKeptLocal);
+                pando_station_note(if crate::relay::quickplay::pando::global_unicast(ip) {
+                    crate::relay::quickplay::pando::visit::StreamNote::StationKept
                 } else {
-                    ctx.registers[0].set_x(0);
-                    pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationLiteral);
-                }
+                    crate::relay::quickplay::pando::visit::StreamNote::StationKeptLocal
+                });
             }
             return;
         }

@@ -142,39 +142,34 @@ pub fn filled_cache(cache: Option<(Ipv4Addr, u16)>) -> Option<(Ipv4Addr, u16)> {
 
 /// The Secure station at the game's Secure setup site (Main+0x23ef04, P2 C17), in whichever
 /// form the StationURL holds it there: its numeric cache (`cache`, address and port, used only
-/// when both are set), else its text (`text`, as the Auth role reads it at +0x60). Only a
-/// global-unicast IPv4 literal on a non-zero port is an endpoint, with the form it came from
-/// (`SecureCache` or `SecureText`); anything else is the class of the miss. A name is never
-/// looked up: it is the `SecureName` class.
+/// when both are set), else its text (`text`, as the Auth role reads it at +0x60), else a cache
+/// that holds only an address. Any IPv4 literal on any port is an endpoint, with the form it
+/// came from (`SecureCache` or `SecureText`). A name is never looked up: it is the
+/// `SecureName` class.
 ///
-/// A local literal can request a mapping. Its meaning behind NAT remains a
-/// hypothesis. The table checks the request against the visit and never takes
-/// a transport destination from the reply.
-///
-/// P2 C19 (operator 2026-12-27): the port may be the authenticated reply's own. This only
-/// classifies; the table takes a port other than the native Secure port solely when the
-/// station's destination is the visit's pinned host (`PandoRoutes::record`).
+/// Any literal that is not global unicast requests a mapping: the table never takes a
+/// transport destination from the reply (`PandoRoutes::record`).
 pub fn secure_endpoint(
     cache: Option<(Ipv4Addr, u16)>, text: Option<&[u8]>,
 ) -> Result<(std::net::SocketAddrV4, visit::StreamNote, Handoff), visit::StreamNote> {
     use visit::StreamNote as N;
+    // P2 C22 (Ruling 890): no port or literal-class test. A public literal is direct (the table
+    // takes it only when it is the pinned host); any other literal is mapped (its streams go to
+    // the pinned host). Identity is the only check, and it is the table's.
     let checked = |ip: Ipv4Addr, port: u16, form| {
-        if port == 0 { return Err(N::SecurePortZero); }
-        let handoff = if global_unicast(ip) { Handoff::Direct }
-            else if routes::local(ip) { Handoff::Mapped }
-            else { return Err(N::SecureUnusable) };
+        let handoff = if global_unicast(ip) { Handoff::Direct } else { Handoff::Mapped };
         Ok((std::net::SocketAddrV4::new(ip, port), form, handoff))
     };
     if let Some((ip, port)) = filled_cache(cache) {
         return checked(ip, port, N::SecureCache);
     }
-    match text {
-        Some(text) => {
+    match (text, cache) {
+        (Some(text), _) => {
             let (ip, port) = station_text(text)?;
             checked(ip, port, N::SecureText)
         }
-        None if cache.is_some_and(|(ip, _)| !ip.is_unspecified()) => Err(N::SecurePortZero),
-        None => Err(N::SecureMissing),
+        (None, Some((ip, port))) if !ip.is_unspecified() => checked(ip, port, N::SecureCache),
+        (None, _) => Err(N::SecureMissing),
     }
 }
 
@@ -669,7 +664,8 @@ mod tests {
         // Classes of a miss.
         assert_eq!(secure_endpoint(None, None), Err(N::SecureMissing));
         assert_eq!(secure_endpoint(Some((Ipv4Addr::UNSPECIFIED, 0)), None), Err(N::SecureMissing));
-        assert_eq!(secure_endpoint(Some((ip, 0)), None), Err(N::SecurePortZero));
+        // P2 C22: a cache with an address and no port is the cache's own value (no port test).
+        assert_eq!(secure_endpoint(Some((ip, 0)), None), Ok((at(0), N::SecureCache, direct)));
         for (text, class) in [
             (b"".as_slice(), N::SecureMalformed),                         // empty or past the bound
             (b"address=203.0.114.7;port=1", N::SecureMalformed),          // no scheme
@@ -690,10 +686,11 @@ mod tests {
             (b"prudps:/address=-bad.example;port=1", N::SecureMalformed),
             (b"prudps:/address=secure.example;port=65536", N::SecureMalformed),
             (b"prudps:/address=secure.example.;port=443", N::SecureName),
-            (b"prudps:/address=203.0.114.7", N::SecurePortZero),
-            (b"prudps:/address=203.0.114.7;port=0", N::SecurePortZero),
         ] {
             assert_eq!(secure_endpoint(None, Some(text)), Err(class), "{}", String::from_utf8_lossy(text));
+        }
+        for text in [b"prudps:/address=203.0.114.7".as_slice(), b"prudps:/address=203.0.114.7;port=0"] {
+            assert_eq!(secure_endpoint(None, Some(text)), Ok((at(0), N::SecureText, direct)));
         }
         // P2 C18: a local literal (private, loopback, link-local) is a mapped endpoint, in
         // either form, with the game's literal and port; the address is never chosen here.
@@ -704,7 +701,8 @@ mod tests {
             assert_eq!(secure_endpoint(Some((local, 60001)), None), Ok((at, N::SecureCache, Handoff::Mapped)));
             let text = format!("prudps:/address={local};port=60001;CID=1;PID=2;sid=1;stream=10;type=2");
             assert_eq!(secure_endpoint(None, Some(text.as_bytes())), Ok((at, N::SecureText, Handoff::Mapped)));
-            assert_eq!(secure_endpoint(None, Some(format!("prudps:/address={local}").as_bytes())), Err(N::SecurePortZero));
+            assert_eq!(secure_endpoint(None, Some(format!("prudps:/address={local}").as_bytes())),
+                       Ok((SocketAddrV4::new(local, 0), N::SecureText, Handoff::Mapped)));
         }
         // P2 C19: another non-zero port is classified with its form and handoff; whether it is
         // taken is the table's pinned-host decision. A complete cache still wins over the text.
@@ -717,8 +715,7 @@ mod tests {
             }
         }
         // P2 C20a: every other unicast literal that is not global unicast (shared, benchmark,
-        // documentation, reserved, "this network") is a mapped endpoint too, on any non-zero
-        // port; only a non-unicast literal stays unusable, on any port.
+        // documentation, reserved, "this network") is a mapped endpoint too, on any port.
         for special in SPECIAL_USE {
             let special = Ipv4Addr::from(special);
             assert!(!global_unicast(special) && routes::local(special), "{special}");
@@ -729,15 +726,19 @@ mod tests {
                 assert_eq!(secure_endpoint(None, Some(text.as_bytes())), Ok((at, N::SecureText, Handoff::Mapped)));
             }
         }
-        for bad in [[224, 0, 0, 1], [239, 255, 255, 250], [255, 255, 255, 255], [0, 0, 0, 0]] {
-            let bad = Ipv4Addr::from(bad);
-            assert!(!global_unicast(bad) && !routes::local(bad), "{bad}");
+        // P2 C22 (Ruling 890): a non-unicast literal is mapped as well (no class test); its
+        // streams can only reach the pinned host.
+        for other in [[224, 0, 0, 1], [239, 255, 255, 250], [255, 255, 255, 255], [0, 0, 0, 0]] {
+            let other = Ipv4Addr::from(other);
+            assert!(!global_unicast(other) && !routes::local(other), "{other}");
             for port in [1, 60001, 60002] {
-                let text = format!("prudps:/address={bad};port={port}");
-                assert_eq!(secure_endpoint(None, Some(text.as_bytes())), Err(N::SecureUnusable), "{bad}");
+                let text = format!("prudps:/address={other};port={port}");
+                assert_eq!(secure_endpoint(None, Some(text.as_bytes())),
+                           Ok((SocketAddrV4::new(other, port), N::SecureText, Handoff::Mapped)), "{other}");
             }
-            if !bad.is_unspecified() {
-                assert_eq!(secure_endpoint(Some((bad, 60001)), None), Err(N::SecureUnusable), "{bad}");
+            if !other.is_unspecified() {
+                assert_eq!(secure_endpoint(Some((other, 60001)), None),
+                           Ok((SocketAddrV4::new(other, 60001), N::SecureCache, Handoff::Mapped)), "{other}");
             }
         }
         assert!(global_unicast(ip));
@@ -775,7 +776,9 @@ mod tests {
             let url = format!("https://{literal}:{port}/");
             assert_eq!(routes.stream_url(OWNER, &url), Some(Stream { address: SocketAddrV4::new(host, port), station: generation }));
             assert_eq!(routes.convert(OWNER, literal), crate::relay::quickplay::eden_nso::Conversion::Route(literal));
-            assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)), "verification stays on");
+            // P2 C22 (Ruling 890): the pinned host's Secure TLS is handled as the auth stream's
+            // on any port.
+            assert!(routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)));
             // Game datagrams keep their native destination even when a service uses the same tuple.
             assert!(routes.datagram(OWNER, SocketAddrV4::new(host, port)).is_some());
             assert_eq!(routes.datagram(OWNER, address), Some(address));
