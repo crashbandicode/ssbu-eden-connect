@@ -199,6 +199,23 @@ pub(crate) struct ClosePermit<'a> {
     completed: bool,
 }
 
+/// A close or destroy the game asked for. The caller makes the native call
+/// and reports its result.
+#[must_use]
+pub(crate) struct GameClose<'a> {
+    registry: &'a Registry,
+    owner: ParkOwner,
+    permit: Option<ClosePermit<'a>>,
+}
+
+impl GameClose<'_> {
+    /// A failed native close leaves an object this registry cannot account for.
+    pub(crate) fn finish(self, success: bool) {
+        if let Some(permit) = self.permit { permit.finish(success); }
+        if !success { self.registry.uncertain(self.owner); }
+    }
+}
+
 pub(crate) struct AbortPermit<'a> {
     registry: &'a Registry,
     ticket: Ticket,
@@ -767,6 +784,16 @@ impl Registry {
         parent: Ticket,
     ) -> Result<ClosePermit<'_>, Error> {
         self.reserve_close(ticket, Some(parent))
+    }
+
+    /// The game's own close or destroy of a tracked object.
+    pub(crate) fn close_by_game(
+        &self,
+        ticket: Ticket,
+        parent: Option<Ticket>,
+    ) -> Result<GameClose<'_>, Error> {
+        let permit = self.reserve_close(ticket, parent)?;
+        Ok(GameClose { registry: self, owner: ticket.owner, permit: Some(permit) })
     }
 
     fn reserve_close(
@@ -1532,5 +1559,119 @@ mod tests {
         for refused in [Error::WrongOwner, Error::Sealed, Error::Stale, Error::Conflict, Error::Full, Error::Uncertain] {
             assert_eq!(refused.native_tls_result(), 0xbca7b);
         }
+    }
+
+    // Switch events.log 60228788: `close.kept[registry=1]` after a quickplay match.
+    #[test]
+    fn game_close_during_another_threads_io_keeps_the_owner_usable_and_closes_the_object() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        let other = r.register(stock, Handle::Fd(8)).unwrap();
+        let in_flight = r.io(fd).unwrap(); // Pia's receive thread is inside RecvFrom.
+        r.close_by_game(fd, None).expect("the game's Close is made").finish(true);
+        assert!(r.allows(stock));
+        assert!(r.io_owner(stock).is_ok());
+        assert!(r.io(other).is_ok());
+        assert!(matches!(r.io(fd), Err(Error::Stale)), "closed for every new use");
+        assert_eq!(r.lookup(Handle::Fd(7)).unwrap(), None);
+        // Counted until its last admitted use returns, then gone.
+        assert_eq!(r.inventory(stock), Err(Error::Busy));
+        drop(in_flight);
+        assert_eq!(r.inventory(stock).unwrap().sockets, 1);
+    }
+
+    #[test]
+    fn game_close_under_momentary_lock_contention_keeps_the_owner_usable_and_closes_the_object() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        let held = r.lock().unwrap(); // Another thread is inside the table for an instant.
+        let close = r.close_by_game(fd, None).expect("the game's Close is made");
+        close.finish(true);
+        drop(held);
+        assert!(r.allows(stock));
+        assert!(r.io_owner(stock).is_ok());
+        assert!(matches!(r.io(fd), Err(Error::Stale)));
+        assert_eq!(r.inventory(stock).unwrap().sockets, 0);
+    }
+
+    #[test]
+    fn a_park_after_contended_game_closes_drains_and_a_later_switch_works() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let busy = r.register(stock, Handle::Fd(7)).unwrap();
+        let locked = r.register(stock, Handle::Fd(8)).unwrap();
+        let in_flight = r.io(busy).unwrap();
+        r.close_by_game(busy, None).expect("close beside I/O").finish(true);
+        let held = r.lock().unwrap();
+        let close = r.close_by_game(locked, None).expect("close beside the table lock");
+        close.finish(true);
+        drop(held);
+        // The admitted use still counts against the seal; nothing is lost.
+        assert_eq!(r.seal(stock), Err(Error::Busy));
+        assert!(!r.drained(stock).unwrap());
+        drop(in_flight);
+        r.seal(stock).unwrap();
+        assert!(r.next_abort(stock).unwrap().is_none(), "no shutdown of a closed number");
+        assert!(r.drained(stock).unwrap());
+        r.retire(stock).unwrap();
+        let next = visit(ServiceId::Internal, 2);
+        r.activate(next).unwrap();
+        assert!(r.io_owner(next).is_ok());
+        assert!(r.register(next, Handle::Fd(7)).is_ok());
+    }
+
+    #[test]
+    fn a_number_reused_at_once_after_a_contended_game_close_is_a_separate_object() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let old = r.register(stock, Handle::Fd(7)).unwrap();
+        let old_io = r.io(old).unwrap();
+        r.close_by_game(old, None).expect("close beside I/O").finish(true);
+        // The SDK hands the same number out again before the old use returns.
+        let new = r.register(stock, Handle::Fd(7)).expect("the reused number is a new object");
+        assert_ne!(new, old);
+        assert_ne!(new.serial(), old.serial());
+        assert_eq!(r.lookup(Handle::Fd(7)).unwrap(), Some(new));
+        assert!(matches!(r.io(old), Err(Error::Stale)));
+        // The old use is not the new object's: the new one closes without waiting for it.
+        drop(r.begin_close(new).expect("no I/O on the new object"));
+        assert!(r.io(new).is_ok());
+        drop(old_io);
+        assert_eq!(r.inventory(stock).unwrap().sockets, 1);
+        // Same under lock contention.
+        let held = r.lock().unwrap();
+        let close = r.close_by_game(new, None).expect("close beside the table lock");
+        close.finish(true);
+        drop(held);
+        let third = r.register(stock, Handle::Fd(7)).expect("reused again");
+        assert_eq!(r.lookup(Handle::Fd(7)).unwrap(), Some(third));
+        assert!(matches!(r.io(new), Err(Error::Stale)));
+        assert_eq!(r.inventory(stock).unwrap().sockets, 1);
+    }
+
+    #[test]
+    fn a_fault_while_no_switch_is_under_way_keeps_the_service_in_use_and_blocks_only_a_switch() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        r.uncertain(stock);
+        // The owner is and stays Nintendo: there is no wrong place for its data.
+        assert!(r.allows(stock));
+        assert!(r.io_owner(stock).is_ok());
+        assert!(r.io(fd).is_ok());
+        assert!(r.register(stock, Handle::Fd(8)).is_ok());
+        assert_eq!(r.activate(stock), Ok(()));
+        // Switching to another service stays blocked.
+        assert_eq!(r.seal(stock), Err(Error::Uncertain));
+        assert_eq!(r.retire(stock), Err(Error::Uncertain));
+        assert_eq!(r.activate(visit(ServiceId::Internal, 2)), Err(Error::WrongOwner));
+        assert_eq!(r.inventory(stock), Err(Error::Uncertain));
     }
 }
