@@ -299,7 +299,8 @@ fn install_once() -> bool {
 /// `nat_pair` clears at a change of service.
 fn nat_pair_slots(base: usize) -> bool {
     use crate::relay::quickplay::nat_pair::{CHECKER, CHECKER_GOT, KEPT, KEPT_GOT};
-    unsafe { field::<usize>(base, CHECKER_GOT) == base + CHECKER }
+    let checker = unsafe { field::<usize>(base, CHECKER_GOT) };
+    checker == base + CHECKER
         && KEPT_GOT.iter().zip(KEPT).all(|(&got, kept)| unsafe { field::<usize>(base, got) } == base + kept)
 }
 
