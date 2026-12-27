@@ -111,3 +111,35 @@ fn the_hosts_round_trips_reach_the_coordinators_relay_pass() {
     room.hub.round_trips(&mut |_| 0);
     assert!(room.hub.seats.iter().all(|seat| seat.rtt_ms == 0));
 }
+/// Ruling 1011 C2: a class Stream envelope on its way opens at its endpoint while a planned
+/// hand-over is pending there: `relay_in` has no hand-over fence on the receive path (only a
+/// standby slot's envelope is refused). Sending stays fenced: the next copy goes by the host.
+#[test]
+fn a_relayed_frame_in_flight_opens_while_a_hand_over_is_pending() {
+    let mut room = relay_through_c(hub_pair());
+    let frame = room.broadcast(B, b"in flight");
+    let (now, mut out) = (room.now, Vec::new());
+    assert_eq!(room.members[B].pairs.route(&frame, now, &mut |path, sealed| { out.push(wire_of(path, sealed)); true }), Some(true));
+    // The hand-over begins at both endpoints before the envelope arrives.
+    for at in [B, D] { room.members[at].pairs.succession = Some(Box::new(Succession { since: now, ..Default::default() })); }
+    room.deliver(B, out);
+    assert_eq!(arrived(&room, D, &frame), 1);
+    assert_eq!(counts(&room, D, B).via_received, 1);
+    let next = room.broadcast(B, b"after");
+    room.stream(B, &next);
+    assert_eq!(arrived(&room, D, &next), 1);
+    assert_eq!((counts(&room, B, D).via_sent, counts(&room, B, D).hub), (1, 1));
+}
+
+/// Ruling 1011 C3: the sums of a pair the round-trip bound left on the creator's path are
+/// given to the log once per new pair of sums.
+#[test]
+fn the_round_trip_bound_reports_each_new_pair_of_sums_once() {
+    let mut room = relay_through_c(hub_pair());
+    assert_eq!(room.hub.hub_rtt_kept(), None);
+    super::release::coordinator_mut(&mut room).routes_mut().rtt_sums = (91, 0);
+    assert_eq!(room.hub.hub_rtt_kept(), Some((91, 0)));
+    assert_eq!(room.hub.hub_rtt_kept(), None);
+    super::release::coordinator_mut(&mut room).routes_mut().rtt_sums = (96, 0);
+    assert_eq!(room.hub.hub_rtt_kept(), Some((96, 0)));
+}
