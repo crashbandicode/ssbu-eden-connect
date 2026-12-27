@@ -87,7 +87,10 @@ fn a_burst_of_twenty_into_a_cut_path_without_the_stream_falls_back_at_the_second
     assert_eq!(room.links(), [(1, 0), (1, 0)]);
     // The eight sealed on the reliable lane arrived once, through the host.
     assert_eq!(got_of(&room, 1, &burst), burst[..DIRECT_WINDOW]);
-    assert_eq!(counts(&room, 0).fallbacks, 1);
+    // One fall-back: the full window's second strike or, at the same deadline, the stall of
+    // the stream copies the ninth and later packets took (whichever the pass reads first).
+    let link = &room.members[0].pairs.links[0];
+    assert_eq!(link.trace.counts.fallbacks + link.stream.counts.stalls, 1);
 }
 
 #[test]
