@@ -198,6 +198,14 @@ mod tests {
     }
 
     #[test]
+    fn sw1_an_unrelated_writer_does_not_hide_a_live_device() {
+        let table = DeviceSerials::new();
+        table.publish(3, 0x1000, 5, 9);
+        table.slots[0].seq.store(1, Ordering::Relaxed);
+        assert_eq!(table.lookup(0x1000, 5), Lookup::Serial(9));
+    }
+
+    #[test]
     fn a_write_in_flight_is_busy_after_the_retry_bound() {
         let table = DeviceSerials::new();
         table.publish(0, 0x1000, 5, 9);
