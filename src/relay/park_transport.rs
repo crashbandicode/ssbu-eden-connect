@@ -1625,6 +1625,46 @@ mod tests {
 
     // Switch events.log 60228788: `close.kept[registry=1]` after a quickplay match.
     #[test]
+    fn sw1_park_waits_for_native_result_even_after_the_last_use_returns() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        let io = r.io(fd).unwrap();
+        let close = r.close_by_game(fd, None).unwrap();
+        drop(io);
+        r.seal(stock).unwrap();
+        assert!(!r.drained(stock).unwrap());
+        assert_eq!(r.retire(stock), Err(Error::Busy));
+        close.finish(false);
+        assert_eq!(r.retire(stock), Err(Error::Uncertain));
+    }
+
+    #[test]
+    fn sw1_only_one_closer_can_claim_a_serial_even_during_abort_or_reuse() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let fd = r.register(stock, Handle::Fd(7)).unwrap();
+        let first = r.close_by_game(fd, None).unwrap();
+        assert!(r.close_serial_by_game(fd.serial()).is_none());
+        first.finish(true);
+        assert!(r.close_serial_by_game(fd.serial()).is_none());
+        let next = r.register(stock, Handle::Fd(7)).unwrap();
+        let held = r.lock().unwrap();
+        assert!(r.close_by_game(fd, None).is_err());
+        drop(held);
+        r.seal(stock).unwrap();
+        let abort = r.next_abort(stock).unwrap().unwrap();
+        let close = r.close_serial_by_game(next.serial()).unwrap();
+        assert!(r.close_serial_by_game(next.serial()).is_none());
+        abort.finish(true);
+        assert!(!r.drained(stock).unwrap());
+        close.finish(true);
+        assert!(r.drained(stock).unwrap());
+    }
+
+    #[test]
     fn game_close_during_another_threads_io_keeps_the_owner_usable_and_closes_the_object() {
         let r = Registry::new();
         let stock = visit(ServiceId::Nintendo, 1);
