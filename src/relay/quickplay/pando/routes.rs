@@ -182,15 +182,13 @@ impl PandoRoutes {
         for slot in &self.mappings { slot.store(0, Release); }
     }
 
-    /// P2 C22 (reference row 8): a NAT-check reply names the external address and the external
-    /// port of the local port it reached. Lock-free.
-    ///
-    /// Ruling 944 B: as the reference (eden-nx bsd.cpp:2550-2574), every NAT-check reply on the
-    /// visit's socket counts, from either NAT server (the latest wins). The secondary may be the
-    /// game's own lookup, whose address the visit never publishes. The caller has already
-    /// checked the reply's form (16 bytes from port 10025 or 10125).
+    /// P2 C22 (reference row 8): a NAT-check reply from one of this visit's NAT addresses names
+    /// the external address and the external port of the local port it reached. Lock-free.
+    /// (Ruling 946 B: with the made-up secondary every reply comes from Pando's own server.)
     pub fn observe_nat(&self, owner: u64, from: Ipv4Addr, local: u16, external: SocketAddrV4) -> bool {
-        if from.is_unspecified() || external.ip().is_unspecified() || !self.owner_is(owner) { return false; }
+        let from = from.to_bits();
+        if from == 0 || external.ip().is_unspecified() || !self.owner_is(owner)
+            || !self.nat.iter().any(|slot| slot.load(Acquire) == from) { return false; }
         self.external.store(OBSERVED | u64::from(external.ip().to_bits()), Release);
         let pair = u32::from(local) << 16 | u32::from(external.port());
         if local != 0 && external.port() != 0 {
@@ -226,6 +224,25 @@ impl PandoRoutes {
     /// `datagram_check` without its class.
     pub fn datagram(&self, owner: u64, address: SocketAddrV4) -> Option<SocketAddrV4> {
         self.datagram_check(owner, address).ok()
+    }
+
+    /// Ruling 946 B, send only: a datagram the game sends to the visit's made-up secondary NAT
+    /// address (`NAT_ALIAS`) goes to the visit's primary NAT server on the SAME port; every other
+    /// datagram is `datagram_check` unchanged. The alias itself never leaves the console: without
+    /// a primary route it is refused as an unusable address. Replies need no translation (the
+    /// game passes no source address to its NAT receive, Main+0xc8650, and files each reply by
+    /// its own type word). Lock-free.
+    pub fn outbound_check(&self, owner: u64, address: SocketAddrV4) -> Result<SocketAddrV4, DatagramMiss> {
+        let address = self.datagram_check(owner, address)?;
+        if *address.ip() != super::NAT_ALIAS { return Ok(address); }
+        let primary = self.read(owner, || {
+            (self.nat[1].load(Acquire) == super::NAT_ALIAS.to_bits()).then(|| Self::address(&self.nat[0])).flatten()
+        });
+        match primary {
+            Some(primary) => Ok(SocketAddrV4::new(primary, address.port())),
+            None if self.owner_is(owner) => Err(DatagramMiss::Address),
+            None => Err(DatagramMiss::Visit),
+        }
     }
 
     /// Parsing a literal can recognize one of the table's own routes; any other literal is the
@@ -784,7 +801,8 @@ mod tests {
         let game = SocketAddrV4::new(retail_ip, 7000);
         let generation = routes.record_mapped_handoff(OWNER, *alias.ip(), alias.port()).unwrap();
         assert_eq!(routes.station_name(OWNER, AUTH_NAME.to_bytes()), Some(pinned_ip));
-        assert_eq!(routes.nat(OWNER, 1), Some(pinned_ip));
+        // Ruling 946 B: one Pando address → the secondary is the made-up alias, never the primary.
+        assert_eq!(routes.nat(OWNER, 1), Some(super::super::NAT_ALIAS));
         assert_eq!(routes.stream_url(OWNER, "https://10.0.5.7:60002/").unwrap().pinned(Some(generation)),
                    Some(SocketAddrV4::new(pinned_ip, alias.port())));
         assert_eq!(routes.stream(OWNER, "198.51.101.9", 7000), None);
@@ -1252,8 +1270,7 @@ mod tests {
     }
 
     /// P2 C22 (reference row 8): the NAT check's observed external address and port mappings
-    /// belong to the visit: read only by it, cleared with it. Ruling 944 B: learned from every
-    /// NAT-check reply, as the reference does, including the secondary's own server.
+    /// belong to the visit: learned only from its NAT addresses, read only by it, cleared with it.
     #[test]
     fn the_observed_external_address_is_the_visits_own_and_ends_with_it() {
         let routes = PandoRoutes::new();
@@ -1261,9 +1278,8 @@ mod tests {
         assert!(!routes.observe_nat(OWNER, NAT1, 50001, seen), "no visit");
         assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
         assert_eq!(routes.external(OWNER), None);
+        assert!(!routes.observe_nat(OWNER, SECURE, 50001, seen), "not a NAT address of the visit");
         assert!(!routes.observe_nat(OWNER + 1, NAT1, 50001, seen), "another visit");
-        assert!(!routes.observe_nat(OWNER, Ipv4Addr::UNSPECIFIED, 50001, seen), "no source");
-        assert_eq!(routes.external(OWNER), None);
         assert_eq!(routes.external(OWNER), None);
         assert!(routes.observe_nat(OWNER, NAT1, 50001, seen));
         assert!(routes.observe_nat(OWNER, NAT2, 50002, SocketAddrV4::new(*seen.ip(), 50002)));
@@ -1284,23 +1300,45 @@ mod tests {
         assert_eq!(routes.external_port(OWNER + 1, 50001), None);
     }
 
-    /// Ruling 944 B: with one Pando address the secondary is unpublished (the game's own lookup).
-    /// Its NAT index is unknown, and a reply from that server still names the visit's external
-    /// address and port, as in the reference.
+    /// Ruling 946 B, send only: a datagram to the made-up secondary goes to the primary NAT
+    /// server on the SAME port (10025 stays 10025, 10125 stays 10125); everything else is
+    /// unchanged; the alias is never sent as a destination.
     #[test]
-    fn a_secondary_from_the_games_own_lookup_is_unpublished_and_its_reply_still_counts() {
+    fn the_nat_alias_is_carried_to_the_primary_nat_server_on_the_same_port() {
+        use super::super::NAT_ALIAS;
+        let at = |ip, port| SocketAddrV4::new(ip, port);
         let routes = PandoRoutes::new();
-        assert!(routes.publish(OWNER, AUTH, [NAT1, Ipv4Addr::UNSPECIFIED]));
-        assert_eq!((routes.nat(OWNER, 0), routes.nat(OWNER, 1)), (Some(NAT1), None));
-        let other = Ipv4Addr::new(192, 0, 2, 77);
-        let seen = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 61234);
-        assert!(routes.observe_nat(OWNER, other, 50001, seen));
-        assert_eq!(routes.external(OWNER), Some(*seen.ip()));
-        assert_eq!(routes.external_port(OWNER, 50001), Some(61234));
-        // The game's own datagrams to and from that server pass the visit check unchanged.
-        let to = SocketAddrV4::new(other, 10125);
-        assert_eq!(routes.datagram(OWNER, to), Some(to));
-        // A station literal naming it keeps its native conversion (no route, no gate).
-        assert_eq!(routes.convert(OWNER, other), Conversion::Refused);
+        assert_eq!(routes.outbound_check(OWNER, at(NAT_ALIAS, 10025)), Err(DatagramMiss::Visit), "no visit");
+        assert!(routes.publish(OWNER, AUTH, [NAT1, NAT_ALIAS]));
+        for port in [10025, 10125] {
+            assert_eq!(routes.outbound_check(OWNER, at(NAT_ALIAS, port)), Ok(at(NAT1, port)));
+        }
+        // Every other destination, the primary included, is the game's own and unchanged.
+        for to in [at(NAT1, 10025), at(NAT1, 10125), at(AUTH, 7000), at(Ipv4Addr::new(198, 51, 100, 4), 7000)] {
+            assert_eq!(routes.outbound_check(OWNER, to), Ok(to));
+        }
+        assert_eq!(routes.outbound_check(OWNER + 1, at(NAT_ALIAS, 10025)), Err(DatagramMiss::Visit), "another visit");
+        assert_eq!(routes.outbound_check(OWNER, at(NAT_ALIAS, 0)), Err(DatagramMiss::Address));
+        // Replies come from the primary server, which is one of the visit's NAT addresses.
+        let seen = at(Ipv4Addr::new(198, 51, 100, 9), 61234);
+        assert!(routes.observe_nat(OWNER, NAT1, 50001, seen));
+        assert!(!routes.observe_nat(OWNER, Ipv4Addr::new(198, 51, 100, 77), 50001, seen), "not a NAT address");
+        assert!(routes.clear(OWNER));
+        assert_eq!(routes.outbound_check(OWNER, at(NAT_ALIAS, 10025)), Err(DatagramMiss::Visit), "withdrawn");
+    }
+
+    /// Ruling 946 B: a visit with a real second Pando address never translates, and a visit
+    /// without a primary route never sends to the alias.
+    #[test]
+    fn the_alias_is_never_sent_without_a_primary_route_or_beside_a_real_second_address() {
+        use super::super::NAT_ALIAS;
+        let at = |ip, port| SocketAddrV4::new(ip, port);
+        let real = PandoRoutes::new();
+        assert!(real.publish(OWNER, AUTH, [NAT1, NAT2]));
+        assert_eq!(real.outbound_check(OWNER, at(NAT2, 10025)), Ok(at(NAT2, 10025)));
+        assert_eq!(real.outbound_check(OWNER, at(NAT_ALIAS, 10025)), Err(DatagramMiss::Address));
+        let alone = PandoRoutes::new();
+        assert!(alone.publish(OWNER, AUTH, [Ipv4Addr::UNSPECIFIED, NAT_ALIAS]));
+        assert_eq!(alone.outbound_check(OWNER, at(NAT_ALIAS, 10025)), Err(DatagramMiss::Address));
     }
 }

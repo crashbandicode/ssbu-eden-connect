@@ -214,6 +214,15 @@ fn pando_datagram(bound: BoundService, address: SocketAddrV4) -> Option<SocketAd
     checked.ok()
 }
 
+/// Ruling 946 B, outgoing only: as `pando_datagram`; a datagram to the visit's made-up secondary
+/// NAT address goes to its primary NAT server on the same port (the alias never leaves the console).
+fn pando_datagram_out(bound: BoundService, address: SocketAddrV4) -> Option<SocketAddrV4> {
+    use crate::relay::quickplay::pando::visit::{StreamNote, STREAM_NOTES};
+    let checked = super::account::pando_outbound(bound, address);
+    STREAM_NOTES.note(checked.map_or_else(StreamNote::datagram_miss, |_| StreamNote::DatagramGame));
+    checked.ok()
+}
+
 pub(super) fn prepare_fixed(bound: BoundService) -> io::Result<()> {
     let mut state = STATE.lock().map_err(|_| io::ErrorKind::Other)?;
     // Pando's fixed datagrams route only through its own route table (send/recv_guest).
@@ -476,9 +485,10 @@ unsafe fn send_guest(
             unsafe { send(fd, data, n, flags | DONTWAIT, &dest, len) }
         };
         // Pando: the lock-free table passes the game's own datagram unchanged (P2 C21); nothing
-        // is translated or looked up.
+        // is looked up. Ruling 946 B: only the made-up secondary NAT address is carried to the
+        // primary NAT server on the same port.
         if bound.service == ServiceId::Pando {
-            return pando_datagram(bound, to).map_or_else(|| refuse(13), send_to);
+            return pando_datagram_out(bound, to).map_or_else(|| refuse(13), send_to);
         }
         return super::account::with_companion(bound, |v| v.datagram(bound, to, false).map(send_to))
             .unwrap_or_else(|| refuse(13));
@@ -894,10 +904,7 @@ unsafe extern "C" fn sdk_recv(
 // The Pia NAT caller supplies two immutable stock names. Other calls can
 // resolve only numeric IPv4 literals, any range (operator order 2026-12-20,
 // coordinator Ruling 502); a name is never looked up, which keeps Nintendo's
-// names away from a private visit. The one exception (Ruling 944 B) is a Pando
-// visit's secondary NAT name without a second Pando address: Pia's NAT start
-// needs two different servers, so that name takes the game's own lookup,
-// unchanged, as the reference does. Preserve SDK ownership
+// names away from a private visit. Preserve SDK ownership
 // of the allocated AddrInfo list so the original FreeAddrInfo can consume it.
 unsafe extern "C" fn sdk_resolve(
     node: *const c_char,
@@ -931,10 +938,11 @@ unsafe extern "C" fn sdk_resolve(
             let Ok(name) = unsafe { CStr::from_ptr(node) }.to_str() else { return 8 };
             super::account::with_companion(bound, |visit| visit.resolve_role(bound, role, name))
         }
-        // Pando: the two qualified NAT literals only; any other name fails.
-        // Ruling 944 B: the primary takes the visit's route; the secondary takes Pando's second
-        // distinct address, and without one the game's own lookup, passed through unchanged
-        // (Pia's NAT start needs two different addresses; eden-nx sfdnsres.cpp:287-308).
+        // Pando: the two qualified NAT literals only, from the visit's table; a name without a
+        // route, or any other name, fails, and nothing is looked up (operator 2026-12-27: no
+        // part of the NAT check goes to Nintendo). Ruling 946 B: the secondary is Pando's second
+        // address, or SSC's made-up `NAT_ALIAS` (only while the primary route exists), which the
+        // fixed send path carries to Pando's own NAT server on the same port.
         // P2 C17: each answer is counted by class (one relaxed add).
         ServiceScope::Private(bound) if bound.service == ServiceId::Pando => {
             use crate::relay::quickplay::pando::{nat_answer, visit::{StreamNote, STREAM_NOTES}, NatAnswer};
@@ -943,15 +951,12 @@ unsafe extern "C" fn sdk_resolve(
                 Some(ALTERNATE_NAT_NAME) => Some(1),
                 _ => None,
             };
+            let primary = super::account::pando_nat(bound, 0);
             let route = index.and_then(|index| super::account::pando_nat(bound, index));
-            match nat_answer(index, route) {
+            match nat_answer(index, primary, route) {
                 NatAnswer::Route(address) => {
                     STREAM_NOTES.note(if index == Some(0) { StreamNote::NatPrimary } else { StreamNote::NatSecondary });
                     Some(address)
-                }
-                NatAnswer::Native => {
-                    STREAM_NOTES.note(StreamNote::NatSecondaryNative);
-                    return unsafe { (retail.resolve)(node, service, hints, result) };
                 }
                 NatAnswer::Refused => {
                     STREAM_NOTES.note(if index.is_some() { StreamNote::NatRoute } else { StreamNote::NatName });

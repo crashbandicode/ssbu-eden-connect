@@ -569,6 +569,14 @@ pub(in crate::runtime::quickplay) fn pando_datagram(
     PROVIDER.routes.datagram_check(bound.key(), address)
 }
 
+/// Fixed UDP send (Ruling 946 B): as `pando_datagram`, and a datagram to the visit's made-up
+/// secondary NAT address goes to its primary NAT server on the same port. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_outbound(
+    bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,
+) -> Result<std::net::SocketAddrV4, crate::relay::quickplay::pando::routes::DatagramMiss> {
+    PROVIDER.routes.outbound_check(bound.key(), address)
+}
+
 /// P2 C22: Pia's NAT-check reply from a NAT address of this visit names the external address
 /// and the external port of `local`. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_observe_nat(
