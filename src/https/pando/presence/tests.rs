@@ -189,3 +189,31 @@ fn the_choice_is_saved_as_a_word_and_anything_else_is_auto() {
     assert_eq!(stored(&root), Choice::Switch);
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// The Switch-only sources this module's rules run in.
+const VISIT_RS: &str = include_str!("../../../runtime/quickplay/pando_visit.rs");
+const ACCOUNT_RS: &str = include_str!("../../../runtime/https_probe/pando_account.rs");
+
+fn between<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
+    let start = source.find(from).unwrap_or_else(|| panic!("{from}"));
+    let length = source[start..].find(to).unwrap_or_else(|| panic!("{to}"));
+    &source[start..start + length]
+}
+
+/// Rulings 994 A1 and 1000: a report never holds a park or a switch. It asks no resolver (a
+/// blocked lookup holds the park's permit until it returns) and goes to the address the visit
+/// pinned for the origin; from the request to park on none starts, so no socket of it enters the
+/// park's census. The game's own teardown after an Online session is no leaving: it sends no
+/// status 0. At a park nothing is sent; the site forgets a report by itself.
+#[test]
+fn a_report_holds_no_park_and_a_return_from_online_is_no_leaving() {
+    let pinned = between(ACCOUNT_RS, "fn request_pinned(", "\n}\n");
+    assert!(pinned.contains("SocketAddrV4::new(host, 443)") && !pinned.contains("resolve"), "no lookup");
+    let report = between(ACCOUNT_RS, "pub(in crate::runtime) fn visit_presence(", "\n}\n");
+    assert!(report.contains("request_pinned(visit, serial, host, &q)") && !report.contains("resolve"));
+    let renew = between(VISIT_RS, "fn renew(", "pub(super) fn retired(");
+    assert!(renew.contains("if jobs.is_none() && !parking {"), "no report starts during a park");
+    assert!(renew.contains("visit.presence.due(now, SHOWN.platform(), false)"));
+    assert!(!renew.contains("TEARDOWN.busy()"), "the teardown after an Online session is not a park");
+    assert!(renew.contains("(super::pando_account_visit(), super::account::pando_auth(bound))"));
+}
