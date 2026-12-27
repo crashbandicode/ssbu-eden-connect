@@ -279,6 +279,8 @@ fn an_idle_stranded_pair_is_collected_again_when_its_traffic_resumes() {
     pair(&mut room, b"lost");
     room.now += ACK_WAIT_MS;
     room.pass();
+    // Ruling 1003 B2: the second strike needs a packet that went only straight.
+    pair(&mut room, b"lost, straight");
     room.now += ACK_WAIT_MS;
     room.pass();
     pair(&mut room, b"after");
