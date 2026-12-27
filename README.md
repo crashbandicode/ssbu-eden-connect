@@ -1,10 +1,18 @@
 # Smash Switch Connect
 
-**v0.2.6.** New: Eden rooms by code. One player creates a room and reads out an eight-character code, the other types it; no address, port or forwarding. We tested the plugin on Switch and in Eden on Linux and Android. We also tested room connections between Linux and Windows; see [Topologies covered](#topologies-covered). Choose where Smash Ultimate goes online: press **L3** with **Online** highlighted (GameCube controller: hold **X + Y**) to switch between Nintendo and OpenSmash Online. Each private service keeps its own save and rating; your Nintendo save is not written. Local Wireless still hosts and joins Eden and OpenSmash v0.5.9 rooms. The Online tile, Quickplay and Battle Arenas clips are from a Nintendo Switch on OpenSmash Online; the other captures are from Eden. [Hardware and Eden results](VALIDATION.md).
+**v0.3.0.** Rooms by code hold more players, gameplay goes straight between players where their networks allow it, and Pando joins Nintendo and OpenSmash as an online service.
+
+- **Room by code.** One player creates a room and reads out an eight-character code, the others type it; no address, port or forwarding. A room made here holds four players. You can also join an Eden room, which holds up to eight. See [Room by code](#room-by-code).
+- **Online services.** Press **L3** with **Online** highlighted (GameCube controller: hold **X + Y**) to move between Nintendo, [Pando](#pando) and OpenSmash Online. Each private service keeps its own save; your Nintendo save is not written.
+- **Local Wireless** still hosts and joins Eden and OpenSmash v0.5.9 rooms.
+
+The Online tile, Quickplay and Battle Arenas clips are from a Nintendo Switch on OpenSmash Online; the other captures are from Eden. [Hardware and Eden results](VALIDATION.md) · [Topologies covered](#topologies-covered)
+
+<!-- OPEN H1: 0.3.0 is not yet run on a Switch. Add the "tested on Switch and in Eden" sentence only after that pass. -->
 
 | Online tile | Switch capture |
 | --- | --- |
-| At Main, highlight **Online** and press **L3** to move to the next service. On a GameCube controller, which has no L3, hold **X and Y** (nothing else) for half a second; the same hold works on every controller. (A GameCube pad reaches the game as L → L, R → R, Z → ZR, C-stick → right stick; it has no ZL.) The line `gc-switch-off` in `online-services.txt` turns the hold off (read at start). Every service other than Nintendo shows its name on the Online card; Nintendo shows nothing. While OpenSmash reports them, the card alternates the name with the players and open rooms in your lobby on that service (with a private code set: only players using that code), for example **12 online, 3 rooms**. On OpenSmash with **Region: Auto**, the region Auto chose takes a turn between the two, for example **Auto: NA East**, and the Region row reads **Region: Auto (NA East)**. Quickplay then uses that service and its own save. Development rows (Eden NSO, Mock OpenSmash Online, your own instances) are enabled by `sd:/ultimate/smash-switch-connect/online-services.txt`. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c13f407c7947f1b735225c9744b0c6b859e90812" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v021-online-count.mp4) |
+| At Main, highlight **Online** and press **L3** to move to the next service. On a GameCube controller, which has no L3, hold **X and Y** (nothing else) for half a second; the same hold works on every controller. (A GameCube pad reaches the game as L → L, R → R, Z → ZR, C-stick → right stick; it has no ZL.) The line `gc-switch-off` in `online-services.txt` turns the hold off (read at start). Every service other than Nintendo shows its name on the Online card; Nintendo shows nothing. While OpenSmash reports them, the card alternates the name with the players and open rooms in your lobby on that service (with a private code set: only players using that code), for example **12 online, 3 rooms**. On OpenSmash with **Region: Auto**, the region Auto chose takes a turn between the two, for example **Auto: NA East**, and the Region row reads **Region: Auto (NA East)**. Pando shows its own counts, for example **33 online** and **27 Eden, 6 Switch** (see [Pando](#pando)). Quickplay then uses that service and its own save. Development rows (Eden NSO, Mock OpenSmash Online, your own instances) are enabled by `sd:/ultimate/smash-switch-connect/online-services.txt`. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c13f407c7947f1b735225c9744b0c6b859e90812" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v021-online-count.mp4) |
 | **Quickplay** — Search, get matched, fight, see Results. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/de042d786757c56cedd09fbcfd6f1332bb5dca4c" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v021-quickplay.mp4) |
 | **Battle Arenas** — Pick a public arena, join, step into the ring, fight. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/935c3169a08235e66bbbda34c4007393c2e2f704" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v021-arena.mp4) |
 | **Private code** — While the service is Nintendo, open the Smash Switch Connect menu (**Start here** below), choose **OpenSmash → Quickplay settings**, select the service, set **Solo: Private code**, choose **Enter private code**, then **Save Solo settings**. Players with the same code are matched with each other. | |
@@ -21,12 +29,91 @@
 | Choose a connection | Eden capture |
 | --- | --- |
 | **Join Eden room / Host Eden room** — Set **Players** to **Eden** for current Eden, or **OpenSmash** for the v0.5.9 Eden-compatible room client. Everyone must use the same profile. [Eden walkthrough](docs/EDEN-ROOMS.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/fa481ad6cdb8a1895226b2e9b05679aceca6dfba" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-profiles.mp4) |
-| **Room by code** (Eden) — Choose **Create room** and tell the other players the code on the status line (eight letters and digits, shown as XXXX-XXXX) before the time beside it runs out (a new code every 5 minutes; the old one still works for 60 seconds), or enter their code under **Room code** and choose **Join**. Capitals and the hyphen are optional; O counts as 0, I and L as 1. The room holds up to four players, and the code keeps working while players are inside. The host takes new players only while its status line is on screen: in this menu, on the Local Wireless room list and in the waiting room; during fighter selection and a match a join waits or ends, so join before the host starts. **Room full** means all four places are taken. **Handing a room over:** the creator of a room with at least one other player can pass it to them before leaving. Hold the Left Stick button for one second in the waiting room and stay until the line reads **Room handed over · you can leave**. One of the other players becomes the host and the rest follow it; they form their lobby again with the new host. The creator's own lobby and a match in progress are not carried over, and a creator that just leaves, or whose console crashes, still ends the room. A room that was handed over keeps its players and takes no new ones: to let more players in, the new host closes the room and creates a new one. It cannot be handed over a second time. **Hand-over did not finish** means nobody took the room; it closes when the creator leaves. **Update required** means the other side runs a build with a different room protocol: both need the same version. The players find each other over the public BitTorrent DHT, or directly on the same network, and the plugin then opens a direct path. With three or four players, the guests also open direct paths to each other; two guests whose networks do not allow one reach each other through the host instead. While it reads **Finding the room…**, **B** cancels. **Could not connect. Check code, version and network.** means something was found under that code but no host answered: either the code is wrong, or it is right and the two networks pass nothing to each other. Check the code first. **No direct path to a player** means the host answered and the connection still could not be completed. In both cases Join/Host with a forwarded port is the way around. The contacts a room learned are kept in `sd:/ultimate/smash-switch-connect/p2p-routing.bin` so the next room starts faster; an empty file `p2p-routing-off` in that folder turns this off. Every player needs an Eden build with rooms by code of the same version, or this plugin. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/e6074c55a1860ed4ae9282e02f5836b51c97e5c2" autoplay muted loop playsinline controls></video><br>[Create a room](docs/media/v026-code-host.mp4)<br><video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/90a7a4dfcfe4c9a4c1c447c26c6cb024c55c1d1e" autoplay muted loop playsinline controls></video><br>[Join by code](docs/media/v026-code-join.mp4) |
+| **Room by code** — Choose **Create room** and read out the code, or type a friend's code and choose **Join**. [Details](#room-by-code) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/e6074c55a1860ed4ae9282e02f5836b51c97e5c2" autoplay muted loop playsinline controls></video><br>[Create a room](docs/media/v026-code-host.mp4)<br><video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/90a7a4dfcfe4c9a4c1c447c26c6cb024c55c1d1e" autoplay muted loop playsinline controls></video><br>[Join by code](docs/media/v026-code-join.mp4) |
 | **OpenSmash → Join private host** — On PC, choose **Host**, then create a Local Wireless room. Enter the PC’s IPv4 and port (default **39420**) on the plugin. Request the room in Smash. The PC host approves. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/20e6b9445e4fd02acd777842f6c7059ffedd0ed5" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-private-join.mp4)<br><details><summary>OpenSmash PC host result</summary><img src="docs/media/opensmash-pc-host-result.jpg" alt="Mario first, Meta Knight second"></details> |
 | **OpenSmash → Host for OpenSmash** — Choose a port and create a Local Wireless room. On PC, choose **Join**, enter the host address and port, then request the room in Smash. Approve the challenger. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/20bda896522eb1afe3609760528ee64f91ce75ce" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-private-host.mp4)<br><details><summary>OpenSmash PC guest result</summary><img src="docs/media/opensmash-pc-guest-result.jpg" alt="Simon first, Link second"></details> |
 | **Account** — Enter an email and masked password with the native keyboards or supply the file below. Private rooms need no account. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c4c19d241a2c0963f6732cf2df2a55e8ded73be0" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-account.mp4) |
 
 *Eden captures from `17dd7147`, December 14, 2026; the two Room by code clips from the v0.2.6 release file, December 23, 2026 (the codes on them belong to closed rooms). PC result stills are from OpenSmash v0.5.9.*
+
+### Room by code
+
+Create a room or join one with its code. Both are in the SSC menu under **Room by code**.
+
+**Create and join**
+
+- The code is eight letters and digits, shown as XXXX-XXXX. A new one appears every 5 minutes; the old one still works for 60 seconds.
+- To join, type it under **Room code** and choose **Join**. Capitals and the hyphen are optional; O counts as 0, I and L as 1.
+- While it reads **Finding the room…**, **B** cancels.
+- The host takes new players only while its status line is on screen: in this menu, on the Local Wireless room list and in the waiting room. Join before the host starts.
+
+**Who fits**
+
+- A room created here holds four players. You can also join a room an Eden player created, which holds up to eight. **Room full** means every place is taken.
+- Everyone needs 0.3.0: this plugin, or an Eden build with rooms by code. **Update required** means the other side has a different room version.
+
+<!-- OPEN R2: what a 0.2.x player sees when joining. -->
+<!-- OPEN A2: an SSC player in an Eden room of more than four has not been run. -->
+
+**How players connect**
+
+- Players find each other on the public BitTorrent DHT, or directly on the same network, then open a direct path.
+- Gameplay goes straight between two players who can connect directly.
+- Two guests who cannot connect directly reach each other through the room creator, or through a third guest who offered to help.
+- To offer, turn on **Let other players in this room connect through me** on the **Room by code** page. It is off by default and uses up to about 0.6 Mbit/s up and down. You cannot read or change what you carry.
+
+<!-- OPEN G5: live check of direct gameplay. -->
+<!-- OPEN G7: the third-guest option is still being built. -->
+<!-- OPEN SH1: two guests behind the same router. -->
+
+**Leaving**
+
+- The room closes for everyone when its creator leaves or the console crashes. The others read **Room closed**.
+- An Eden creator can instead hand the room over, with a pause of about a second. An SSC player can become the new host. Lobbies and a match in progress are not carried over, and a room is handed over only once.
+- If a hand-over fails, the players who stay read **This room can't take new players anymore.** Create a new room to add people.
+
+<!-- OPEN C15: hand-over in a room with Eden and SSC players. -->
+
+**If it does not connect**
+
+- **Could not connect. Check code, version and network.** Check the code first. If it is right, the two networks pass nothing to each other.
+- **No direct path to a player** means the host answered but the connection could not be completed.
+- Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT. Use Join/Host with a forwarded port instead.
+
+Room contacts are saved in `sd:/ultimate/smash-switch-connect/p2p-routing.bin` so the next room starts faster. An empty file `p2p-routing-off` in that folder turns this off.
+
+## Pando
+
+Pando is an online service next to Nintendo and OpenSmash. It has Quickplay and Battle Arenas: list, join, join by Arena ID and create.
+
+**Sign in once, from a PC**
+
+1. In the SSC menu, open **Account**. Go back and open it again to switch between the OpenSmash and Pando pages.
+2. On the Pando page choose **Sign in**.
+3. On the PC, run the helper (Python 3, nothing to install):
+   - Switch: `python3 tools/pando_sign_in.py http://<the address the Switch shows>`
+   - Eden: `python3 tools/pando_sign_in.py --eden <Eden's sdmc folder>`
+4. Sign in on the page your browser opens. The console keeps the sign-in until you choose **Sign out**.
+
+Until you are signed in, **L3** shows **No Pando account** and moves on.
+
+**Good to know**
+
+- The Online card shows how many are playing: **33 online**, or **27 Eden, 6 Switch**.
+- **Shown on Pando as** on the Pando account page sets what Pando lists you as: **Auto**, **Eden** or **Switch**.
+- Switch and Eden players are not kept apart.
+- An arena ends for everyone when its host leaves. That is how the game's arenas work on Pando.
+
+<!-- OPEN P2: a full arena fight to Results. -->
+<!-- OPEN P6: check of the Shown on Pando as row on the Pando site. -->
+<!-- CLIP SLOT: Pando Quickplay and arenas. -->
+
+<details>
+<summary>How the Pando sign-in is kept</summary>
+
+The helper waits at most five minutes, checks that the answer belongs to this sign-in, and hands only the account's access bearer to that one seat; the seat takes it once. Cookies stay in the browser. The bearer is saved sealed, like the OpenSmash session, in `smash-switch-connect/pando/session.bin`. Use trusted Wi-Fi for the Switch address.
+
+</details>
 
 <details>
 <summary>Install, upgrade or remove</summary>
@@ -50,9 +137,9 @@ For an **Eden-compatible room** on OpenSmash for Windows, open **Settings → Ad
 
 Both routes use Smash’s normal request and approval. When both fighters are ready, the host presses **L+R**. Use the game’s room exit to leave. Ordinary Local Wireless and Nintendo online play keep their native connections.
 
-**Unsupported in v0.2.6**
+**Unsupported in v0.3.0**
 
-- Battle Arenas on the private services: joining through the arena list is validated on the mock and on official OpenSmash, with a match to Results. Joining by Arena ID is not validated.
+- Battle Arenas on OpenSmash: joining through the arena list is validated on the mock and on official OpenSmash, with a match to Results. Joining by Arena ID is not validated there.
 - Idle seats: the game disconnects a seat that sends no input for inactivity. CPU Pilot v0.2.8 can drive a PC (OpenSmash) seat as well as the Switch.
 - Rollback. Matches use delay-based play.
 - Current Eden and OpenSmash players in the same room.
@@ -99,7 +186,7 @@ For example, in a four-player room where the host and two guests stay and the fo
 
 <details><summary>Who a room trusts (private rooms)</summary>
 
-In this build, a planned handover still needs a majority of the players who last confirmed the room. Rooms created by code now carry a separate policy for private rooms. Once the exception is enabled, a live host that chooses to hand over can use a majority of the players staying in the room only if the previous majority is unavailable. This does not let players replace a host that crashed.
+This applies when an Eden creator hands a room over and SSC players are in it. A planned handover needs a majority of the players who last confirmed the room. Rooms created by code now carry a separate policy for private rooms. Once the exception is enabled, a live host that chooses to hand over can use a majority of the players staying in the room only if the previous majority is unavailable. This does not let players replace a host that crashed.
 
 The exception puts more trust in the outgoing host. A modified host could misrepresent who stayed or hand the room to two people. Ranked or public rooms would keep the stricter rule.
 
@@ -107,20 +194,9 @@ The protection against two hosts admitting players at once assumes that each pla
 
 </details>
 
-<details><summary>Pando sign-in (in progress, not in a release yet)</summary>
-
-Sign a seat in to Pando once from your PC; the seat keeps it across restarts until you sign out. Start the Pando sign-in on the seat, then run on the PC (Python 3, nothing to install):
-
-- Switch: `python3 tools/pando_sign_in.py http://<the address the Switch shows>`
-- Eden: `python3 tools/pando_sign_in.py --eden <Eden's sdmc folder>`
-
-Your browser opens Pando's sign-in page. The helper waits at most five minutes, checks that the answer belongs to this sign-in, and hands only the account's access bearer to that one seat; the seat takes it once. Cookies stay in the browser. The seat saves the bearer sealed like the OpenSmash session, in `smash-switch-connect/pando/session.bin`. Use trusted Wi-Fi for the Switch address. Tests (local fixture only): `python3 -I tools/test_pando_sign_in.py`.
-
-</details>
-
 ## Topologies covered
 
-Rooms by code in v0.2.6, run on December 23, 2026. Each row says what was run and how it went. Each count is for room joins. “Eden” means a build with room codes unless marked upstream. The [test results](VALIDATION.md) identify the builds. Rows marked *library* used the room connection code without the game.
+These are the v0.2.6 runs of December 23, 2026, with two players per room. Each row says what was run and how it went. Each count is for room joins. “Eden” means a build with room codes unless marked upstream. The [test results](VALIDATION.md) identify the builds. Rows marked *library* used the room connection code without the game.
 
 | Between | What was run | Result |
 | --- | --- | --- |
@@ -131,7 +207,7 @@ Rooms by code in v0.2.6, run on December 23, 2026. Each row says what was run an
 | Nintendo Switch and a second Android phone | Switch hosting once | 1 of 1 connected |
 | Phone on mobile data and Eden on a Linux computer | Each hosting once | 2 of 2 connected |
 | Linux and Windows | Windows Eden and the Linux room test tool, each hosting once (no game running) | 2 of 2 connected |
-| Symmetric NAT on one side, endpoint-independent mapping on the other, with open and with address-restricted filtering (*library*, **simulated** in network namespaces on one computer) | Both hosting directions, two rooms per case | 8 of 8 connected. Each time the other side learned the changed port, verified the player behind it and used it. No relay. |
+| Symmetric NAT on one side, endpoint-independent mapping on the other, with open and with address-restricted filtering (*library*, **simulated** in network namespaces on one computer) | Both hosting directions, two rooms per case | 8 of 8 connected. Each time the other side learned the changed port, verified the player behind it and used it. No relay (v0.2.6 had none). |
 | One known DHT contact, every default bootstrap server silenced (*library*) | Five rooms with the guest holding the contact, five with the host | 10 of 10 connected |
 | Stock upstream Eden v0.2.1 for Linux | See below | All connected |
 
@@ -139,7 +215,9 @@ Rooms by code in v0.2.6, run on December 23, 2026. Each row says what was run an
 
 **Not covered, or not measured**
 
-- Symmetric or port-restricted NAT on both sides. This is expected not to connect: there is no relay. Join/Host with a forwarded port is the way around.
+- Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT. Join/Host with a forwarded port is the way around.
+- Port-restricted NAT on both sides was not measured.
+- 0.3.0 rooms of more than two players, direct gameplay and connections through another player are not in this table. <!-- OPEN R1: add 0.3.0 rows from the release runs. -->
 - The phone carrier's NAT type was not measured.
 - On one of our test computers, two emulator windows running on that same computer did not connect to each other (4 of 4). This is that one machine: players on the same network connect, as the table shows, and two windows on another computer did too.
 

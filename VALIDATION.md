@@ -1,5 +1,26 @@
 # Hardware and Eden validation
 
+## v0.3.0
+
+No results are recorded here yet. <!-- OPEN R1: fill from the release candidate runs; name the release file, its size and SHA-256. -->
+
+| Row | Result |
+| --- | --- |
+| Room of four: plugin creates, Eden players join, match to Results | |
+| Room of up to eight: Eden creates, plugin joins | |
+| Gameplay straight between players, plugin and Eden, match to Results | |
+| Pair that cannot connect directly: through the room creator | |
+| Pair that cannot connect directly: through a third guest who turned it on | |
+| Plugin creator leaves: the room closes for everyone | |
+| Eden creator hands over, plugin player stays | |
+| Two guests behind the same router | |
+| Internet: three players, with a VPN exit and a phone | |
+| Nintendo Switch pass of the release file | |
+| Pando: sign-in, Quickplay, match to Results | |
+| Pando arenas: list, join, join by ID, create, fight to Results | |
+| Pando player counts and Shown on Pando as | |
+| Local Wireless after a Pando visit | |
+
 ## December 23, 2026 · v0.2.6
 
 0.2.6 adds Eden rooms by code: **Room by code → Create room** shows a code of eight letters and digits as XXXX-XXXX, **Join** takes it in capitals or small letters, with or without the hyphen, O for 0 and I or L for 1. The players find each other on the public BitTorrent DHT or on the same network, open a direct UDP path and verify each other with Eden's handshake; the Eden room then runs on that path with two places.
