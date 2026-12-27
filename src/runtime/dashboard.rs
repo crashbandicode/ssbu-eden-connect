@@ -490,7 +490,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
                     editor::request(crate::form_input::ROOM_FIELDS[nav.index]);
                 }
                 Page::Account=>{
-                    editor::request(crate::form_input::ACCOUNT_ACTIONS[nav.index]);
+                    // The painted row is nav.index + 2 (`row_color`); the tests press rows by it.
+                    editor::request(crate::form_input::account_action(nav.index + 2));
                 }
                 Page::Code=>{
                     editor::request(crate::form_input::CODE_ACTIONS[nav.index]);

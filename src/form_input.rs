@@ -123,11 +123,15 @@ impl Route {
 }
 
 /// The route of `action` on the page now shown, while a private visit does or does not own the
-/// editor.
-pub(crate) fn route(action: u8, _pando_page: bool, private_owner: bool) -> Route {
+/// editor. "Shown on Pando as" comes first: it only writes SSC's own choice file and two
+/// atomics, so it works while Pando's visit is live, which is when its report is sent
+/// (Ruling 994 A4). Every other request keeps the visit's ownership.
+pub(crate) fn route(action: u8, pando_page: bool, private_owner: bool) -> Route {
+    if pando_page && action == Action::Email as u8 { return Route::PandoShownAs; }
     if private_owner && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
         return Route::Owned;
     }
+    if pando_page && action == Action::AccountPassword as u8 { return Route::PandoHelperNote; }
     Route::Editor
 }
 
