@@ -74,7 +74,7 @@ pub(crate) struct StreamCounts {
     pub(crate) acks: u32,
     /// The core's hold count for this pair (`stream_holds`), read when the line is written.
     pub(crate) holds: u32,
-    /// Ruling 1006 B8: copies sealed for this pair's volunteer route (DATA only).
+    /// Ruling 1006 B8: copies sealed for this pair's volunteer route (DATA only; also in sent).
     pub(crate) via_sent: u32,
     /// Copies that came by the volunteer and were handed to the room (DATA only).
     pub(crate) via_received: u32,

@@ -1769,13 +1769,27 @@ impl Inbox {
     }
 
     fn keep_own(&self, queue: &mut Queue, from: SocketAddrV4, datagram: &[u8]) -> bool {
-        if queue.held.len() >= HELD { return false; }
+        if queue.held.len() >= HELD {
+            // Ruling 1006 C1 keeps the gameplay envelopes this member carries in this lane.
+            // They stay source-only candidates: our own packet takes the newest one's place.
+            let (held, nonces) = (&mut queue.held, &queue.nonces);
+            let Some(at) = held.iter().rposition(|(_, kept)| Self::carried(nonces, kept)) else { return false };
+            let _ = held.remove(at);
+            self.missed();
+        }
         if queue.held.len() + queue.transit.len() >= HELD {
             let _ = queue.transit.pop_back();
             self.missed();
         }
         queue.held.push_back((from, datagram.into()));
         true
+    }
+
+    /// Whether kept is a class Stream envelope held for forwarding: one under a grant this
+    /// member is no endpoint of.
+    fn carried(nonces: &[Nonce; NONCES], kept: &[u8]) -> bool {
+        kept.get(6) == Some(&(FrameClass::Stream as u8))
+            && participant::nonce_of(kept).is_some_and(|nonce| !nonces.iter().any(|known| known[..] == *nonce))
     }
 
     fn transit(&self) -> Option<(SocketAddrV4, Box<[u8]>)> {
@@ -4021,6 +4035,8 @@ impl Pairs {
         let Some((far, relay)) = carrier.route().filter(|(far, _)| far == member) else { return false };
         let Some((pair, leg)) = ends(links, &far, &relay) else { return false };
         let Some((to, wire)) = carrier.seal_stream((&mut pair.session, &mut leg.session), (roster, consent), copy, now) else { return false };
+        // A copy by the volunteer is a stream copy sent, as in Eden's line: counted in both.
+        bump(&mut pair.stream.counts.sent);
         bump(&mut pair.stream.counts.via_sent);
         if leg.permits(to, false) { send(Path::Via(to), wire); }
         true
