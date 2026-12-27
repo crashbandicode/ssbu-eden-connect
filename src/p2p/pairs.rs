@@ -3833,7 +3833,7 @@ impl Pairs {
     pub(crate) fn route(&mut self, wire: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<bool> {
         if wire.first() != Some(&PACKET) { return None; }
         let route = RoomAddressing::endpoints(wire)?;
-        if route.broadcast { return None; }
+        if route.broadcast { return self.stream(wire, now, send); }
         let index = self.links.iter().position(|link| link.address == Some(*route.to.ip()))?;
         // A link on the host path whose pair holds a proved relay route (step S4). A link
         // on its direct route never takes this branch.
