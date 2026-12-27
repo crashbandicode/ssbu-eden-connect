@@ -4845,7 +4845,7 @@ mod tests {
         room.join(1);
         room.join(2);
         room.settle();
-        room.now += PROVE_MS + 1;
+        room.now += u64::from(PROVE_MS) + 1;
         room.settle();
         assert_eq!(room.links(), [(1, 0), (1, 0)]);
         let mut sent = 0;
