@@ -1,10 +1,25 @@
 //! P2 C22: the Pando host's certificate key pin. The visit's own WebSocket TLS (auth and
 //! Secure streams) keeps its cleared verification; after the handshake the SHA-256 of the
-//! server certificate's SubjectPublicKeyInfo must equal `PANDO_KEY_PIN`, else the connection
-//! closes. Pure: parses the certificate the SSL service returned, no allocation.
+//! server certificate's SubjectPublicKeyInfo must be one of the Pando host's pinned keys, else
+//! the connection closes. Pure: parses the certificate the SSL service returned, no allocation.
+//!
+//! P2 C23: the host presents a certificate chosen by the TLS server name. The game's auth URL
+//! carries the retail auth name, which is sent as SNI (Eden `ssl_backend_openssl.cpp` SetHostName;
+//! a console sends SNI for a name too): that certificate's key is `PANDO_KEY_PIN`. A Secure URL
+//! may carry an IPv4 literal (`routes.rs` `stream`): no name for SNI on a console, the literal
+//! under Eden, and the host answers both with its default certificate, `PANDO_LITERAL_KEY_PIN`.
+//! Both were measured on the pinned endpoint by `trace-c20/seat/sni_check.py` (KEYPIN-BUFFER.md).
 
-/// SHA-256 of the Pando host's public key (SubjectPublicKeyInfo DER). A public value.
+/// SHA-256 of the key (SubjectPublicKeyInfo DER) the Pando host presents for the game's auth
+/// name. A public value.
 pub const PANDO_KEY_PIN: [u8; 32] = [
+    0x1c, 0xf4, 0x94, 0x9d, 0x7e, 0x7e, 0x77, 0x4e, 0x7a, 0x08, 0x8c, 0x95, 0x3a, 0xd5, 0x89, 0x03,
+    0x14, 0xe2, 0x4f, 0x16, 0x3c, 0x0c, 0x25, 0x0c, 0x96, 0x00, 0xa5, 0x22, 0x0e, 0xc2, 0xef, 0x97,
+];
+
+/// SHA-256 of the key of the Pando host's default certificate (no SNI, or an IPv4 literal as
+/// SNI): what a Secure WebSocket on a literal sees. A public value.
+pub const PANDO_LITERAL_KEY_PIN: [u8; 32] = [
     0xd8, 0xfb, 0x79, 0x25, 0x0a, 0x8e, 0x4a, 0x63, 0xa1, 0x0b, 0x3b, 0xd7, 0x70, 0x7b, 0xa7, 0x84,
     0xed, 0x80, 0x83, 0x90, 0xd9, 0x3c, 0x97, 0x9f, 0x60, 0x28, 0xbd, 0x18, 0xad, 0xe2, 0xe8, 0x72,
 ];
@@ -55,11 +70,80 @@ pub fn public_key_info(der: &[u8]) -> Option<&[u8]> {
 /// Whether the handshake's server certificate carries the pinned public key.
 /// `digest` is SHA-256 (the SSL-side `https::store::digest`).
 pub fn key_pinned(buffer: &[u8], digest: impl Fn(&[u8]) -> [u8; 32]) -> bool {
-    key_matches(buffer, digest, &PANDO_KEY_PIN)
+    key_in(buffer, digest, &[PANDO_KEY_PIN, PANDO_LITERAL_KEY_PIN])
 }
 
+fn key_in(buffer: &[u8], digest: impl Fn(&[u8]) -> [u8; 32], pins: &[[u8; 32]]) -> bool {
+    leaf(buffer).and_then(public_key_info).is_some_and(|key| pins.contains(&digest(key)))
+}
+
+#[cfg(test)]
 fn key_matches(buffer: &[u8], digest: impl Fn(&[u8]) -> [u8; 32], pin: &[u8; 32]) -> bool {
-    leaf(buffer).and_then(public_key_info).is_some_and(|key| digest(key) == *pin)
+    key_in(buffer, digest, &[*pin])
+}
+
+/// The SSL service's "would block": the non-blocking handshake has not finished.
+pub const WOULD_BLOCK: u32 = 0x1987b;
+
+/// The certificate bytes one handshake call left in the buffer (P2 C23). The call's reported
+/// size when it reported one; otherwise the span the content frames itself, a DER leaf or a
+/// chain (header, entries, data), because on a console in non-blocking mode the buffer "will be
+/// only filled in once" and the call that returns success "will generally be empty" (libnx
+/// `ssl.h:551`), so the filling call need not be the one that reports. The caller clears the
+/// buffer's head before a connection's first call, so content found later is this handshake's.
+pub fn delivered(buffer: &[u8], size: u32, count: u32) -> Option<&[u8]> {
+    if size > 0 && count > 0 {
+        if let Some(reported) = buffer.get(..size as usize) { return Some(reported); }
+    }
+    let word = |at: usize| buffer.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    if buffer.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default())) == Some(CHAIN_MAGIC) {
+        let count = word(8)?;
+        if count == 0 || count > 64 { return None; }
+        let mut end = 16 + count * 8;
+        for i in 0..count {
+            let (size, offset) = (word(16 + i * 8)?, word(20 + i * 8)?);
+            end = end.max(offset.checked_add(size)?);
+        }
+        return buffer.get(..end);
+    }
+    match element(buffer)? { (0x30, whole, _) => Some(whole), _ => None }
+}
+
+/// What a connection's handshake calls delivered so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen { Nothing, Matched, Other }
+
+impl Seen {
+    pub const fn code(self) -> u8 { match self { Self::Nothing => 0, Self::Matched => 1, Self::Other => 2 } }
+    pub const fn from_code(code: u8) -> Self { match code { 1 => Self::Matched, 2 => Self::Other, _ => Self::Nothing } }
+}
+
+/// One handshake call's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Not finished: keep this state for the connection's next call.
+    Pending(Seen),
+    /// The service failed the handshake itself; its result goes back unchanged.
+    Failed,
+    /// The handshake finished: `Some(true)` only when a delivered certificate passed the check on
+    /// some call and none failed it; `None` when no call ever delivered a certificate.
+    Succeeded(Option<bool>),
+}
+
+/// Fold one call into the connection's state. `checked` is the check's verdict on the
+/// certificate this call delivered (None: it delivered none). A failed certificate is never
+/// overwritten by a later one.
+pub fn step(seen: Seen, rc: u32, checked: Option<bool>) -> Step {
+    let seen = match (seen, checked) {
+        (_, Some(false)) | (Seen::Other, _) => Seen::Other,
+        (_, Some(true)) => Seen::Matched,
+        (seen, None) => seen,
+    };
+    match rc {
+        0 => Step::Succeeded(match seen { Seen::Nothing => None, Seen::Matched => Some(true), Seen::Other => Some(false) }),
+        WOULD_BLOCK => Step::Pending(seen),
+        _ => Step::Failed,
+    }
 }
 
 #[cfg(test)]
@@ -126,9 +210,97 @@ mod tests {
         assert_eq!(tls.matches("#[skyline::hook(").count(), 7);
     }
 
+    /// P2 C23 (sni_check.py on the pinned endpoint): the key for the game's auth name (its SNI)
+    /// differs from the default certificate's key (no SNI, or an IPv4 literal as SNI).
     #[test]
-    fn the_pin_is_the_kept_chains_leaf_key() {
-        assert_eq!(PANDO_KEY_PIN.to_vec(), bytes("d8fb79250a8e4a63a10b3bd7707ba784ed808390d93c979f6028bd18ade2e872"));
+    fn the_pins_are_the_auth_name_key_and_the_default_certificates_key() {
+        assert_eq!(PANDO_KEY_PIN.to_vec(), bytes("1cf4949d7e7e774e7a088c953ad5890314e24f163c0c250c9600a5220ec2ef97"));
+        assert_eq!(PANDO_LITERAL_KEY_PIN.to_vec(), bytes("d8fb79250a8e4a63a10b3bd7707ba784ed808390d93c979f6028bd18ade2e872"));
+        assert_ne!(PANDO_KEY_PIN, PANDO_LITERAL_KEY_PIN);
+    }
+
+    #[test]
+    fn either_pinned_key_passes_and_no_other() {
+        let leaf_der = bytes(LEAF);
+        let key: [u8; 32] = bytes(KEY).try_into().unwrap();
+        let mut other = key;
+        other[0] ^= 1;
+        for pins in [[key, other], [other, key]] {
+            assert!(key_in(&leaf_der, D, &pins) && key_in(&chain(&[&leaf_der]), D, &pins));
+        }
+        assert!(!key_in(&leaf_der, D, &[other, PANDO_KEY_PIN]));
+    }
+
+    /// The certificate as a call leaves it: raw DER or chain, reported or only in the content.
+    #[test]
+    fn a_delivered_certificate_is_found_reported_or_by_its_content() {
+        let leaf_der = bytes(LEAF);
+        let wrapped = chain(&[&leaf_der, &[0x30, 0x03, 0x02, 0x01, 0x01]]);
+        for form in [&leaf_der, &wrapped] {
+            let mut buffer = vec![0u8; 4096];
+            buffer[..form.len()].copy_from_slice(form);
+            assert_eq!(delivered(&buffer, form.len() as u32, 1), Some(form.as_slice()), "reported");
+            assert_eq!(delivered(&buffer, 0, 0), Some(form.as_slice()), "content only");
+            assert_eq!(leaf(delivered(&buffer, 0, 0).unwrap()), Some(leaf_der.as_slice()));
+        }
+        assert_eq!(delivered(&[0u8; 64], 0, 0), None, "a cleared buffer delivers nothing");
+        assert_eq!(delivered(&leaf_der[..100], 0, 0), None, "a truncated leaf delivers nothing");
+        let mut cut = wrapped.clone();
+        cut.truncate(wrapped.len() - 1);
+        assert_eq!(delivered(&cut, 0, 0), None, "a truncated chain delivers nothing");
+        // A reported size past the buffer (Eden's truncated write) falls back to the content.
+        assert_eq!(delivered(&leaf_der[..100], 900, 1), None);
+    }
+
+    /// The handshake calls of one connection, as `checked_handshake` folds them.
+    fn run(calls: &[(u32, &[u8], u32, u32)], pin: &[u8; 32]) -> Vec<Step> {
+        let mut seen = Seen::Nothing;
+        calls.iter().map(|&(rc, buffer, size, count)| {
+            let checked = delivered(buffer, size, count).map(|der| key_matches(der, D, pin));
+            let step = step(seen, rc, checked);
+            if let Step::Pending(next) = step { seen = next; } else { seen = Seen::Nothing; }
+            step
+        }).collect()
+    }
+
+    /// Console, non-blocking: the certificate arrives on a call that would block; the call that
+    /// succeeds leaves the buffer empty. The earlier verdict decides.
+    #[test]
+    fn a_certificate_filled_on_an_earlier_call_decides_the_successful_call() {
+        let leaf_der = bytes(LEAF);
+        let pin: [u8; 32] = bytes(KEY).try_into().unwrap();
+        let mut filled = vec![0u8; 2048];
+        filled[..leaf_der.len()].copy_from_slice(&leaf_der);
+        let empty = vec![0u8; 2048];
+        // Empty after success (cleared), or untouched since the filling call.
+        for last in [&empty, &filled] {
+            let steps = run(&[(WOULD_BLOCK, &empty[..], 0, 0), (WOULD_BLOCK, &filled[..], 0, 0), (0, &last[..], 0, 0)], &pin);
+            assert_eq!(steps[1], Step::Pending(Seen::Matched));
+            assert_eq!(steps[2], Step::Succeeded(Some(true)));
+        }
+        let wrapped = chain(&[&leaf_der]);
+        let steps = run(&[(WOULD_BLOCK, &wrapped[..], 0, 0), (0, &empty[..], 0, 0)], &pin);
+        assert_eq!(steps[1], Step::Succeeded(Some(true)), "chain form");
+        // Another key on the filling call stays failed even if a later call shows the pinned one.
+        let mut other = pin;
+        other[5] ^= 1;
+        let steps = run(&[(WOULD_BLOCK, &filled[..], 0, 0), (0, &empty[..], 0, 0)], &other);
+        assert_eq!(steps[1], Step::Succeeded(Some(false)));
+        assert_eq!(step(Seen::Other, 0, Some(true)), Step::Succeeded(Some(false)));
+        // Eden: the successful call itself fills and reports.
+        let steps = run(&[(WOULD_BLOCK, &empty[..], 0, 0), (0, &filled[..], leaf_der.len() as u32, 1)], &pin);
+        assert_eq!(steps[1], Step::Succeeded(Some(true)));
+    }
+
+    #[test]
+    fn a_handshake_that_never_delivered_a_certificate_ends_closed() {
+        let pin: [u8; 32] = bytes(KEY).try_into().unwrap();
+        let empty = vec![0u8; 2048];
+        let steps = run(&[(WOULD_BLOCK, &empty[..], 0, 0), (WOULD_BLOCK, &empty[..], 0, 0), (0, &empty[..], 0, 0)], &pin);
+        assert_eq!(steps[2], Step::Succeeded(None));
+        assert_eq!(step(Seen::Matched, 0x1234, None), Step::Failed, "a service failure passes through");
+        assert_eq!((0..3).map(|c| Seen::from_code(Seen::from_code(c).code())).collect::<Vec<_>>(),
+            [Seen::Nothing, Seen::Matched, Seen::Other]);
     }
 
     #[test]

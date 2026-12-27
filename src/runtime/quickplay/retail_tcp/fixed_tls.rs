@@ -81,6 +81,7 @@ pub(super) fn drained(bound: BoundService) -> bool {
 type Destroy = unsafe extern "C" fn(*mut c_void) -> u32;
 pub(super) unsafe fn destroy(call: Destroy, pointer: *mut c_void, resource: Resource) -> u32 {
     let Ok(ticket) = begin_close(resource) else { return SSL_ERROR };
+    if let Resource::Connection(connection) = resource { sdk::forget_certificate(connection); }
     let result = unsafe { call(pointer) };
     finish_close(ticket, result == 0);
     result
@@ -151,18 +152,15 @@ fn pando_websocket() -> bool {
 /// P2 C22: the same native handshake (the title's own call, with its certificate buffer when it
 /// supplied one); then the server certificate's public key must be the Pando host's pinned key,
 /// else the handshake fails as a pin mismatch and curl closes the connection. Counted by class
-/// (one relaxed add); no lock, no log text.
+/// (one relaxed add); no lock, no log text. P2 C23: the certificate may arrive on an earlier
+/// non-blocking call than the one that succeeds; the verdict is the connection's, written once
+/// when the handshake ends. A handshake that never delivered a certificate also fails (no line).
 unsafe fn pando_handshake(conn: *mut c_void, size: *mut u32, count: *mut u32) -> u32 {
     use crate::relay::quickplay::pando::{key_pin, visit::{StreamNote, STREAM_NOTES}};
-    let checked = std::cell::Cell::new(None);
-    let rc = unsafe {
-        sdk::retail_checked_handshake(conn, size, count, &|der| {
-            let pinned = key_pin::key_pinned(der, crate::https::store::digest);
-            checked.set(Some(pinned));
-            pinned
-        })
+    let (rc, verdict) = unsafe {
+        sdk::retail_checked_handshake(conn, size, count, &|der| key_pin::key_pinned(der, crate::https::store::digest))
     };
-    match checked.get() {
+    match verdict {
         Some(true) => STREAM_NOTES.note(StreamNote::TlsKey),
         Some(false) => STREAM_NOTES.note(StreamNote::TlsKeyMismatch),
         None => {}
