@@ -638,6 +638,7 @@ enum {
     EDEN_ROOM_M3B_ROUTE_REPORT_KIND = 15, EDEN_ROOM_M3B_RELAY_RELEASE_KIND = 16,
     EDEN_ROOM_M3B_ROUTE_REPORT = 74, EDEN_ROOM_M3B_RELAY_RELEASE = 72,
     EDEN_ROOM_M3B_RELAY_PROOF = 1, EDEN_ROOM_M3B_RELAY_CONTROL = 2, EDEN_ROOM_M3B_RELAY_DATA = 3,
+    EDEN_ROOM_M3B_RELAY_STREAM = 4,
 };
 typedef struct eden_room_m3b_relay_pool eden_room_m3b_relay_pool;
 typedef struct eden_room_m3b_relay_consent eden_room_m3b_relay_consent;
@@ -687,6 +688,18 @@ uint32_t eden_room_m3b_relay_allocate(eden_room_m3b_relay_pool*, const uint8_t e
 uint32_t eden_room_m3b_relay_allocate_reported(eden_room_m3b_relay_pool*, const uint8_t endpoints[2][16],
     const eden_room_m3b_relay_option*, size_t count, const eden_room_m3b_relay_standby*, uint64_t now,
     eden_room_v3_entropy, void* entropy_context, eden_room_m3b_relay_choice*);
+typedef struct {
+    uint16_t hub_rtt_ms[2];
+    uint32_t rejected_sum_ms, selected_sum_ms;
+} eden_room_m3b_relay_hub_rtt;
+/* Initialize hub_rtt_ms in endpoint order, with zero for a missing sample.
+   Compare authenticated sampled candidates with the known hub sum plus 33 ms.
+   The output sums are the lowest rejected sum and the allocated relay sum,
+   respectively, or zero when absent. The outputs must not alias other inputs. */
+uint32_t eden_room_m3b_relay_allocate_reported_with_hub_rtt(eden_room_m3b_relay_pool*,
+    const uint8_t endpoints[2][16], const eden_room_m3b_relay_option*, size_t count,
+    const eden_room_m3b_relay_standby*, uint64_t now, eden_room_v3_entropy, void* entropy_context,
+    eden_room_m3b_relay_hub_rtt*, eden_room_m3b_relay_choice*);
 typedef struct eden_room_m3b_relay_release_receipt eden_room_m3b_relay_release_receipt;
 typedef struct {
     uint64_t report_throttled, release_unapplied, release_throttled;
@@ -756,6 +769,22 @@ uint32_t eden_room_m3b_relay_wrap(eden_room_m3b_relay_path*, const eden_room_m2_
 uint32_t eden_room_m3b_relay_open(eden_room_m3b_relay_path*, const eden_room_m2_pair*,
     eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, eden_dht_endpoint source,
     const uint8_t*, size_t, uint8_t inner[1080], eden_room_m3b_relay_output*);
+/* Live stream relay, using different pair and leg handles and disjoint buffers.
+   NO_RESULT allows the DATA copy to use the hub. The budget counter distinguishes
+   allowance declines from holds. On successful open, kind 7 with zero bytes
+   is internal feedback. The result's first_sequence and incarnation are the
+   authenticated sequence and term. Tick stream_ack on each worker pass. */
+uint32_t eden_room_m3b_relay_stream_seal(eden_room_m3b_relay_path*, eden_room_m2_pair*,
+    eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, const uint8_t*, size_t, uint64_t now,
+    uint8_t frame[1144], eden_room_m3b_relay_output*);
+uint32_t eden_room_m3b_relay_stream_ack(eden_room_m3b_relay_path*, eden_room_m2_pair*,
+    eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, uint64_t now,
+    uint8_t frame[1144], eden_room_m3b_relay_output*);
+uint32_t eden_room_m3b_relay_stream_open(eden_room_m3b_relay_path*, eden_room_m2_pair*,
+    eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, eden_dht_endpoint source,
+    const uint8_t*, size_t, uint64_t now, uint8_t inner[1080], uint8_t* plaintext, size_t capacity,
+    eden_room_m2_result*);
+uint64_t eden_room_m3b_relay_stream_budget_dropped(const eden_room_m3b_relay_path*);
 /* Feed the sealed pair output through relay_peek and relay_queued as with
    coordinator fallback. On loss, rewind the same retained frames. */
 uint32_t eden_room_m3b_relay_stage(eden_room_m2_pair*, const uint8_t*, size_t, uint64_t* sequence);
@@ -773,6 +802,18 @@ uint32_t eden_room_m3b_relay_forwarder_install(eden_room_m3b_relay_forwarder*, e
 uint32_t eden_room_m3b_relay_forwarder_receive(eden_room_m3b_relay_forwarder*,
     eden_room_m2_pair* leg_a, eden_room_m2_pair* leg_b, const eden_room_m3b_relay_state*,
     eden_dht_endpoint source, const uint8_t*, size_t, uint32_t standby);
+typedef struct {
+    uint64_t forwarded, budget_dropped, send_dropped;
+} eden_room_m3b_relay_stream_stats;
+/* The frame and output scratch cannot alias. Submit accepts one physical
+   send with room allowance and must not re-enter the adapter. A rejected
+   stream datagram is dropped, never queued. */
+uint32_t eden_room_m3b_relay_forwarder_stream(eden_room_m3b_relay_forwarder*,
+    eden_room_m2_pair* leg_a, eden_room_m2_pair* leg_b, const eden_room_m3b_relay_state*,
+    eden_dht_endpoint source, const uint8_t*, size_t, uint64_t now, uint8_t frame[1144],
+    eden_room_m3b_relay_submit, void* context);
+uint32_t eden_room_m3b_relay_forwarder_stream_stats(const eden_room_m3b_relay_forwarder*,
+    eden_room_m3b_relay_stream_stats*);
 /* The callback accepts one physical send only with room allowance. Return
    1 on ownership transfer, 0 on backpressure. It must not re-enter the adapter.
    Packet and byte ceilings include the accepted physical datagram. */
@@ -1066,6 +1107,7 @@ uint32_t eden_room_m3b_open_successor(
 #define EDEN_ROOM_WIRE_RELAY_PROOF 1u
 #define EDEN_ROOM_WIRE_RELAY_CONTROL 2u
 #define EDEN_ROOM_WIRE_RELAY_DATA 3u
+#define EDEN_ROOM_WIRE_RELAY_STREAM 4u
 
 typedef struct {
     uint8_t family, kind, reserved[6];

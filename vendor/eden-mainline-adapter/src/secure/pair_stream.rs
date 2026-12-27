@@ -5,6 +5,36 @@ use super::timing::{ACK_STRIKES, ACK_WAIT_MS};
 pub(super) struct StreamState {
     replay: Replay,
     sent: u64,
+    pub(super) direct: StreamLane,
+    pub(super) relay_active: bool,
+}
+
+impl StreamState {
+    pub(super) fn next_sequence(&self) -> Option<u64> {
+        self.sent.checked_add(1)
+    }
+
+    pub(super) fn record_sent(&mut self, sequence: u64) {
+        self.sent = sequence;
+    }
+
+    pub(super) fn accepts(&self, sequence: u64) -> bool {
+        sequence != 0 && self.replay.might_accept(sequence)
+    }
+
+    pub(super) fn commit_receive(&mut self, sequence: u64) {
+        self.replay.commit(sequence);
+    }
+
+    pub(super) fn key_used(&self) -> bool {
+        self.sent != 0 || self.replay.used()
+    }
+}
+
+/// Feedback and hold state belong to a physical route. A relayed receipt
+/// cannot clear a direct strike, even though the pair shares a wire sequence.
+#[derive(Default)]
+pub(super) struct StreamLane {
     last_ackable_sent: u64,
     last_ackable_received: u64,
     announced: u64,
@@ -15,13 +45,12 @@ pub(super) struct StreamState {
     hold_reported: bool,
 }
 
-impl StreamState {
-    pub(super) fn next_header(&self) -> Option<(u64, [u8; 8])> {
-        Some((self.sent.checked_add(1)?, self.last_ackable_received.to_be_bytes()))
+impl StreamLane {
+    pub(super) fn watermark(&self) -> [u8; 8] {
+        self.last_ackable_received.to_be_bytes()
     }
 
     pub(super) fn sent(&mut self, sequence: u64, data: bool, probe: bool, now_ms: u64) {
-        self.sent = sequence;
         self.announced = self.last_ackable_received;
         if data || probe {
             self.last_ackable_sent = sequence;
@@ -34,13 +63,8 @@ impl StreamState {
         }
     }
 
-    pub(super) fn accepts(&self, sequence: u64) -> bool {
-        sequence != 0 && self.replay.might_accept(sequence)
-    }
-
-    /// Commit only after the stream tag has authenticated the header and body.
+    /// Update only after the stream tag has authenticated the header and body.
     pub(super) fn received(&mut self, sequence: u64, ackable: bool, ack: u64, now_ms: Option<u64>) {
-        self.replay.commit(sequence);
         if ackable {
             self.last_ackable_received = self.last_ackable_received.max(sequence);
         }
@@ -57,18 +81,17 @@ impl StreamState {
         self.last_progress
     }
 
-    pub(super) fn key_used(&self) -> bool {
-        self.sent != 0 || self.replay.used()
-    }
-
     pub(super) fn ack_due(&self) -> bool {
         self.announced < self.last_ackable_received
     }
 
     /// Report once, when a worker actually uses the hold.
     pub(super) fn enter_hold(&mut self, now_ms: u64) -> Option<bool> {
+        self.holding(now_ms).then(|| !std::mem::replace(&mut self.hold_reported, true))
+    }
+
+    pub(super) fn holding(&self, now_ms: u64) -> bool {
         self.quiet_for(now_ms, ACK_WAIT_MS)
-            .then(|| !std::mem::replace(&mut self.hold_reported, true))
     }
 
     pub(super) fn stalled(&self, now_ms: u64) -> bool {

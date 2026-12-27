@@ -87,12 +87,25 @@ impl IntroInfo {
 }
 
 #[repr(C)]
+#[derive(Default)]
 pub struct PairResult {
     kind: u32,
     bytes: u32,
     first_sequence: u64,
     incarnation: u64,
     endpoint: Endpoint,
+}
+
+impl PairResult {
+    pub(super) fn stream(authenticated: &[u8], bytes: usize) -> Self {
+        Self {
+            kind: 7,
+            bytes: bytes as u32,
+            first_sequence: u64::from_be_bytes(authenticated[24..32].try_into().expect("authenticated header")),
+            incarnation: u64::from_be_bytes(authenticated[32..40].try_into().expect("authenticated header")),
+            endpoint: Endpoint::default(),
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -740,12 +753,10 @@ unsafe fn open_pair_packet(
         PairPacket::Fallback => (4, 0, 0, 0),
         PairPacket::DeliveryAcknowledged(delivered) => (5, 0, delivered, 0),
         PairPacket::Authority(len) => (6, len as u32, 0, 0),
-        PairPacket::Stream(len) => (
-            7,
-            len as u32,
-            u64::from_be_bytes(input[24..32].try_into().expect("authenticated header")),
-            u64::from_be_bytes(input[32..40].try_into().expect("authenticated header")),
-        ),
+        PairPacket::Stream(len) => {
+            unsafe { result.write(PairResult::stream(input, len)); }
+            return OK;
+        }
     };
     unsafe {
         result.write(PairResult {

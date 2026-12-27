@@ -14,6 +14,20 @@ pub const ROUTE_REPORT_BYTES: usize = ROUTE_REPORT_BODY + CONTROL_OVERHEAD;
 pub const RELAY_RELEASE_BYTES: usize = RELAY_RELEASE_BODY + CONTROL_OVERHEAD;
 pub(in crate::secure) const MIN_INTERVAL_MS: u64 = 2_000;
 const RELEASE_BURST: usize = 6;
+// Each path's RTT sum represents a round trip over two legs. A one-frame
+// one-way allowance is 33 ms on the round-trip totals.
+const EXTRA_RELAY_RTT_MS: u32 = 33;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct RelayHubRtt {
+    /// Existing ENet RTT samples to the two endpoints. Zero is unknown.
+    pub hub_rtt_ms: [u16; 2],
+    /// Lowest authenticated sum excluded by the RTT bound, or zero.
+    pub rejected_sum_ms: u32,
+    /// Authenticated sum of the allocated relay, or zero if absent.
+    pub selected_sum_ms: u32,
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::secure) struct RouteReport {
@@ -236,7 +250,10 @@ impl AllocationPool {
         true
     }
 
-    pub(super) fn choose_reported(&mut self, endpoints: [MemberId; 2], candidates: &[RouteOption], now: u64) -> Option<MemberId> {
+    pub(super) fn choose_reported(
+        &mut self, endpoints: [MemberId; 2], candidates: &[RouteOption], now: u64,
+        rtt: &mut RelayHubRtt,
+    ) -> Option<(MemberId, u32)> {
         if let Some(state) = &mut self.feedback {
             for source in &mut state.sources {
                 source.promote_report(now);
@@ -245,11 +262,24 @@ impl AllocationPool {
         let members = self.roster.members();
         let left = members.binary_search(&endpoints[0]).ok()?;
         let right = members.binary_search(&endpoints[1]).ok()?;
+        let [first, second] = rtt.hub_rtt_ms;
+        let limit = (first != 0 && second != 0)
+            .then_some(u32::from(first) + u32::from(second) + EXTRA_RELAY_RTT_MS);
         candidates.iter().filter_map(|route| {
             let relay = members.binary_search(&route.relay).ok()?;
-            (!endpoints.contains(&route.relay) && self.consent.allows(&self.roster, route.relay))
-                .then(|| (self.reported_rank([left, right], relay, now), route.relay))
-        }).min_by_key(|(rank, _)| *rank).map(|(_, relay)| relay)
+            if endpoints.contains(&route.relay) || !self.consent.allows(&self.roster, route.relay) {
+                return None;
+            }
+            let rank = self.reported_rank([left, right], relay, now);
+            let (unsampled, sum, _, _) = rank;
+            if unsampled == 0 && limit.is_some_and(|limit| sum > limit) {
+                if rtt.rejected_sum_ms == 0 || sum < rtt.rejected_sum_ms {
+                    rtt.rejected_sum_ms = sum;
+                }
+                return None;
+            }
+            Some((rank, route.relay))
+        }).min_by_key(|(rank, _)| *rank).map(|(rank, relay)| (relay, rank.1))
     }
 
     pub(super) fn reported_rank(
@@ -531,6 +561,59 @@ mod tests {
         let mut wire = [0; ROUTE_REPORT_BYTES];
         assert!(peers[3].guest.seal_route_report(snapshot, rtt(20, 25), 2_048, 60_000, &mut wire).is_none());
         assert_eq!(selected(&mut pool, &routes(), 60_000), D);
+    }
+
+    #[test]
+    fn reported_hub_rtt_allows_exact_boundary_and_keeps_unsampled_volunteers() {
+        let (mut pool, mut peers, _active) = fixture(6);
+        permit(&mut pool, &mut peers[2], true);
+        permit(&mut pool, &mut peers[3], true);
+        sample(&mut pool, &mut peers[2], 55, 18, 16_384);
+        let mut measured = RelayHubRtt { hub_rtt_ms: [20, 20], ..RelayHubRtt::default() };
+
+        let slot = pool.allocate_reported_with_hub_rtt(
+            ENDPOINTS, &routes(), None, 0, &mut measured, &mut entropy,
+        ).unwrap();
+        let scope = pool.allocations[usize::from(slot)].as_ref().unwrap().scope;
+        assert_eq!(scope.relay, C);
+        assert_eq!((measured.rejected_sum_ms, measured.selected_sum_ms), (0, 73));
+        assert!(pool.release(scope.serial));
+
+        measured.hub_rtt_ms = [20, 19];
+        let slot = pool.allocate_reported_with_hub_rtt(
+            ENDPOINTS, &routes(), None, 0, &mut measured, &mut entropy,
+        ).unwrap();
+        let scope = pool.allocations[usize::from(slot)].as_ref().unwrap().scope;
+        assert_eq!(scope.relay, D);
+        assert_eq!((measured.rejected_sum_ms, measured.selected_sum_ms), (73, 0));
+        assert!(pool.release(scope.serial));
+
+        // A missing hub leg leaves the sampled route ranked first.
+        measured.hub_rtt_ms = [20, 0];
+        let slot = pool.allocate_reported_with_hub_rtt(
+            ENDPOINTS, &routes(), None, 0, &mut measured, &mut entropy,
+        ).unwrap();
+        let scope = pool.allocations[usize::from(slot)].as_ref().unwrap().scope;
+        assert_eq!(scope.relay, C);
+        assert_eq!((measured.rejected_sum_ms, measured.selected_sum_ms), (0, 73));
+    }
+
+    #[test]
+    fn reported_hub_rtt_declines_all_slow_relays_without_reserving_a_slot() {
+        let (mut pool, mut peers, _active) = fixture(6);
+        permit(&mut pool, &mut peers[2], true);
+        permit(&mut pool, &mut peers[3], true);
+        sample(&mut pool, &mut peers[2], u16::MAX, u16::MAX, 8_192);
+        sample(&mut pool, &mut peers[3], 39, 36, 8_192);
+        let mut measured = RelayHubRtt { hub_rtt_ms: [20, 20], ..RelayHubRtt::default() };
+        assert_eq!(pool.allocate_reported_with_hub_rtt(
+            ENDPOINTS, &routes(), None, 0, &mut measured, &mut entropy,
+        ), None);
+        assert_eq!((measured.rejected_sum_ms, measured.selected_sum_ms), (75, 0));
+        assert_eq!(pool.sequence, 0);
+        assert_eq!(pool.free_slots().count(), pool.limit);
+        // The old API retains its original selection.
+        assert_eq!(selected(&mut pool, &routes(), 0), D);
     }
 
     #[test]

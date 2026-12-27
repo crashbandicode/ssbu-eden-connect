@@ -10,7 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::authority_control::{Message, PAYLOAD_MAX, REACHABILITY_COLLECTION};
 use super::pair_delivery::Delivery;
-use super::pair_stream::StreamState;
+use super::pair_stream::{StreamLane, StreamState};
 use super::pair_handover::{Drain, RetainedPairs, Transfer};
 use super::member_control::MemberControl;
 use super::pairs::{
@@ -740,7 +740,7 @@ impl PairSession {
             return false;
         }
         self.pending_term = None;
-        self.stream.state.restart_wait();
+        self.stream.state.direct.restart_wait();
         // A sealed but unqueued boundary may exist in the caller's scratch.
         // Never reuse its directional AEAD sequence after cancellation.
         self.handover_sent = self.handover_sent.saturating_add(1);
@@ -847,12 +847,12 @@ impl PairSession {
             return None;
         }
         let mode = if self.pending_term.as_ref().is_some_and(|pending| {
-            pending.retired() && pending.stream.state.ack_due()
+            pending.retired() && pending.stream.state.direct.ack_due()
         }) {
             StreamSend::PendingAck
         } else if self.stream_in_hold(now_ms) {
             StreamSend::Probe
-        } else if self.stream.state.ack_due() {
+        } else if self.stream.state.direct.ack_due() {
             StreamSend::Ack
         } else {
             return None;
@@ -862,13 +862,13 @@ impl PairSession {
 
     /// The caller uses the existing hub FALLBACK at the second deadline.
     pub fn stream_stalled(&self, now_ms: u64) -> bool {
-        self.can_hold_stream() && self.stream.state.stalled(now_ms)
+        self.can_hold_stream() && self.stream.state.direct.stalled(now_ms)
     }
 
     /// Timestamp of the most recent authenticated stream watermark advance.
     /// Callers supplying clocks must receive stream traffic through open_at.
     pub fn stream_last_progress(&self) -> Option<u64> {
-        if self.stream_route_live() { self.stream.state.last_progress() } else { None }
+        if self.stream_route_live() { self.stream.state.direct.last_progress() } else { None }
     }
 
     /// Cumulative, including holds ended by a subsequent transfer.
@@ -884,7 +884,7 @@ impl PairSession {
         if !self.can_hold_stream() {
             return false;
         }
-        let Some(entered) = self.stream.state.enter_hold(now_ms) else { return false };
+        let Some(entered) = self.stream.state.direct.enter_hold(now_ms) else { return false };
         if entered {
             self.stream_holds = self.stream_holds.saturating_add(1);
         }
@@ -909,14 +909,20 @@ impl PairSession {
         } else {
             (&self.stream, self.traffic_term)
         };
-        let (sequence, ack) = stream.state.next_header()?;
+        let sequence = stream.state.next_sequence()?;
+        let ack = stream.state.direct.watermark();
         let probe = mode == StreamSend::Probe;
         let flags = if probe { STREAM_PROBE } else { 0 };
         let size = self.seal_parts(
             &stream.keys.tx, [STREAM, flags], (sequence, term), [&ack, packet], output,
         )?;
         let stream = if staged { &mut self.pending_term.as_mut()?.stream } else { &mut self.stream };
-        stream.state.sent(sequence, !packet.is_empty(), probe, now_ms);
+        if mode == StreamSend::Data && stream.state.relay_active {
+            stream.state.direct.restart_wait();
+            stream.state.relay_active = false;
+        }
+        stream.state.record_sent(sequence);
+        stream.state.direct.sent(sequence, !packet.is_empty(), probe, now_ms);
         // Old-term DATA cannot piggyback the pending term's watermark.
         // Continue pacing all standalone feedback across both terms.
         if mode != StreamSend::Data || !self.pending_term.as_ref().is_some_and(|pending| pending.retired()) {
@@ -928,10 +934,7 @@ impl PairSession {
     fn open_stream(
         &mut self, from: Transport, frame: &[u8], output: &mut [u8], now_ms: Option<u64>,
     ) -> Option<PairPacket> {
-        let len = frame.len() - PAIR_OVERHEAD;
-        let data = frame.len() > STREAM_OVERHEAD;
-        let probe = frame[7] == STREAM_PROBE;
-        let ackable = data || probe;
+        let ackable = frame.len() > STREAM_OVERHEAD || frame[7] == STREAM_PROBE;
         // Like reliable DATA, ingress follows the committed direction and the
         // proved tuple, not this end's own return to direct.
         if frame.len() < STREAM_OVERHEAD || !self.stream_peer_live()
@@ -955,6 +958,13 @@ impl PairSession {
             }
             &mut pending.stream
         };
+        let (sequence, ack, len) = Self::read_stream(stream, frame, output)?;
+        stream.state.direct.received(sequence, ackable, ack, now_ms);
+        Some(PairPacket::Stream(len))
+    }
+
+    fn read_stream(stream: &mut Stream, frame: &[u8], output: &mut [u8]) -> Option<(u64, u64, usize)> {
+        let len = frame.len() - PAIR_OVERHEAD;
         let sequence = u64::from_be_bytes(frame[24..32].try_into().ok()?);
         if !stream.state.accepts(sequence) {
             return None;
@@ -963,15 +973,60 @@ impl PairSession {
         let (body, tag) = rest.split_at(len);
         let plain = output.get_mut(..len)?;
         open(&stream.keys.rx, sequence, header, body, tag, plain)?;
-        if probe && data {
+        if frame[7] == STREAM_PROBE && len != ACK_BYTES {
             plain.zeroize();
             return None;
         }
         let ack = u64::from_be_bytes(plain[..ACK_BYTES].try_into().expect("checked length"));
-        stream.state.received(sequence, ackable, ack, now_ms);
+        stream.state.commit_receive(sequence);
         plain.copy_within(ACK_BYTES.., 0);
         plain[len - ACK_BYTES..].zeroize();
-        Some(PairPacket::Stream(len - ACK_BYTES))
+        Some((sequence, ack, len - ACK_BYTES))
+    }
+
+    pub(super) fn can_stream_relay(&self, term: u64) -> bool {
+        self.peer.strong_count() != 0 && self.pending_term.is_none() && self.traffic_term == term
+    }
+
+    pub(super) fn relay_stream_in_hold(&mut self, lane: &mut StreamLane, now_ms: u64) -> bool {
+        let Some(entered) = lane.enter_hold(now_ms) else { return false };
+        if entered {
+            self.stream_holds = self.stream_holds.saturating_add(1);
+        }
+        true
+    }
+
+    pub(super) fn write_relay_stream(
+        &mut self, lane: &mut StreamLane, packet: &[u8], probe: bool, output: &mut [u8], now_ms: u64,
+    ) -> Option<usize> {
+        let sequence = self.stream.state.next_sequence()?;
+        let flags = if probe { STREAM_PROBE } else { 0 };
+        let size = self.seal_parts(
+            &self.stream.keys.tx, [STREAM, flags], (sequence, self.traffic_term),
+            [&lane.watermark(), packet], output,
+        )?;
+        self.stream.state.record_sent(sequence);
+        if !packet.is_empty() && !self.stream.state.relay_active {
+            lane.restart_wait();
+            self.stream.state.relay_active = true;
+        }
+        lane.sent(sequence, !packet.is_empty(), probe, now_ms);
+        Some(size)
+    }
+
+    pub(super) fn open_relay_stream(
+        &mut self, lane: &mut StreamLane, frame: &[u8], output: &mut [u8], now_ms: u64,
+    ) -> Option<usize> {
+        if !(STREAM_OVERHEAD..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&frame.len())
+            || &frame[..5] != CURRENT || frame[5] != STREAM || frame[6] != (self.side ^ 1)
+            || frame[7] > STREAM_PROBE || frame[8..24] != self.identity.pair
+            || frame[32..40] != self.traffic_term.to_be_bytes()
+        {
+            return None;
+        }
+        let (sequence, ack, len) = Self::read_stream(&mut self.stream, frame, output)?;
+        lane.received(sequence, len != 0 || frame[7] == STREAM_PROBE, ack, Some(now_ms));
+        Some(len)
     }
 
     /// Direct receipt evidence is emitted only after pair authentication.
@@ -1142,9 +1197,9 @@ impl PairSession {
         self.direct_rtt_ms = 0;
         self.last_direct_evidence_ms = None;
         self.successor_route = None;
-        self.stream.state.end_route();
+        self.stream.state.direct.end_route();
         if let Some(pending) = self.pending_term.as_mut() {
-            pending.stream.state.end_route();
+            pending.stream.state.direct.end_route();
         }
         self.transport.route_failed();
     }
@@ -2545,7 +2600,8 @@ mod tests {
 
         let setup = a.probe(1).unwrap();
         // The failed route had already consumed one stream sequence.
-        a.stream.state.sent(1, true, false, 1);
+        a.stream.state.record_sent(1);
+        a.stream.state.direct.sent(1, true, false, 1);
         let length = a.fallback(&mut wire).unwrap();
         assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Fallback));
         assert!(a.poll_direct_recovery(&mut a_budget, Some(old_address_b), 5_000, &mut a_entropy).is_none());
