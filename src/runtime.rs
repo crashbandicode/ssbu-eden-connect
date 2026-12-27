@@ -658,12 +658,11 @@ fn took(client: &mut Client<Udp>, taking: Box<dyn std::any::Any>, own: Ipv4Addr,
     Ok((search, Session::Host(host, port)))
 }
 
-/// A follower's standby transport goes at succession (`StandbyHost::follow`). Ok: its
-/// class, for the log.
+/// A follower's standby transport at succession, taken from its links: it goes once the new
+/// connection is open (`StandbyHost::follow`).
 #[inline(never)]
-fn standby_left(client: &mut Client<Udp>) -> Result<&'static str, &'static str> {
-    let host = client.links.as_mut().and_then(|links| links.standby_host()).and_then(|host| host.downcast::<StandbyHost<Udp>>().ok());
-    host.map_or(Ok("no_standby"), |host| (*host).follow())
+fn standby_of(client: &mut Client<Udp>) -> Option<Box<StandbyHost<Udp>>> {
+    client.links.as_mut()?.standby_host()?.downcast::<StandbyHost<Udp>>().ok()
 }
 
 /// A hand-over changes transports inside one admitted LDN visit. Both the
@@ -682,10 +681,13 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
             // This guest returns to the member that took the room over a new connection from
             // its proved address, whatever that member runs (C15): an Eden successor closed
             // its standby leg, and an SSC successor lets the silent standby connection go.
-            let next = standby_left(client).and_then(|cause| {
+            let standby = standby_of(client);
+            let next = standby.as_deref().map_or(Ok("no_standby"), StandbyHost::follow).and_then(|cause| {
                 event(&format!("p2p succession return=new_connection cause={cause}"));
                 Client::returning(Udp(socket, visit, None, None, gate, crate::p2p::gate::Budget::handed_off()), peer, nick, own)
             });
+            // Only now: see `StandbyHost::follow`.
+            drop(standby);
             match next {
                 Ok(mut next) => {
                     (next.profile, next.roster, next.links) = (Profile::Eden, client.roster, client.links.take());

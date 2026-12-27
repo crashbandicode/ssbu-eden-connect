@@ -2732,10 +2732,11 @@ mod tests {
         /// What the runtime does for a follower when the member it follows took the room
         /// (`runtime::moved`): its standby transport goes to `StandbyHost::follow`, and the
         /// follower returns over a new connection on its room socket, from the same proved
-        /// address.
+        /// address; the standby transport goes only after that connection is open.
         fn follow(standby: StandbyHost<Wire>, room: Wire, to: SocketAddrV4, nick: &str, own: Ipv4Addr) -> Client<Wire> {
             assert_eq!(standby.follow(), Ok("standby_up"));
             let mut next = Client::returning(room, to, nick, own).unwrap();
+            drop(standby);
             next.links = Some(Box::new(Stays(0)));
             next
         }
