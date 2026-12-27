@@ -42,12 +42,12 @@ fn a_200_is_taken_whatever_its_body_and_400_or_401_sign_out() {
 }
 
 #[test]
-fn eden_if_any_fact_says_emulator_switch_only_if_all_three_say_console() {
+fn eden_if_any_fact_says_emulator_otherwise_switch() {
     use Fact::*;
+    // Ruling 1003 D2: once the facts are read, Auto is never "not detected".
     let all = [Emulator, Console, Unknown];
     for a in all { for b in all { for c in all {
-        let expected = if [a, b, c].contains(&Emulator) { Detected::Eden }
-            else if [a, b, c] == [Console; 3] { Detected::Switch } else { Detected::Unknown };
+        let expected = if [a, b, c].contains(&Emulator) { Detected::Eden } else { Detected::Switch };
         assert_eq!(detect([a, b, c]), expected, "{a:?} {b:?} {c:?}");
     }}}
     // The cases the facts were chosen for.
@@ -55,10 +55,14 @@ fn eden_if_any_fact_says_emulator_switch_only_if_all_three_say_console() {
     assert_eq!(detect([Console, Console, Emulator]), Detected::Eden, "our Eden with the auth name in its NSO-LAN list");
     assert_eq!(detect([Console, Emulator, Emulator]), Detected::Eden, "eden-nx");
     assert_eq!(detect([Console, Console, Console]), Detected::Switch, "a console");
-    assert_eq!(detect([Console, Console, Unknown]), Detected::Unknown, "a console slid into Eden's window");
+    assert_eq!(detect([Console, Console, Unknown]), Detected::Switch, "a console slid into Eden's window");
+    assert_eq!(detect([Unknown; 3]), Detected::Switch, "nothing could be read");
     assert_eq!(Verdicts([Console, Emulator, Unknown]).line(), "pando presence facts A=console B=emulator C=unknown auto=eden");
     assert_eq!(Verdicts([Console; 3]).line(), "pando presence facts A=console B=console C=console auto=switch");
-    assert_eq!(Verdicts([Unknown; 3]).line(), "pando presence facts A=unknown B=unknown C=unknown auto=not_detected");
+    assert_eq!(Verdicts([Unknown; 3]).line(), "pando presence facts A=unknown B=unknown C=unknown auto=switch");
+    // Until the facts are read: "not detected", and Auto reports nothing.
+    let shown = Shown::new();
+    assert_eq!((shown.detected(), shown.platform(), shown.row()), (Detected::Unknown, None, "Shown on Pando as: Auto (not detected)"));
 }
 
 fn fqdn(name: &[u8]) -> [u8; 256] {
@@ -153,20 +157,59 @@ fn the_players_choice_wins_and_auto_without_a_detection_reports_nothing() {
 
 #[test]
 fn one_report_per_60_s_a_change_at_once_and_status_0_only_after_a_report() {
+    let eden = Some(Platform::Eden);
     let mut schedule = Schedule::new();
     assert_eq!(schedule.due(100, None, false), None, "nothing to show, nothing sent");
     assert_eq!(schedule.due(100, None, true), None, "leaving before any report sends nothing");
-    assert_eq!(schedule.due(100, Some(Platform::Eden), false), Some(Report::Playing(Platform::Eden)));
-    assert_eq!(schedule.due(100, Some(Platform::Eden), false), None);
-    assert_eq!(schedule.due(159, Some(Platform::Eden), false), None);
-    assert_eq!(schedule.due(160, Some(Platform::Eden), false), Some(Report::Playing(Platform::Eden)), "every 60 s");
+    assert_eq!(schedule.due(100, eden, false), Some(Report::Playing(Platform::Eden)));
+    schedule.outcome(100, Report::Playing(Platform::Eden), Delivery::Sent);
+    assert_eq!(schedule.due(100, eden, false), None);
+    assert_eq!(schedule.due(159, eden, false), None);
+    assert_eq!(schedule.due(160, eden, false), Some(Report::Playing(Platform::Eden)), "every 60 s");
+    schedule.outcome(160, Report::Playing(Platform::Eden), Delivery::Sent);
     assert_eq!(schedule.due(170, Some(Platform::Switch), false), Some(Report::Playing(Platform::Switch)), "a change at once");
+    schedule.outcome(170, Report::Playing(Platform::Switch), Delivery::Sent);
     assert_eq!(schedule.due(171, Some(Platform::Switch), false), None);
     assert_eq!(schedule.due(172, None, false), Some(Report::Offline), "back to Auto, not detected");
+    schedule.outcome(172, Report::Offline, Delivery::Sent);
     assert_eq!(schedule.due(173, None, false), None);
-    assert_eq!(schedule.due(174, Some(Platform::Eden), false), Some(Report::Playing(Platform::Eden)));
-    assert_eq!(schedule.due(175, Some(Platform::Eden), true), Some(Report::Offline), "leaving");
-    assert_eq!(schedule.due(176, Some(Platform::Eden), true), None, "status 0 once");
+    assert_eq!(schedule.due(174, eden, false), Some(Report::Playing(Platform::Eden)));
+    schedule.outcome(174, Report::Playing(Platform::Eden), Delivery::Sent);
+    assert_eq!(schedule.due(175, eden, true), Some(Report::Offline), "leaving");
+    schedule.outcome(175, Report::Offline, Delivery::Sent);
+    assert_eq!(schedule.due(176, eden, true), None, "status 0 once");
+}
+
+#[test]
+fn a_report_that_failed_or_never_started_is_due_again_after_30_s_and_never_counts_as_sent() {
+    let eden = Some(Platform::Eden);
+    for miss in [Delivery::Failed, Delivery::NotStarted] {
+        let mut schedule = Schedule::new();
+        assert_eq!(schedule.due(100, eden, false), Some(Report::Playing(Platform::Eden)));
+        schedule.outcome(100, Report::Playing(Platform::Eden), miss);
+        assert_eq!(schedule.due(101, eden, false), None, "{miss:?}: not on every pass");
+        assert_eq!(schedule.due(129, eden, false), None, "{miss:?}");
+        assert_eq!(schedule.due(130, eden, false), Some(Report::Playing(Platform::Eden)), "{miss:?}: again after 30 s, not 60");
+        // It never went out: nothing to take back, so no status 0.
+        assert_eq!(schedule.due(130, None, false), None, "{miss:?}: never counted as sent");
+        assert_eq!(schedule.due(130, eden, true), None, "{miss:?}: no status 0 when leaving");
+        // Once it is sent, the next is due after 60 s.
+        schedule.outcome(130, Report::Playing(Platform::Eden), Delivery::Sent);
+        assert_eq!(schedule.due(189, eden, false), None);
+        assert_eq!(schedule.due(190, eden, false), Some(Report::Playing(Platform::Eden)));
+        // A periodic report that fails keeps the platform shown (the site still holds the last
+        // one) and is due again after 30 s.
+        schedule.outcome(190, Report::Playing(Platform::Eden), miss);
+        assert_eq!(schedule.due(219, eden, false), None);
+        assert_eq!(schedule.due(220, eden, false), Some(Report::Playing(Platform::Eden)));
+        // A change is still reported at once (R994 A4): the wait holds only the report that missed.
+        assert_eq!(schedule.due(200, None, false), Some(Report::Offline), "still shown: status 0 is owed");
+        // A status 0 that failed is due again after 30 s too.
+        schedule.outcome(200, Report::Offline, miss);
+        assert_eq!(schedule.due(229, None, false), None);
+        assert_eq!(schedule.due(230, None, false), Some(Report::Offline));
+        assert_eq!(schedule.due(210, Some(Platform::Switch), false), Some(Report::Playing(Platform::Switch)), "a change at once");
+    }
 }
 
 #[test]

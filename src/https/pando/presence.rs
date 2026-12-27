@@ -270,7 +270,14 @@ impl Schedule {
             _ => None,
         }
     }
+
+    /// What became of a report `due` gave.
+    pub(crate) fn outcome(&mut self, _now: u64, _report: Report, _delivery: Delivery) {}
 }
+
+/// What became of one report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery { Sent, Failed, NotStarted }
 
 #[cfg(test)]
 mod tests;
