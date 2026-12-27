@@ -2730,15 +2730,12 @@ mod tests {
         }
 
         /// What the runtime does for a follower when the member it follows took the room
-        /// (`runtime::moved`): its standby transport goes to `StandbyHost::follow`, and
-        /// unless that gives the room connection, the follower returns over a new
-        /// connection on its room socket, from the same proved address.
+        /// (`runtime::moved`): its standby transport goes to `StandbyHost::follow`, and the
+        /// follower returns over a new connection on its room socket, from the same proved
+        /// address.
         fn follow(standby: StandbyHost<Wire>, room: Wire, to: SocketAddrV4, nick: &str, own: Ipv4Addr) -> Client<Wire> {
-            let mut next = match standby.follow(to, nick, own) {
-                Some(Ok(client)) => client,
-                Some(Err(reason)) => panic!("{reason}"),
-                None => Client::returning(room, to, nick, own).unwrap(),
-            };
+            assert_eq!(standby.follow(), Ok("standby_up"));
+            let mut next = Client::returning(room, to, nick, own).unwrap();
             next.links = Some(Box::new(Stays(0)));
             next
         }
@@ -2798,6 +2795,8 @@ mod tests {
             assert_eq!((a.state, b.state), (State::Joined(own_a), State::Joined(own_b)));
             assert_eq!(room.occupancy().to_string(), "3/4");
             assert_eq!((held.proved.len(), room.delivery.rejected), (2, 0));
+            // Each new connection replaced its member's silent standby connection.
+            assert_eq!(room.delivery.turned[Turned::Superseded as usize], 2);
         }
 
         #[test]

@@ -326,8 +326,9 @@ impl<S: Socket> Client<S> {
     /// connects: the new host's challenge, or what of its admission already came, is read
     /// as a returning member's. The caller gives the client this guest's links before the
     /// next tick. False, and nothing changed, unless this is a connected standby transport
-    /// to `to`: the member then returns over a new connection (`returning`).
-    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    /// to `to`. A follower no longer promotes (C15): it returns over a new connection
+    /// (`returning`). This stays for the host's tests of a standing connection that answers.
+    #[cfg(test)]
     pub fn promote(&mut self, to: S::Address, nick: &str, own: Ipv4Addr) -> bool where S::Address: PartialEq {
         if !matches!(self.join, Some(Join::Standby)) || self.state!=State::Admitting { return false; }
         if !self.host.peers_mut().next().is_some_and(|peer| peer.connected() && peer.address().as_ref()==Some(&to)) { return false; }

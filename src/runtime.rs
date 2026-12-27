@@ -658,12 +658,12 @@ fn took(client: &mut Client<Udp>, taking: Box<dyn std::any::Any>, own: Ipv4Addr,
     Ok((search, Session::Host(host, port)))
 }
 
-/// A follower's standby transport to `peer`, promoted in place to its room connection
-/// (Ruling 758). None when it has none, or one that is not connected to `peer`.
+/// A follower's standby transport goes at succession (`StandbyHost::follow`). Ok: its
+/// class, for the log.
 #[inline(never)]
-fn promote(client: &mut Client<Udp>, peer: SocketAddrV4, nick: &str, own: Ipv4Addr) -> Option<Result<Client<Udp>, &'static str>> {
-    let host = client.links.as_mut()?.standby_host()?.downcast::<StandbyHost<Udp>>().ok()?;
-    (*host).follow(peer, nick, own)
+fn standby_left(client: &mut Client<Udp>) -> Result<&'static str, &'static str> {
+    let host = client.links.as_mut().and_then(|links| links.standby_host()).and_then(|host| host.downcast::<StandbyHost<Udp>>().ok());
+    host.map_or(Ok("no_standby"), |host| (*host).follow())
 }
 
 /// A hand-over changes transports inside one admitted LDN visit. Both the
@@ -679,14 +679,13 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
             let (socket, visit) = (client.socket_mut().0.clone(), client.socket_mut().1);
             let mut gate = std::mem::replace(&mut client.socket_mut().4, p2p::Gate::Rendezvous);
             gate.follow(peer);
-            // The standby transport to the member that took the room becomes this guest's
-            // room connection (Ruling 758); one that cannot is dropped, and this guest
-            // returns over a new connection, as before.
-            let next = match promote(client, peer, nick, own) {
-                Some(Ok(mut next)) => { next.socket_mut().4 = gate; event("p2p standby host promoted role=follower"); Ok(next) }
-                Some(Err(reason)) => Err(reason),
-                None => Client::returning(Udp(socket, visit, None, None, gate, crate::p2p::gate::Budget::handed_off()), peer, nick, own),
-            };
+            // This guest returns to the member that took the room over a new connection from
+            // its proved address, whatever that member runs (C15): an Eden successor closed
+            // its standby leg, and an SSC successor lets the silent standby connection go.
+            let next = standby_left(client).and_then(|cause| {
+                event(&format!("p2p succession return=new_connection cause={cause}"));
+                Client::returning(Udp(socket, visit, None, None, gate, crate::p2p::gate::Budget::handed_off()), peer, nick, own)
+            });
             match next {
                 Ok(mut next) => {
                     (next.profile, next.roster, next.links) = (Profile::Eden, client.roster, client.links.take());

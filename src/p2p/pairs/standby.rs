@@ -39,13 +39,16 @@ impl<S: Socket<Address = SocketAddrV4>> StandbyHost<S> {
         }
     }
 
-    /// Only a missing transport can fall back to reconnecting. A control gap
-    /// ends this visit, even when it happened before the follower switched.
+    /// A follower's standby transport at succession: it goes, and the follower returns over
+    /// a new connection from its proved address (C15). That is how an Eden successor takes
+    /// a follower back, having closed its standby leg, and an SSC successor lets the silent
+    /// standby connection go for it. A control gap still ends this visit, even when it
+    /// happened before the follower switched. Ok: the standby transport's class, for the log.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-    pub(crate) fn follow(self, peer: SocketAddrV4, nick: &str, own: std::net::Ipv4Addr) -> Option<Result<crate::client::Client<S>, &'static str>> {
-        let Self::Follower(mut client, _) = self else { return None };
-        if client.order.overflow != 0 { return Some(Err("control_gap")); }
-        client.promote(peer, nick, own).then_some(Ok(*client))
+    pub(crate) fn follow(self) -> Result<&'static str, &'static str> {
+        let Self::Follower(client, _) = self else { return Ok("no_standby") };
+        if client.order.overflow != 0 { return Err("control_gap"); }
+        Ok(if client.state == crate::client::State::Admitting { "standby_up" } else { "standby_down" })
     }
 
     /// One frame of the replacement carrier, framed for the standby transport.
@@ -214,7 +217,7 @@ pub(crate) mod tests {
         }
         candidate.flush();
         assert!(follower.heard().is_empty());
-        assert!(matches!(follower.follow(c, "Guest0", Ipv4Addr::new(192, 168, 1, 2)), Some(Err("control_gap"))));
+        assert_eq!(follower.follow(), Err("control_gap"));
     }
 
     fn drain(n: u8) -> Vec<u8> {
