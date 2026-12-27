@@ -1337,6 +1337,8 @@ mod tests {
         let seen = at(Ipv4Addr::new(198, 51, 100, 9), 61234);
         assert!(routes.observe_nat(OWNER, NAT1, 50001, seen));
         assert!(!routes.observe_nat(OWNER, Ipv4Addr::new(198, 51, 100, 77), 50001, seen), "not a NAT address");
+        // The alias never leaves the console, so nothing real answers from it.
+        assert!(!routes.observe_nat(OWNER, NAT_ALIAS, 50002, seen), "the alias is no reply source");
         assert!(routes.clear(OWNER));
         assert_eq!(routes.outbound_check(OWNER, at(NAT_ALIAS, 10025)), Err(DatagramMiss::Visit), "withdrawn");
     }

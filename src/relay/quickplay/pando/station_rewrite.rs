@@ -345,6 +345,12 @@ mod tests {
         let body = &tls[tls.find("pub(super) unsafe fn pando_write(").unwrap()..tls.find("unsafe extern \"C\" fn reject_context(").unwrap()];
         assert!(body.contains("owner != Some(bound)") && !body.contains("pando_websocket()"));
         for banned in ["lock(", "Vec", "String", "format!", "event("] { assert!(!body.contains(banned), "{banned}"); }
+        // Ruling 949 C: the NEX sending thread's headroom is not shown, so no frame buffer sits on
+        // its stack: both buffers come from the static pool, claimed only for a binary frame.
+        let own = include_str!("station_rewrite.rs");
+        let rewrite_body = &own[own.find("pub fn rewrite(").unwrap()..own.find("fn rebuild(").unwrap()];
+        for stack in [body, rewrite_body] { assert!(!stack.contains("[0u8; "), "a frame buffer on the sender's stack"); }
+        assert!(body.find("binary_frame(input)").unwrap() < body.find("STATION_POOL.claim()").unwrap());
         let udp = include_str!("../../../runtime/quickplay/retail_udp.rs");
         let receive = udp.find("let Some(from) = from else { return fail(11) };\n        if bound.service == ServiceId::Pando { pando_nat_reply(bound, fd, source, raw); }").unwrap();
         assert!(udp.find("pando_datagram(bound, source)").unwrap() < receive);
