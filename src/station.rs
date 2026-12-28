@@ -1,7 +1,7 @@
 //! Shared station visit. A hook borrows the service only to submit an owned
 //! request; the private completion and result remain valid across room loss.
 use crate::{
-    completion::{Completion, Notify, CONNECT_BOUND, SCAN_BOUND},
+    completion::{Completion, Notify, CONNECT_BOUND, SCAN_BOUND, TIMED_OUT},
     discovery::{Filter, Worker},
     ldn::{Ip, Network, BAD_STATE, CONNECTION_FAILED},
 };
@@ -49,16 +49,20 @@ impl<N: Notify> Ticket<N> {
         self.done.get().map_or(CONNECTION_FAILED, Completion::wait)
     }
     /// The game's Scan answer: the records, or the failure the game is given.
+    /// Ruling 1062 B2: a search whose time ran out is success with no rooms, as Eden's
+    /// LANDiscovery::Scan answers; one ended by the room, the session or a cancel fails.
     pub fn wait_scan(&self) -> Result<&[Network], u32> {
-        match self.wait() {
+        let Some(done) = self.done.get() else { return Err(CONNECTION_FAILED) };
+        match done.settle() {
             0 => self.scan_output().ok_or(CONNECTION_FAILED),
+            TIMED_OUT => Ok(&[]),
             rc => Err(rc),
         }
     }
     /// A request whose time ran out before the worker could take it.
-    pub fn expire(&self, _now: Instant) { self.cancel(); }
+    pub fn expire(&self, now: Instant) { if let Some(c) = self.done.get() { c.expire(now); } }
     /// Whether this request's time ran out.
-    pub fn ran_out(&self) -> bool { false }
+    pub fn ran_out(&self) -> bool { self.done.get().is_some_and(Completion::ran_out) }
     pub fn scan_output(&self) -> Option<&[Network]> {
         // Even if cancellation wins between the worker check and publication,
         // only a successful waiter may borrow the records.
@@ -187,6 +191,9 @@ impl<N: Notify> Service<N> {
             Some(Round::Scan) => {
                 // The scan's own records become the reply: nothing is copied or built here.
                 if !self.ticket.done.get().is_some_and(|done| done.pending_at(now)) {
+                    // Past its deadline the search ran out of time (Ruling 1062 B2);
+                    // `cancel` then only ends a request that is still open.
+                    self.ticket.expire(now);
                     self.cancel();
                     return false;
                 }

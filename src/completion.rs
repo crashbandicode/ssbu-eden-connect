@@ -14,6 +14,10 @@ pub fn connect_bound(ip: Option<[u8;4]>) -> Duration {
     if ip.is_some_and(|ip|crate::relay::index(ip.into()).is_some()){Duration::from_secs(5)}else{CONNECT_BOUND}
 }
 const PENDING: u32 = u32::MAX;
+/// Ruling 1062 B2: the request's time ran out (never an SDK result). A Scan answers it as
+/// success with no rooms; every other reader sees CONNECTION_FAILED, as before.
+pub const TIMED_OUT: u32 = u32::MAX - 1;
+fn visible(rc: u32) -> u32 { if rc == TIMED_OUT { CONNECTION_FAILED } else { rc } }
 
 pub trait Notify {
     fn signal(&self);
@@ -53,7 +57,7 @@ impl<N: Notify> Completion<N> {
     pub fn publish(&self, id: (u32, u64), now: Instant, rc: u32) -> bool {
         id == self.id
             && self.finish(if now >= self.deadline {
-                CONNECTION_FAILED
+                TIMED_OUT
             } else {
                 rc
             })
@@ -64,25 +68,33 @@ impl<N: Notify> Completion<N> {
     pub fn cancel(&self) {
         self.finish(CONNECTION_FAILED);
     }
+    /// The worker found the request past its deadline: its time ran out, unless it ended first.
+    pub fn expire(&self, now: Instant) {
+        if now >= self.deadline { self.finish(TIMED_OUT); } else { self.cancel(); }
+    }
     pub fn result(&self) -> Option<u32> {
         let rc = self.status.load(Ordering::Acquire);
-        (rc != PENDING).then_some(rc)
+        (rc != PENDING).then_some(visible(rc))
+    }
+    pub fn ran_out(&self) -> bool {
+        self.status.load(Ordering::Acquire) == TIMED_OUT
     }
     /// Called by the sole LDN waiter. A signal which precedes wait is retained.
     pub fn wait(&self) -> u32 {
+        visible(self.settle())
+    }
+    /// As `wait`, but a request whose time ran out reads TIMED_OUT.
+    pub fn settle(&self) -> u32 {
         if self.status.load(Ordering::Acquire) == PENDING {
             let remaining = self.deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
                 self.event.wait(remaining);
             }
         }
-        match self.status.compare_exchange(
-            PENDING,
-            CONNECTION_FAILED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => CONNECTION_FAILED,
+        // Woken without a result: past the deadline its time ran out, before it a failure.
+        let ended = if Instant::now() >= self.deadline { TIMED_OUT } else { CONNECTION_FAILED };
+        match self.status.compare_exchange(PENDING, ended, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => ended,
             Err(rc) => rc,
         }
     }
@@ -98,9 +110,13 @@ impl RanOut {
     pub const fn new() -> Self {
         Self { noted: std::sync::atomic::AtomicBool::new(false), logged: std::sync::atomic::AtomicBool::new(false) }
     }
-    pub fn note(&self) {}
+    pub fn note(&self) {
+        self.noted.store(true, Ordering::Release);
+    }
     /// True once per boot, on the worker pass after the first noted search.
-    pub fn take_first(&self) -> bool { false }
+    pub fn take_first(&self) -> bool {
+        self.noted.swap(false, Ordering::AcqRel) && !self.logged.swap(true, Ordering::AcqRel)
+    }
 }
 impl Default for RanOut {
     fn default() -> Self { Self::new() }
