@@ -11,7 +11,7 @@ The runs below are from December 27 and 28, 2026. Unless a row says otherwise, t
 | Row | Result |
 | --- | --- |
 | Room of four: plugin creates, Eden players join, match to Results | Passed: one match of four to Results. A plugin player created the room and hosted the match; a second plugin player and two Eden players joined. Both plugin players ran the released file in Eden, the two Eden players the released Windows and Linux builds. No Switch was in this run. |
-| Room of up to eight: Eden creates, plugin joins | Passed with four players, plugin and Eden: match to Results. A match of eight passed with Eden players only. |
+| Room of up to eight: Eden creates, plugin joins | Passed with four players, one of them on a Switch: match to Results. A Switch or any other plugin player can take any place in the room; the largest mixed room run so far had five. In the run with eight, everyone happened to be on Eden: all eight joined by code and three of them played a match to Results. |
 | Gameplay straight between players, plugin and Eden, match to Results | Passed: four players to Results, a plugin player and an Eden player connected directly. |
 | Pair that cannot connect directly: through the room creator | Passed in a simulated network with Eden players only. No game match was run this way. |
 | Pair that cannot connect directly: through a third guest who turned it on | Passed: two four-player matches to Results. |
