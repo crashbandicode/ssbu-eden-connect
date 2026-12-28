@@ -50,10 +50,10 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 **Who fits**
 
 - A room created here holds four players. You can also join a room an Eden player created, which holds up to eight. **Room full** means every place is taken.
-- Everyone needs 0.3.0: this plugin, or an Eden build with rooms by code. **Update required** means the other side has a different room version.
-
-<!-- OPEN R2: what a 0.2.x player sees when joining. -->
-<!-- OPEN A2: an SSC player in an Eden room of more than four has not been run. -->
+- Everyone needs 0.3.0: this plugin, or an Eden build with rooms by code. SSC 0.2.x and Eden 2026.12.26 cannot share a room with 0.3.0.
+- If you have 0.3.0 and join an older room, you usually read **Update required**.
+- SSC 0.2.8 trying a 0.3.0 room reads **Could not connect. Check code, version and network.** Eden 2026.12.26 says the other player's Eden uses an incompatible direct-connection version.
+- An SSC player in an Eden room of more than four has not been tried yet.
 
 **How players connect**
 
@@ -107,7 +107,7 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 - An arena ends for everyone when its host leaves. That is how the game's arenas work on Pando.
 
 <!-- OPEN P2: a full arena fight to Results. -->
-<!-- OPEN P6: seat log names the place (Eden desktop, S21 Eden Android, Switch in H1). -->
+<!-- OPEN P6: the S21 (Eden Android) and Switch (H1) still have to name their place; Eden desktop passed on bbc90b3c. -->
 <!-- CLIP SLOT: Pando Quickplay and arenas. -->
 
 <details>
