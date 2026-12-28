@@ -236,9 +236,11 @@ pub(crate) fn platform_override(text: &[u8]) -> Option<Place> {
 /// missing file is written once with the default; an existing file is never rewritten.
 pub(crate) fn read_override(root: &Path) -> Option<Place> {
     let path = root.join(INI);
-    let mut file = match fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    // Ruling 1031 A: the Switch's File::open reports a missing entry as `Other`, never
+    // `NotFound`, so absence is asked first (as `default_image` and `handoff` do).
+    match path.try_exists() {
+        Ok(true) => {}
+        Ok(false) => {
             // The Switch's card file is created with its length before the write
             // (`store::reserve`); a default that could not be written whole is taken away again.
             let written = crate::https::store::reserve(&path, INI_DEFAULT.len())
@@ -247,7 +249,8 @@ pub(crate) fn read_override(root: &Path) -> Option<Place> {
             return None;
         }
         Err(_) => return None,
-    };
+    }
+    let mut file = fs::File::open(&path).ok()?;
     let mut text = Vec::with_capacity(INI_LIMIT + 1);
     io::Read::read_to_end(&mut io::Read::take(&mut file, INI_LIMIT as u64 + 1), &mut text).ok()?;
     if text.len() > INI_LIMIT { return None; }

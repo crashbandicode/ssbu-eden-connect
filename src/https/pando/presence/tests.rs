@@ -269,6 +269,20 @@ fn a_missing_ini_is_written_once_an_existing_one_never_and_a_change_is_read_at_t
     assert_eq!(read_override(&root), None);
     fs::remove_dir_all(&root).unwrap();
 }
+/// Ruling 1031 A: on the Switch a missing file opens as `Other`, never `NotFound` (Skyline's
+/// std), so a `NotFound` arm after `File::open` never writes the default there. Absence is
+/// asked with `try_exists` before the open, and no arm waits for `NotFound`.
+#[test]
+fn the_default_ini_is_written_by_asking_for_the_file_before_opening_it() {
+    let source = include_str!("../presence.rs");
+    let body = &source[source.find("pub(crate) fn read_override(").unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let asked = body.find("path.try_exists()").expect("asks for the file");
+    let opened = body.find("fs::File::open(&path)").expect("opens it");
+    assert!(asked < opened, "asked before opened");
+    assert!(body.contains("Ok(false) => {") && body.contains("store::reserve(&path, INI_DEFAULT.len())"));
+    assert!(!body.contains("ErrorKind::NotFound"), "no NotFound arm");
+}
 /// The Switch-only sources this module's rules run in.
 const VISIT_RS: &str = include_str!("../../../runtime/quickplay/pando_visit.rs");
 const ACCOUNT_RS: &str = include_str!("../../../runtime/https_probe/pando_account.rs");
