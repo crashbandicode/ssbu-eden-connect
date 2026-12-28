@@ -937,7 +937,8 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
         }
         return None;
     };
-    // A host takes players only while a screen that shows its code is up.
+    // A host takes players only while a screen that shows its code is up, and starts key
+    // work only while a seat is free.
     let vacant = match session {
         Some(Session::Host(server, _)) => {
             let room = server.occupancy();
@@ -945,13 +946,11 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
         }
         _ => true,
     };
-    let code_screen = crate::p2p::admission::vacant_code_screen(
-        crate::p2p::admission::code_screen_up::<dashboard::Scene>(), vacant,
-    );
+    let code_screen = crate::p2p::admission::code_screen_up::<dashboard::Scene>();
     // Sample before the search turn and again before handing its socket to ENet.
     let guest = session.is_none();
     let cancelled = || guest && crate::p2p::cancel::CANCEL.requested();
-    let turn = (!cancelled()).then(|| search.service(bootstrap, routing, keys, code_screen));
+    let turn = (!cancelled()).then(|| search.service(bootstrap, routing, keys, code_screen, vacant));
     let Some(outcome) = turn.filter(|_| !cancelled()) else {
         end_attempt(attempt, session, routing);
         room_error("p2p_cancelled"); local_scene::clear(); socket_error_summary();

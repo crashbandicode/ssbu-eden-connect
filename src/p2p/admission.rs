@@ -167,13 +167,16 @@ pub fn must_pause(visible: bool, paused: bool, returned: &mut Option<u64>, now: 
     }
 }
 
-/// Use the same admission pause when all seats are taken as when leaving
-/// the code screen. Only committed seats count toward this pause.
+/// Whether a host may start key work and show its code: a code screen is up and a seat is
+/// free (committed seats only). The admission pause does not follow this: it follows the
+/// screen alone (`must_pause`), because a paused host reads no discovery datagram and could
+/// not tell a player with a valid code that the room is full.
 pub fn vacant_code_screen(visible: bool, vacant: bool) -> bool { visible && vacant }
 
-/// Keep the host worker past invite expiry while it serves a member or can
-/// immediately arrange a fresh invite.
-pub fn keep_expired(admitting: bool, occupied: bool) -> bool { admitting || occupied }
+/// Keep the host worker past invite expiry while it serves a member, can immediately
+/// arrange a fresh invite, or had a guest before (`hosted`): that room waits, without a
+/// code, for its host to come back to the lobby.
+pub fn keep_expired(admitting: bool, occupied: bool, hosted: bool) -> bool { admitting || occupied || hosted }
 
 /// Whether the key helper may take a job on this turn.
 pub fn key_work_due(ready: bool, now: u64, retry_at: u64) -> bool {
@@ -205,7 +208,7 @@ mod tests {
         let mut renewals = 0;
         for expiry in [600_000, 1_200_000] {
             let allowed = vacant_code_screen(true, members < 4);
-            assert!(keep_expired(allowed, members > 1), "the lobby must survive its code");
+            assert!(keep_expired(allowed, members > 1, members > 1), "the lobby must survive its code");
             if key_work_due(allowed, expiry, 0) {
                 renewals += 1;
             }
@@ -222,15 +225,34 @@ mod tests {
     #[test]
     fn full_lobby_starts_no_invite_work() {
         let allowed = vacant_code_screen(true, false);
-        assert!(!allowed, "a full host takes the existing admission pause");
+        assert!(!allowed, "a full host starts no key work");
         assert!(!key_work_due(allowed, 600_000, 0));
         assert!(key_work_due(vacant_code_screen(true, true), 600_001, 0));
     }
 
+    // 0.3.0 behaviour kept: the pause is decided from the screen alone, so a full room in
+    // the lobby goes on answering (Room full). `Attempt::service` gives `screen_gate` the
+    // screen and never the vacancy.
+    #[test]
+    fn full_lobby_is_not_paused() {
+        let mut returned = None;
+        assert!(!must_pause(true, false, &mut returned, 600_000));
+        assert!(must_pause(false, false, &mut returned, 600_001), "leaving for the match still pauses it");
+    }
+
+    // 0.3.0 behaviour kept: a room that had a guest and emptied after its code expired,
+    // away from the lobby, stays for its host; one nobody joined ends there.
+    #[test]
+    fn hosted_room_that_emptied_waits_for_its_host() {
+        assert!(keep_expired(false, false, true));
+        assert!(!keep_expired(false, false, false));
+        assert!(key_work_due(vacant_code_screen(true, true), 600_001, 0), "back in the lobby it renews at once");
+    }
+
     #[test]
     fn match_expiry_waits_for_the_lobby() {
-        assert!(!keep_expired(false, false), "an empty room away from the lobby ends");
-        assert!(keep_expired(false, true), "members keep their seats through the match");
+        assert!(!keep_expired(false, false, false), "an empty room away from the lobby ends");
+        assert!(keep_expired(false, true, true), "members keep their seats through the match");
         assert!(!key_work_due(false, 600_000, 0));
         assert!(key_work_due(true, 600_001, 0), "the return permits a fresh code at once");
     }

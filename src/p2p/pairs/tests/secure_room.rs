@@ -195,7 +195,7 @@ fn persistent_host_reopens_twice_with_the_same_socket_and_seats() {
             let utc = UTC + now / 1_000;
             worker.tick(utc, now, &mut entropy).unwrap();
             assert_eq!(worker.availability(now), Availability::Expired);
-            assert!(crate::p2p::admission::keep_expired(true, guests > 0));
+            assert!(crate::p2p::admission::keep_expired(true, guests > 0, guests > 0));
             assert!(crate::p2p::admission::key_work_due(true, now, 0));
             let work = worker.begin_reopen(utc, now, &mut entropy).unwrap().unwrap();
             assert!(worker.finish_reopen(work.run(), utc, now, &mut entropy).unwrap());

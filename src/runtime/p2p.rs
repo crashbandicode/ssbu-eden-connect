@@ -845,6 +845,9 @@ pub(super) struct Attempt {
     permit: crate::p2p::admission::Permit<super::dashboard::Scene>,
     /// What the adapter was last told of that permit (its own starting value is true).
     eligible: bool,
+    /// A guest held a seat in this room at some point: when it empties after its code
+    /// expired, away from the lobby, the room stays and renews when its host is back.
+    hosted: bool,
 }
 
 /// The LAN the room socket may broadcast on.
@@ -891,7 +894,7 @@ impl Attempt {
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
             own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false,
-            permit: Default::default(), eligible: true,
+            permit: Default::default(), eligible: true, hosted: false,
         }))
     }
 
@@ -946,7 +949,7 @@ impl Attempt {
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
             own, capacity, showing, began: 0, exit: false,
-            permit, eligible,
+            permit, eligible, hosted: true,
         }))
     }
 
@@ -1354,9 +1357,12 @@ impl Attempt {
     }
 
     /// One worker pass: open the room on the first, then one adapter tick and what it shows.
-    /// `code_screen` says a screen that shows the room's code is up: only then does a host
-    /// take players.
-    pub(super) fn service(&mut self, resolver: &mut Resolver, routing: &mut Routing, keys: &mut Keys, code_screen: bool) -> Outcome {
+    /// `screen` says a screen that shows the room's code is up: only then does a host take
+    /// players, and the admission pause follows it alone. `vacant` says a seat is free: only
+    /// then does a host start key work. A full room on such a screen is not paused, so it
+    /// still tells a player with a valid code that the room is full.
+    pub(super) fn service(&mut self, resolver: &mut Resolver, routing: &mut Routing, keys: &mut Keys, screen: bool, vacant: bool) -> Outcome {
+        let code_screen = admission::vacant_code_screen(screen, vacant);
         // A visit can end while its helper owns the arena. Keep servicing
         // cancellation, but never open a second arena beside the first.
         if self.room.is_none() && !keys.discard_finished() { return Outcome::Running; }
@@ -1378,11 +1384,11 @@ impl Attempt {
                 if self.lan.is_some() { "on" } else { "off" }, self.port, opened.saturating_sub(now)));
             if let Some(room) = self.room.as_mut() { Self::marks(room, &mut self.marks, &mut self.worked, &mut self.answered); }
             self.start_routing(routing, opened);
-            if self.host { self.screen_gate(code_screen, opened); self.may_admit(); }
+            if self.host { self.screen_gate(screen, opened); self.may_admit(); }
             return Outcome::Running;
         }
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
-        if self.host && self.leaving.is_none() { self.screen_gate(code_screen, now); }
+        if self.host && self.leaving.is_none() { self.screen_gate(screen, now); }
         // Before the tick dispatches anything: publication, handshakes and grants.
         if self.host { self.may_admit(); }
         match self.tick(utc, now, routing, code_screen) {
@@ -1630,8 +1636,9 @@ impl Attempt {
                 if slot.is_some_and(|(seat, _)| !room.seat_live(seat, now)) { *slot = None; }
             }
             let occupied = self.held.iter().any(Option::is_some);
+            self.hosted |= occupied;
             let kept = if availability == state::Room::Expired {
-                admission::keep_expired(admitting, occupied)
+                admission::keep_expired(admitting, occupied, self.hosted)
             } else {
                 occupied
             };

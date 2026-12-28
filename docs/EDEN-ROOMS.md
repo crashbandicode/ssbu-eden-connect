@@ -21,9 +21,10 @@ These clips show Eden Connect v0.1.x. In Smash Switch Connect, choose **Join Ede
 - The code is eight letters and digits, shown as XXXX-XXXX, with the time left beside it. Every 5 minutes a new code replaces it; the old one still works for 60 seconds.
 - **Refreshing code…** means the next code is not ready yet.
 - A room created on the plugin holds four players. The line counts them, for example **2/4**.
-- A room closes after 10 minutes without a guest.
 - The host takes new players only while this line is on screen (this menu, the Local Wireless room list, the waiting room), not during fighter selection or a match.
-- Ten minutes after the code was created, the room stops taking new players, keeps the ones inside and reads **Room by code · connected**. **Create room** then opens it again with a new code.
+- While the host waits on the room list or in the waiting room and a place is free, the room keeps getting new codes by itself, also before anyone has joined.
+- Away from those screens, a room nobody has joined closes 10 minutes after it was created or last renewed. A room with players keeps them, reads **Room by code · connected** and gets a new code when the host is back.
+- A full room shows no code.
 - Gameplay goes straight between players who can connect directly. Others are reached through the room creator, or through a guest who turned on **Let other players in this room connect through me** (off by default, up to about 0.6 Mbit/s up and down).
 
 
