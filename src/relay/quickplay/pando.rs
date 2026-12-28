@@ -425,6 +425,17 @@ pub fn visit_admits(answer: Option<Verdict>, routes: bool) -> bool { answer.is_s
 const TICKS_PER_SECOND: u64 = 19_200_000;
 /// A check that found nothing definite is made again this long after.
 pub const RETRY_TICKS: u64 = 10 * TICKS_PER_SECOND;
+/// Ruling 1062 C3: the first this many retries come every `RETRY_TICKS`, then every
+/// `SLOW_RETRY_TICKS`, without an end.
+pub const FAST_RETRIES: u64 = 30;
+pub const SLOW_RETRY_TICKS: u64 = 60 * TICKS_PER_SECOND;
+
+/// The verdict a finished check publishes for Nintendo's row. `console` is a real Switch by the
+/// hardware facts. Ruling 1062 C1, C2: `classify` stays as it is; this adds one arm.
+pub fn check_verdict(retail: &Addresses, pando: &Addresses, _console: bool) -> Verdict {
+    classify(retail, pando)
+}
+
 /// The editor pass posts a new check of Nintendo's row: nothing definite is known, no check is
 /// out, and `RETRY_TICKS` passed since the last one, but only at Main (`at_main`) with
 /// Nintendo the selected row (`nintendo`), so no name is looked up while another service is
@@ -436,6 +447,62 @@ pub fn retry_due(redirect: &Redirect, _retries: u64, since_last: u64, at_main: b
 mod tests {
     use super::*;
 
+    /// Ruling 1062 C5 (reviewer's rows): offline at boot, back after 6 minutes. The boot check
+    /// and 30 retries at 10 s (5 minutes) find nothing; the 60 s retry at 6 minutes finds the
+    /// answer and the row opens; then nothing more is asked.
+    #[test]
+    fn offline_at_boot_then_online_after_6_minutes_opens_the_row() {
+        let redirect = Redirect::new();
+        let (mut retries, mut last, mut now) = (0u64, 0u64, 0u64);
+        let serial = redirect.begin();
+        assert!(redirect.publish(serial, Verdict::Unknown), "boot: offline");
+        while now < 6 * 60 * TICKS_PER_SECOND {
+            now += TICKS_PER_SECOND;
+            if retry_due(&redirect, retries, now - last, true, true) {
+                let serial = redirect.begin();
+                retries += 1;
+                last = now;
+                let online = now >= 6 * 60 * TICKS_PER_SECOND;
+                assert!(redirect.publish(serial, if online { Verdict::Inactive } else { Verdict::Unknown }));
+            }
+        }
+        assert_eq!(retries, FAST_RETRIES + 1, "30 tries at 10 s, then one at 60 s");
+        assert!(redirect.retail_open(false), "online after 6 minutes: Nintendo opens");
+        assert!(!retry_due(&redirect, retries, SLOW_RETRY_TICKS, true, true), "nothing more is asked");
+    }
+
+    fn set(ips: &[[u8; 4]]) -> Addresses { let mut a = Addresses::default(); for ip in ips { a.push(Ipv4Addr::from(*ip)); } a }
+
+    /// Ruling 1062 C1, C2, C5: on a real Switch (both kernel facts), a public retail answer with no
+    /// usable answer for Pando's name publishes "not redirected"; Eden keeps the strict rule; a
+    /// partial overlap and a private, loopback or incomplete retail answer keep the row closed.
+    #[test]
+    fn pandos_name_empty_opens_nintendo_only_on_a_switch_with_a_public_retail_answer() {
+        let retail = set(&[[203, 0, 112, 10]]);
+        let mut broken = set(&[[198, 51, 100, 7]]);
+        broken.incomplete();
+        for pando in [Addresses::default(), broken] {
+            assert_eq!(check_verdict(&retail, &pando, true), Verdict::Inactive, "Pando's name empty on a Switch");
+            assert_eq!(check_verdict(&retail, &pando, false), Verdict::Unknown, "Pando's name empty in Eden");
+        }
+    }
+
+    #[test]
+    fn a_partial_overlap_or_a_private_retail_answer_keeps_nintendo_closed_on_a_switch() {
+        let pando = set(&[[198, 51, 100, 7]]);
+        assert_eq!(check_verdict(&set(&[[203, 0, 112, 10], [198, 51, 100, 7]]), &pando, true), Verdict::Unknown, "partial overlap");
+        assert_eq!(check_verdict(&set(&[[203, 0, 112, 10]]), &set(&[[203, 0, 112, 10]]), true), Verdict::Active, "a seen redirect");
+        for retail in [set(&[[192, 168, 1, 20]]), set(&[[127, 0, 0, 1]]), set(&[[0, 0, 0, 0]]), set(&[[10, 0, 0, 5], [203, 0, 112, 10]])] {
+            // Pando's name empty: only a wholly public retail answer may open (with Pando's
+            // answer present, `classify` decides as before).
+            assert_ne!(check_verdict(&retail, &Addresses::default(), true), Verdict::Inactive, "{retail:?}");
+        }
+        let mut incomplete = set(&[[203, 0, 112, 10]]);
+        incomplete.incomplete();
+        assert_eq!(check_verdict(&incomplete, &Addresses::default(), true), Verdict::Unknown, "an incomplete retail answer");
+        assert_eq!(check_verdict(&Addresses::default(), &Addresses::default(), true), Verdict::Unknown, "no retail answer");
+    }
+
     /// Ruling 1061 B (b): a check without a definite answer is made again every 10 s, with no
     /// cap, but only at Main with Nintendo selected; never while a check is out or once an
     /// answer is definite.
@@ -444,9 +511,11 @@ mod tests {
         let redirect = Redirect::new();
         assert!(retry_due(&redirect, 0, RETRY_TICKS, true, true));
         assert!(!retry_due(&redirect, 0, RETRY_TICKS - 1, true, true), "the same 10 s step");
-        for retries in [30, 31, 10_000] {
-            assert!(retry_due(&redirect, retries, RETRY_TICKS, true, true), "no cap: {retries} retries");
+        for retries in [FAST_RETRIES, FAST_RETRIES + 1, 10_000] {
+            assert!(!retry_due(&redirect, retries, RETRY_TICKS, true, true), "after {retries} tries: not every 10 s");
+            assert!(retry_due(&redirect, retries, SLOW_RETRY_TICKS, true, true), "no cap: every 60 s after {retries} tries");
         }
+        assert!(retry_due(&redirect, FAST_RETRIES - 1, RETRY_TICKS, true, true), "the 30th try still at 10 s");
         assert!(!retry_due(&redirect, 0, RETRY_TICKS, false, true), "only at Main");
         assert!(!retry_due(&redirect, 0, RETRY_TICKS, true, false), "only with Nintendo selected");
         assert!(!retry_due(&redirect, 0, RETRY_TICKS, false, false));
@@ -459,7 +528,7 @@ mod tests {
         assert!(!retry_due(&redirect, 0, RETRY_TICKS, true, true), "a definite answer: redirected");
         let serial = redirect.begin();
         assert!(redirect.publish(serial, Verdict::Unknown));
-        assert!(retry_due(&redirect, 500, RETRY_TICKS, true, true), "unknown again: retried again");
+        assert!(retry_due(&redirect, 500, SLOW_RETRY_TICKS, true, true), "unknown again: retried again");
     }
 
     #[test]
