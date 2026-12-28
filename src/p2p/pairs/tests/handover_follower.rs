@@ -368,9 +368,27 @@ fn wired() -> (Wired, Ipv4Addr, [Ipv4Addr; 2], [Ipv4Addr; 2]) {
 /// pair sends ten addressed packets and ten broadcasts after the follow.
 #[test]
 fn n9_ssc_successor_two_ssc_followers_through_the_real_server() {
-    const NAME: &str = "n9_ssc_successor_two_ssc_followers_through_the_real_server";
+    row("n9_ssc_successor_two_ssc_followers_through_the_real_server", "ssc", |_| (Ipv4Addr::BROADCAST, true));
+}
+
+/// Ruling 1086 E, the second row: an Eden-shaped successor. To an SSC follower an Eden
+/// successor is a host and nothing else: its room is restored and served by the host's
+/// server, it holds no SSC pairs, and its game broadcasts as Eden's does, to the room's
+/// directed subnet broadcast without the flag. (The Eden engine itself cannot run in-process;
+/// what differs for the followers is exactly this.)
+#[test]
+fn n9_eden_successor_two_ssc_followers_through_the_real_server() {
+    row("n9_eden_successor_two_ssc_followers_through_the_real_server", "eden", |host| {
+        let [a, b, c, _] = host.octets();
+        (Ipv4Addr::new(a, b, c, 255), false)
+    });
+}
+
+/// One row: the followers of `followed()` on the new host's real server; `host_broadcast`:
+/// where and how the new host's game sends its broadcast.
+fn row(name: &str, successor: &str, host_broadcast: impl Fn(Ipv4Addr) -> (Ipv4Addr, bool)) {
     const N: usize = 10;
-    emit(&format!("N9_ROW name={NAME} successor=ssc followers=f1:ssc,f2:ssc"));
+    emit(&format!("N9_ROW name={name} successor={successor} followers=f1:ssc,f2:ssc"));
     let (mut wired, host_room, joined, rooms) = wired();
     let rejected_before = wired.server.delivery.rejected;
     // Each game frame sent, by its tag and sender (the room packet's frame is compressed:
@@ -397,7 +415,8 @@ fn n9_ssc_successor_two_ssc_followers_through_the_real_server() {
             frames.push((frame_of(&wire), b's', at as u8));
             assert!(wired.server.send_room(&wire));
         }
-        let wire = packet(host_room, host_room, true, &[b'B', 9, n]);
+        let (to, flagged) = host_broadcast(host_room);
+        let wire = packet(host_room, to, flagged, &[b'B', 9, n]);
         frames.push((frame_of(&wire), b'B', 9));
         assert!(wired.server.send_room(&wire));
         wired.pump(3);
@@ -409,7 +428,7 @@ fn n9_ssc_successor_two_ssc_followers_through_the_real_server() {
     let mut checks: Vec<(String, usize)> = Vec::new();
     let mut extra: Vec<(String, usize)> = Vec::new();
     let mut line = |from: &str, to: &str, kind: &str, route: &str, arrived: usize| {
-        count(NAME, from, to, kind, route, N, arrived);
+        count(name, from, to, kind, route, N, arrived);
         checks.push((format!("{from}>{to} {kind} {route}"), arrived));
     };
     for (at, role) in roles.into_iter().enumerate() {
@@ -423,7 +442,7 @@ fn n9_ssc_successor_two_ssc_followers_through_the_real_server() {
         // Once per recipient: nothing of it reaches the other follower through the host.
         for (kind, tag) in [("addressed", b'o'), ("broadcast", b'b')] {
             let through = tagged(&wired.got[other], tag, from);
-            count(NAME, role, roles[other], kind, "hub", 0, through);
+            count(name, role, roles[other], kind, "hub", 0, through);
             extra.push((format!("{role}>{} {kind} through the host", roles[other]), through));
         }
         line(role, "successor", "broadcast", "hub", tagged(&wired.host_got, b'b', from));
@@ -434,8 +453,8 @@ fn n9_ssc_successor_two_ssc_followers_through_the_real_server() {
         line("successor", role, "broadcast", "hub", tagged(&wired.got[at], b'B', 9));
     }
     let rejected_after = wired.server.delivery.rejected;
-    emit(&format!("N9_SERVER name={NAME} rejected_before={rejected_before} rejected_after={rejected_after}"));
-    emit(&format!("N9_END name={NAME}"));
+    emit(&format!("N9_SERVER name={name} rejected_before={rejected_before} rejected_after={rejected_after}"));
+    emit(&format!("N9_END name={name}"));
     for (what, arrived) in checks { assert_eq!(arrived, N, "{what}"); }
     for (what, arrived) in extra { assert_eq!(arrived, 0, "{what}"); }
     assert_eq!(rejected_after, rejected_before, "the new host turned frames away");
