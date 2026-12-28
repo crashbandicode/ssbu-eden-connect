@@ -14,13 +14,13 @@ The runs below are from December 27 and 28, 2026. Unless a row says otherwise, t
 | Pair that cannot connect directly: through the room creator | Passed in a simulated network with Eden players only. No game match was run this way. |
 | Pair that cannot connect directly: through a third guest who turned it on | Passed: two four-player matches to Results. |
 | Plugin creator leaves: the room closes for everyone | Passed with four plugin players. |
-| Eden creator hands over, plugin player stays | The hand-over passed and everyone stayed. The match after it failed; this was fixed in the released file and has not been run again. <!-- OPEN TIP3 ROW RESULT: match after the hand-over --> |
+| Eden creator hands over, plugin player stays | Passed with the released file, in a room of five: another Eden player became the creator, the four who stayed kept the room, and their next match ran to Results. In an earlier run on a test build, a plugin player took over and the match after it failed. That is fixed in the released file; a plugin player taking over has not been followed by a match since. |
 | Two guests behind the same router | Passed: they connected directly over the home network. |
 | Internet: players in different places, with a phone | Passed with four players, one a phone over the internet: match to Results. A VPN exit was not part of this run. |
 | Nintendo Switch pass of the release file | <!-- OPEN Switch pass --> |
 | A player with 2 % packet loss added | Passed: match to Results. |
 | Match with a volunteer relaying | Passed live: a volunteer carried the play of an SSC player and an Android player, both ways, in the waiting room and for about 2 min 18 s of a four-player battle, with nothing missing. Our own test tool then cut the match short, so it has no Results. |
-| Room of more than four, matches of four | <!-- OPEN TIP3 ROW RESULT: member count --> |
+| Room of five (two Eden, three plugin players), matches of four | Passed: two matches to Results, then the hand-over and a third match to Results. Each match had three plugin players and one Eden player. The plugin players ran the released file and connected directly, with nothing missing or late between them in the last match. The creator ran an Eden test build, the other Eden player the released Windows build. |
 | Pando: sign-in, Quickplay, match to Results | Passed. |
 | Pando arenas: list, join, join by ID, create, fight to Results | Passed. |
 | Pando player counts and the place SSC reports | Passed on Eden for computers and Android. On a Galaxy S21, the release file told Pando **Eden Android** by itself, Pando accepted it and the visit closed cleanly; no match was played on the phone. <!-- OPEN H1: the Switch place name --> |

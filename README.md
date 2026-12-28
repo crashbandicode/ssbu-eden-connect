@@ -74,8 +74,6 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 - An Eden creator can instead hand the room over, with a pause of about a second. An SSC player can become the new host. Lobbies and a match in progress are not carried over, and a room is handed over only once.
 - If a hand-over fails, the players who stay read **This room can't take new players anymore.** Create a new room to add people.
 
-<!-- OPEN C15: hand-over in a room with Eden and SSC players. -->
-
 **If it does not connect**
 
 - **Could not connect. Check code, version and network.** Check the code first. If it is right, the two networks pass nothing to each other.
@@ -227,6 +225,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | --- | --- |
 | Four players, plugin and Eden, in an Eden room; some connected directly | Match to Results |
 | Eight Eden players in one room | Match to Results, then a hand-over with seven staying |
+| Five players (two Eden, three SSC) in an Eden room; the creator hands over after two matches | Matches of four to Results, two before and one after the hand-over |
 | Four players, one pair relayed by a third guest who turned it on | Two matches to Results |
 | Four players, a volunteer relaying between an SSC player and an Android player | About 2 min 18 s of battle with nothing missing; our test tool cut the match short |
 | Four plugin players, then the creator leaves | Match to Results; the room closed for everyone |
@@ -234,7 +233,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | Pando: Quickplay and an arena | Matches to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
 
-<!-- OPEN room of <n> with matches of four (n from TIP3 ROW RESULT), room of four created by the plugin, Switch pass -->
+<!-- OPEN room of four created by the plugin, Switch pass -->
 
 **Not covered, or not measured**
 
