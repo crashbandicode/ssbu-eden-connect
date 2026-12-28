@@ -73,7 +73,7 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 - The room closes for everyone when its creator leaves or the console crashes. The others read **Room closed**.
 - An Eden creator can instead hand the room over, with a pause of about a second. An SSC player can become the new host. Lobbies and a match in progress are not carried over, and a room is handed over only once.
 - If a hand-over fails, the players who stay read **This room can't take new players anymore.** Create a new room to add people.
-- If the host leaves a local room with three or more players, the others can see communication error 2618-0006. OK returns them to the main menu.
+- If the host leaves a local room, the others can see communication error 2618-0006. OK returns them to the main menu.
 
 **If it does not connect**
 
