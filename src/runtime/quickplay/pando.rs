@@ -115,7 +115,7 @@ pub(super) fn boot(now: u64) {
 }
 
 /// Editor pass: while nothing definite is known (the network was not up at boot), check
-/// again every `RETRY_TICKS`, a bounded number of times. Never waits for the lock.
+/// again every `RETRY_TICKS`, at Main with Nintendo selected (`pando::retry_due`). Never waits for the lock.
 #[inline(never)]
 pub(in crate::runtime) fn service(now: u64) {
     let nintendo = super::destination() == Some(super::ServiceId::Nintendo);

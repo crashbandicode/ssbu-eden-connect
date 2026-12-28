@@ -425,14 +425,12 @@ pub fn visit_admits(answer: Option<Verdict>, routes: bool) -> bool { answer.is_s
 const TICKS_PER_SECOND: u64 = 19_200_000;
 /// A check that found nothing definite is made again this long after.
 pub const RETRY_TICKS: u64 = 10 * TICKS_PER_SECOND;
-/// The number of retries after the boot check.
-pub const MAX_RETRIES: u64 = 30;
-
 /// The editor pass posts a new check of Nintendo's row: nothing definite is known, no check is
-/// out, and `RETRY_TICKS` passed since the last one. `retries` counts the retries made so far;
-/// `at_main` is the game at Main and `nintendo` Nintendo the selected row.
-pub fn retry_due(redirect: &Redirect, retries: u64, since_last: u64, _at_main: bool, _nintendo: bool) -> bool {
-    redirect.unknown() && !redirect.pending() && retries < MAX_RETRIES && since_last >= RETRY_TICKS
+/// out, and `RETRY_TICKS` passed since the last one, but only at Main (`at_main`) with
+/// Nintendo the selected row (`nintendo`), so no name is looked up while another service is
+/// selected. Ruling 1061 B (b): there is no cap; `_retries` (the count so far) no longer limits.
+pub fn retry_due(redirect: &Redirect, _retries: u64, since_last: u64, at_main: bool, nintendo: bool) -> bool {
+    at_main && nintendo && redirect.unknown() && !redirect.pending() && since_last >= RETRY_TICKS
 }
 #[cfg(test)]
 mod tests {
@@ -446,7 +444,7 @@ mod tests {
         let redirect = Redirect::new();
         assert!(retry_due(&redirect, 0, RETRY_TICKS, true, true));
         assert!(!retry_due(&redirect, 0, RETRY_TICKS - 1, true, true), "the same 10 s step");
-        for retries in [MAX_RETRIES, MAX_RETRIES + 1, 10_000] {
+        for retries in [30, 31, 10_000] {
             assert!(retry_due(&redirect, retries, RETRY_TICKS, true, true), "no cap: {retries} retries");
         }
         assert!(!retry_due(&redirect, 0, RETRY_TICKS, false, true), "only at Main");
