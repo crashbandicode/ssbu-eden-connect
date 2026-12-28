@@ -10,6 +10,8 @@ static PURGED:AtomicU64=AtomicU64::new(0);
 static TICKETS:Mutex<Vec<Arc<Call>>>=Mutex::new(Vec::new());
 /// Ruling 1062 B2: noted on the game's thread, logged once per boot by the worker.
 pub(super) static SCAN_RAN_OUT:crate::completion::RanOut=crate::completion::RanOut::new();
+/// Ruling 1065: a Scan that found no queue slot or no spare ticket (the worker behind).
+pub(super) static SCAN_BEHIND:crate::completion::RanOut=crate::completion::RanOut::new();
 pub(in crate::runtime) fn applied()->u64{APPLIED.load(Acquire)}
 pub(in crate::runtime) fn purged()->u64{PURGED.load(Relaxed)}
 pub(in crate::runtime) fn terminate(){
@@ -90,9 +92,14 @@ pub(super) unsafe fn dispatch(index:usize,epoch:u64,pc:usize,get:&impl Fn(usize)
         }
         _=>return Err(BAD_STATE)
     };
-    let slot=QUEUE.get().and_then(|q|q.reserve(index)).ok_or(CONNECTION_FAILED)?;
+    // Ruling 1065: no free slot or no spare ticket means the worker is behind; a Scan still
+    // fails there (a worker that never returns is noticed), but the first one is logged.
+    let Some(slot)=QUEUE.get().and_then(|q|q.reserve(index)) else{
+        if index==10{SCAN_BEHIND.note();}
+        return Err(CONNECTION_FAILED);
+    };
     let wait=if matches!(index,10|11|25){
-        let ptr=SPARE.swap(std::ptr::null_mut(),AcqRel);if ptr.is_null(){return Err(CONNECTION_FAILED);}
+        let ptr=SPARE.swap(std::ptr::null_mut(),AcqRel);if ptr.is_null(){if index==10{SCAN_BEHIND.note();}return Err(CONNECTION_FAILED);}
         let t=unsafe{Arc::from_raw(ptr)};let id=NUMBER.fetch_add(1,Relaxed);
         let deadline=Instant::now()+if index==10{SCAN_BOUND}else if index==11{crate::completion::connect_bound(ADMISSION.assigned())}else{CONNECT_BOUND};
         t.arm(epoch as u32,id,deadline)?;
