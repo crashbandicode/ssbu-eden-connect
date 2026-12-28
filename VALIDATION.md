@@ -8,7 +8,7 @@ The runs below are from December 27 and 28, 2026. Unless a row says otherwise, t
 
 | Row | Result |
 | --- | --- |
-| Room of four: plugin creates, Eden players join, match to Results | Not run as a match of four yet. <!-- OPEN add-on: room of four created by the plugin --> |
+| Room of four: plugin creates, Eden players join, match to Results | Passed: one match of four to Results. A plugin player created the room and hosted the match; a second plugin player and two Eden players joined. Both plugin players ran the released file in Eden, the two Eden players the released Windows and Linux builds. No Switch was in this run. |
 | Room of up to eight: Eden creates, plugin joins | Passed with four players, plugin and Eden: match to Results. A match of eight passed with Eden players only. |
 | Gameplay straight between players, plugin and Eden, match to Results | Passed: four players to Results, a plugin player and an Eden player connected directly. |
 | Pair that cannot connect directly: through the room creator | Passed in a simulated network with Eden players only. No game match was run this way. |
