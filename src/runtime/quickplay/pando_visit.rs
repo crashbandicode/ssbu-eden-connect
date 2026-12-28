@@ -4,7 +4,7 @@
 //! `relay::quickplay::pando::visit`; no line here names a host, account or address.
 use super::{BoundService, ServiceId};
 use crate::helper::Runner;
-use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}, presence::{detect, Delivery, Fact, Report, Schedule, Verdicts, SHOWN}, Answer};
+use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}, presence::{place_line, read_override, Delivery, Fact, Place, Report, Schedule, Verdicts, SHOWN}, Answer};
 use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage, STREAM_NOTES}, RouteSet, StationClass};
 use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
 
@@ -67,21 +67,22 @@ pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepa
     super::switch::publish_ready(key)?;
     stage.published();
     // Arrival: the first counts request goes out on the next pass at Main or our menu, and the
-    // first presence report as soon as the helper is free (the saved choice is read here).
-    SHOWN.set_choice(crate::https::pando::presence::stored(std::path::Path::new(super::super::P2P_ROOT)));
-    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams, counts: Poll::new(), presence: Schedule::new() });
+    // first presence report once this visit's place is read (Ruling 1015 A).
+    SHOWN.clear();
+    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams, counts: Poll::new(), presence: Schedule::new(), placed: false });
     crate::runtime::event(Jobs::Ok.line());
     Ok(Some(bound.service))
 }
 
 /// The live visit's renewal, and the `pando stream` classes it already wrote (P2 C15). Editor
 /// thread only; no hook takes this lock (the hooks only count, in `STREAM_NOTES`).
-struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES], counts: Poll, presence: Schedule }
+struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES], counts: Poll, presence: Schedule, placed: bool }
 /// One job of the visit's helper: a renewal of the account jobs, a presence report, or Pando's
 /// public counts.
-enum Job { Renewal(Outcome), Facts([Fact; 3]), Presence(Report, Answer<()>), Counts(Option<Counts>) }
-/// Ruling 1000: the three facts are read once per boot, at the first Pando arrival.
-static FACTS_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+enum Job { Renewal(Outcome), Place(Place, bool, Option<[Fact; 3]>), Presence(Report, Answer<()>), Counts(Option<Counts>) }
+/// Ruling 1000 / 1015 A: the facts are read once per boot, at the first Pando arrival, on the
+/// visit's helper.
+static FACTS: std::sync::OnceLock<([Fact; 3], Place)> = std::sync::OnceLock::new();
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// The renewal's account jobs and the counts request, on one helper thread kept for good; the
 /// answer names its key.
@@ -109,13 +110,8 @@ fn renew(bound: BoundService, key: u64) {
     let parking = super::teardown::park_phase_number() != 0;
     let mut jobs = jobs();
     if jobs.is_finished() {
-        // An answer for an earlier visit is dropped.
-        // The facts belong to the boot, not the visit: they are taken whichever visit read them.
-        let finished = jobs.join().map(|(owner, job)| match job {
-            Job::Facts(facts) => (key, Job::Facts(facts)),
-            job => (owner, job),
-        });
-        match finished.filter(|(owner, _)| *owner == key) {
+        // An answer for an earlier visit is dropped (the facts stay read in `FACTS`).
+        match jobs.join().filter(|(owner, _)| *owner == key) {
             // Ruling 987 C: an answer that could not be read changes nothing; the shown numbers
             // age out after 90 s.
             Some((_, Job::Counts(counts))) => {
@@ -143,10 +139,12 @@ fn renew(bound: BoundService, key: u64) {
                 let line = presence_line(report, &answer);
                 crate::runtime::event(line);
             }
-            // Ruling 1000: the verdicts only; Auto follows them from the next pass.
-            Some((_, Job::Facts(facts))) => {
-                SHOWN.set_detected(detect(facts));
-                crate::runtime::event(&Verdicts(facts).line());
+            // Ruling 1015 A: the place and whether the ini decided it; the verdicts once per boot.
+            Some((_, Job::Place(place, by_ini, facts))) => {
+                SHOWN.set(place, by_ini);
+                if let Some(facts) = facts { crate::runtime::event(&Verdicts(facts).line()); }
+                let line = place_line(place, by_ini);
+                crate::runtime::event(line);
             }
             None => {}
         }
@@ -157,11 +155,15 @@ fn renew(bound: BoundService, key: u64) {
             if let Some(line) = visit.renewal.failed(now) { crate::runtime::event(line); }
         }
     }
-    // Ruling 1000: the facts once, before the first report (nsd is up once Pando has arrived).
-    if jobs.is_none() && !FACTS_READ.swap(true, std::sync::atomic::Ordering::AcqRel)
-        && !jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, Job::Facts(super::platform_facts::read())))
-    {
-        FACTS_READ.store(false, std::sync::atomic::Ordering::Release);
+    // Ruling 1015 A: this visit's place before its first report: the ini file, read when the
+    // visit starts, and the facts, read once per boot (nsd is up once Pando has arrived).
+    if jobs.is_none() && !visit.placed {
+        visit.placed = jobs.start("ssc-pando-renew", Some(64 * 1024), move || {
+            let fresh = FACTS.get().is_none();
+            let &(facts, found) = FACTS.get_or_init(super::platform_facts::read_place);
+            let forced = read_override(std::path::Path::new(super::super::P2P_ROOT));
+            (key, Job::Place(forced.unwrap_or(found), forced.is_some(), fresh.then_some(facts)))
+        });
     }
     // Ruling 994 A: where the player is shown, on arrival, on a change and every 60 s; status 0
     // when nothing is to be shown any more. It holds no park and no switch: from the request to
@@ -170,7 +172,7 @@ fn renew(bound: BoundService, key: u64) {
     // the origin, so nothing is looked up. The game's own teardown after an Online session is
     // not a leaving.
     if jobs.is_none() && !parking {
-        if let Some(report) = visit.presence.due(now, SHOWN.platform(), false) {
+        if let Some(report) = visit.presence.due(now, SHOWN.place(), false) {
             let serial = super::super::https_probe::trial_serial();
             let started = if let (Some(account), Some(host)) = (super::pando_account_visit(), super::account::pando_auth(bound)) {
                 jobs.start("ssc-pando-renew", Some(64 * 1024), move || {

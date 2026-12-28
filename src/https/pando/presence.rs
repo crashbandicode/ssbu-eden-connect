@@ -6,11 +6,13 @@
 //! park, and the site forgets by itself. The ID's spelling is what the site reads as the
 //! platform (19 paired reads, Ruling 990 C): capital = Eden, small = Switch.
 //!
-//! Where SSC runs comes from three read-only facts (Ruling 1000): Eden if any says emulator,
-//! otherwise Switch (Ruling 1003 D2). Until they are read Auto is "not detected" and nothing is
-//! reported unless the player chose. The player's choice (Auto, Eden, Switch) is a small file in SSC's card folder
-//! and wins over the detection.
-use super::{Answer, Session, USER_AGENT};
+//! Where SSC runs (Ruling 1015 A): the Switch, Eden on a desktop or Eden on Android. Three
+//! read-only facts tell Eden from the console (Ruling 1000: Eden if any says emulator,
+//! otherwise Switch); a fourth, read only for Eden, tells its translating CPU (desktop) from the
+//! native one (Android). The place goes out with the report: the ID's spelling (Eden or Switch)
+//! and the report's User-Agent. `[pando] platform` in SSC's `config.ini` overrides it. Until
+//! the place is known nothing is reported.
+use super::{Answer, Session};
 use crate::https::Scratch;
 use std::{fs, io, path::Path, sync::atomic::{AtomicU8, Ordering::{Acquire, Release}}};
 
@@ -34,21 +36,47 @@ impl Platform {
     }
 }
 
+/// Where SSC runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place { Switch = 1, EdenDesktop = 2, EdenAndroid = 3 }
+
+impl Place {
+    /// The spelling of the game's ID: Eden for both Eden kinds.
+    pub(crate) const fn platform(self) -> Platform {
+        match self { Self::Switch => Platform::Switch, Self::EdenDesktop | Self::EdenAndroid => Platform::Eden }
+    }
+
+    /// The report's User-Agent: SSC's own name with the place.
+    pub(crate) const fn user_agent(self) -> &'static str {
+        match self {
+            Self::Switch => concat!("SmashSwitchConnect/", env!("CARGO_PKG_VERSION"), " (Nintendo Switch)"),
+            Self::EdenDesktop => concat!("SmashSwitchConnect/", env!("CARGO_PKG_VERSION"), " (Eden; desktop)"),
+            Self::EdenAndroid => concat!("SmashSwitchConnect/", env!("CARGO_PKG_VERSION"), " (Eden; Android)"),
+        }
+    }
+
+    /// The word of the place, as the ini file and events.log name it.
+    pub(crate) const fn word(self) -> &'static str {
+        match self { Self::Switch => "switch", Self::EdenDesktop => "eden_desktop", Self::EdenAndroid => "eden_android" }
+    }
+}
+
 /// One report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Report { Playing(Platform), Offline }
+pub(crate) enum Report { Playing(Place), Offline }
 
-/// `POST /api/presence` for `report`, with the session's bearer and SSC's own client name.
+/// `POST /api/presence` for `report`, with the session's bearer. A report of where SSC runs
+/// carries the place in its User-Agent; status 0 carries the plain one.
 pub(crate) fn request(session: &Session, report: Report) -> io::Result<Scratch> {
     let host = session.account_host()?;
-    let body = match report {
-        Report::Playing(platform) => Scratch::concat(&[
-            br#"{"status":2,"detail":"","title_id":""#, platform.title_id().as_bytes(),
+    let (body, client) = match report {
+        Report::Playing(place) => (Scratch::concat(&[
+            br#"{"status":2,"detail":"","title_id":""#, place.platform().title_id().as_bytes(),
             br#"","game":""#, GAME.as_bytes(), br#""}"#,
-        ]),
-        Report::Offline => Scratch::concat(&[&br#"{"status":0,"detail":""}"#[..]]),
+        ]), place.user_agent()),
+        Report::Offline => (Scratch::concat(&[&br#"{"status":0,"detail":""}"#[..]]), super::USER_AGENT),
     };
-    crate::https::request_with_auth(host, PATH, Some(body.bytes()), Some((None, Some(session.bearer))), Some(USER_AGENT))
+    crate::https::request_with_auth(host, PATH, Some(body.bytes()), Some((None, Some(session.bearer))), Some(client))
 }
 
 /// 200 is taken whatever its body; 400 or 401 signs out as every account answer does.
@@ -64,9 +92,9 @@ pub(crate) fn answer(response: &io::Result<crate::https::Response>) -> Answer<()
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fact { Emulator, Console, Unknown }
 
-/// What Auto found.
+/// What the facts A to C found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Detected { Unknown = 0, Eden = 1, Switch = 2 }
+pub(crate) enum Detected { Eden, Switch }
 
 impl Fact {
     const fn word(self) -> &'static str {
@@ -74,8 +102,7 @@ impl Fact {
     }
 }
 
-/// Ruling 1003 D2: Eden if any fact says emulator, otherwise Switch. "Not detected" is only the
-/// state before the facts are read.
+/// Ruling 1003 D2: Eden if any fact says emulator, otherwise Switch.
 pub(crate) fn detect(facts: [Fact; 3]) -> Detected {
     if facts.contains(&Fact::Emulator) { Detected::Eden } else { Detected::Switch }
 }
@@ -87,7 +114,7 @@ impl Verdicts {
     /// The events.log line of the detection: the verdict per fact and the result, never a value.
     pub(crate) fn line(&self) -> String {
         let facts = self.0;
-        let found = match detect(facts) { Detected::Eden => "eden", Detected::Switch => "switch", Detected::Unknown => "not_detected" };
+        let found = match detect(facts) { Detected::Eden => "eden", Detected::Switch => "switch" };
         format!("pando presence facts A={} B={} C={} auto={found}", facts[0].word(), facts[1].word(), facts[2].word())
     }
 }
@@ -158,93 +185,111 @@ pub(crate) fn first_code_start(from: u64, mut query: impl FnMut(u64) -> Option<(
     None
 }
 
-/// The player's choice on the menu row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Choice { Auto = 0, Eden = 1, Switch = 2 }
+/// Fact D, read only once A to C say Eden: `ctr_el0`. Eden's translating CPU answers this
+/// constant (`arm_dynarmic_64.cpp:364`; eden-nx `:246`); its native CPU passes the host's own
+/// value through (`arm/nce/patcher.cpp` replaces only TPIDR, TPIDRRO, CNTPCT and CNTFRQ).
+/// Known limits, both for the ini: Eden Android on the translating CPU reads as desktop, and
+/// Eden on the native CPU of an ARM computer reads as Android.
+pub(crate) const EDEN_CTR: u64 = 0x8444_c004;
 
-impl Choice {
-    const fn next(self) -> Self {
-        match self { Self::Auto => Self::Eden, Self::Eden => Self::Switch, Self::Switch => Self::Auto }
+/// The place from the facts. `ctr` is read only when the answer is Eden.
+pub(crate) fn place(facts: [Fact; 3], ctr: impl FnOnce() -> u64) -> Place {
+    match detect(facts) {
+        Detected::Eden if ctr() == EDEN_CTR => Place::EdenDesktop,
+        Detected::Eden => Place::EdenAndroid,
+        Detected::Switch => Place::Switch,
     }
 }
 
-/// Where the player is shown: the choice, or for Auto what it found; None reports nothing.
-pub(crate) const fn platform(choice: Choice, detected: Detected) -> Option<Platform> {
-    match (choice, detected) {
-        (Choice::Eden, _) | (Choice::Auto, Detected::Eden) => Some(Platform::Eden),
-        (Choice::Switch, _) | (Choice::Auto, Detected::Switch) => Some(Platform::Switch),
-        (Choice::Auto, Detected::Unknown) => None,
+/// SSC's settings file in its card folder, and the default it is written with when missing.
+pub(crate) const INI: &str = "config.ini";
+pub(crate) const INI_DEFAULT: &str =
+    "; Where Pando is told SSC runs: auto, switch, eden_desktop or eden_android.\n[pando]\nplatform = auto\n";
+/// The longest file read; a longer one is unreadable, so auto.
+const INI_LIMIT: usize = 4096;
+
+/// `[pando] platform` from the file's text: a place, or None for auto. Anything unreadable or
+/// unknown is auto. Lines may end in CR; spaces around names and values do not count; `;` and
+/// `#` start a comment line; section and key names and the value are compared without case.
+pub(crate) fn platform_override(text: &[u8]) -> Option<Place> {
+    let text = std::str::from_utf8(text).ok()?;
+    // An editor's byte-order mark before the first line is not part of it.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut in_pando = false;
+    for line in text.split('\n') {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') { continue; }
+        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            in_pando = name.trim().eq_ignore_ascii_case("pando");
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if !in_pando || !key.trim().eq_ignore_ascii_case("platform") { continue; }
+        let value = value.trim();
+        return [Place::Switch, Place::EdenDesktop, Place::EdenAndroid].into_iter()
+            .find(|place| value.eq_ignore_ascii_case(place.word()));
     }
+    None
 }
 
-/// The row's text (drafts for the operator, Ruling 994 A4).
-pub(crate) const fn row(choice: Choice, detected: Detected) -> &'static str {
-    match (choice, detected) {
-        (Choice::Auto, Detected::Eden) => "Shown on Pando as: Auto (Eden)",
-        (Choice::Auto, Detected::Switch) => "Shown on Pando as: Auto (Switch)",
-        (Choice::Auto, Detected::Unknown) => "Shown on Pando as: Auto (not detected)",
-        (Choice::Eden, _) => "Shown on Pando as: Eden",
-        (Choice::Switch, _) => "Shown on Pando as: Switch",
-    }
+/// The override in `root`'s `config.ini`, read when a visit starts (on the visit's helper). A
+/// missing file is written once with the default; an existing file is never rewritten.
+pub(crate) fn read_override(root: &Path) -> Option<Place> {
+    let path = root.join(INI);
+    let mut file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // The Switch's card file is created with its length before the write
+            // (`store::reserve`); a default that could not be written whole is taken away again.
+            let written = crate::https::store::reserve(&path, INI_DEFAULT.len())
+                .map(|mut file| io::Write::write_all(&mut file, INI_DEFAULT.as_bytes()));
+            if let Ok(Err(_)) = written { let _ = crate::https::store::remove(&path); }
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let mut text = Vec::with_capacity(INI_LIMIT + 1);
+    io::Read::read_to_end(&mut io::Read::take(&mut file, INI_LIMIT as u64 + 1), &mut text).ok()?;
+    if text.len() > INI_LIMIT { return None; }
+    platform_override(&text)
 }
 
-/// The saved choice, beside SSC's other settings: `eden` or `switch`; no file is Auto.
-pub(crate) const FILE: &str = "pando-shown-as";
-
-/// What the card holds. Anything that cannot be read as one of the two words is Auto.
-pub(crate) fn stored(root: &Path) -> Choice {
-    let mut bytes = [0u8; 8];
-    let read = fs::File::open(root.join(FILE)).and_then(|mut file| io::Read::read(&mut file, &mut bytes));
-    match read.ok().map(|n| bytes[..n].trim_ascii()) {
-        Some(b"eden") => Choice::Eden,
-        Some(b"switch") => Choice::Switch,
-        _ => Choice::Auto,
-    }
-}
-
-fn store(root: &Path, choice: Choice) -> io::Result<()> {
-    let path = root.join(FILE);
-    match choice {
-        Choice::Auto => crate::https::store::remove(&path),
-        Choice::Eden => fs::write(path, b"eden"),
-        Choice::Switch => fs::write(path, b"switch"),
-    }
-}
-
-/// The row was pressed: the next choice is written. Returns what the card holds afterwards,
-/// which is what the row shows and what is reported, and whether the write went through.
-pub(crate) fn step(root: &Path) -> (Choice, io::Result<()>) {
-    let written = store(root, stored(root).next());
-    (stored(root), written)
-}
-
-/// The choice and the detection, for the menu frame and the visit's helper: two atomics.
-pub(crate) struct Shown { choice: AtomicU8, detected: AtomicU8 }
+/// The place reported and whether the ini decided it, for the visit's helper: one atomic.
+pub(crate) struct Shown(AtomicU8);
 
 pub(crate) static SHOWN: Shown = Shown::new();
 
+/// Set in `Shown` when the ini file decided the place.
+const BY_INI: u8 = 0x80;
+
 impl Shown {
-    pub(crate) const fn new() -> Self { Self { choice: AtomicU8::new(0), detected: AtomicU8::new(0) } }
+    pub(crate) const fn new() -> Self { Self(AtomicU8::new(0)) }
 
-    pub(crate) fn set_choice(&self, choice: Choice) { self.choice.store(choice as u8, Release); }
+    pub(crate) fn set(&self, place: Place, by_ini: bool) { self.0.store(place as u8 | if by_ini { BY_INI } else { 0 }, Release); }
 
-    pub(crate) fn set_detected(&self, detected: Detected) { self.detected.store(detected as u8, Release); }
+    /// A new visit: nothing is reported until its place is read again.
+    pub(crate) fn clear(&self) { self.0.store(0, Release); }
 
-    pub(crate) fn choice(&self) -> Choice {
-        match self.choice.load(Acquire) { 1 => Choice::Eden, 2 => Choice::Switch, _ => Choice::Auto }
+    /// The place to report; None until it is known.
+    pub(crate) fn place(&self) -> Option<Place> {
+        match self.0.load(Acquire) & !BY_INI { 1 => Some(Place::Switch), 2 => Some(Place::EdenDesktop), 3 => Some(Place::EdenAndroid), _ => None }
     }
-
-    pub(crate) fn detected(&self) -> Detected {
-        match self.detected.load(Acquire) { 1 => Detected::Eden, 2 => Detected::Switch, _ => Detected::Unknown }
-    }
-
-    pub(crate) fn platform(&self) -> Option<Platform> { platform(self.choice(), self.detected()) }
-
-    pub(crate) fn row(&self) -> &'static str { row(self.choice(), self.detected()) }
 }
 
 impl Default for Shown {
     fn default() -> Self { Self::new() }
+}
+
+/// The events.log line of the place: the result and whether the ini decided it, never a value.
+pub(crate) fn place_line(place: Place, by_ini: bool) -> &'static str {
+    match (place, by_ini) {
+        (Place::Switch, false) => "pando presence place=switch by=facts",
+        (Place::EdenDesktop, false) => "pando presence place=eden_desktop by=facts",
+        (Place::EdenAndroid, false) => "pando presence place=eden_android by=facts",
+        (Place::Switch, true) => "pando presence place=switch by=ini",
+        (Place::EdenDesktop, true) => "pando presence place=eden_desktop by=ini",
+        (Place::EdenAndroid, true) => "pando presence place=eden_android by=ini",
+    }
 }
 
 /// Ruling 1003 D2: a report that failed or never started is due again after this long; a
@@ -256,7 +301,7 @@ pub(crate) const RETRY_S: u64 = 30;
 #[derive(Debug, Default)]
 pub(crate) struct Schedule {
     /// What the site was last told and took: a report counts only once it went out.
-    sent: Option<Platform>,
+    sent: Option<Place>,
     next_at: u64,
     /// The last report that did not go out, and when it is due again.
     missed: Option<(Report, u64)>,
@@ -265,16 +310,16 @@ pub(crate) struct Schedule {
 impl Schedule {
     pub(crate) const fn new() -> Self { Self { sent: None, next_at: 0, missed: None } }
 
-    /// The report due now, if any. `wanted` is `Shown::platform`. The visit passes `leaving`
+    /// The report due now, if any. `wanted` is `Shown::place`. The visit passes `leaving`
     /// false and starts no report during a park (`pando_visit::renew`); `leaving` is a park, a switch
     /// or a sign-out under way. Nothing changes here: `outcome` records what became of it.
-    pub(crate) fn due(&mut self, now: u64, wanted: Option<Platform>, leaving: bool) -> Option<Report> {
+    pub(crate) fn due(&mut self, now: u64, wanted: Option<Place>, leaving: bool) -> Option<Report> {
         let report = match (wanted.filter(|_| !leaving), self.sent) {
-            (Some(platform), Some(sent)) if platform == sent => {
+            (Some(place), Some(sent)) if place == sent => {
                 if now < self.next_at { return None; }
-                Report::Playing(platform)
+                Report::Playing(place)
             }
-            (Some(platform), _) => Report::Playing(platform),
+            (Some(place), _) => Report::Playing(place),
             (None, Some(_)) => Report::Offline,
             (None, None) => return None,
         };
@@ -291,8 +336,8 @@ impl Schedule {
             Delivery::Sent => {
                 self.missed = None;
                 match report {
-                    Report::Playing(platform) => {
-                        self.sent = Some(platform);
+                    Report::Playing(place) => {
+                        self.sent = Some(place);
                         self.next_at = now.saturating_add(PERIOD_S);
                     }
                     Report::Offline => self.sent = None,

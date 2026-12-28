@@ -100,12 +100,14 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 **Good to know**
 
 - The Online card shows how many are playing: **33 online**, or **27 Eden, 6 Switch**.
-- **Shown on Pando as** on the Pando account page sets what Pando lists you as: **Auto**, **Eden** or **Switch**.
+- SSC tells Pando where it runs: **Nintendo Switch**, **Eden desktop** or **Eden Android**.
+- If that is wrong, set it in `sd:/ultimate/smash-switch-connect/config.ini`: under `[pando]`, `platform = auto` (default), `switch`, `eden_desktop` or `eden_android`. It is read when you next enter Pando.
+- Eden on Android with the dynarmic CPU shows as **Eden desktop**; Eden with the native CPU on an ARM computer shows as **Eden Android**. Set `platform` for these.
 - Switch and Eden players are not kept apart.
 - An arena ends for everyone when its host leaves. That is how the game's arenas work on Pando.
 
 <!-- OPEN P2: a full arena fight to Results. -->
-<!-- OPEN P6: check of the Shown on Pando as row on the Pando site. -->
+<!-- OPEN P6: seat log names the place (Eden desktop, S21 Eden Android, Switch in H1). -->
 <!-- CLIP SLOT: Pando Quickplay and arenas. -->
 
 <details>
