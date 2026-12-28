@@ -120,7 +120,7 @@ The helper waits at most five minutes, checks that the answer belongs to this si
 <details>
 <summary>Install, upgrade or remove</summary>
 
-Use Smash Ultimate **13.0.5**, Skyline and ARCropolis. With the game closed, install the new NRO at this path.
+Use Smash Ultimate **13.0.5**, Skyline and ARCropolis. With the game closed, install the new NRO at this path. The title screen then shows `Smash Switch Connect Ver. <version>` under the game's and ARCropolis's versions.
 
 ```text
 atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libsmash_switch_connect.nro

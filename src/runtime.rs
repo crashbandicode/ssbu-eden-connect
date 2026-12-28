@@ -4,6 +4,7 @@ mod event_log;
 mod dashboard_asset;
 pub(crate) use dashboard_asset::symbol as loader_symbol;
 mod dashboard;
+mod title_version;
 mod keyboard;
 mod editor;
 mod local_scene;
@@ -1241,6 +1242,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         let p2p_failure = if full { search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing, &mut keys) } else { None };
         if full {
         flush_socket_errors();
+        if let Some(line) = title_version::noted() { event(line); }
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
             room_log.close(mode_provider::now_ms(),event);
@@ -1629,6 +1631,8 @@ fn install() {
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
     // restriction: NATIVE-GUARD
     if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }
+    // restriction: NATIVE-GUARD
+    if !title_version::install() { event("title version line not installed"); }
     unsafe {
         let t = (&raw mut THREAD).cast::<nn::os::ThreadType>();
         let p = nn::os::GetThreadPriority(nn::os::GetCurrentThread());
