@@ -2619,6 +2619,8 @@ struct Succession {
     invitations: Vec<(Id, Transport, Box<[u8]>)>,
     /// The member that took the room with this guest's vote, and its certificate.
     host: Option<(Id, Box<[u8]>)>,
+    /// N9 (Ruling 1077 B): the member this guest followed, kept once `host` is taken.
+    following: Option<Id>,
     /// This guest's part is over: it took the room, follows the member that did, or
     /// could do neither.
     settled: bool,
@@ -3422,6 +3424,11 @@ impl Pairs {
             let receipts = (succession.plan.as_deref()?, succession.retirement.as_deref()?);
             let next = witness.follow(elector, state, receipts, (&certificate, now), &mut links[at].session, stage.leg(&host)?)?;
             if !stage.commit(links) { succession.lost = Some("retain"); return None; }
+            // N9 (Ruling 1077 B, as Eden's pair engine): the pair with the member that took
+            // the room ends here, its entry in the retained set included. That member is this
+            // guest's host from now on; a packet for it is an ordinary room packet.
+            stage.removed(host);
+            links.retain(|link| link.member != host);
             self.retained = None;
             next
         } else {
@@ -3434,7 +3441,7 @@ impl Pairs {
         // until then their packets go through it. Nothing this guest sealed for the
         // creator is of use to anybody now. The new channel carries this guest's note
         // only after the new host's roster came over it.
-        (succession.owed, succession.lost) = (true, None);
+        (succession.owed, succession.lost, succession.following) = (true, None, Some(host));
         *control = fresh;
         // A new membership control has its own certification exchange. The
         // voter's installed roster and pins remain with the same Elector.
@@ -3968,7 +3975,7 @@ impl Pairs {
         let roster = self.roster?;
         if len > STREAM_PAYLOAD_MAX || self.own().is_none() { return None; }
         let creator = roster.coordinator();
-        let changing = |s: &Succession| s.retired && !(s.followed() && s.host.as_ref().is_some_and(|(host, _)| *host == creator));
+        let changing = |s: &Succession| s.retired && !(s.followed() && s.following == Some(creator));
         if self.succession.as_deref().is_some_and(changing) { return None; }
         if !roster.members().iter().all(|member| address_of(&self.map, member).is_some()) { return None; }
         self.links.iter().any(|link| link.direct && !link.ended && link.member != creator && roster.members().contains(&link.member)).then_some(roster)
