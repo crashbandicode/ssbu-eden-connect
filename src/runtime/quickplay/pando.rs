@@ -44,18 +44,17 @@ pub(in crate::runtime) fn redirect_active() -> bool { REDIRECT.active() }
 #[inline]
 pub(in crate::runtime) fn retail_open() -> bool { REDIRECT.retail_open(false) }
 
-/// Ruling 1062 C4: the game's own Nintendo connection was refused because the check has no
-/// definite answer (a press of Online turned away). Lock-free; set by the connect hooks.
+/// Ruling 1062 C4: a press of Online on Nintendo's row was turned away because the check has
+/// no definite answer. Lock-free.
 static TURNED_AWAY: AtomicBool = AtomicBool::new(false);
 
-/// A connect hook refused the game's call in `scope`: a press of Online on Nintendo's row
-/// turned away by the check. One relaxed store; no lock.
+/// `allow_online_decision` discarded a press of Online on Nintendo's row. That is where the
+/// press ends: the game never gets as far as a connection, so no socket hook sees it. Noted
+/// only when the check is the reason (no definite answer; a seen redirect has its own text).
+/// One relaxed store; no lock.
 #[inline]
-pub(in crate::runtime) fn note_refused(scope: super::ServiceScope) {
-    if matches!(scope, super::ServiceScope::Closed) && super::destination() == Some(super::ServiceId::Nintendo)
-        && !REDIRECT.retail_open(false) && !REDIRECT.active() {
-        TURNED_AWAY.store(true, Relaxed);
-    }
+pub(in crate::runtime) fn note_turned_away() {
+    if !REDIRECT.retail_open(false) && !REDIRECT.active() { TURNED_AWAY.store(true, Relaxed); }
 }
 
 /// A press of Online was turned away by the check, and the check is still without an answer.
@@ -135,9 +134,10 @@ pub(super) fn boot(now: u64) {
 /// again every `RETRY_TICKS`, at Main with Nintendo selected (`pando::retry_due`). Never waits for the lock.
 #[inline(never)]
 pub(in crate::runtime) fn service(now: u64) {
-    // A definite answer ends a turned-away press: the row is open or named redirected.
-    if !REDIRECT.unknown() { TURNED_AWAY.store(false, Relaxed); }
     let nintendo = super::destination() == Some(super::ServiceId::Nintendo);
+    // A definite answer ends a turned-away press (the row is open or named redirected), and so
+    // does another row: the text never comes back for a press made before a switch.
+    if !REDIRECT.unknown() || !nintendo { TURNED_AWAY.store(false, Relaxed); }
     if !pando::retry_due(&REDIRECT, RETRIES.load(Relaxed), now.saturating_sub(LAST_POST.load(Relaxed)),
         crate::runtime::local_scene::main_menu(), nintendo) {
         return;

@@ -232,7 +232,11 @@ pub(super) fn allow_online_decision(owns_input: bool) -> bool {
             switch::clear_cause();
             true
         }
-        Some(ServiceId::Nintendo) => false,
+        Some(ServiceId::Nintendo) => {
+            // Ruling 1062 C4: the press ends here. If the check is why, its text is shown.
+            if !private_owner_present() { pando::note_turned_away(); }
+            false
+        }
         Some(_) => owns_input && take_native_for(NativeProfile::OpenSmash),
         None => false,
     }

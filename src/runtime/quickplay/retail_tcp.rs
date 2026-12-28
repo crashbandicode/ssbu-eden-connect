@@ -377,11 +377,7 @@ unsafe extern "C" fn connect(fd: i32, address: *const libc::sockaddr_in, length:
             if !matches!(REGISTRY.lookup(Handle::Fd(fd)), Ok(None)) { return fail(107); }
             return unsafe { (retail.connect)(fd, address, length) };
         }
-        _ => {
-            // Ruling 1062 C4: a Nintendo connection turned away by an inconclusive check.
-            super::pando::note_refused(scope);
-            return fail(13);
-        }
+        _ => return fail(13),
     };
     let Some(ticket) = retail_udp::device_ticket(fd, device) else { return fail(107) };
     unsafe { connect_owned(retail, scope, ticket, fd, address, length) }
@@ -424,11 +420,7 @@ unsafe extern "C" fn curl_connect(
         Ok(None) if matches!(scope, ServiceScope::Stock) && park_io::unowned_connection(connection, fd) =>
             return unsafe { (retail.curl_connect)(fd, address, length) },
         Ok(Some(parent)) => parent,
-        _ => {
-            // Ruling 1062 C4: a Nintendo connection turned away by an inconclusive check.
-            super::pando::note_refused(scope);
-            return fail(107);
-        }
+        _ => return fail(107),
     };
     let Handle::Client(client) = parent.handle() else { return fail(107) };
     if caller.checked_sub(retail.base) != Some(0x3f18) || fd < 0 {
