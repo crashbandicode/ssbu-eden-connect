@@ -8,7 +8,7 @@
 
 The Online tile, Quickplay and Battle Arenas clips are from a Nintendo Switch on OpenSmash Online; the other captures are from Eden. [Hardware and Eden results](VALIDATION.md) · [Topologies covered](#topologies-covered)
 
-<!-- OPEN H1: 0.3.0 is not yet run on a Switch. Add the "tested on Switch and in Eden" sentence only after that pass. -->
+0.3.0 is tested on a Nintendo Switch and in Eden: [what ran where](VALIDATION.md).
 
 **In Eden, turn off Airplane Mode first** (it is on by default). While it is on, Pando and OpenSmash Online cannot connect.
 PC: **Emulation → Configure... → Network → Enable Airplane Mode**. Android: **Settings → Advanced settings → Applets → Airplane Mode**.
@@ -49,7 +49,7 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 - To join, type it under **Room code** and choose **Join**. Capitals and the hyphen are optional; O counts as 0, I and L as 1.
 - While it reads **Finding the room…**, **B** cancels.
 - The host takes new players only while its status line is on screen: in this menu, on the Local Wireless room list and in the waiting room. Join before the host starts.
-- If the host does not accept your request in time, SSC leaves the room. Enter the code again to rejoin. <!-- PROPOSED wording (Ruling 1091 C): the operator approves it at the release review. -->
+- If the host does not accept your request in time, SSC leaves the room. Enter the code again to rejoin.
 
 **Who fits**
 
@@ -111,8 +111,8 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 - An arena ends for everyone when its host leaves. That is how the game's arenas work on Pando.
 - Tried on Eden desktop: SSC made an arena, another player joined, and one fight ran to its normal end.
 - Tried on Eden for Android (Galaxy S21): SSC told Pando **Eden Android** by itself and Pando accepted it. No match was played on the phone.
+- Tried on a Nintendo Switch: SSC told Pando **Switch** by itself. Pando Online opened and a Quickplay search ran for ten minutes. It found nobody, so no Pando match has been played on a Switch.
 
-<!-- OPEN H1: the Switch still has to name its place. -->
 <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/233a4945645fca07b4b7c7f62a6783fa084bcd9f" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v030-pando-online.mp4)
 
 <details>
@@ -235,13 +235,22 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | Pando: Quickplay and an arena | Matches to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
 
-<!-- OPEN Switch pass -->
+**0.3.0 on a Nintendo Switch** (December 28, 2026)
+
+| What was run | Result |
+| --- | --- |
+| The Switch creates a room; one plugin player in Eden and two Eden players join\* | Match of four to Results |
+| An Eden player creates a room; the Switch, a plugin player in Eden and another Eden player join\* | Match of four to Results, then the creator handed the room to the Switch and the other two stayed |
+| The Switch creates a room; one Eden player joins | Match of two to Results |
+| Pando Online, then a Quickplay search | Pando opened; the search ran for ten minutes and found nobody, so there was no match |
+
+\* These two ran an earlier 0.3.0 file. The released file differs from it only in how Pando's certificate is checked.
 
 **Not covered, or not measured**
 
 - Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT. Join/Host with a forwarded port is the way around.
 - Port-restricted NAT on both sides was not measured.
-- The v0.2.6 table above has no 0.3.0 runs; they are listed below.
+- The v0.2.6 table above has no 0.3.0 runs; those are in their own table.
 - The phone carrier's NAT type was not measured.
 - On one of our test computers, two emulator windows running on that same computer did not connect to each other (4 of 4). This is that one machine: players on the same network connect, as the table shows, and two windows on another computer did too.
 

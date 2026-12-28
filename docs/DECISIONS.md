@@ -259,5 +259,22 @@ Operator order R592, 2026-12-22: port Eden's hole-punched rooms to SSC's Eden mo
 Operator order for 0.3.0. This supersedes the earlier 0.3.0 entries above where they describe an SSC creator handing its room over, or all traffic between two guests going through the host.
 
 - An SSC room closes for everyone when its creator leaves. SSC never starts a hand-over (`CREATOR_HANDS_OVER` is false). A member still follows a hand-over that an Eden creator starts.
-- Gameplay goes straight between members where they can connect directly. A pair that cannot is carried by the room's creator, or by a third guest who turned that setting on. Two members behind the same router pair directly, also when the creator is elsewhere. A live match through a third guest and a live same-router check are still open.
+- Gameplay goes straight between members where they can connect directly. A pair that cannot is carried by the room's creator, or by a third guest who turned that setting on. Two members behind the same router pair directly, also when the creator is elsewhere. Both a live match through a third guest and a live same-router check have passed since (VALIDATION.md).
 - Moving the coordinator with relay help is out of 0.3.0.
+
+### 2026-12-28 · A failed Pando lookup does not close Nintendo Online on a Switch
+
+Operator decision for 0.3.0 ("it should fail like everything else and then normal nso should open"). It supersedes the strict rule of the earlier entries for a real Switch only.
+
+- On a real Switch (both kernel facts say console), Nintendo's row stays open when Pando's name has no usable answer and Nintendo's own answer is complete and wholly public (`check_verdict`). A redirect that is seen, a partial overlap, and a private, loopback or incomplete answer for Nintendo still keep it closed. Eden and an unknown platform keep the strict rule.
+- The service order is Nintendo, Pando, then OpenSmash. A service without a sign-in, or whose check fails before the switch begins, shows its notice and the next one is tried by itself. The round ends on Nintendo.
+- A failure after the switch has begun returns to Nintendo. The next L3 continues after the service that failed.
+
+### 2026-12-28 · Pando on a real Switch checks its certificate the console's way
+
+Found on the first hardware test of 0.3.0: Pando worked in Eden, but on a Switch its Online row ended with 2306-0502 before any encrypted byte was sent. SSC had asked the game to connect without a certificate check. A console refuses that; Eden allows it.
+
+- A Pando visit's own WebSocket now uses the same setup as an OpenSmash visit: Pando's root certificate is imported into that one connection, the name, chain and date are checked by the console, and then the server's public key must be the pinned one. No other connection changes, and no step falls back to an unchecked connection.
+- Each step that can fail has its own line in `events.log` (`pando tls ended reason=…`), without addresses, names or certificate data.
+- Known limit: SSC needs an update when Pando replaces that server key or its root. Measured 2026-12-28: the server certificate has about 717 days left, the root about 9.9 years.
+- Pando's default certificate (sent when no name is given) is self-signed and is regenerated, so it is not accepted.

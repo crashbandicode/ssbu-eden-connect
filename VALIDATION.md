@@ -2,7 +2,9 @@
 
 ## v0.3.0
 
-**The released file** is `libsmash_switch_connect.nro`, 1,769,472 bytes, SHA-256 `3b279a44cbce88a6aa57cdb984523cd0183ca8a6483d18ebb637a6153121fe2c`, built from `2a3a7b8a`. Its automated tests: 1326 passed, 0 failed, 1 skipped.
+**The released file** is `libsmash_switch_connect.nro`, 1,773,568 bytes, SHA-256 `07bb62a02cef6f7b2878858c27ad062adbaaf31b6f45a17ae042dfa4bf8402aa`, built from `f6e8e7ae`. Its automated tests: 1340 passed, 0 failed, 1 skipped.
+
+Eden rows below that say “released file” ran an earlier build of 0.3.0 (SHA-256 `3b279a44cbce88a6aa57cdb984523cd0183ca8a6483d18ebb637a6153121fe2c`, from `2a3a7b8a`). Two things changed after that. On a real Switch, Nintendo Online stays available when Pando’s address cannot be looked up. A Pando connection now passes the certificate check that a real Switch requires. Rooms and gameplay are the same.
 
 The runs below are from December 27 and 28, 2026. Unless a row says otherwise, they used test builds made before the released file. “Eden” is our build with rooms by code.
 
@@ -14,17 +16,17 @@ The runs below are from December 27 and 28, 2026. Unless a row says otherwise, t
 | Pair that cannot connect directly: through the room creator | Passed in a simulated network with Eden players only. No game match was run this way. |
 | Pair that cannot connect directly: through a third guest who turned it on | Passed: two four-player matches to Results. |
 | Plugin creator leaves: the room closes for everyone | Passed with four plugin players. |
-| Eden creator hands over, plugin player stays | Passed with the released file, in a room of five: another Eden player became the creator, the four who stayed kept the room, and their next match ran to Results. In an earlier run on a test build, a plugin player took over and the match after it failed. That is fixed in the released file; a plugin player taking over has not been followed by a match since. |
+| Eden creator hands over, plugin player stays | Passed with the released file, in a room of five: another Eden player became the creator, the four who stayed kept the room, and their next match ran to Results. In an earlier run on a test build, a plugin player took over and the match after it failed. That is fixed in the released file; a plugin player taking over has not been followed by a match since. On December 28 a room was handed to a Switch; the other two players stayed, and no match was played after it. |
 | Two guests behind the same router | Passed: they connected directly over the home network. |
 | Internet: players in different places, with a phone | Passed with four players, one a phone over the internet: match to Results. A VPN exit was not part of this run. |
-| Nintendo Switch pass of the release file | <!-- OPEN Switch pass --> |
+| Nintendo Switch pass of the release file | Passed on December 28. The released file started on a Switch and showed version 0.3.0. Pando Online opened; a Quickplay search ran for ten minutes and found nobody, so there was no Pando match. A room created on the Switch played a match of two to Results with the released Windows build of Eden. Two matches of four to Results ran before that with an earlier 0.3.0 file, which differs only in how Pando’s certificate is checked: one in a room the Switch created, one in a room an Eden player created and then handed to the Switch. In all three matches nobody steered the Switch’s fighter. Ping on the Switch was not read. |
 | A player with 2 % packet loss added | Passed: match to Results. |
 | Match with a volunteer relaying | Passed live: a volunteer carried the play of an SSC player and an Android player, both ways, in the waiting room and for about 2 min 18 s of a four-player battle, with nothing missing. Our own test tool then cut the match short, so it has no Results. |
 | Room of five (two Eden, three plugin players), matches of four | Passed: two matches to Results, then the hand-over and a third match to Results. Each match had three plugin players and one Eden player. The plugin players ran the released file and connected directly, with nothing missing or late between them in the last match. The creator ran an Eden test build, the other Eden player the released Windows build. |
 | Pando: sign-in, Quickplay, match to Results | Passed. |
 | Pando arenas: list, join, join by ID, create, fight to Results | Passed. |
-| Pando player counts and the place SSC reports | Passed on Eden for computers and Android. On a Galaxy S21, the release file told Pando **Eden Android** by itself, Pando accepted it and the visit closed cleanly; no match was played on the phone. <!-- OPEN H1: the Switch place name --> |
-| Local Wireless after a Pando visit | Passed: one match of two to Results over a room by code, after a visit to Pando in the same boot. The plugin player ran the released file in Eden on Linux as the guest; the host ran the released Windows build of Eden. The plugin's log showed no Pando connection afterwards. Not tried on a Switch. |
+| Pando player counts and the place SSC reports | Passed on Eden for computers and Android. On a Galaxy S21, the release file told Pando **Eden Android** by itself, Pando accepted it and the visit closed cleanly; no match was played on the phone. On a Nintendo Switch, SSC told Pando **Switch** by itself. |
+| Local Wireless after a Pando visit | Passed: one match of two to Results over a room by code, after a visit to Pando in the same boot. The plugin player ran the released file in Eden on Linux as the guest; the host ran the released Windows build of Eden. The plugin's log showed no Pando connection afterwards. On a Switch, a match of two to Results ran after a Pando visit in the same boot. |
 
 **Simulated network.** Eden players only, no game running, several members on one computer: 59 room scenarios with 3 to 8 members gave 50 passes and 9 expected or already known results. A connection cut of about three seconds can remove that player from the room. A planned hand-over pauses traffic for about a second.
 ## December 23, 2026 · v0.2.6
