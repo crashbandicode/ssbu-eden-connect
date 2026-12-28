@@ -439,9 +439,10 @@ pub fn check_verdict(retail: &Addresses, pando: &Addresses, _console: bool) -> V
 /// The editor pass posts a new check of Nintendo's row: nothing definite is known, no check is
 /// out, and `RETRY_TICKS` passed since the last one, but only at Main (`at_main`) with
 /// Nintendo the selected row (`nintendo`), so no name is looked up while another service is
-/// selected. Ruling 1061 B (b): there is no cap; `_retries` (the count so far) no longer limits.
-pub fn retry_due(redirect: &Redirect, _retries: u64, since_last: u64, at_main: bool, nintendo: bool) -> bool {
-    at_main && nintendo && redirect.unknown() && !redirect.pending() && since_last >= RETRY_TICKS
+/// selected. Ruling 1061 B (b), 1062 C3: every 10 s for the first `FAST_RETRIES` tries (`retries`\n/// counts them), then every 60 s, without an end.
+pub fn retry_due(redirect: &Redirect, retries: u64, since_last: u64, at_main: bool, nintendo: bool) -> bool {
+    let step = if retries < FAST_RETRIES { RETRY_TICKS } else { SLOW_RETRY_TICKS };
+    at_main && nintendo && redirect.unknown() && !redirect.pending() && since_last >= step
 }
 #[cfg(test)]
 mod tests {
