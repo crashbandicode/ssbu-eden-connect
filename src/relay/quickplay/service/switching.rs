@@ -202,12 +202,14 @@ impl Cause {
     }
 
     /// What Nintendo's row paints for the redirect check while no private visit owns it: a seen
-    /// redirect names it, and a check without a definite answer says so. None leaves the row
-    /// to the rest of `banner_mode`. `failed_switch` is the cause of the last failed switch.
-    pub(crate) fn nintendo_check_banner(redirect_active: bool, retail_open: bool, _failed_switch: Option<Self>) -> Option<BannerMode> {
+    /// redirect names it. A check without a definite answer (Ruling 1061 B a) is no failed
+    /// switch and no redirect: the row paints nothing, unless a switch failed, when the text
+    /// stays. None leaves the row to the rest of `banner_mode`. `failed_switch` is the cause of
+    /// the last failed switch.
+    pub(crate) fn nintendo_check_banner(redirect_active: bool, retail_open: bool, failed_switch: Option<Self>) -> Option<BannerMode> {
         if redirect_active { return Some(Cause::Redirected.banner(None)); }
-        if !retail_open { return Some(Cause::Ownership.banner(None)); }
-        None
+        if retail_open { return None; }
+        Some(if failed_switch.is_some() { Cause::Ownership.banner(None) } else { BannerMode::Nintendo })
     }
 
     /// Nintendo is in charge again and no switch is pending or latched. The
