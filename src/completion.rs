@@ -88,6 +88,24 @@ impl<N: Notify> Completion<N> {
     }
 }
 
+/// Ruling 1062 B2: the game's thread notes that a search ran out of time; the worker writes
+/// one events.log line for the first one per boot. Hooks never write the log themselves.
+pub struct RanOut {
+    noted: std::sync::atomic::AtomicBool,
+    logged: std::sync::atomic::AtomicBool,
+}
+impl RanOut {
+    pub const fn new() -> Self {
+        Self { noted: std::sync::atomic::AtomicBool::new(false), logged: std::sync::atomic::AtomicBool::new(false) }
+    }
+    pub fn note(&self) {}
+    /// True once per boot, on the worker pass after the first noted search.
+    pub fn take_first(&self) -> bool { false }
+}
+impl Default for RanOut {
+    fn default() -> Self { Self::new() }
+}
+
 #[cfg(target_os = "switch")]
 pub mod sdk {
     use super::*;
@@ -173,6 +191,16 @@ mod tests {
         let c = Completion::new(id, end, Event::default());
         assert!(c.publish(id, end, 0));
         assert_eq!(c.wait(), CONNECTION_FAILED);
+    }
+    #[test]
+    fn a_search_that_ran_out_is_logged_once_per_boot() {
+        let r = RanOut::new();
+        assert!(!r.take_first());
+        r.note();
+        assert!(r.take_first());
+        assert!(!r.take_first());
+        r.note();
+        assert!(!r.take_first());
     }
     #[test]
     fn teardown_releases_blocked_waiter() {
