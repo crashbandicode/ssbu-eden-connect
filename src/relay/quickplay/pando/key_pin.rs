@@ -1,27 +1,19 @@
-//! P2 C22: the Pando host's certificate key pin. The visit's own WebSocket TLS (auth and
-//! Secure streams) keeps its cleared verification; after the handshake the SHA-256 of the
-//! server certificate's SubjectPublicKeyInfo must be one of the Pando host's pinned keys, else
-//! the connection closes. Pure: parses the certificate the SSL service returned, no allocation.
+//! P2 C22: the Pando host's certificate key pin. After the handshake the SHA-256 of the server
+//! certificate's SubjectPublicKeyInfo must be the Pando host's pinned key, else the connection
+//! closes. Pure: parses the certificate the SSL service returned, no allocation.
 //!
-//! P2 C23: the host presents a certificate chosen by the TLS server name. The game's auth URL
-//! carries the retail auth name, which is sent as SNI (Eden `ssl_backend_openssl.cpp` SetHostName;
-//! a console sends SNI for a name too): that certificate's key is `PANDO_KEY_PIN`. A Secure URL
-//! may carry an IPv4 literal (`routes.rs` `stream`): no name for SNI on a console, the literal
-//! under Eden, and the host answers both with its default certificate, `PANDO_LITERAL_KEY_PIN`.
-//! Both were measured on the pinned endpoint by `trace-c20/seat/sni_check.py` (KEYPIN-BUFFER.md).
+//! P2 C23: the host presents a certificate chosen by the TLS server name. For the retail auth
+//! name it presents a leaf chained to its root whose key is `PANDO_KEY_PIN`. H1/Pando-HW: every
+//! Pando WebSocket now sends that name (`console_tls::PANDO_TLS`), the auth stream and a Secure
+//! stream on an IPv4 literal alike, so that leaf is the only one accepted. The host's default
+//! certificate (no name, or a literal) is self-signed and regenerated (its key changed between
+//! C23 and 2026-12-28, `hw-tls/cert_facts.py`), so its key is not pinned.
 
 /// SHA-256 of the key (SubjectPublicKeyInfo DER) the Pando host presents for the game's auth
 /// name. A public value.
 pub const PANDO_KEY_PIN: [u8; 32] = [
     0x1c, 0xf4, 0x94, 0x9d, 0x7e, 0x7e, 0x77, 0x4e, 0x7a, 0x08, 0x8c, 0x95, 0x3a, 0xd5, 0x89, 0x03,
     0x14, 0xe2, 0x4f, 0x16, 0x3c, 0x0c, 0x25, 0x0c, 0x96, 0x00, 0xa5, 0x22, 0x0e, 0xc2, 0xef, 0x97,
-];
-
-/// SHA-256 of the key of the Pando host's default certificate (no SNI, or an IPv4 literal as
-/// SNI): what a Secure WebSocket on a literal sees. A public value.
-pub const PANDO_LITERAL_KEY_PIN: [u8; 32] = [
-    0xd8, 0xfb, 0x79, 0x25, 0x0a, 0x8e, 0x4a, 0x63, 0xa1, 0x0b, 0x3b, 0xd7, 0x70, 0x7b, 0xa7, 0x84,
-    0xed, 0x80, 0x83, 0x90, 0xd9, 0x3c, 0x97, 0x9f, 0x60, 0x28, 0xbd, 0x18, 0xad, 0xe2, 0xe8, 0x72,
 ];
 
 /// The SSL service's chain form (GetServerCertChain set): magic, count, then (size, offset)
@@ -70,7 +62,7 @@ pub fn public_key_info(der: &[u8]) -> Option<&[u8]> {
 /// Whether the handshake's server certificate carries the pinned public key.
 /// `digest` is SHA-256 (the SSL-side `https::store::digest`).
 pub fn key_pinned(buffer: &[u8], digest: impl Fn(&[u8]) -> [u8; 32]) -> bool {
-    key_in(buffer, digest, &[PANDO_KEY_PIN, PANDO_LITERAL_KEY_PIN])
+    key_in(buffer, digest, &[PANDO_KEY_PIN])
 }
 
 fn key_in(buffer: &[u8], digest: impl Fn(&[u8]) -> [u8; 32], pins: &[[u8; 32]]) -> bool {
@@ -149,6 +141,33 @@ pub enum Step {
     /// The handshake finished: `Some(true)` only when a delivered certificate passed the check on
     /// some call and none failed it; `None` when no call ever delivered a certificate.
     Succeeded(Option<bool>),
+}
+
+/// How one handshake call ended, for the `pando tls` lines (H1): a class, no value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Not finished (would block), or a retry overlapped a call in progress.
+    Pending,
+    /// Finished, and the delivered certificate carried the pinned key.
+    Pinned,
+    /// Finished, and a delivered certificate carried another key.
+    Mismatch,
+    /// Finished, but no call ever delivered a certificate (a console without PeerCa).
+    NoCertificate,
+    /// The SSL service failed the handshake itself (its own verification, or the network).
+    Failed,
+}
+
+impl Verdict {
+    pub const fn of(step: Step) -> Self {
+        match step {
+            Step::Pending(_) => Self::Pending,
+            Step::Failed => Self::Failed,
+            Step::Succeeded(Some(true)) => Self::Pinned,
+            Step::Succeeded(Some(false)) => Self::Mismatch,
+            Step::Succeeded(None) => Self::NoCertificate,
+        }
+    }
 }
 
 /// Fold one call into the connection's state. `checked` is the check's verdict on the
@@ -231,13 +250,11 @@ mod tests {
         assert_eq!(tls.matches("#[skyline::hook(").count(), 7);
     }
 
-    /// P2 C23 (sni_check.py on the pinned endpoint): the key for the game's auth name (its SNI)
-    /// differs from the default certificate's key (no SNI, or an IPv4 literal as SNI).
+    /// P2 C23 / H1 (hw-tls/cert_facts.py on the Pando host, 2026-12-28): the key of the leaf the
+    /// host presents for the game's auth name.
     #[test]
-    fn the_pins_are_the_auth_name_key_and_the_default_certificates_key() {
+    fn the_pin_is_the_auth_name_leafs_key() {
         assert_eq!(PANDO_KEY_PIN.to_vec(), bytes("1cf4949d7e7e774e7a088c953ad5890314e24f163c0c250c9600a5220ec2ef97"));
-        assert_eq!(PANDO_LITERAL_KEY_PIN.to_vec(), bytes("d8fb79250a8e4a63a10b3bd7707ba784ed808390d93c979f6028bd18ade2e872"));
-        assert_ne!(PANDO_KEY_PIN, PANDO_LITERAL_KEY_PIN);
     }
 
     #[test]

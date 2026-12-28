@@ -496,6 +496,15 @@ pub(in crate::runtime) unsafe fn import_retail_ca(ctx: *mut std::ffi::c_void, ca
     unsafe { import_ca(ctx.cast(), ca) }
 }
 
+/// H1/Pando-HW: the same import for a DER root (nn::ssl CertificateFormat 2), into the checked
+/// retail callback's freshly created context only.
+pub(in crate::runtime) unsafe fn import_retail_der_root(ctx: *mut std::ffi::c_void, der: &[u8]) -> io::Result<()> {
+    if ctx.is_null() || der.is_empty() { return Err(io::ErrorKind::InvalidInput.into()); }
+    let length = u32::try_from(der.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut id = 0;
+    sdk(unsafe { import_server_pki(ctx.cast(), &mut id, der.as_ptr(), length, 2) })
+}
+
 pub(in crate::runtime) fn peer_addr(fd: i32) -> io::Result<SocketAddrV4> {
     let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     let mut len = size_of_val(&addr) as libc::socklen_t;
@@ -574,21 +583,23 @@ unsafe fn pinned_handshake(connection: *mut Connection, buffer: &mut [u8], pin: 
 // P2 C23: on a console in non-blocking mode the certificate arrives on whichever call filled
 // the buffer, and the call that succeeds may leave it empty (libnx `ssl.h:551`). Every call's
 // delivered certificate is checked and folded into `seen`; the successful call passes only when
-// a delivered certificate passed and none failed. Returns the result and, on the call that
-// ended the handshake successfully, the verdict (None: no certificate was ever delivered).
+// a delivered certificate passed and none failed. Returns the result and the call's class
+// (`key_pin::Verdict`: NoCertificate when the handshake ended without any delivered certificate).
 unsafe fn checked_handshake(connection: *mut Connection, buffer: &mut [u8], check: &dyn Fn(&[u8]) -> bool,
-    size: &mut u32, count: &mut u32, seen: &mut Seen) -> (u32, Option<bool>) {
+    size: &mut u32, count: &mut u32, seen: &mut Seen) -> (u32, key_pin::Verdict) {
     *size = 0;
     *count = 0;
     // SDK output without counters must come from this call, even if the title changed buffers.
     buffer.fill(0);
     let rc = unsafe { handshake_certificate(connection, size, count, buffer.as_mut_ptr(), buffer.len() as u32) };
     let checked = key_pin::observation(buffer, *size, *count, check);
-    match key_pin::step(*seen, rc, checked) {
-        Step::Pending(next) => { *seen = next; (rc, None) }
-        Step::Failed => { *seen = Seen::Other; (rc, None) }
-        Step::Succeeded(Some(true)) => { *seen = Seen::Nothing; (0, Some(true)) }
-        Step::Succeeded(verdict) => {
+    let step = key_pin::step(*seen, rc, checked);
+    let verdict = key_pin::Verdict::of(step);
+    match step {
+        Step::Pending(next) => { *seen = next; (rc, verdict) }
+        Step::Failed => { *seen = Seen::Other; (rc, verdict) }
+        Step::Succeeded(Some(true)) => { *seen = Seen::Nothing; (0, verdict) }
+        Step::Succeeded(_) => {
             *seen = Seen::Other;
             *size = 0;
             *count = 0;
@@ -609,8 +620,8 @@ pub(in crate::runtime) unsafe fn retail_pinned_handshake(conn: *mut std::ffi::c_
 /// key pin). The same native call; a failed check, or a handshake that never delivered a
 /// certificate, closes as a pin mismatch does. The verdict is `checked_handshake`'s.
 pub(in crate::runtime) unsafe fn retail_checked_handshake(conn: *mut std::ffi::c_void,
-    size: *mut u32, count: *mut u32, state: &AtomicU8, check: &dyn Fn(&[u8]) -> bool) -> (u32, Option<bool>) {
-    if conn.is_null() || size.is_null() || count.is_null() { return (0xbca7b, None); }
+    size: *mut u32, count: *mut u32, state: &AtomicU8, check: &dyn Fn(&[u8]) -> bool) -> (u32, key_pin::Verdict) {
+    if conn.is_null() || size.is_null() || count.is_null() { return (0xbca7b, key_pin::Verdict::Failed); }
     key_pin::with_verdict(state, |seen| {
         let storage = conn.cast::<u8>();
         let pointer = unsafe { storage.add(24).cast::<*mut u8>().read() };
@@ -623,7 +634,7 @@ pub(in crate::runtime) unsafe fn retail_checked_handshake(conn: *mut std::ffi::c
             let mut buffer = vec![0; crate::https::BODY_LIMIT];
             unsafe { checked_handshake(conn.cast(), &mut buffer, check, &mut 0, &mut 0, seen) }
         }
-    }).unwrap_or((key_pin::WOULD_BLOCK, None))
+    }).unwrap_or((key_pin::WOULD_BLOCK, key_pin::Verdict::Pending))
 }
 
 /// Editor-side pre-entry handshake. The numeric target and verification name

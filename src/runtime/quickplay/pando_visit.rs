@@ -212,7 +212,12 @@ fn presence_line(report: Report, answer: &Answer<()>) -> &'static str {
 /// attempt, fails its visit check, and its answer is dropped.
 pub(super) fn retired(key: u64) {
     let mut live = live();
-    if live.as_ref().is_some_and(|visit| visit.key == key) { *live = None; }
+    if let Some(visit) = live.as_mut().filter(|visit| visit.key == key) {
+        // H1/Pando-HW: the classes the WebSockets counted since the last pass (a failed TLS step
+        // closes the visit before the next pass) are written once more before the visit ends.
+        STREAM_NOTES.report(&mut visit.streams, |line| crate::runtime::event(line));
+        *live = None;
+    }
     // Ruling 987 C: parking or switching withdraws Pando's counts; an answer still out is dropped.
     crate::net_state::TAPS.withdraw_pando();
 }

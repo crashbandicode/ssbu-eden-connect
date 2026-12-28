@@ -39,8 +39,16 @@ pub struct TlsSetup {
     pub name: Name,
 }
 
-/// The setup of 56895faf: verification cleared (R774), stock context and name.
-pub const PANDO_TLS: TlsSetup = TlsSetup { skip_default_verify: false, verify_mask: 0, import_root: false, name: Name::Title };
+/// The OpenSmash shape at the same sites: Pando's root imported into that one context,
+/// SkipDefaultVerify off, PeerCa|HostName|DateCheck, the auth name (which the CA-chained leaf
+/// names), then the same key pin (`key_pin::PANDO_KEY_PIN`). 56895faf had SkipDefaultVerify off
+/// with mask 0 (R774's cleared verification), which a console refuses (rule 1).
+pub const PANDO_TLS: TlsSetup = TlsSetup {
+    skip_default_verify: false,
+    verify_mask: PEER_CA | HOST_NAME | DATE_CHECK,
+    import_root: true,
+    name: Name::Auth,
+};
 
 /// The Pando host's root certificate (DER), the issuer of the leaf it presents for the auth name.
 /// Measured 2026-12-28 from the Pando host only (`artifacts/phase23/ssc-pando/hw-tls/ca_facts.py`):

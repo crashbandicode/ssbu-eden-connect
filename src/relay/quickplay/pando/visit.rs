@@ -225,6 +225,21 @@ pub enum StreamNote {
     /// key and the connection closed (`key_pin`).
     TlsKey,
     TlsKeyMismatch,
+    /// H1/Pando-HW: the visit context imported Pando's root, or the import failed (the bytes no
+    /// longer hash to the pin, or the SSL service refused it) and the connection closed.
+    TlsRoot,
+    TlsRootFailed,
+    /// The SSL service refused the auth name as the connection's name; the connection closed.
+    TlsName,
+    /// SSC asked for PeerCa|HostName|DateCheck at the title's SetVerifyOption, and the title's next
+    /// call after it ran (it runs only when SetVerifyOption succeeded). Asked without set is a
+    /// refusal (`pando tls ended reason=verify`, derived by `StreamNotes::report`).
+    TlsVerifyAsked,
+    TlsVerifySet,
+    /// The handshake ended without any delivered certificate, or the SSL service failed it
+    /// (its own chain, name or date check, or the network).
+    TlsNoCertificate,
+    TlsHandshake,
     /// P2 C18: the game's native TCP connect (Main+0x1bdbcc) under the visit stops; its target
     /// is the current Secure station's literal on its port, or anything else.
     TcpSecure,
@@ -261,6 +276,8 @@ impl StreamNote {
                                 Self::SecureOwner, Self::StationKept, Self::StationKeptLocal,
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TlsKey, Self::TlsKeyMismatch,
+                                Self::TlsRoot, Self::TlsRootFailed, Self::TlsName, Self::TlsVerifyAsked,
+                                Self::TlsVerifySet, Self::TlsNoCertificate, Self::TlsHandshake,
                                 Self::TcpSecure, Self::TcpOther,
                                 Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName, Self::NatStation,
                                 Self::NatStationFrame, Self::NatStationExternal, Self::NatStationNone, Self::NatStationBusy,
@@ -296,6 +313,13 @@ impl StreamNote {
             Self::Pin => "pando stream ended reason=pin",
             Self::TlsKey => "pando tls key pinned",
             Self::TlsKeyMismatch => "pando tls ended reason=key",
+            Self::TlsRoot => "pando tls root imported",
+            Self::TlsRootFailed => "pando tls ended reason=root",
+            Self::TlsName => "pando tls ended reason=name",
+            Self::TlsVerifyAsked => "pando tls verify asked",
+            Self::TlsVerifySet => "pando tls verify set",
+            Self::TlsNoCertificate => "pando tls ended reason=no_certificate",
+            Self::TlsHandshake => "pando tls ended reason=handshake",
             Self::TcpSecure => "pando tcp ended reason=secure",
             Self::TcpOther => "pando tcp ended reason=other",
             Self::NatPrimary => "pando nat route=primary",
@@ -338,7 +362,10 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 42;
+pub const NOTE_CLASSES: usize = 49;
+
+/// H1/Pando-HW: the line for a verify option the SSL service refused (``StreamNotes::report``).
+pub const VERIFY_REFUSED: &str = "pando tls ended reason=verify";
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -358,12 +385,16 @@ impl StreamNotes {
         std::array::from_fn(|i| self.0[i].load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Editor: each class that moved since `shown`, in `ALL` order, once.
+    /// Editor: each class that moved since `shown`, in `ALL` order, once. H1: a verify option
+    /// asked more often than it was set since `shown` was refused by the SSL service; that gets
+    /// its own line after the classes.
     pub fn report(&self, shown: &mut [u32; NOTE_CLASSES], mut line: impl FnMut(&'static str)) {
         let now = self.snapshot();
         for note in StreamNote::ALL {
             if now[note as usize] != shown[note as usize] { line(note.line()); }
         }
+        let moved = |note: StreamNote| now[note as usize].wrapping_sub(shown[note as usize]);
+        if moved(StreamNote::TlsVerifyAsked) > moved(StreamNote::TlsVerifySet) { line(VERIFY_REFUSED); }
         *shown = now;
     }
 }
@@ -529,6 +560,36 @@ mod tests {
             assert!(!line.to_ascii_lowercase().contains("refus") && !line.bytes().any(|b| b.is_ascii_digit()), "{line}");
             assert!(!line.contains('.') && !line.contains(':'), "no name or address: {line}");
         }
+    }
+
+    /// H1/Pando-HW: each TLS step of a Pando WebSocket that can fail on a console has its own
+    /// value-free line, and a verify option asked but never set (refused by the SSL service)
+    /// is named in one line.
+    #[test]
+    fn each_failed_tls_step_is_named_in_one_line() {
+        let notes = StreamNotes::new();
+        let mut shown = notes.snapshot();
+        let mut lines = Vec::new();
+        notes.note(StreamNote::TlsRoot);
+        notes.note(StreamNote::TlsVerifyAsked);
+        notes.report(&mut shown, |l| lines.push(l));
+        assert_eq!(lines, ["pando tls root imported", "pando tls verify asked", VERIFY_REFUSED]);
+        lines.clear();
+        notes.note(StreamNote::TlsVerifyAsked);
+        notes.note(StreamNote::TlsVerifySet);
+        notes.note(StreamNote::TlsKey);
+        notes.report(&mut shown, |l| lines.push(l));
+        assert_eq!(lines, ["pando tls key pinned", "pando tls verify asked", "pando tls verify set"], "accepted: no refusal line");
+        let ended = [(StreamNote::TlsRootFailed, "pando tls ended reason=root"), (StreamNote::TlsName, "pando tls ended reason=name"),
+                     (StreamNote::TlsNoCertificate, "pando tls ended reason=no_certificate"),
+                     (StreamNote::TlsHandshake, "pando tls ended reason=handshake"), (StreamNote::TlsKeyMismatch, "pando tls ended reason=key")];
+        for (note, line) in ended {
+            lines.clear();
+            notes.note(note);
+            notes.report(&mut shown, |l| lines.push(l));
+            assert_eq!(lines, [line]);
+        }
+        assert!(VERIFY_REFUSED.starts_with("pando tls ended reason=") && !VERIFY_REFUSED.bytes().any(|b| b.is_ascii_digit()));
     }
 
     /// P2 C17: the Secure handoff's classes come after the auth stream and before the Secure

@@ -1,14 +1,15 @@
 //! The retail SSL backend keeps ownership of its C++ context and connection.
 //! Only a running fixed-service WebSocket may import the visit CA or use its
 //! certificate name. Stock and mock requests keep their original SDK calls.
-//! A Pando visit's WebSocket keeps the stock context, name and handshake and changes only
-//! the verify options (`pando_worker`); its socket is tracked at connect.
+//! A Pando visit's WebSocket (`pando_worker`) gets the OpenSmash shape (H1/Pando-HW): Pando's
+//! root imported into its stock context, the auth name, PeerCa|HostName|DateCheck, then the key
+//! pin (`console_tls::PANDO_TLS`); its socket is tracked at connect.
 use super::{
     current_websocket, fixed_names, BoundService, InlineCtx, ServiceScope, RETAIL, WEBSOCKETS,
 };
 use crate::{
     imports,
-    relay::quickplay::pando::console_tls::PANDO_TLS,
+    relay::quickplay::pando::console_tls::{Name, PANDO_TLS},
     runtime::{https_probe::sdk, quickplay::account},
 };
 use skyline::{nn, patching::Patch};
@@ -130,7 +131,7 @@ fn fixed_worker() -> bool {
 
 /// The running WebSocket of the live Pando visit, on the station it pinned at start. Its
 /// connect reached only that station (`curl_connect`), so this TLS setup is that
-/// socket's. R774: certificate verification is cleared for these sockets only; every
+/// socket's. R774 / H1: these sockets only get the Pando TLS setup (`PANDO_TLS`); every
 /// other TLS setup keeps the title's own options. Atomic reads only.
 fn pando_worker() -> bool {
     let thread = thread();
@@ -156,14 +157,17 @@ fn pando_websocket() -> bool {
 /// non-blocking call than the one that succeeds; the verdict is the connection's, written once
 /// when the handshake ends. A handshake that never delivered a certificate also fails (no line).
 unsafe fn pando_handshake(conn: *mut c_void, size: *mut u32, count: *mut u32, state: &AtomicU8) -> u32 {
-    use crate::relay::quickplay::pando::{key_pin, visit::{StreamNote, STREAM_NOTES}};
+    use crate::relay::quickplay::pando::{key_pin::{self, Verdict}, visit::{StreamNote, STREAM_NOTES}};
     let (rc, verdict) = unsafe {
         sdk::retail_checked_handshake(conn, size, count, state, &|der| key_pin::key_pinned(der, crate::https::store::digest))
     };
+    // H1/Pando-HW: every ending of the handshake has its own class.
     match verdict {
-        Some(true) => STREAM_NOTES.note(StreamNote::TlsKey),
-        Some(false) => STREAM_NOTES.note(StreamNote::TlsKeyMismatch),
-        None => {}
+        Verdict::Pinned => STREAM_NOTES.note(StreamNote::TlsKey),
+        Verdict::Mismatch => STREAM_NOTES.note(StreamNote::TlsKeyMismatch),
+        Verdict::NoCertificate => STREAM_NOTES.note(StreamNote::TlsNoCertificate),
+        Verdict::Failed => STREAM_NOTES.note(StreamNote::TlsHandshake),
+        Verdict::Pending => {}
     }
     rc
 }
@@ -232,10 +236,17 @@ unsafe extern "C" fn reject_context(_: usize, _: *mut c_void, _: usize) -> u32 {
 #[skyline::hook(offset = 0x224604, inline)]
 unsafe fn context_option(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
+    let expected = RETAIL.get().map(|r| r.base + STOCK_CONTEXT);
     if fixed_names::selected().is_none() {
+        // H1/Pando-HW: under a Pando visit only the stock callback is swapped, to one that runs
+        // the stock callback unchanged and then imports Pando's root, for that visit's own
+        // WebSocket only (`pando_context`). Any other callback stays as it is.
+        if PANDO_TLS.import_root && fixed_names::pando_selected().is_some()
+            && Some(ctx.registers[2].x() as usize) == expected {
+            ctx.registers[2].set_x(pando_context as *const () as u64);
+        }
         return;
     }
-    let expected = RETAIL.get().map(|r| r.base + STOCK_CONTEXT);
     let callback: ContextCallback = if Some(ctx.registers[2].x() as usize) == expected {
         private_context
     } else {
@@ -283,6 +294,26 @@ unsafe extern "C" fn private_context(easy: usize, ctx: *mut c_void, userdata: us
     0
 }
 
+/// H1/Pando-HW: the stock context callback, then, only for the live Pando visit's own WebSocket
+/// on its pinned station (`pando_worker`), Pando's root imported into that freshly created
+/// context. A console verifies the leaf against it (PeerCa|HostName|DateCheck, `PANDO_TLS`).
+/// Any other context keeps the stock result unchanged. A failed import closes the connection
+/// (curl's certificate error); the root is imported only while its bytes hash to the pin.
+unsafe extern "C" fn pando_context(easy: usize, ctx: *mut c_void, userdata: usize) -> u32 {
+    use crate::relay::quickplay::pando::{console_tls::{PANDO_ROOT_DER, PANDO_ROOT_SHA256}, visit::{StreamNote, STREAM_NOTES}};
+    let Some(retail) = RETAIL.get() else { return CURL_CERT_ERROR };
+    let create: ContextCallback = unsafe { std::mem::transmute(retail.base + STOCK_CONTEXT) };
+    let rc = unsafe { create(easy, ctx, userdata) };
+    if rc != 0 || !pando_worker() { return rc; }
+    if crate::https::store::digest(PANDO_ROOT_DER) != PANDO_ROOT_SHA256
+        || unsafe { sdk::import_retail_der_root(ctx, PANDO_ROOT_DER) }.is_err() {
+        STREAM_NOTES.note(StreamNote::TlsRootFailed);
+        return CURL_CERT_ERROR;
+    }
+    STREAM_NOTES.note(StreamNote::TlsRoot);
+    0
+}
+
 #[skyline::hook(offset = 0x26728, inline)]
 unsafe fn create_connection(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
@@ -307,6 +338,16 @@ unsafe extern "C" fn set_name(conn: *mut c_void, name: *const c_char, len: u32) 
     let Some(original) = ORIGINAL_NAME.get() else {
         return SSL_ERROR;
     };
+    // H1/Pando-HW: the live Pando visit's own WebSocket on its pinned station sends and verifies
+    // the auth name (the name of the CA-chained leaf), whatever the title's URL carried (an
+    // IPv4 literal for a Secure stream). Its destination is still only that station.
+    if crate::runtime::quickplay::private_selected_this_boot() && PANDO_TLS.name == Name::Auth && pando_worker() {
+        use crate::relay::quickplay::pando::{visit::{StreamNote, STREAM_NOTES}, AUTH_NAME};
+        let name = AUTH_NAME.to_bytes();
+        let rc = unsafe { original(conn, name.as_ptr().cast(), name.len() as u32) };
+        if rc != 0 { STREAM_NOTES.note(StreamNote::TlsName); }
+        return rc;
+    }
     if !crate::runtime::quickplay::private_selected_this_boot() || !fixed_worker() && fixed_names::selected().is_none() {
         return unsafe { original(conn, name, len) };
     }
@@ -353,7 +394,8 @@ unsafe fn default_verify(ctx: &mut InlineCtx) {
 }
 
 // The title's SetVerifyOption caller for all of its curl TLS. The fixed visit verifies
-// against its imported CA (mask 7); only a live Pando visit's own WebSocket clears it.
+// against its imported CA (mask 7); a live Pando visit's own WebSocket verifies against Pando's
+// imported root (`PANDO_TLS`, mask 7). Every other connection keeps the title's mask.
 #[skyline::hook(offset = 0x267f8, inline)]
 unsafe fn verify_mask(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
@@ -361,14 +403,22 @@ unsafe fn verify_mask(ctx: &mut InlineCtx) {
         ctx.registers[1].set_x(7);
     } else if pando_worker() {
         ctx.registers[1].set_x(u64::from(PANDO_TLS.verify_mask));
+        use crate::relay::quickplay::pando::visit::{StreamNote, STREAM_NOTES};
+        STREAM_NOTES.note(StreamNote::TlsVerifyAsked);
     }
 }
 
+// The title reaches this call only when its SetVerifyOption succeeded (Main+0x26800 → 0x26824
+// otherwise), so for a Pando WebSocket it also counts the accepted verify option.
 #[skyline::hook(offset = 0x26814, inline)]
 unsafe fn resumption(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    if fixed_worker() || pando_worker() {
+    if fixed_worker() {
         ctx.registers[1].set_x(0);
+    } else if pando_worker() {
+        ctx.registers[1].set_x(0);
+        use crate::relay::quickplay::pando::visit::{StreamNote, STREAM_NOTES};
+        STREAM_NOTES.note(StreamNote::TlsVerifySet);
     }
 }
 

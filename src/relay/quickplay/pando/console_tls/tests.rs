@@ -55,7 +55,7 @@ fn eden(setup: TlsSetup, stream: Stream) -> Result<(), &'static str> {
 fn a_console_accepts_the_pando_verify_option() {
     assert!(console::set_verify_option(PANDO_TLS.skip_default_verify, PANDO_TLS.verify_mask),
         "rule 1: SkipDefaultVerify off needs PeerCa|HostName");
-    assert!(!PANDO_TLS.skip_default_verify, "the service's own checks stay on");
+    const { assert!(!PANDO_TLS.skip_default_verify, "the service's own checks stay on") };
 }
 
 #[test]
@@ -118,4 +118,34 @@ fn the_regenerated_default_key_is_never_accepted() {
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+}
+
+/// Read from the Switch-only hook source: the Pando setup reaches the title only at the existing
+/// sites, for the live Pando visit's own WebSocket only; the OpenSmash branches are unchanged; a
+/// failed root import or name closes the connection; no new native hook.
+#[test]
+fn the_pando_setup_is_written_only_at_the_existing_sites_and_only_for_the_visits_websocket() {
+    let tls = include_str!("../../../../runtime/quickplay/retail_tcp/fixed_tls.rs");
+    let between = |a: &str, b: &str| &tls[tls.find(a).unwrap()..tls.find(b).unwrap()];
+    let context = between("unsafe fn context_option(", "unsafe extern \"C\" fn private_context(");
+    assert!(context.contains("fixed_names::pando_selected().is_some()") && context.contains("== expected"),
+        "only the stock callback, only under a Pando visit");
+    let root = between("unsafe extern \"C\" fn pando_context(", "#[skyline::hook(offset = 0x26728");
+    let stock = root.find("unsafe { create(easy, ctx, userdata) }").unwrap();
+    let gate = root.find("if rc != 0 || !pando_worker() { return rc; }").unwrap();
+    let import = root.find("sdk::import_retail_der_root(ctx, PANDO_ROOT_DER)").unwrap();
+    assert!(stock < gate && gate < import, "stock first; any other context keeps the stock result");
+    assert!(root.contains("!= PANDO_ROOT_SHA256") && root.contains("return CURL_CERT_ERROR;"), "fail closed");
+    let name = between("unsafe extern \"C\" fn set_name(", "#[skyline::hook(offset = 0x267bc");
+    let pando = name.find("PANDO_TLS.name == Name::Auth && pando_worker()").unwrap();
+    assert!(pando < name.find("fixed_names::selected().is_none()").unwrap());
+    assert!(name.contains("original(conn, name.as_ptr().cast(), name.len() as u32)"));
+    let verify = between("unsafe fn default_verify(", "pub(super) unsafe fn handshake(");
+    assert!(verify.contains("if fixed_worker() {\n        ctx.registers[2].set_x(0);"));
+    assert!(verify.contains("if fixed_worker() {\n        ctx.registers[1].set_x(7);"));
+    assert!(verify.contains("set_x(u64::from(PANDO_TLS.skip_default_verify))") && verify.contains("set_x(u64::from(PANDO_TLS.verify_mask))"));
+    assert_eq!(tls.matches("#[skyline::hook(").count(), 7, "no new native hook");
+    for banned in ["lock(", "Vec", "String", "format!", "event("] {
+        assert!(!root.contains(banned), "{banned}");
+    }
 }
