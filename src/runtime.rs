@@ -938,7 +938,16 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
         return None;
     };
     // A host takes players only while a screen that shows its code is up.
-    let code_screen = crate::p2p::admission::code_screen_up::<dashboard::Scene>();
+    let vacant = match session {
+        Some(Session::Host(server, _)) => {
+            let room = server.occupancy();
+            room.members < room.capacity
+        }
+        _ => true,
+    };
+    let code_screen = crate::p2p::admission::vacant_code_screen(
+        crate::p2p::admission::code_screen_up::<dashboard::Scene>(), vacant,
+    );
     // Sample before the search turn and again before handing its socket to ENet.
     let guest = session.is_none();
     let cancelled = || guest && crate::p2p::cancel::CANCEL.requested();

@@ -167,6 +167,25 @@ pub fn must_pause(visible: bool, paused: bool, returned: &mut Option<u64>, now: 
     }
 }
 
+/// A code screen observed by the host worker.
+pub fn vacant_code_screen(visible: bool, _vacant: bool) -> bool { visible }
+
+/// Whether the host worker survives expiry with no admitted guests.
+pub fn keep_expired(_permitted: bool, hosted: bool) -> bool { hosted }
+
+/// Whether the key helper may take a job on this turn.
+pub fn key_work_due(ready: bool, now: u64, retry_at: u64) -> bool {
+    ready && now >= retry_at
+}
+
+/// Is an expired invitation allowed to start the reopening transaction?
+pub fn renew_expired(_permitted: bool, requested: bool) -> bool { requested }
+
+/// The existing delay between unsuccessful key workspace attempts.
+pub const RESUME_RETRY_MS: u64 = 1_000;
+
+pub fn reopen_error_retry(_now: u64, retry_at: u64) -> u64 { retry_at }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +199,53 @@ mod tests {
     type Observation = super::Observation<Ticks>;
     type Permit = super::Permit<Ticks>;
     fn on_screen(drawn: u64, now: u64) -> bool { super::on_screen::<Ticks>(drawn, now) }
+
+    // The host remains on the same screen at both expiries. A valid invite
+    // consumed the waiting-entry edge before each deadline.
+    fn renew_twice(members: u32) {
+        let mut renewals = 0;
+        for expiry in [600_000, 1_200_000] {
+            let allowed = vacant_code_screen(true, members < 4);
+            if members == 1 {
+                assert!(keep_expired(allowed, false), "the lobby must survive its code");
+            }
+            if key_work_due(allowed, expiry, 0) && renew_expired(allowed, false) {
+                renewals += 1;
+            }
+        }
+        assert_eq!(renewals, 2);
+    }
+
+    #[test]
+    fn occupied_lobby_renews_two_expiries() { renew_twice(3); }
+
+    #[test]
+    fn empty_lobby_renews_two_expiries() { renew_twice(1); }
+
+    #[test]
+    fn full_lobby_starts_no_invite_work() {
+        let allowed = vacant_code_screen(true, false);
+        assert!(!allowed, "a full host takes the existing admission pause");
+        assert!(!key_work_due(allowed, 600_000, 0));
+        assert!(key_work_due(vacant_code_screen(true, true), 600_001, 0));
+    }
+
+    #[test]
+    fn match_expiry_waits_for_the_lobby() {
+        assert!(!keep_expired(false, false), "an empty room away from the lobby ends");
+        assert!(!(key_work_due(false, 600_000, 0) && renew_expired(false, true)));
+        assert!(!key_work_due(false, 600_000, 0));
+        assert!(renew_expired(true, true), "the fresh waiting visit sets the existing edge");
+    }
+
+    #[test]
+    fn failed_renewal_retries_at_the_existing_pace() {
+        let failed = 600_000;
+        let deadline = reopen_error_retry(failed, 0);
+        assert!(!key_work_due(true, failed, deadline));
+        assert!(!key_work_due(true, failed + RESUME_RETRY_MS - 1, deadline));
+        assert!(key_work_due(true, failed + RESUME_RETRY_MS, deadline));
+    }
 
     // The scene as a game integration gives it to the room worker: its frame's stamps.
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

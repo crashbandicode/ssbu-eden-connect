@@ -766,7 +766,7 @@ const KEYS_THREAD: &str = "ssc-p2p-keys";
 /// The room worker derives keys on a stack of this size.
 const KEYS_STACK: usize = 128 * 1024;
 /// How long a resume that found no memory waits before it asks again.
-const RESUME_RETRY_MS: u64 = 1_000;
+use crate::p2p::admission::{self, RESUME_RETRY_MS};
 
 pub(super) enum Outcome { Reporting, Running, Connected(Box<Connected>), Failed(End) }
 
@@ -1462,20 +1462,23 @@ impl Attempt {
                             event("p2p admission reopened");
                         }
                         Ok(false) => (),
-                        Err(_) => event("p2p keys error"),
+                        Err(_) => {
+                            self.retry_at = admission::reopen_error_retry(now, self.retry_at);
+                            event("p2p keys error");
+                        }
                     },
                 }
             }
         }
         // The code screen keeps the workspace; only the permit starts work that admits.
         if !code_screen || !permitted { return; }
-        if keys.is_some() || now < self.retry_at { return; }
+        if !admission::key_work_due(keys.is_none(), now, self.retry_at) { return; }
         let expired = room.availability(now) == Availability::Expired;
         // A vacancy, a waiting entry or an activation after the code expired asks the adapter
         // for a fresh code by itself (coalesced there); Create asks for one too.
         let automatic = expired && !self.reopen && room.automatic_reopen_due(now);
         if automatic { self.reopen = true; event("p2p admission reopen trigger=automatic"); }
-        if expired && !self.reopen { return; }
+        if expired && !admission::renew_expired(permitted, self.reopen) { return; }
         // Taking a derivation marks it running in the adapter. Do that
         // only after the long-lived helper exists and can accept it.
         if !keys.ready(KEYS_THREAD, Some(KEYS_STACK)) {
@@ -1623,7 +1626,7 @@ impl Attempt {
             self.hosted |= occupied;
             // A room that had a guest does not end when it empties after its code expired: it
             // goes on without a code and the adapter reopens it on its next waiting edge.
-            let kept = occupied || (self.hosted && availability == state::Room::Expired);
+            let kept = occupied || (admission::keep_expired(self.eligible, self.hosted) && availability == state::Room::Expired);
             let closed = kept && matches!(availability, state::Room::Expired | state::Room::Closed);
             if closed && !self.closed {
                 let end = if availability == state::Room::Expired { End::CodeExpired } else { End::NoDirectPath };
