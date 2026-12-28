@@ -18,7 +18,7 @@ No results are recorded here yet. <!-- OPEN R1: fill from the release candidate 
 | Nintendo Switch pass of the release file | |
 | Pando: sign-in, Quickplay, match to Results | |
 | Pando arenas: list, join, join by ID, create, fight to Results | |
-| Pando player counts and Shown on Pando as | |
+| Pando player counts and the place SSC reports | |
 | Local Wireless after a Pando visit | |
 
 ## December 23, 2026 · v0.2.6

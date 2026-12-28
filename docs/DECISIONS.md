@@ -259,5 +259,5 @@ Operator order R592, 2026-12-22: port Eden's hole-punched rooms to SSC's Eden mo
 Operator order for 0.3.0. This supersedes the earlier 0.3.0 entries above where they describe an SSC creator handing its room over, or all traffic between two guests going through the host.
 
 - An SSC room closes for everyone when its creator leaves. SSC never starts a hand-over (`CREATOR_HANDS_OVER` is false). A member still follows a hand-over that an Eden creator starts.
-- Gameplay goes straight between members where they can connect directly. A pair that cannot is carried by the room's creator, or by a third guest who turned that setting on. The third-guest path is still being built.
+- Gameplay goes straight between members where they can connect directly. A pair that cannot is carried by the room's creator, or by a third guest who turned that setting on. Two members behind the same router pair directly, also when the creator is elsewhere. A live match through a third guest and a live same-router check are still open.
 - Moving the coordinator with relay help is out of 0.3.0.

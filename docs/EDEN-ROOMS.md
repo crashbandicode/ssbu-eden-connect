@@ -26,7 +26,7 @@ These clips show Eden Connect v0.1.x. In Smash Switch Connect, choose **Join Ede
 - Ten minutes after the code was created, the room stops taking new players, keeps the ones inside and reads **Room by code · connected**. **Create room** then opens it again with a new code.
 - Gameplay goes straight between players who can connect directly. Others are reached through the room creator, or through a guest who turned on **Let other players in this room connect through me** (off by default, up to about 0.6 Mbit/s up and down).
 
-<!-- OPEN G7: the third-guest option is still being built. -->
+<!-- OPEN G7: live match where a third guest carries gameplay. -->
 
 ## Join a room by code
 

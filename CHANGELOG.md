@@ -4,8 +4,16 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 
 ## v0.3.0
 
-- Rooms by code hold more players, gameplay goes straight between players where their networks allow it, and Pando joins Nintendo and OpenSmash as an online service.
+- Rooms made here hold four players. You can also join an Eden room of up to eight, so SSC and Eden players can play together. Everyone in a room needs 0.3.0.
+- Gameplay goes straight between two players who can connect directly.
+- Two players in the same house can connect directly, even when the room's creator is somewhere else.
+- For two players who cannot connect directly, another guest can carry the game if they turned on **Let other players in this room connect through me**. Otherwise the room creator does.
+- A direct connection that is lost is tried again, and play goes back to it when it works.
+- Pando is a third online service, next to Nintendo and OpenSmash.
+- Pando has Quickplay and Battle Arenas, and the Online card shows how many are playing.
+- SSC tells Pando whether you play on a Switch, Eden desktop or Eden Android. You can override this in `sd:/ultimate/smash-switch-connect/config.ini`.
 - The title screen shows SSC's version as a line under ARCropolis's.
+- Keeps the 0.2.8 fix for a missed network close that could keep Online unavailable.
 
 ## v0.2.8
 

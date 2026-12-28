@@ -59,12 +59,12 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 
 - Players find each other on the public BitTorrent DHT, or directly on the same network, then open a direct path.
 - Gameplay goes straight between two players who can connect directly.
+- Two players in the same house can connect directly, even when the room's creator is somewhere else.
 - Two guests who cannot connect directly reach each other through the room creator, or through a third guest who offered to help.
 - To offer, turn on **Let other players in this room connect through me** on the **Room by code** page. It is off by default and uses up to about 0.6 Mbit/s up and down. You cannot read or change what you carry.
 
-<!-- OPEN G5: live check of direct gameplay. -->
-<!-- OPEN G7: the third-guest option is still being built. -->
-<!-- OPEN SH1: two guests behind the same router. -->
+<!-- OPEN G7: live match where a third guest carries gameplay. -->
+<!-- OPEN SH1: live check of two players in the same house. -->
 
 **Leaving**
 
@@ -101,7 +101,7 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 
 - The Online card shows how many are playing: **33 online**, or **27 Eden, 6 Switch**.
 - SSC tells Pando where it runs: **Nintendo Switch**, **Eden desktop** or **Eden Android**.
-- If that is wrong, set it in `sd:/ultimate/smash-switch-connect/config.ini`: under `[pando]`, `platform = auto` (default), `switch`, `eden_desktop` or `eden_android`. It is read when you next enter Pando.
+- If that is wrong, set it in `sd:/ultimate/smash-switch-connect/config.ini`: under `[pando]`, `platform = auto` (default), `switch`, `eden_desktop` or `eden_android`. SSC creates the file on your first Pando visit and reads it each time you enter Pando.
 - Eden on Android with the dynarmic CPU shows as **Eden desktop**; Eden with the native CPU on an ARM computer shows as **Eden Android**. Set `platform` for these.
 - Switch and Eden players are not kept apart.
 - An arena ends for everyone when its host leaves. That is how the game's arenas work on Pando.
