@@ -36,7 +36,7 @@ use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
 use crate::p2p::pairs::{standby::StandbyHost, Announced, Chair, Departure, Handover, Hub, Inbox, Installed, Pairs, Path as LinkPath, Prepared as SignedPrepare, Role, PAIR_FRAME};
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
-use crate::p2p::admission::AdmissionScene;
+use crate::p2p::admission::{self, AdmissionScene};
 use super::dashboard::Scene;
 use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Ballot, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors, RoomFullObservation};
 
@@ -765,8 +765,6 @@ pub(super) static PASSED_OVER: AtomicU32 = AtomicU32::new(0);
 const KEYS_THREAD: &str = "ssc-p2p-keys";
 /// The room worker derives keys on a stack of this size.
 const KEYS_STACK: usize = 128 * 1024;
-/// How long a resume that found no memory waits before it asks again.
-use crate::p2p::admission::{self, RESUME_RETRY_MS};
 
 pub(super) enum Outcome { Reporting, Running, Connected(Box<Connected>), Failed(End) }
 
@@ -799,7 +797,7 @@ pub(super) struct Attempt {
     /// Every seed name has been resolved.
     exhausted: bool,
     view: View,
-    screen: Shown,
+    screen: Option<Shown>,
     phase: Option<State>,
     marks: Marks,
     /// This attempt's use of the routing cache, decided after the room opens.
@@ -823,8 +821,6 @@ pub(super) struct Attempt {
     retry_at: u64,
     /// This attempt has a job out on the helper.
     job: bool,
-    /// The host asked for a fresh invitation.
-    reopen: bool,
     /// Admission expired or closed while guests hold seats: the room goes on without a code.
     closed: bool,
     /// What a host tells its guests about each other.
@@ -849,9 +845,6 @@ pub(super) struct Attempt {
     permit: crate::p2p::admission::Permit<super::dashboard::Scene>,
     /// What the adapter was last told of that permit (its own starting value is true).
     eligible: bool,
-    /// A guest held a seat in this room at some point: when it empties after its code
-    /// expired, the room stays and reopens on its next waiting edge instead of ending.
-    hosted: bool,
 }
 
 /// The LAN the room socket may broadcast on.
@@ -895,10 +888,10 @@ impl Attempt {
         Ok(Box::new(Self {
             visit, socket: Arc::new(socket), host, typed: code, lan, watch, port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
-            view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
-            ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
+            view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
+            ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
             own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false,
-            permit: Default::default(), eligible: true, hosted: false,
+            permit: Default::default(), eligible: true,
         }))
     }
 
@@ -950,10 +943,10 @@ impl Attempt {
         Ok(Box::new(Self {
             visit, socket, host: true, typed: None, lan, watch: None, port: "kept", room: Some(room),
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
-            view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
-            ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub, stopped: false, leaving: None,
+            view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
+            ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
             own, capacity, showing, began: 0, exit: false,
-            permit, eligible, hosted: true,
+            permit, eligible,
         }))
     }
 
@@ -990,9 +983,10 @@ impl Attempt {
     /// The room socket, to hand to the room transport.
     pub(super) fn socket(&self) -> Arc<BoundUdp> { self.socket.clone() }
     /// For the host's screen only: the code of the adapter's last snapshot with its seconds
-    /// left, or the refreshing state. None while the room takes nobody: paused, or expired
-    /// with guests inside.
-    pub(super) fn on_screen(&self) -> Option<Shown> { (!self.paused() && !self.closed && !self.stopped).then_some(self.screen) }
+    /// left, or the refreshing state while an eligible lobby awaits a new code.
+    pub(super) fn on_screen(&self) -> Option<Shown> {
+        self.screen.filter(|_| self.eligible && !self.frozen() && !self.stopped)
+    }
 
     /// Right after the worker stored the status line the game's frame draws from
     /// `on_screen()`: SSC's `p2p code_shown` mark when that line carries a new code.
@@ -1155,7 +1149,7 @@ impl Attempt {
         match self.showing.at(now_ms()) {
             Some(notice) => room_status::Status::Handover(Some(notice), room, true),
             None if self.frozen() => room_status::Status::Handover(None, room, true),
-            None => room_status::Status::ByCode(self.on_screen(), room, true),
+            None => room_status::Status::ByCode(self.on_screen().filter(|_| room.members < room.capacity), room, true),
         }
     }
 
@@ -1239,12 +1233,6 @@ impl Attempt {
         if !eligible && self.paused.is_some() { self.paused = room.pause_admission(now); }
         event(&format!("p2p admission eligible={}", u8::from(eligible)));
         eligible
-    }
-
-    pub(super) fn reopen(&mut self) {
-        // A room that was taken over gets no fresh code.
-        if self.frozen() { return; }
-        self.reopen = self.room.as_mut().is_some_and(|room| room.availability(now_ms()) == Availability::Expired);
     }
 
     /// The worker's first pass: derive the keys in the adapter's 4 MiB workspace,
@@ -1397,10 +1385,13 @@ impl Attempt {
         if self.host && self.leaving.is_none() { self.screen_gate(code_screen, now); }
         // Before the tick dispatches anything: publication, handshakes and grants.
         if self.host { self.may_admit(); }
-        match self.tick(utc, now, routing) {
+        match self.tick(utc, now, routing, code_screen) {
             Ok(Some(done)) => Outcome::Connected(done),
             Ok(None) => {
-                if self.host && self.leaving.is_none() { self.admission(keys, code_screen, utc, now); }
+                // Away from an admitting screen or at capacity, only drain outstanding work.
+                if self.host && self.leaving.is_none() && (code_screen || keys.is_some()) {
+                    self.admission(keys, code_screen, utc, now);
+                }
                 Outcome::Running
             }
             Err(end) => self.failed(end, now_ms(), routing),
@@ -1410,7 +1401,6 @@ impl Attempt {
     /// Revoke the old revision before the next tick or any helper completion.
     #[inline(never)]
     fn screen_gate(&mut self, code_screen: bool, now: u64) {
-        if !code_screen { self.reopen = false; }
         let first = self.paused.is_none();
         if !crate::p2p::admission::must_pause(code_screen, !first, &mut self.returned, now) { return; }
         let Some(room) = self.room.as_mut() else { return };
@@ -1441,7 +1431,10 @@ impl Attempt {
             // An answer to an earlier room's job is dropped here.
             if std::mem::take(&mut self.job) {
                 match prepared {
-                    Some(Prepared::Keys(derived)) => if room.complete_host_derivation(derived).is_err() { event("p2p keys error"); },
+                    Some(Prepared::Keys(derived)) => if room.complete_host_derivation(derived).is_err() {
+                        self.retry_at = admission::retry_after_key_error(now);
+                        event("p2p keys error");
+                    },
                     // Only the pause this workspace was prepared for takes it, and only while
                     // a code screen is still up. Otherwise it is dropped here.
                     Some(Prepared::Space(revision, Ok(space))) => if self.paused == Some(revision) && code_screen && permitted {
@@ -1449,11 +1442,11 @@ impl Attempt {
                             self.paused = None;
                             event(&format!("p2p admission resumed ms={}", now.saturating_sub(self.returned.take().unwrap_or(now))));
                         } else {
-                            self.retry_at = now + RESUME_RETRY_MS;
+                            self.retry_at = admission::retry_after_key_error(now);
                         }
                     },
                     Some(Prepared::Space(_, Err(_))) | None => {
-                        self.retry_at = now + RESUME_RETRY_MS;
+                        self.retry_at = admission::retry_after_key_error(now);
                         event("p2p keys error");
                     }
                     Some(Prepared::Reopened(derived)) => match room.finish_reopen(derived, utc, now, &mut fill) {
@@ -1461,35 +1454,45 @@ impl Attempt {
                             (self.paused, self.returned, self.closed) = (None, None, false);
                             event("p2p admission reopened");
                         }
-                        Ok(false) => (),
+                        // An invalidated answer from a visit that has already left needs
+                        // no retry. If still eligible, pace the next attempt as usual.
+                        Ok(false) => if code_screen && permitted {
+                            self.retry_at = admission::retry_after_key_error(now);
+                        },
                         Err(_) => {
-                            self.retry_at = admission::reopen_error_retry(now, self.retry_at);
+                            self.retry_at = admission::retry_after_key_error(now);
                             event("p2p keys error");
                         }
                     },
                 }
             }
         }
-        // The code screen keeps the workspace; only the permit starts work that admits.
-        if !code_screen || !permitted { return; }
-        if !admission::key_work_due(keys.is_none(), now, self.retry_at) { return; }
+        if !admission::key_work_due(code_screen && permitted && keys.is_none(), now, self.retry_at) { return; }
         let expired = room.availability(now) == Availability::Expired;
-        // A vacancy, a waiting entry or an activation after the code expired asks the adapter
-        // for a fresh code by itself (coalesced there); Create asks for one too.
-        let automatic = expired && !self.reopen && room.automatic_reopen_due(now);
-        if automatic { self.reopen = true; event("p2p admission reopen trigger=automatic"); }
-        if expired && !admission::renew_expired(permitted, self.reopen) { return; }
         // Taking a derivation marks it running in the adapter. Do that
         // only after the long-lived helper exists and can accept it.
         if !keys.ready(KEYS_THREAD, Some(KEYS_STACK)) {
-            self.retry_at = now + RESUME_RETRY_MS;
+            self.retry_at = admission::retry_after_key_error(now);
             event("p2p keys helper not started");
             return;
         }
-        let started = if std::mem::take(&mut self.reopen) && expired {
+        let started = if expired {
+            // An eligible lobby keeps asking after expiry, even on the same waiting visit.
+            // Reopen retires the old invitation and checks authority and vacancy again.
             match room.begin_reopen(utc, now, &mut fill) {
-                Ok(Some(reopen)) => Some(keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Reopened(reopen.run()))),
-                Ok(None) | Err(_) => None,
+                Ok(Some(reopen)) => {
+                    event("p2p admission reopen trigger=automatic");
+                    Some(keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Reopened(reopen.run())))
+                }
+                Ok(None) => {
+                    self.retry_at = admission::retry_after_key_error(now);
+                    None
+                }
+                Err(_) => {
+                    self.retry_at = admission::retry_after_key_error(now);
+                    event("p2p keys error");
+                    None
+                }
             }
         } else if let Some(revision) = self.paused {
             // An expired room resumes only by a fresh invitation.
@@ -1499,7 +1502,10 @@ impl Attempt {
         };
         match started {
             Some(true) => self.job = true,
-            Some(false) => event("p2p keys helper not started"),
+            Some(false) => {
+                self.retry_at = admission::retry_after_key_error(now);
+                event("p2p keys helper not started");
+            }
             None => (),
         }
     }
@@ -1565,7 +1571,8 @@ impl Attempt {
 
     /// One adapter tick in its own frame, then the snapshot SSC shows, counts and marks.
     #[inline(never)]
-    fn tick(&mut self, utc: u64, now: u64, routing: &mut Routing) -> Result<Option<Box<Connected>>, End> {
+    fn tick(&mut self, utc: u64, now: u64, routing: &mut Routing, code_screen: bool) -> Result<Option<Box<Connected>>, End> {
+        let admitting = code_screen && self.eligible && !self.frozen();
         let room = self.room.as_mut().ok_or(End::Stopped)?;
         let mut fill = entropy;
         let ticked = room.tick(utc, now, &mut fill);
@@ -1623,19 +1630,20 @@ impl Attempt {
                 if slot.is_some_and(|(seat, _)| !room.seat_live(seat, now)) { *slot = None; }
             }
             let occupied = self.held.iter().any(Option::is_some);
-            self.hosted |= occupied;
-            // A room that had a guest does not end when it empties after its code expired: it
-            // goes on without a code and the adapter reopens it on its next waiting edge.
-            let kept = occupied || (admission::keep_expired(self.eligible, self.hosted) && availability == state::Room::Expired);
+            let kept = if availability == state::Room::Expired {
+                admission::keep_expired(admitting, occupied)
+            } else {
+                occupied
+            };
             let closed = kept && matches!(availability, state::Room::Expired | state::Room::Closed);
             if closed && !self.closed {
                 let end = if availability == state::Room::Expired { End::CodeExpired } else { End::NoDirectPath };
                 event(&format!("p2p admission closed cause={} members={}", end.token(), room.occupancy(now).map_or(1, |seats| seats.members)));
             }
             self.closed = closed;
-            self.screen = Shown::of(self.view.display);
+            self.screen = (admitting && availability != state::Room::Closed).then(|| Shown::of(self.view.display));
             // The Bridge reads a code as present only while the status line shows one.
-            P2P.shown(if closed || self.paused() { Shown::Refreshing } else { self.screen });
+            P2P.shown(self.screen.unwrap_or(Shown::Refreshing));
             if let Some(end) = state::ended(true, availability, kept, progress.peer_record_seen, self.answered, self.worked) {
                 return Err(end);
             }

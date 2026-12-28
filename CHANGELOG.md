@@ -2,6 +2,10 @@
 
 Earlier versions are described on their [release pages](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases).
 
+## v0.3.1
+
+- The room code now renews by itself while you wait in the lobby, and the new code is shown there.
+
 ## v0.3.0
 
 - Rooms made here hold four players. You can also join an Eden room of up to eight, so SSC and Eden players can play together. Everyone in a room needs 0.3.0.

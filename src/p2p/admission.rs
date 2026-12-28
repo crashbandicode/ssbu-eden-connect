@@ -167,24 +167,23 @@ pub fn must_pause(visible: bool, paused: bool, returned: &mut Option<u64>, now: 
     }
 }
 
-/// A code screen observed by the host worker.
-pub fn vacant_code_screen(visible: bool, _vacant: bool) -> bool { visible }
+/// Use the same admission pause when all seats are taken as when leaving
+/// the code screen. Only committed seats count toward this pause.
+pub fn vacant_code_screen(visible: bool, vacant: bool) -> bool { visible && vacant }
 
-/// Whether the host worker survives expiry with no admitted guests.
-pub fn keep_expired(_permitted: bool, hosted: bool) -> bool { hosted }
+/// Keep the host worker past invite expiry while it serves a member or can
+/// immediately arrange a fresh invite.
+pub fn keep_expired(admitting: bool, occupied: bool) -> bool { admitting || occupied }
 
 /// Whether the key helper may take a job on this turn.
 pub fn key_work_due(ready: bool, now: u64, retry_at: u64) -> bool {
     ready && now >= retry_at
 }
 
-/// Is an expired invitation allowed to start the reopening transaction?
-pub fn renew_expired(_permitted: bool, requested: bool) -> bool { requested }
-
 /// The existing delay between unsuccessful key workspace attempts.
 pub const RESUME_RETRY_MS: u64 = 1_000;
 
-pub fn reopen_error_retry(_now: u64, retry_at: u64) -> u64 { retry_at }
+pub fn retry_after_key_error(now: u64) -> u64 { now.saturating_add(RESUME_RETRY_MS) }
 
 #[cfg(test)]
 mod tests {
@@ -206,10 +205,8 @@ mod tests {
         let mut renewals = 0;
         for expiry in [600_000, 1_200_000] {
             let allowed = vacant_code_screen(true, members < 4);
-            if members == 1 {
-                assert!(keep_expired(allowed, false), "the lobby must survive its code");
-            }
-            if key_work_due(allowed, expiry, 0) && renew_expired(allowed, false) {
+            assert!(keep_expired(allowed, members > 1), "the lobby must survive its code");
+            if key_work_due(allowed, expiry, 0) {
                 renewals += 1;
             }
         }
@@ -233,15 +230,15 @@ mod tests {
     #[test]
     fn match_expiry_waits_for_the_lobby() {
         assert!(!keep_expired(false, false), "an empty room away from the lobby ends");
-        assert!(!(key_work_due(false, 600_000, 0) && renew_expired(false, true)));
+        assert!(keep_expired(false, true), "members keep their seats through the match");
         assert!(!key_work_due(false, 600_000, 0));
-        assert!(renew_expired(true, true), "the fresh waiting visit sets the existing edge");
+        assert!(key_work_due(true, 600_001, 0), "the return permits a fresh code at once");
     }
 
     #[test]
     fn failed_renewal_retries_at_the_existing_pace() {
         let failed = 600_000;
-        let deadline = reopen_error_retry(failed, 0);
+        let deadline = retry_after_key_error(failed);
         assert!(!key_work_due(true, failed, deadline));
         assert!(!key_work_due(true, failed + RESUME_RETRY_MS - 1, deadline));
         assert!(key_work_due(true, failed + RESUME_RETRY_MS, deadline));

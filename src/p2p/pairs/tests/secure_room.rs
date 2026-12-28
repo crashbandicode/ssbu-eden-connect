@@ -179,6 +179,35 @@ impl Room {
     }
 }
 
+#[test]
+fn persistent_host_reopens_twice_with_the_same_socket_and_seats() {
+    use eden_mainline_adapter::secure::{Availability, CodeDisplay};
+
+    for guests in [0, 2] {
+        let mut room = Room::secure_apart(guests, &[]);
+        let worker = &mut room.secure.as_mut().unwrap().worker;
+        let bound = worker.bound();
+        let roster = worker.roster_generation();
+        assert!(matches!(worker.code_display(), CodeDisplay::Current { .. }));
+        let mut seed = 99;
+        let mut entropy = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
+        for now in [600_100, 1_200_200] {
+            let utc = UTC + now / 1_000;
+            worker.tick(utc, now, &mut entropy).unwrap();
+            assert_eq!(worker.availability(now), Availability::Expired);
+            assert!(crate::p2p::admission::keep_expired(true, guests > 0));
+            assert!(crate::p2p::admission::key_work_due(true, now, 0));
+            let work = worker.begin_reopen(utc, now, &mut entropy).unwrap().unwrap();
+            assert!(worker.finish_reopen(work.run(), utc, now, &mut entropy).unwrap());
+            assert_eq!(worker.availability(now), Availability::Open);
+            assert_eq!(worker.occupancy(now).unwrap().members, guests + 1);
+            assert_eq!(worker.bound(), bound);
+            assert_eq!(worker.roster_generation(), roster);
+            assert!(matches!(worker.code_display(), CodeDisplay::Refreshing), "show the code only after its own ACK");
+        }
+    }
+}
+
 /// The secure room with B–D relayed through C and a planned hand-over to B frozen and
 /// prepared by the host: every member holds the attempt's voter roster, state and Prepare.
 fn prepared_room() -> (Room, Attempt) {

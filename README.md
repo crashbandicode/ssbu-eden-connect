@@ -1,6 +1,6 @@
 # Smash Switch Connect
 
-**v0.3.0.** Rooms by code hold more players, gameplay goes straight between players where their networks allow it, and Pando joins Nintendo and OpenSmash as an online service.
+**v0.3.1.** The room code now renews by itself while you wait in the lobby, and the new code is shown there.
 
 - **Room by code.** One player creates a room and reads out an eight-character code, the others type it; no address, port or forwarding. A room made here holds four players. You can also join an Eden room, which holds up to eight. See [Room by code](#room-by-code).
 - **Online services.** Press **L3** with **Online** highlighted (GameCube controller: hold **X + Y**) to move between Nintendo, [Pando](#pando) and OpenSmash Online. Each private service keeps its own save; your Nintendo save is not written.
@@ -8,7 +8,7 @@
 
 The Online tile, Quickplay and Battle Arenas clips are from a Nintendo Switch on OpenSmash Online; the other captures are from Eden. [Hardware and Eden results](VALIDATION.md) · [Topologies covered](#topologies-covered)
 
-0.3.0 is tested on a Nintendo Switch and in Eden: [what ran where](VALIDATION.md).
+[What ran on a Nintendo Switch and in Eden for 0.3.0](VALIDATION.md).
 
 **In Eden, turn off Airplane Mode first** (it is on by default). While it is on, Pando and OpenSmash Online cannot connect.
 PC: **Emulation → Configure... → Network → Enable Airplane Mode**. Android: **Settings → Advanced settings → Applets → Airplane Mode**.
@@ -54,9 +54,9 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 **Who fits**
 
 - A room created here holds four players. You can also join a room an Eden player created, which holds up to eight. **Room full** means every place is taken.
-- Everyone needs 0.3.0: this plugin, or an Eden build with rooms by code. SSC 0.2.x and Eden 2026.12.26 cannot share a room with 0.3.0.
-- If you have 0.3.0 and join an older room, you usually read **Update required**.
-- SSC 0.2.8 trying a 0.3.0 room reads **Could not connect. Check code, version and network.** Eden 2026.12.26 says the other player's Eden uses an incompatible direct-connection version.
+- SSC 0.3.1, SSC 0.3.0 and the released Eden build with rooms by code can share rooms. SSC 0.2.x and Eden 2026.12.26 use an older protocol.
+- If you have 0.3.1 or 0.3.0 and join an older room, you usually read **Update required**.
+- SSC 0.2.8 trying a 0.3.1 or 0.3.0 room reads **Could not connect. Check code, version and network.** Eden 2026.12.26 says the other player's Eden uses an incompatible direct-connection version.
 - An SSC player in an Eden room of more than four has not been tried yet.
 
 **How players connect**
@@ -144,7 +144,7 @@ For an **Eden-compatible room** on OpenSmash for Windows, open **Settings → Ad
 
 Both routes use Smash’s normal request and approval. When both fighters are ready, the host presses **L+R**. Use the game’s room exit to leave. Ordinary Local Wireless and Nintendo online play keep their native connections.
 
-**Unsupported in v0.3.0**
+**Unsupported in v0.3.1**
 
 - Battle Arenas on OpenSmash: joining through the arena list is validated on the mock and on official OpenSmash, with a match to Results. Joining by Arena ID is not validated there.
 - Idle seats: the game disconnects a seat that sends no input for inactivity. CPU Pilot v0.2.8 can drive a PC (OpenSmash) seat as well as the Switch.
