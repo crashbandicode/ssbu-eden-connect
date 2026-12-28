@@ -9551,6 +9551,57 @@ mod tests {
         assert_eq!(room.forwarded - forwarded, 2); // one OFFER and its ACCEPT
         assert_eq!(room.members[a].got, [data.clone(), data]);
     }
+
+    /// Ruling 1091 B: a room of two whose only pair is one-way (B sends straight to A, A
+    /// still through the host), with the real adapter. The hand-over's leg runs over that
+    /// pair: A takes the room, B stages and follows, and B's pair with A ends there (N9).
+    /// B's packet for the new host is then an ordinary room packet, never a pair frame.
+    #[test]
+    fn a_follower_whose_pair_with_the_candidate_is_one_way_follows_and_ends_that_pair() {
+        // As the retained pair above was set up before Ruling 1088 moved it to two followers.
+        let mut room = Room::secure_apart(2, &[(0, 1)]);
+        room.apart.clear();
+        let a = usize::from(room.members[0].id > room.members[1].id);
+        let b = 1 - a;
+        let probe = room.members[a].pairs.links[0].session.probe(room.now).unwrap();
+        let mut flight = vec![Wire::Direct(room.members[b].socket, probe.to_vec())];
+        for from in [a, b, a] {
+            flight = room.carry(from, flight).pop().unwrap().1;
+        }
+        let Wire::Direct(_, confirmed) = flight.pop().unwrap() else { panic!("expected confirmation") };
+        let source = room.members[b].socket;
+        let mut offer = [0; PAIR_FRAME];
+        let n = room.members[b].pairs.links[0].session.offer_direct(&mut offer).unwrap();
+        let link = &mut room.members[a].pairs.links[0];
+        link.route = link.session.receive_probe(source, &confirmed, room.now).unwrap().established;
+        assert_eq!(link.route, Some(source));
+        let mut plain = [0; PAIR_FRAME];
+        let Some(PairPacket::AcceptedOffer(cut)) = link.session.open(Transport::Hub, &offer[..n], &mut plain)
+            else { panic!("expected offer") };
+        let n = link.session.acknowledge_direct(cut, &mut offer).unwrap();
+        link.inbound = true;
+        room.deliver(a, vec![Wire::Hub(room.members[b].id, offer[..n].to_vec())]);
+        // One-way: only B's end sends straight.
+        assert_eq!([room.members[a].pairs.links(), room.members[b].pairs.links()], [(1, 0), (1, 1)]);
+
+        // A takes the room; B's leg to it runs over the one-way pair.
+        secure_room::install_followers(&mut room, a);
+        let taker = room.members[a].id;
+        assert_eq!(room.members[b].pairs.links(), (0, 0));
+        assert!(room.members[b].pairs.links.iter().all(|link| link.member != taker), "no pair with the new host");
+        // The follower's packet for the new host is left to the room transport.
+        let data = room.packet(b, a, b"to the new host");
+        let (now, mut sent) = (room.now, Vec::new());
+        let routed = room.members[b].pairs.route(&data, now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        assert_eq!(routed, None, "left to the room transport, once");
+        assert!(sent.is_empty(), "{} frames sealed for the new host", sent.len());
+        // A pass later nothing for the new host falls back through the hub as a pair frame.
+        room.now += 2 * ACK_WAIT_MS;
+        let now = room.now;
+        room.members[b].pairs.tick(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        assert!(sent.iter().all(|wire| !matches!(wire, Wire::Hub(..))), "a pair frame for the new host through the hub");
+    }
+
     #[test]
     fn three_members_hand_over_with_followers_over_installed_legs_and_keep_their_pairs() {
         let (mut room, kept) = Room::staged(3, true, None);
