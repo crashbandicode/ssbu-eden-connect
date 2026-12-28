@@ -1171,6 +1171,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
     heap::arm();
     let (other, peak)=heap::reading();
     event(&format!("smash-switch-connect/0.3.0 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
+    {
+        use crate::thread_cores::{line, placed, WAITER, WORKER};
+        event(&line("worker", placed(WORKER)));
+        if watching { event(&line("waiter", placed(WAITER))); }
+    }
     let mut new_host=false;
     let mut attempt: Option<Box<p2p::Attempt>> = None;
     let mut keys = p2p::Keys::new();
@@ -1651,6 +1656,8 @@ fn install() {
             return;
         }
         nn::os::SetThreadNamePointer(t, c"smash-switch-connect".as_ptr().cast());
+        // Off core 0 when idle cores allow; priority unchanged (see thread_cores).
+        crate::thread_cores::store(crate::thread_cores::WORKER, crate::thread_cores::apply(t));
         nn::os::StartThread(t);
     }
 }

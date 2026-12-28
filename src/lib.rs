@@ -60,6 +60,9 @@ mod p2p;
 mod game_integration;
 #[cfg(any(test, target_os = "switch"))]
 mod helper;
+/// The worker's and readiness waiter's cores (C15 placement).
+#[cfg(any(test, target_os = "switch"))]
+mod thread_cores;
 #[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/event_log.rs"]
 mod event_log;

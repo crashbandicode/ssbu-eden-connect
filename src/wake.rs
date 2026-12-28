@@ -362,7 +362,7 @@ pub mod horizon {
 
     /// Worker start (once): sets up the wake and starts the readiness waiter. `false` when the
     /// waiter could not start; the send wake works without it. The waiter is an `nn::os`
-    /// thread created like the worker (same priority, default core), with a 32 KiB heap stack
+    /// thread created like the worker (same priority, cores from `thread_cores`), with a 32 KiB heap stack
     /// allocated once; no std thread object, so no std condvar anywhere on the wake path.
     pub fn install(received: fn() -> u64) -> (&'static Wake<Kernel>, bool) {
         let wake: &'static Wake<Kernel> = Box::leak(Box::new(Wake::new(Kernel::empty())));
@@ -380,6 +380,7 @@ pub mod horizon {
             let ok = nn::os::CreateThread(t, watch_entry, std::ptr::null_mut(), stack.cast(), super::WATCH_STACK, priority) == 0;
             if ok {
                 nn::os::SetThreadNamePointer(t, c"ssc-room-wake".as_ptr().cast());
+                crate::thread_cores::store(crate::thread_cores::WAITER, crate::thread_cores::apply(t));
                 nn::os::StartThread(t);
             } else {
                 std::alloc::dealloc(stack, layout);
