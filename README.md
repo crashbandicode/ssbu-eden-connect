@@ -105,8 +105,8 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 - Eden on Android with the dynarmic CPU shows as **Eden desktop**; Eden with the native CPU on an ARM computer shows as **Eden Android**. Set `platform` for these.
 - Switch and Eden players are not kept apart.
 - An arena ends for everyone when its host leaves. That is how the game's arenas work on Pando.
+- Tried on Eden desktop: SSC made an arena, another player joined, and one fight ran to its normal end.
 
-<!-- OPEN P2: a full arena fight to Results. -->
 <!-- OPEN P6: the S21 (Eden Android) and Switch (H1) still have to name their place; Eden desktop passed on bbc90b3c. -->
 <!-- CLIP SLOT: Pando Quickplay and arenas. -->
 
