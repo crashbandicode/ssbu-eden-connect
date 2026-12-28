@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     imports,
+    relay::quickplay::pando::console_tls::PANDO_TLS,
     runtime::{https_probe::sdk, quickplay::account},
 };
 use skyline::{nn, patching::Patch};
@@ -344,8 +345,10 @@ unsafe extern "C" fn set_name(conn: *mut c_void, name: *const c_char, len: u32) 
 #[skyline::hook(offset = 0x267bc, inline)]
 unsafe fn default_verify(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    if fixed_worker() || pando_worker() {
+    if fixed_worker() {
         ctx.registers[2].set_x(0);
+    } else if pando_worker() {
+        ctx.registers[2].set_x(u64::from(PANDO_TLS.skip_default_verify));
     }
 }
 
@@ -357,7 +360,7 @@ unsafe fn verify_mask(ctx: &mut InlineCtx) {
     if fixed_worker() {
         ctx.registers[1].set_x(7);
     } else if pando_worker() {
-        ctx.registers[1].set_x(0);
+        ctx.registers[1].set_x(u64::from(PANDO_TLS.verify_mask));
     }
 }
 
