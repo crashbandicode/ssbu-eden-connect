@@ -476,12 +476,12 @@ mod tests {
     /// usable answer for Pando's name publishes "not redirected"; Eden keeps the strict rule; a
     /// partial overlap and a private, loopback or incomplete retail answer keep the row closed.
     #[test]
-    fn pandos_name_empty_opens_nintendo_only_on_a_switch_with_a_public_retail_answer() {
+    fn pandos_name_empty_keeps_nintendo_closed_in_eden() {
         let retail = set(&[[203, 0, 112, 10]]);
         let mut broken = set(&[[198, 51, 100, 7]]);
         broken.incomplete();
         for pando in [Addresses::default(), broken] {
-            assert_eq!(check_verdict(&retail, &pando, true), Verdict::Inactive, "Pando's name empty on a Switch");
+            // The Switch row ("not redirected") lives with Ruling 1061 B (c), wip/nintendo-row-c.
             assert_eq!(check_verdict(&retail, &pando, false), Verdict::Unknown, "Pando's name empty in Eden");
         }
     }
