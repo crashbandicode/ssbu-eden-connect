@@ -46,6 +46,7 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 - To join, type it under **Room code** and choose **Join**. Capitals and the hyphen are optional; O counts as 0, I and L as 1.
 - While it reads **Finding the room…**, **B** cancels.
 - The host takes new players only while its status line is on screen: in this menu, on the Local Wireless room list and in the waiting room. Join before the host starts.
+- If the host does not accept your request in time, SSC leaves the room. Enter the code again to rejoin. <!-- PROPOSED wording (Ruling 1091 C): the operator approves it at the release review. -->
 
 **Who fits**
 
