@@ -215,11 +215,25 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 
 **Stock upstream Eden.** v0.2.6 was tested on stock upstream Eden v0.2.1 for Linux on December 23, 2026, with Skyline, ARCropolis and this plugin only: upstream on a VPN exit with upstream on the home network, upstream with a Nintendo Switch, and upstream with a phone on mobile data. The maintainer confirmed all three connections by hand, without timing them. Upstream Eden's own room window has no room codes; the codes come from this plugin.
 
+**0.3.0 rooms and matches** (December 27 and 28, 2026; most on test builds made before the released file)
+
+| What was run | Result |
+| --- | --- |
+| Four players, plugin and Eden, in an Eden room; some connected directly | Match to Results |
+| Eight Eden players in one room | Match to Results, then a hand-over with seven staying |
+| Four players, one pair relayed by a third guest who turned it on | Two matches to Results |
+| Four plugin players, then the creator leaves | Match to Results; the room closed for everyone |
+| One player with 2 % packet loss added | Match to Results |
+| Pando: Quickplay and an arena | Matches to Results |
+| Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
+
+<!-- OPEN volunteer match, seven-player match, S21 place name, Switch pass -->
+
 **Not covered, or not measured**
 
 - Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT. Join/Host with a forwarded port is the way around.
 - Port-restricted NAT on both sides was not measured.
-- 0.3.0 rooms of more than two players, direct gameplay and connections through another player are not in this table. <!-- OPEN R1: add 0.3.0 rows from the release runs. -->
+- The v0.2.6 table above has no 0.3.0 runs; they are listed below.
 - The phone carrier's NAT type was not measured.
 - On one of our test computers, two emulator windows running on that same computer did not connect to each other (4 of 4). This is that one machine: players on the same network connect, as the table shows, and two windows on another computer did too.
 

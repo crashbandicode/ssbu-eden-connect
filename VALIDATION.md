@@ -2,25 +2,31 @@
 
 ## v0.3.0
 
-No results are recorded here yet. <!-- OPEN R1: fill from the release candidate runs; name the release file, its size and SHA-256. -->
+**The released file** is `libsmash_switch_connect.nro`, 1,769,472 bytes, SHA-256 `3b279a44cbce88a6aa57cdb984523cd0183ca8a6483d18ebb637a6153121fe2c`, built from `2a3a7b8a`. Its automated tests: 1326 passed, 0 failed, 1 skipped.
+
+The runs below are from December 27 and 28, 2026. Unless a row says otherwise, they used test builds made before the released file. “Eden” is our build with rooms by code.
 
 | Row | Result |
 | --- | --- |
-| Room of four: plugin creates, Eden players join, match to Results | |
-| Room of up to eight: Eden creates, plugin joins | |
-| Gameplay straight between players, plugin and Eden, match to Results | |
-| Pair that cannot connect directly: through the room creator | |
-| Pair that cannot connect directly: through a third guest who turned it on | |
-| Plugin creator leaves: the room closes for everyone | |
-| Eden creator hands over, plugin player stays | |
-| Two guests behind the same router | |
-| Internet: three players, with a VPN exit and a phone | |
-| Nintendo Switch pass of the release file | |
-| Pando: sign-in, Quickplay, match to Results | |
-| Pando arenas: list, join, join by ID, create, fight to Results | |
-| Pando player counts and the place SSC reports | |
-| Local Wireless after a Pando visit | |
+| Room of four: plugin creates, Eden players join, match to Results | Not run as a match of four. |
+| Room of up to eight: Eden creates, plugin joins | Passed with four players, plugin and Eden: match to Results. A match of eight passed with Eden players only. |
+| Gameplay straight between players, plugin and Eden, match to Results | Passed: four players to Results, a plugin player and an Eden player connected directly. |
+| Pair that cannot connect directly: through the room creator | Passed in a simulated network with Eden players only. No game match was run this way. |
+| Pair that cannot connect directly: through a third guest who turned it on | Passed: two four-player matches to Results. |
+| Plugin creator leaves: the room closes for everyone | Passed with four plugin players. |
+| Eden creator hands over, plugin player stays | The hand-over passed and everyone stayed. The match after it failed; this was fixed in the released file and has not been run again. <!-- OPEN seven-player match --> |
+| Two guests behind the same router | Passed: they connected directly over the home network. |
+| Internet: players in different places, with a phone | Passed with four players, one a phone over the internet: match to Results. A VPN exit was not part of this run. |
+| Nintendo Switch pass of the release file | <!-- OPEN Switch pass --> |
+| A player with 2 % packet loss added | Passed: match to Results. |
+| Match with a volunteer relaying | <!-- OPEN volunteer match --> |
+| Match of seven players | <!-- OPEN seven-player match --> |
+| Pando: sign-in, Quickplay, match to Results | Passed. |
+| Pando arenas: list, join, join by ID, create, fight to Results | Passed. |
+| Pando player counts and the place SSC reports | Passed on Eden. The phone check is not finished. <!-- OPEN S21 place name --> |
+| Local Wireless after a Pando visit | Not run. |
 
+**Simulated network.** Eden players only, no game running, several members on one computer: 59 room scenarios with 3 to 8 members gave 50 passes and 9 expected or already known results. A connection cut of about three seconds can remove that player from the room. A planned hand-over pauses traffic for about a second.
 ## December 23, 2026 · v0.2.6
 
 0.2.6 adds Eden rooms by code: **Room by code → Create room** shows a code of eight letters and digits as XXXX-XXXX, **Join** takes it in capitals or small letters, with or without the hyphen, O for 0 and I or L for 1. The players find each other on the public BitTorrent DHT or on the same network, open a direct UDP path and verify each other with Eden's handshake; the Eden room then runs on that path with two places.
