@@ -218,6 +218,23 @@ mod tests {
         r.note();
         assert!(!r.take_first());
     }
+    /// A wake that is neither a result nor the deadline (a timer that fires early) must not
+    /// end the request: before the deadline nothing has run out and nothing has failed.
+    #[test]
+    fn an_early_wake_without_a_result_waits_out_the_deadline() {
+        struct Early(AtomicU32);
+        impl Notify for Early {
+            fn signal(&self) {}
+            fn wait(&self, d: Duration) {
+                if self.0.fetch_add(1, Ordering::SeqCst) != 0 { std::thread::sleep(d); }
+            }
+        }
+        let end = Instant::now() + Duration::from_millis(30);
+        let c = Completion::new((1, 2), end, Early(AtomicU32::new(0)));
+        assert_eq!(c.settle(), TIMED_OUT, "an early wake ended the request as a failure");
+        assert!(Instant::now() >= end);
+        assert!(c.event.0.load(Ordering::SeqCst) >= 2);
+    }
     #[test]
     fn teardown_releases_blocked_waiter() {
         use std::sync::mpsc::{sync_channel, SyncSender};
