@@ -194,14 +194,15 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
         if matches!(mode, BannerMode::Refused) { return refused(); }
         return mode;
     }
+    // Nintendo's row while no private visit owns it: a seen redirect, or a check without a
+    // definite answer (`Cause::nintendo_check_banner`).
+    if destination() == Some(ServiceId::Nintendo) && !private_owner_present() {
+        if let Some(mode) = Cause::nintendo_check_banner(pando::redirect_active(), pando::retail_open(), switch::cause(), pando::turned_away()) {
+            return mode;
+        }
+    }
     match destination() {
         None => BannerMode::RecoveryClosed,
-        // Nintendo's row while the emulator sends the retail path to Pando.
-        Some(ServiceId::Nintendo) if pando::redirect_active() && !private_owner_present() =>
-            Cause::Redirected.banner(None),
-        // An inconclusive check is not a failed switch or a verified redirect.
-        Some(ServiceId::Nintendo) if !private_owner_present() && !pando::retail_open() =>
-            Cause::Ownership.banner(None),
         // After an open failed and the route came back, the cause is shown
         // for three seconds; then, as at any other time on Nintendo, nothing is painted.
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => switch::restored_banner(),
@@ -231,7 +232,11 @@ pub(super) fn allow_online_decision(owns_input: bool) -> bool {
             switch::clear_cause();
             true
         }
-        Some(ServiceId::Nintendo) => false,
+        Some(ServiceId::Nintendo) => {
+            // Ruling 1062 C4: the press ends here. If the check is why, its text is shown.
+            if !private_owner_present() { pando::note_turned_away(); }
+            false
+        }
         Some(_) => owns_input && take_native_for(NativeProfile::OpenSmash),
         None => false,
     }

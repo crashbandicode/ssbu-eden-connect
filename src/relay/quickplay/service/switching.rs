@@ -201,6 +201,17 @@ impl Cause {
         reason.map_or(BannerMode::Refused, |c| c.banner(name))
     }
 
+    /// What Nintendo's row paints for the redirect check while no private visit owns it: a seen
+    /// redirect names it. A check without a definite answer (Ruling 1061 B a) is no failed
+    /// switch and no redirect: the row paints nothing, unless a switch failed, when the text
+    /// stays. None leaves the row to the rest of `banner_mode`. `failed_switch` is the cause of
+    /// the last failed switch; `turned_away` is a press of Online that this check turned away.
+    pub(crate) fn nintendo_check_banner(redirect_active: bool, retail_open: bool, failed_switch: Option<Self>, turned_away: bool) -> Option<BannerMode> {
+        if redirect_active { return Some(Cause::Redirected.banner(None)); }
+        if retail_open { return None; }
+        Some(if failed_switch.is_some() || turned_away { Cause::Ownership.banner(None) } else { BannerMode::Nintendo })
+    }
+
     /// Nintendo is in charge again and no switch is pending or latched. The
     /// cause of the failed switch is shown for `CAUSE_SHOWN` from the first
     /// paint of that state; then, and with no cause, nothing is painted. The cause
@@ -494,6 +505,35 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1061 B (a): Nintendo's row shows no banner for a check that is only
+    /// inconclusive when no switch failed; the text stays when one did, and a seen redirect is
+    /// still named. A check that found the row open leaves it to the rest of `banner_mode`.
+    #[test]
+    fn an_inconclusive_check_paints_nothing_on_nintendos_row_unless_a_switch_failed() {
+        let label = |mode: Option<BannerMode>| mode.map(|mode| mode.label());
+        assert_eq!(label(Cause::nintendo_check_banner(false, false, None, false)), Some(BannerMode::Nintendo.label()), "inconclusive, no failed switch");
+        assert_eq!(label(Cause::nintendo_check_banner(false, false, Some(Cause::Unavailable), false)), Some(Cause::Ownership.banner(None).label()), "a failed switch keeps the text");
+        assert_eq!(label(Cause::nintendo_check_banner(true, false, None, false)), Some(Cause::Redirected.banner(None).label()), "a seen redirect");
+        assert_eq!(label(Cause::nintendo_check_banner(true, false, Some(Cause::Busy), false)), Some(Cause::Redirected.banner(None).label()));
+        assert_eq!(label(Cause::nintendo_check_banner(false, true, None, false)), None, "open: as before");
+        assert_eq!(label(Cause::nintendo_check_banner(false, true, Some(Cause::Busy), false)), None);
+        assert_eq!(Cause::Ownership.label(), "Online state unclear");
+    }
+
+    /// Ruling 1062 C4: an idle row paints nothing, but a press of Online that this check turned
+    /// away still shows the existing text: no silent refusal, no new wording.
+    #[test]
+    fn a_press_of_online_turned_away_by_the_check_still_shows_the_text() {
+        let label = |mode: Option<BannerMode>| mode.map(|mode| mode.label());
+        let unclear = Some(Cause::Ownership.banner(None).label());
+        assert_eq!(label(Cause::nintendo_check_banner(false, false, None, false)), Some(BannerMode::Nintendo.label()), "idle");
+        assert_eq!(label(Cause::nintendo_check_banner(false, false, None, true)), unclear, "turned away");
+        assert_eq!(label(Cause::nintendo_check_banner(false, false, Some(Cause::Busy), true)), unclear);
+        // Once the check is definite the press is no longer this check's refusal.
+        assert_eq!(label(Cause::nintendo_check_banner(false, true, None, true)), None);
+        assert_eq!(label(Cause::nintendo_check_banner(true, false, None, true)), Some(Cause::Redirected.banner(None).label()));
+    }
     use crate::relay::quickplay::{
         developer,
         service::{BoundService, ServiceId},

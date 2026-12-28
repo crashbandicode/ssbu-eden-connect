@@ -926,4 +926,33 @@ mod tests {
         let _ = routes.clear(7);
         assert!(!routes.owner_is(7));
     }
+
+    /// Ruling 1062 C4, in the Switch-only sources: a press of Online on Nintendo's row ends in
+    /// `allow_online_decision` (the dashboard discards the decision), before the game opens any
+    /// connection. So that is where a press turned away by the check is noted, and no socket
+    /// hook notes one: a connection the game makes by itself is no press.
+    #[test]
+    fn a_turned_away_press_is_noted_where_the_press_is_decided_not_in_a_socket_hook() {
+        let dashboard = include_str!("../../../runtime/dashboard.rs");
+        let discard = dashboard.find("if !super::quickplay::allow_online_decision(owns) {").expect("the press is decided here");
+        assert!(dashboard[discard..].starts_with("if !super::quickplay::allow_online_decision(owns) {\n                    ((selector+0x25c) as *mut i32).write(-1);"),
+            "a refused press is discarded: the game goes nowhere");
+        let entry = include_str!("../../../runtime/quickplay.rs");
+        let decision = &entry[entry.find("fn allow_online_decision(").unwrap()..entry.find("fn take_native_for(").unwrap()];
+        let open = decision.find("Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => {").expect("the open arm");
+        let refused = decision.find("Some(ServiceId::Nintendo) => {").expect("the refused arm");
+        let noted = decision.find("if !private_owner_present() { pando::note_turned_away(); }").expect("noted");
+        assert!(open < refused && refused < noted, "only a refused press on Nintendo's row is noted");
+        assert_eq!(entry.matches("note_turned_away").count(), 1);
+        let runtime = include_str!("../../../runtime/quickplay/pando.rs");
+        // Only when the check is the reason, and gone with a definite answer or another row.
+        assert!(runtime.contains("if !REDIRECT.retail_open(false) && !REDIRECT.active() { TURNED_AWAY.store(true, Relaxed); }"));
+        assert!(runtime.contains("fn turned_away() -> bool { TURNED_AWAY.load(Relaxed) && REDIRECT.unknown() }"));
+        assert!(runtime.contains("if !REDIRECT.unknown() || !nintendo { TURNED_AWAY.store(false, Relaxed); }"));
+        assert_eq!(runtime.matches("TURNED_AWAY.store(true").count(), 1);
+        for hooks in [include_str!("../../../runtime/quickplay/retail_tcp.rs"), include_str!("../../../runtime/quickplay/retail_udp.rs"),
+                      include_str!("../../../runtime/quickplay/retail_tcp/fixed_names.rs")] {
+            assert!(!hooks.contains("turned_away") && !hooks.contains("TURNED_AWAY") && !hooks.contains("note_refused"));
+        }
+    }
 }
