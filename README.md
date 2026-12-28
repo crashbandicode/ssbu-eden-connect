@@ -98,7 +98,7 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 
 **Good to know**
 
-- The Online card shows how many are playing: **33 online**, or **27 Eden, 6 Switch**.
+- The Online card takes turns showing **Pando Online**, how many are playing (**21 online**) and how many are on each (**16 Eden, 5 Switch**).
 - SSC tells Pando where it runs: **Nintendo Switch**, **Eden desktop** or **Eden Android**.
 - If that is wrong, set it in `sd:/ultimate/smash-switch-connect/config.ini`: under `[pando]`, `platform = auto` (default), `switch`, `eden_desktop` or `eden_android`. SSC creates the file on your first Pando visit and reads it each time you enter Pando.
 - Eden on Android with the dynarmic CPU shows as **Eden desktop**; Eden with the native CPU on an ARM computer shows as **Eden Android**. Set `platform` for these.
@@ -107,7 +107,7 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 - Tried on Eden desktop: SSC made an arena, another player joined, and one fight ran to its normal end.
 
 <!-- OPEN P6: the S21 (Eden Android) and Switch (H1) still have to name their place; Eden desktop passed on bbc90b3c. -->
-<!-- CLIP SLOT: Pando Quickplay and arenas. -->
+<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/23441d9c9329436bb35df2ce84509265bc8df20c" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v030-pando-online.mp4)
 
 <details>
 <summary>How the Pando sign-in is kept</summary>
