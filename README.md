@@ -113,7 +113,7 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 - Tried on Eden for Android (Galaxy S21): SSC told Pando **Eden Android** by itself and Pando accepted it. No match was played on the phone.
 
 <!-- OPEN H1: the Switch still has to name its place. -->
-<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/23441d9c9329436bb35df2ce84509265bc8df20c" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v030-pando-online.mp4)
+<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/233a4945645fca07b4b7c7f62a6783fa084bcd9f" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v030-pando-online.mp4)
 
 <details>
 <summary>How the Pando sign-in is kept</summary>

@@ -24,7 +24,7 @@ The runs below are from December 27 and 28, 2026. Unless a row says otherwise, t
 | Pando: sign-in, Quickplay, match to Results | Passed. |
 | Pando arenas: list, join, join by ID, create, fight to Results | Passed. |
 | Pando player counts and the place SSC reports | Passed on Eden for computers and Android. On a Galaxy S21, the release file told Pando **Eden Android** by itself, Pando accepted it and the visit closed cleanly; no match was played on the phone. <!-- OPEN H1: the Switch place name --> |
-| Local Wireless after a Pando visit | Not run. |
+| Local Wireless after a Pando visit | Passed: one match of two to Results over a room by code, after a visit to Pando in the same boot. The plugin player ran the released file in Eden on Linux as the guest; the host ran the released Windows build of Eden. The plugin's log showed no Pando connection afterwards. Not tried on a Switch. |
 
 **Simulated network.** Eden players only, no game running, several members on one computer: 59 room scenarios with 3 to 8 members gave 50 passes and 9 expected or already known results. A connection cut of about three seconds can remove that player from the room. A planned hand-over pauses traffic for about a second.
 ## December 23, 2026 · v0.2.6
