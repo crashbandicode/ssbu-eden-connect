@@ -206,10 +206,10 @@ impl Cause {
     /// switch and no redirect: the row paints nothing, unless a switch failed, when the text
     /// stays. None leaves the row to the rest of `banner_mode`. `failed_switch` is the cause of
     /// the last failed switch; `turned_away` is a press of Online that this check turned away.
-    pub(crate) fn nintendo_check_banner(redirect_active: bool, retail_open: bool, failed_switch: Option<Self>, _turned_away: bool) -> Option<BannerMode> {
+    pub(crate) fn nintendo_check_banner(redirect_active: bool, retail_open: bool, failed_switch: Option<Self>, turned_away: bool) -> Option<BannerMode> {
         if redirect_active { return Some(Cause::Redirected.banner(None)); }
         if retail_open { return None; }
-        Some(if failed_switch.is_some() { Cause::Ownership.banner(None) } else { BannerMode::Nintendo })
+        Some(if failed_switch.is_some() || turned_away { Cause::Ownership.banner(None) } else { BannerMode::Nintendo })
     }
 
     /// Nintendo is in charge again and no switch is pending or latched. The

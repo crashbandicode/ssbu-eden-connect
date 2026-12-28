@@ -197,7 +197,7 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     // Nintendo's row while no private visit owns it: a seen redirect, or a check without a
     // definite answer (`Cause::nintendo_check_banner`).
     if destination() == Some(ServiceId::Nintendo) && !private_owner_present() {
-        if let Some(mode) = Cause::nintendo_check_banner(pando::redirect_active(), pando::retail_open(), switch::cause(), false) {
+        if let Some(mode) = Cause::nintendo_check_banner(pando::redirect_active(), pando::retail_open(), switch::cause(), pando::turned_away()) {
             return mode;
         }
     }

@@ -13,7 +13,7 @@ use crate::relay::quickplay::pando::{self, visit::Carried, Addresses, Redirect, 
 use std::{
     ffi::CStr,
     net::Ipv4Addr,
-    sync::{atomic::{AtomicU64, Ordering::Relaxed}, Mutex, PoisonError, TryLockError},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, Mutex, PoisonError, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -43,6 +43,23 @@ pub(in crate::runtime) fn redirect_active() -> bool { REDIRECT.active() }
 /// visit is routed (P2). Lock-free; read by game hooks through `service_scope`.
 #[inline]
 pub(in crate::runtime) fn retail_open() -> bool { REDIRECT.retail_open(false) }
+
+/// Ruling 1062 C4: the game's own Nintendo connection was refused because the check has no
+/// definite answer (a press of Online turned away). Lock-free; set by the connect hooks.
+static TURNED_AWAY: AtomicBool = AtomicBool::new(false);
+
+/// A connect hook refused the game's call in `scope`: a press of Online on Nintendo's row
+/// turned away by the check. One relaxed store; no lock.
+#[inline]
+pub(in crate::runtime) fn note_refused(scope: super::ServiceScope) {
+    if matches!(scope, super::ServiceScope::Closed) && super::destination() == Some(super::ServiceId::Nintendo)
+        && !REDIRECT.retail_open(false) && !REDIRECT.active() {
+        TURNED_AWAY.store(true, Relaxed);
+    }
+}
+
+/// A press of Online was turned away by the check, and the check is still without an answer.
+pub(in crate::runtime) fn turned_away() -> bool { TURNED_AWAY.load(Relaxed) && REDIRECT.unknown() }
 
 /// The routes the admitted selection verified, carried to the visit's open. Editor thread
 /// only; no hook takes this lock.
@@ -118,6 +135,8 @@ pub(super) fn boot(now: u64) {
 /// again every `RETRY_TICKS`, at Main with Nintendo selected (`pando::retry_due`). Never waits for the lock.
 #[inline(never)]
 pub(in crate::runtime) fn service(now: u64) {
+    // A definite answer ends a turned-away press: the row is open or named redirected.
+    if !REDIRECT.unknown() { TURNED_AWAY.store(false, Relaxed); }
     let nintendo = super::destination() == Some(super::ServiceId::Nintendo);
     if !pando::retry_due(&REDIRECT, RETRIES.load(Relaxed), now.saturating_sub(LAST_POST.load(Relaxed)),
         crate::runtime::local_scene::main_menu(), nintendo) {
