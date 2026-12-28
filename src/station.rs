@@ -1,7 +1,7 @@
 //! Shared station visit. A hook borrows the service only to submit an owned
 //! request; the private completion and result remain valid across room loss.
 use crate::{
-    completion::{Completion, Notify, CONNECT_BOUND, SCAN_BOUND},
+    completion::{Completion, Notify, CONNECT_BOUND, SCAN_BOUND, TIMED_OUT},
     discovery::{Filter, Worker},
     ldn::{Ip, Network, BAD_STATE, CONNECTION_FAILED},
 };
@@ -48,6 +48,21 @@ impl<N: Notify> Ticket<N> {
     pub fn wait(&self) -> u32 {
         self.done.get().map_or(CONNECTION_FAILED, Completion::wait)
     }
+    /// The game's Scan answer: the records, or the failure the game is given.
+    /// Ruling 1062 B2: a search whose time ran out is success with no rooms, as Eden's
+    /// LANDiscovery::Scan answers; one ended by the room, the session or a cancel fails.
+    pub fn wait_scan(&self) -> Result<&[Network], u32> {
+        let Some(done) = self.done.get() else { return Err(CONNECTION_FAILED) };
+        match done.settle() {
+            0 => self.scan_output().ok_or(CONNECTION_FAILED),
+            TIMED_OUT => Ok(&[]),
+            rc => Err(rc),
+        }
+    }
+    /// A request whose time ran out before the worker could take it.
+    pub fn expire(&self, now: Instant) { if let Some(c) = self.done.get() { c.expire(now); } }
+    /// Whether this request's time ran out.
+    pub fn ran_out(&self) -> bool { self.done.get().is_some_and(Completion::ran_out) }
     pub fn scan_output(&self) -> Option<&[Network]> {
         // Even if cancellation wins between the worker check and publication,
         // only a successful waiter may borrow the records.
@@ -176,6 +191,9 @@ impl<N: Notify> Service<N> {
             Some(Round::Scan) => {
                 // The scan's own records become the reply: nothing is copied or built here.
                 if !self.ticket.done.get().is_some_and(|done| done.pending_at(now)) {
+                    // Past its deadline the search ran out of time (Ruling 1062 B2);
+                    // `cancel` then only ends a request that is still open.
+                    self.ticket.expire(now);
                     self.cancel();
                     return false;
                 }
@@ -361,6 +379,93 @@ mod tests {
             assert!(t.reply.get().is_none());
             assert!(s.worker.take_scan(now + elapsed).is_none());
         }
+    }
+
+    /// Ruling 1062 B2: a search whose time ran out answers like Eden's LANDiscovery::Scan,
+    /// success with no rooms; only the end of the room or session is a failure.
+    #[test]
+    fn a_scan_the_worker_answers_late_returns_no_rooms_not_a_failure() {
+        let now = Instant::now();
+        let (mut s, t) = scanning(now);
+        s.take_wire();
+        s.complete(now + SCAN_BOUND);
+        assert_eq!(t.wait_scan(), Ok(&[][..]));
+        assert!(t.ran_out());
+        // The generic wait, which Connect and Create use, still reads a failure.
+        assert_eq!(t.wait(), CONNECTION_FAILED);
+        assert!(s.worker.take_scan(now + SCAN_BOUND).is_none());
+    }
+
+    #[test]
+    fn a_scan_whose_waiter_ran_out_first_returns_no_rooms() {
+        let start = Instant::now().checked_sub(SCAN_BOUND * 2).unwrap();
+        let (mut s, t) = scanning(start);
+        s.take_wire();
+        // The deadline has passed: the waiter does not block (Bell panics if it waits).
+        assert_eq!(t.wait_scan(), Ok(&[][..]));
+        assert!(t.ran_out());
+        // The worker coming afterwards changes nothing.
+        s.complete(Instant::now());
+        assert_eq!(t.wait_scan(), Ok(&[][..]));
+    }
+
+    #[test]
+    fn a_scan_the_worker_picks_up_too_late_returns_no_rooms() {
+        let start = Instant::now().checked_sub(SCAN_BOUND * 2).unwrap();
+        let t = Ticket::new(Bell);
+        t.arm(47, 1, start + SCAN_BOUND).unwrap();
+        t.expire(Instant::now());
+        assert_eq!(t.wait_scan(), Ok(&[][..]));
+    }
+
+    /// Review N6 end h: a worker that publishes at or after the deadline.
+    #[test]
+    fn a_scan_published_after_its_deadline_returns_no_rooms() {
+        let start = Instant::now().checked_sub(SCAN_BOUND * 2).unwrap();
+        let t = Ticket::new(Bell);
+        t.arm(47, 1, start + SCAN_BOUND).unwrap();
+        t.fail(47, 1, 0);
+        assert!(t.ran_out());
+        assert_eq!(t.wait_scan(), Ok(&[][..]));
+        assert!(t.scan_output().is_none());
+    }
+
+    #[test]
+    fn a_scan_ended_by_the_room_or_a_changed_epoch_keeps_its_failure() {
+        let now = Instant::now();
+        // Cancelled (room or session end), before or after its time ran out.
+        for after in [false, true] {
+            let (mut s, t) = scanning(now);
+            s.take_wire();
+            t.cancel();
+            if after { s.complete(now + SCAN_BOUND); t.expire(now + SCAN_BOUND); }
+            assert_eq!(t.wait_scan(), Err(CONNECTION_FAILED));
+            assert!(!t.ran_out());
+        }
+        // A completion for another epoch is ignored; the stale action's cancel fails it.
+        let (_s, t) = scanning(now);
+        t.fail(48, 1, 0);
+        assert_eq!(t.done.get().unwrap().result(), None);
+        t.cancel();
+        assert_eq!(t.wait_scan(), Err(CONNECTION_FAILED));
+        // The station dropped with the session: failure.
+        let (s, t) = scanning(now);
+        drop(s);
+        assert_eq!(t.wait_scan(), Err(CONNECTION_FAILED));
+    }
+
+    #[test]
+    fn a_connect_whose_time_ran_out_still_fails() {
+        let start = Instant::now().checked_sub(CONNECT_BOUND * 2).unwrap();
+        let t = Ticket::new(Bell);
+        t.arm(47, 1, start + CONNECT_BOUND).unwrap();
+        assert_eq!(t.wait(), CONNECTION_FAILED);
+        let t = Ticket::new(Bell);
+        t.arm(47, 2, start + CONNECT_BOUND).unwrap();
+        t.expire(Instant::now());
+        assert_eq!(t.wait(), CONNECTION_FAILED);
+        t.fail(47, 2, 0);
+        assert_eq!(t.wait(), CONNECTION_FAILED);
     }
 
     #[test]

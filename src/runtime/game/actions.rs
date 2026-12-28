@@ -8,6 +8,11 @@ static NUMBER:AtomicU64=AtomicU64::new(1);
 static APPLIED:AtomicU64=AtomicU64::new(0);
 static PURGED:AtomicU64=AtomicU64::new(0);
 static TICKETS:Mutex<Vec<Arc<Call>>>=Mutex::new(Vec::new());
+/// Ruling 1062 B2: noted on the game's thread, logged once per boot by the worker.
+pub(super) static SCAN_RAN_OUT:crate::completion::RanOut=crate::completion::RanOut::new();
+/// Ruling 1065: a Scan that found no queue slot, or no spare ticket (the worker behind).
+pub(super) static SCAN_NO_SLOT:crate::completion::RanOut=crate::completion::RanOut::new();
+pub(super) static SCAN_NO_TICKET:crate::completion::RanOut=crate::completion::RanOut::new();
 pub(in crate::runtime) fn applied()->u64{APPLIED.load(Acquire)}
 pub(in crate::runtime) fn purged()->u64{PURGED.load(Relaxed)}
 pub(in crate::runtime) fn terminate(){
@@ -88,9 +93,14 @@ pub(super) unsafe fn dispatch(index:usize,epoch:u64,pc:usize,get:&impl Fn(usize)
         }
         _=>return Err(BAD_STATE)
     };
-    let slot=QUEUE.get().and_then(|q|q.reserve(index)).ok_or(CONNECTION_FAILED)?;
+    // Ruling 1065: no free slot or no spare ticket means the worker is behind; a Scan still
+    // fails there (a worker that never returns is noticed), but the first one is logged.
+    let Some(slot)=QUEUE.get().and_then(|q|q.reserve(index)) else{
+        if index==10{SCAN_NO_SLOT.note();}
+        return Err(CONNECTION_FAILED);
+    };
     let wait=if matches!(index,10|11|25){
-        let ptr=SPARE.swap(std::ptr::null_mut(),AcqRel);if ptr.is_null(){return Err(CONNECTION_FAILED);}
+        let ptr=SPARE.swap(std::ptr::null_mut(),AcqRel);if ptr.is_null(){if index==10{SCAN_NO_TICKET.note();}return Err(CONNECTION_FAILED);}
         let t=unsafe{Arc::from_raw(ptr)};let id=NUMBER.fetch_add(1,Relaxed);
         let deadline=Instant::now()+if index==10{SCAN_BOUND}else if index==11{crate::completion::connect_bound(ADMISSION.assigned())}else{CONNECT_BOUND};
         t.arm(epoch as u32,id,deadline)?;
@@ -111,10 +121,16 @@ pub(super) unsafe fn dispatch(index:usize,epoch:u64,pc:usize,get:&impl Fn(usize)
     slot.publish(epoch,seq,Action{epoch,index,data,request:wait.clone()});
     if matches!(index,8|22){THREADS.observe(pc,thread());}
     if let Some((_,_,t))=wait{
-        check(epoch)?;let rc=t.wait();if rc!=0{return Err(rc);}check(epoch)?;
+        check(epoch)?;
         if index==10{
-            let rows=t.scan_output().ok_or(CONNECTION_FAILED)?;let n=rows.len().min(get(2) as i32 as usize);
+            // Ruling 1062 B2: a search whose time ran out is success with no rooms (as Eden's
+            // LANDiscovery::Scan); a room, session or epoch that ended is still a failure.
+            let rows=t.wait_scan()?;check(epoch)?;
+            if t.ran_out(){SCAN_RAN_OUT.note();}
+            let n=rows.len().min(get(2) as i32 as usize);
             unsafe{std::ptr::copy_nonoverlapping(rows.as_ptr(),get(0) as *mut Network,n);(get(1) as *mut i32).write(n as i32);}
+        }else{
+            let rc=t.wait();if rc!=0{return Err(rc);}check(epoch)?;
         }
     }
     Ok(())
@@ -191,7 +207,8 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
             },
             data=>{
                 let (id,deadline,t)=action.request.unwrap();let now=Instant::now();
-                if now>=deadline{t.cancel();continue;}
+                // Taken after its deadline: its time ran out (a Scan then has no rooms).
+                if now>=deadline{t.expire(now);continue;}
                 if let (Session::Private(p),Data::Connect(n,_,_))=(&mut *client,&data){p.select(n);}
                 if matches!(data, Data::Scan(_)) {
                     l.service.worker.preferred_host = match client {

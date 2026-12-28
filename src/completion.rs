@@ -14,6 +14,10 @@ pub fn connect_bound(ip: Option<[u8;4]>) -> Duration {
     if ip.is_some_and(|ip|crate::relay::index(ip.into()).is_some()){Duration::from_secs(5)}else{CONNECT_BOUND}
 }
 const PENDING: u32 = u32::MAX;
+/// Ruling 1062 B2: the request's time ran out (never an SDK result). A Scan answers it as
+/// success with no rooms; every other reader sees CONNECTION_FAILED, as before.
+pub const TIMED_OUT: u32 = u32::MAX - 1;
+fn visible(rc: u32) -> u32 { if rc == TIMED_OUT { CONNECTION_FAILED } else { rc } }
 
 pub trait Notify {
     fn signal(&self);
@@ -53,7 +57,7 @@ impl<N: Notify> Completion<N> {
     pub fn publish(&self, id: (u32, u64), now: Instant, rc: u32) -> bool {
         id == self.id
             && self.finish(if now >= self.deadline {
-                CONNECTION_FAILED
+                TIMED_OUT
             } else {
                 rc
             })
@@ -64,28 +68,57 @@ impl<N: Notify> Completion<N> {
     pub fn cancel(&self) {
         self.finish(CONNECTION_FAILED);
     }
+    /// The worker found the request past its deadline: its time ran out, unless it ended first.
+    pub fn expire(&self, now: Instant) {
+        if now >= self.deadline { self.finish(TIMED_OUT); } else { self.cancel(); }
+    }
     pub fn result(&self) -> Option<u32> {
         let rc = self.status.load(Ordering::Acquire);
-        (rc != PENDING).then_some(rc)
+        (rc != PENDING).then_some(visible(rc))
+    }
+    pub fn ran_out(&self) -> bool {
+        self.status.load(Ordering::Acquire) == TIMED_OUT
     }
     /// Called by the sole LDN waiter. A signal which precedes wait is retained.
     pub fn wait(&self) -> u32 {
-        if self.status.load(Ordering::Acquire) == PENDING {
+        visible(self.settle())
+    }
+    /// As `wait`, but a request whose time ran out reads TIMED_OUT.
+    pub fn settle(&self) -> u32 {
+        // A wake that brings no result is not the deadline (a timer may fire early): wait out
+        // the rest, so that only the deadline itself ends a request nobody answered.
+        while self.status.load(Ordering::Acquire) == PENDING {
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            if !remaining.is_zero() {
-                self.event.wait(remaining);
-            }
+            if remaining.is_zero() { break; }
+            self.event.wait(remaining);
         }
-        match self.status.compare_exchange(
-            PENDING,
-            CONNECTION_FAILED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => CONNECTION_FAILED,
+        match self.status.compare_exchange(PENDING, TIMED_OUT, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => TIMED_OUT,
             Err(rc) => rc,
         }
     }
+}
+
+/// Ruling 1062 B2: the game's thread notes that a search ran out of time; the worker writes
+/// one events.log line for the first one per boot. Hooks never write the log themselves.
+pub struct RanOut {
+    noted: std::sync::atomic::AtomicBool,
+    logged: std::sync::atomic::AtomicBool,
+}
+impl RanOut {
+    pub const fn new() -> Self {
+        Self { noted: std::sync::atomic::AtomicBool::new(false), logged: std::sync::atomic::AtomicBool::new(false) }
+    }
+    pub fn note(&self) {
+        self.noted.store(true, Ordering::Release);
+    }
+    /// True once per boot, on the worker pass after the first noted search.
+    pub fn take_first(&self) -> bool {
+        self.noted.swap(false, Ordering::AcqRel) && !self.logged.swap(true, Ordering::AcqRel)
+    }
+}
+impl Default for RanOut {
+    fn default() -> Self { Self::new() }
 }
 
 #[cfg(target_os = "switch")]
@@ -173,6 +206,33 @@ mod tests {
         let c = Completion::new(id, end, Event::default());
         assert!(c.publish(id, end, 0));
         assert_eq!(c.wait(), CONNECTION_FAILED);
+    }
+    #[test]
+    fn a_search_that_ran_out_is_logged_once_per_boot() {
+        let r = RanOut::new();
+        assert!(!r.take_first());
+        r.note();
+        assert!(r.take_first());
+        assert!(!r.take_first());
+        r.note();
+        assert!(!r.take_first());
+    }
+    /// A wake that is neither a result nor the deadline (a timer that fires early) must not
+    /// end the request: before the deadline nothing has run out and nothing has failed.
+    #[test]
+    fn an_early_wake_without_a_result_waits_out_the_deadline() {
+        struct Early(AtomicU32);
+        impl Notify for Early {
+            fn signal(&self) {}
+            fn wait(&self, d: Duration) {
+                if self.0.fetch_add(1, Ordering::SeqCst) != 0 { std::thread::sleep(d); }
+            }
+        }
+        let end = Instant::now() + Duration::from_millis(30);
+        let c = Completion::new((1, 2), end, Early(AtomicU32::new(0)));
+        assert_eq!(c.settle(), TIMED_OUT, "an early wake ended the request as a failure");
+        assert!(Instant::now() >= end);
+        assert!(c.event.0.load(Ordering::SeqCst) >= 2);
     }
     #[test]
     fn teardown_releases_blocked_waiter() {

@@ -133,6 +133,15 @@ pub(super) fn service(client: &mut Session,rx:&mut crate::action_queue::Consumer
     if REFUSED.swap(false, AcqRel) && !LOGGED.swap(true, AcqRel) {
         event("station_wait_declined thread_or_caller");
     }
+    if actions::SCAN_RAN_OUT.take_first() {
+        event("ldn scan ran out of time; answered with no rooms (first this boot)");
+    }
+    if actions::SCAN_NO_SLOT.take_first() {
+        event("ldn scan found no queue slot, worker behind; failed (first this boot)");
+    }
+    if actions::SCAN_NO_TICKET.take_first() {
+        event("ldn scan found no spare ticket, worker behind; failed (first this boot)");
+    }
     actions::drain(rx,client,exit)?;
     let mut host_updates=Vec::new();
     let wire = {
