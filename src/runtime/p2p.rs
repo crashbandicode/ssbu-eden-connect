@@ -553,8 +553,8 @@ fn ip_config() -> Option<[Ipv4Addr; 5]> {
     Some(words.map(|word| Ipv4Addr::from(word.to_ne_bytes())))
 }
 
-// Keep negotiation off until both product callers and their topology rows are accepted.
-const LOCAL_ENDPOINT_REPORTS: bool = false;
+// Same-router pairs (SH1, Ruling 1034): negotiate the local endpoint report.
+const LOCAL_ENDPOINT_REPORTS: bool = true;
 
 fn local_interface() -> Option<[Ipv4Addr; 3]> {
     Some(*ip_config()?.first_chunk()?)
