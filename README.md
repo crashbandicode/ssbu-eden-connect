@@ -64,7 +64,6 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 - To offer, turn on **Let other players in this room connect through me** on the **Room by code** page. It is off by default and uses up to about 0.6 Mbit/s up and down. You cannot read or change what you carry.
 
 <!-- OPEN G7: live match where a third guest carries gameplay. -->
-<!-- OPEN SH1: live check of two players in the same house. -->
 
 **Leaving**
 
