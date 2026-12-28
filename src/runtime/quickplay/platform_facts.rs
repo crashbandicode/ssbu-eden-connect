@@ -51,13 +51,23 @@ pub(super) fn read_place() -> ([Fact; 3], crate::https::pando::presence::Place) 
     (facts, crate::https::pando::presence::place(facts, ctr_el0))
 }
 
+/// Ruling 1062 C2: a real Switch for Nintendo's row, a positive finding from the hardware alone:
+/// both kernel facts, B and C, say console (two kernel calls, no service call, never the ini).
+/// Anything else, an emulator or a fact that could not be read, keeps the strict rule.
+pub(super) fn console_by_hardware() -> bool {
+    fact_b(get_info(MESOSPHERE_META, 0, 0)) == Fact::Console && code_fact() == Fact::Console
+}
+
+/// Fact C alone.
+fn code_fact() -> Fact {
+    let main = unsafe { skyline::hooks::getRegionAddress(skyline::hooks::Region::Text) } as u64;
+    let code = (main != 0).then(|| first_code_start(main, query_memory)).flatten();
+    let aslr = get_info(ASLR_REGION_ADDRESS, CURRENT_PROCESS, 0).ok();
+    match (code, aslr) { (Some(code), Some(aslr)) => fact_c(code, aslr), _ => Fact::Unknown }
+}
 /// A, B and C, each a verdict only.
 fn read() -> [Fact; 3] {
     let a = fact_a(super::retail_tcp::fixed_names::sdk_resolve(NSD_QUERY).as_ref());
     let b = fact_b(get_info(MESOSPHERE_META, 0, 0));
-    let main = unsafe { skyline::hooks::getRegionAddress(skyline::hooks::Region::Text) } as u64;
-    let code = (main != 0).then(|| first_code_start(main, query_memory)).flatten();
-    let aslr = get_info(ASLR_REGION_ADDRESS, CURRENT_PROCESS, 0).ok();
-    let c = match (code, aslr) { (Some(code), Some(aslr)) => fact_c(code, aslr), _ => Fact::Unknown };
-    [a, b, c]
+    [a, b, code_fact()]
 }
