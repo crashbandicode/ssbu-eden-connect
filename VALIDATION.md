@@ -23,7 +23,7 @@ The runs below are from December 27 and 28, 2026. Unless a row says otherwise, t
 | Room of more than four, matches of four | <!-- OPEN TIP3 ROW RESULT: member count --> |
 | Pando: sign-in, Quickplay, match to Results | Passed. |
 | Pando arenas: list, join, join by ID, create, fight to Results | Passed. |
-| Pando player counts and the place SSC reports | Passed on Eden. The phone check is not finished. <!-- OPEN S21 place name --> |
+| Pando player counts and the place SSC reports | Passed on Eden for computers and Android. On a Galaxy S21, the release file told Pando **Eden Android** by itself, Pando accepted it and the visit closed cleanly; no match was played on the phone. <!-- OPEN H1: the Switch place name --> |
 | Local Wireless after a Pando visit | Not run. |
 
 **Simulated network.** Eden players only, no game running, several members on one computer: 59 room scenarios with 3 to 8 members gave 50 passes and 9 expected or already known results. A connection cut of about three seconds can remove that player from the room. A planned hand-over pauses traffic for about a second.

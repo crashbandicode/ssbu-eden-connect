@@ -111,8 +111,9 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 - Switch and Eden players are not kept apart.
 - An arena ends for everyone when its host leaves. That is how the game's arenas work on Pando.
 - Tried on Eden desktop: SSC made an arena, another player joined, and one fight ran to its normal end.
+- Tried on Eden for Android (Galaxy S21): SSC told Pando **Eden Android** by itself and Pando accepted it. No match was played on the phone.
 
-<!-- OPEN P6: the S21 (Eden Android) and Switch (H1) still have to name their place; Eden desktop passed on bbc90b3c. -->
+<!-- OPEN H1: the Switch still has to name its place. -->
 <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/23441d9c9329436bb35df2ce84509265bc8df20c" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v030-pando-online.mp4)
 
 <details>
@@ -233,7 +234,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | Pando: Quickplay and an arena | Matches to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
 
-<!-- OPEN room of <n> with matches of four (n from TIP3 ROW RESULT), room of four created by the plugin, S21 place name, Switch pass -->
+<!-- OPEN room of <n> with matches of four (n from TIP3 ROW RESULT), room of four created by the plugin, Switch pass -->
 
 **Not covered, or not measured**
 
