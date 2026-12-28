@@ -14,13 +14,13 @@ The runs below are from December 27 and 28, 2026. Unless a row says otherwise, t
 | Pair that cannot connect directly: through the room creator | Passed in a simulated network with Eden players only. No game match was run this way. |
 | Pair that cannot connect directly: through a third guest who turned it on | Passed: two four-player matches to Results. |
 | Plugin creator leaves: the room closes for everyone | Passed with four plugin players. |
-| Eden creator hands over, plugin player stays | The hand-over passed and everyone stayed. The match after it failed; this was fixed in the released file and has not been run again. <!-- OPEN seven-player match --> |
+| Eden creator hands over, plugin player stays | The hand-over passed and everyone stayed. The match after it failed; this was fixed in the released file and has not been run again. <!-- OPEN TIP3 ROW RESULT: match after the hand-over --> |
 | Two guests behind the same router | Passed: they connected directly over the home network. |
 | Internet: players in different places, with a phone | Passed with four players, one a phone over the internet: match to Results. A VPN exit was not part of this run. |
 | Nintendo Switch pass of the release file | <!-- OPEN Switch pass --> |
 | A player with 2 % packet loss added | Passed: match to Results. |
 | Match with a volunteer relaying | Passed live: a volunteer carried the play of an SSC player and an Android player, both ways, in the waiting room and for about 2 min 18 s of a four-player battle, with nothing missing. Our own test tool then cut the match short, so it has no Results. |
-| Match of seven players | <!-- OPEN seven-player match --> |
+| Room of more than four, matches of four | <!-- OPEN TIP3 ROW RESULT: member count --> |
 | Pando: sign-in, Quickplay, match to Results | Passed. |
 | Pando arenas: list, join, join by ID, create, fight to Results | Passed. |
 | Pando player counts and the place SSC reports | Passed on Eden. The phone check is not finished. <!-- OPEN S21 place name --> |

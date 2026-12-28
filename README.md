@@ -10,6 +10,9 @@ The Online tile, Quickplay and Battle Arenas clips are from a Nintendo Switch on
 
 <!-- OPEN H1: 0.3.0 is not yet run on a Switch. Add the "tested on Switch and in Eden" sentence only after that pass. -->
 
+**In Eden, turn off Airplane Mode first** (it is on by default). While it is on, Pando and OpenSmash Online cannot connect.
+PC: **Emulation → Configure... → Network → Enable Airplane Mode**. Android: **Settings → Advanced settings → Applets → Airplane Mode**.
+
 | Online tile | Switch capture |
 | --- | --- |
 | At Main, highlight **Online** and press **L3** to move to the next service. On a GameCube controller, which has no L3, hold **X and Y** (nothing else) for half a second; the same hold works on every controller. (A GameCube pad reaches the game as L → L, R → R, Z → ZR, C-stick → right stick; it has no ZL.) The line `gc-switch-off` in `online-services.txt` turns the hold off (read at start). Every service other than Nintendo shows its name on the Online card; Nintendo shows nothing. While OpenSmash reports them, the card alternates the name with the players and open rooms in your lobby on that service (with a private code set: only players using that code), for example **12 online, 3 rooms**. On OpenSmash with **Region: Auto**, the region Auto chose takes a turn between the two, for example **Auto: NA East**, and the Region row reads **Region: Auto (NA East)**. Pando shows its own counts, for example **33 online** and **27 Eden, 6 Switch** (see [Pando](#pando)). Quickplay then uses that service and its own save. Development rows (Eden NSO, Mock OpenSmash Online, your own instances) are enabled by `sd:/ultimate/smash-switch-connect/online-services.txt`. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c13f407c7947f1b735225c9744b0c6b859e90812" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v021-online-count.mp4) |
@@ -84,6 +87,9 @@ Room contacts are saved in `sd:/ultimate/smash-switch-connect/p2p-routing.bin` s
 ## Pando
 
 Pando is an online service next to Nintendo and OpenSmash. It has Quickplay and Battle Arenas: list, join, join by Arena ID and create.
+
+**In Eden, turn off Airplane Mode first** (it is on by default). While it is on, Pando and OpenSmash Online cannot connect.
+PC: **Emulation → Configure... → Network → Enable Airplane Mode**. Android: **Settings → Advanced settings → Applets → Airplane Mode**.
 
 **Sign in once, from a PC**
 
@@ -227,7 +233,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | Pando: Quickplay and an arena | Matches to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
 
-<!-- OPEN seven-player match, room of four created by the plugin, S21 place name, Switch pass -->
+<!-- OPEN room of <n> with matches of four (n from TIP3 ROW RESULT), room of four created by the plugin, S21 place name, Switch pass -->
 
 **Not covered, or not measured**
 
