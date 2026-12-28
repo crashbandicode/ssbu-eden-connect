@@ -880,7 +880,10 @@ mod tests {
         // answer for Pando's host only, the redirect verdict is published for Nintendo exactly as
         // before, and only a selection's check builds routes.
         let check = &runtime[runtime.find("fn check(").unwrap()..runtime.find("fn post(").unwrap()];
-        assert!(check.contains("let verdict = if answered { pando::classify(&retail, &own) } else { Verdict::Unknown };"));
+        // Ruling 1062 C1, C2: `classify` unchanged; one extra arm (`check_verdict`) for a real Switch
+        // by both kernel facts.
+        assert!(check.contains("let verdict = if answered { pando::check_verdict(&retail, &own, console) } else { Verdict::Unknown };"));
+        assert!(check.contains("CONSOLE.get_or_init(super::platform_facts::console_by_hardware)"));
         assert!(check.contains("REDIRECT.publish(serial, verdict)"));
         assert!(check.contains("if visit { pando::visit_routes(&retail, &own) } else { None }"));
         assert!(!runtime.contains("Verdict::Active"), "the redirect no longer admits Pando");

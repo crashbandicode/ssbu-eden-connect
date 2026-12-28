@@ -30,6 +30,8 @@ static CHECK: Mutex<Helper<Job, Option<RouteSet>>> =Mutex::new(Helper::new("ssc-
 /// When the last check was handed out (`dashboard::tick`), and how many retries were made.
 static LAST_POST: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
+/// Ruling 1062 C2: a real Switch by both kernel facts, read once on the check's helper.
+static CONSOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// How long a selection waits for its own check.
 pub(super) const SELECT_LIMIT: Duration = Duration::from_secs(4);
@@ -105,7 +107,9 @@ fn check((serial, visit): Job) -> Option<RouteSet> {
     let answered = retail != Addresses::default();
     // Pando's name is looked up only where C13 did (a retail answer to compare) or for a selection.
     let own = if answered || visit { lookup(PANDO) } else { Addresses::default() };
-    let verdict = if answered { pando::classify(&retail, &own) } else { Verdict::Unknown };
+    // Ruling 1062 C1, C2: a real Switch by both kernel facts, read once on this helper.
+    let console = *CONSOLE.get_or_init(super::platform_facts::console_by_hardware);
+    let verdict = if answered { pando::check_verdict(&retail, &own, console) } else { Verdict::Unknown };
     let _ = REDIRECT.publish(serial, verdict);
     if visit { pando::visit_routes(&retail, &own) } else { None }
 }
