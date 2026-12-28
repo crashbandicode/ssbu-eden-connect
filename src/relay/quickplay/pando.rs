@@ -472,8 +472,6 @@ mod tests {
         assert!(!retry_due(&redirect, retries, SLOW_RETRY_TICKS, true, true), "nothing more is asked");
     }
 
-    fn set(ips: &[[u8; 4]]) -> Addresses { let mut a = Addresses::default(); for ip in ips { a.push(Ipv4Addr::from(*ip)); } a }
-
     /// Ruling 1062 C1, C2, C5: on a real Switch (both kernel facts), a public retail answer with no
     /// usable answer for Pando's name publishes "not redirected"; Eden keeps the strict rule; a
     /// partial overlap and a private, loopback or incomplete retail answer keep the row closed.
