@@ -6255,6 +6255,10 @@ mod tests {
     /// Ruling 1002 (G2): a guest's game broadcast, once per member by one route.
     mod stream;
 
+    /// N9 (Ruling 1077 B): a guest that follows the member that took the room, through the
+    /// real hand-over and the new host's roster and map.
+    mod handover_follower;
+
     /// Rulings 1003 B and 1004 A/B: loss and delay keep a healthy direct path.
     mod loss_rules;
 
@@ -9565,8 +9569,10 @@ mod tests {
             // The new client still owns the links. Its next turn must not open
             // a second ENet client to its own new host.
             assert!(pairs.staging().is_none() && pairs.standing().is_none());
-            // Its retained pairs live on under the next term.
-            assert_eq!(pairs.links.len(), 2);
+            // Its retained pair with the other follower lives on under the next term; the
+            // pair with the member that took the room ended where it followed it (N9).
+            assert_eq!(pairs.links.len(), 1);
+            assert!(pairs.links.iter().all(|link| link.member != taker));
         }
         assert_eq!(kept.lock().unwrap().installed, 6);
     }
