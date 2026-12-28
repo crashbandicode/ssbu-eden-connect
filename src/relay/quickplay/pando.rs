@@ -430,12 +430,6 @@ pub const RETRY_TICKS: u64 = 10 * TICKS_PER_SECOND;
 pub const FAST_RETRIES: u64 = 30;
 pub const SLOW_RETRY_TICKS: u64 = 60 * TICKS_PER_SECOND;
 
-/// The verdict a finished check publishes for Nintendo's row. `console` is a real Switch by the
-/// hardware facts. Ruling 1062 C1, C2: `classify` stays as it is; this adds one arm.
-pub fn check_verdict(retail: &Addresses, pando: &Addresses, _console: bool) -> Verdict {
-    classify(retail, pando)
-}
-
 /// The editor pass posts a new check of Nintendo's row: nothing definite is known, no check is
 /// out, and `RETRY_TICKS` passed since the last one, but only at Main (`at_main`) with
 /// Nintendo the selected row (`nintendo`), so no name is looked up while another service is
@@ -472,35 +466,6 @@ mod tests {
         assert!(!retry_due(&redirect, retries, SLOW_RETRY_TICKS, true, true), "nothing more is asked");
     }
 
-    /// Ruling 1062 C1, C2, C5: on a real Switch (both kernel facts), a public retail answer with no
-    /// usable answer for Pando's name publishes "not redirected"; Eden keeps the strict rule; a
-    /// partial overlap and a private, loopback or incomplete retail answer keep the row closed.
-    #[test]
-    fn pandos_name_empty_keeps_nintendo_closed_in_eden() {
-        let retail = set(&[[203, 0, 112, 10]]);
-        let mut broken = set(&[[198, 51, 100, 7]]);
-        broken.incomplete();
-        for pando in [Addresses::default(), broken] {
-            // The Switch row ("not redirected") lives with Ruling 1061 B (c), wip/nintendo-row-c.
-            assert_eq!(check_verdict(&retail, &pando, false), Verdict::Unknown, "Pando's name empty in Eden");
-        }
-    }
-
-    #[test]
-    fn a_partial_overlap_or_a_private_retail_answer_keeps_nintendo_closed_on_a_switch() {
-        let pando = set(&[[198, 51, 100, 7]]);
-        assert_eq!(check_verdict(&set(&[[203, 0, 112, 10], [198, 51, 100, 7]]), &pando, true), Verdict::Unknown, "partial overlap");
-        assert_eq!(check_verdict(&set(&[[203, 0, 112, 10]]), &set(&[[203, 0, 112, 10]]), true), Verdict::Active, "a seen redirect");
-        for retail in [set(&[[192, 168, 1, 20]]), set(&[[127, 0, 0, 1]]), set(&[[0, 0, 0, 0]]), set(&[[10, 0, 0, 5], [203, 0, 112, 10]])] {
-            // Pando's name empty: only a wholly public retail answer may open (with Pando's
-            // answer present, `classify` decides as before).
-            assert_ne!(check_verdict(&retail, &Addresses::default(), true), Verdict::Inactive, "{retail:?}");
-        }
-        let mut incomplete = set(&[[203, 0, 112, 10]]);
-        incomplete.incomplete();
-        assert_eq!(check_verdict(&incomplete, &Addresses::default(), true), Verdict::Unknown, "an incomplete retail answer");
-        assert_eq!(check_verdict(&Addresses::default(), &Addresses::default(), true), Verdict::Unknown, "no retail answer");
-    }
 
     /// Ruling 1061 B (b): a check without a definite answer is made again every 10 s, with no
     /// cap, but only at Main with Nintendo selected; never while a check is out or once an
