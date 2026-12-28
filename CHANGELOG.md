@@ -13,6 +13,8 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - Pando has Quickplay and Battle Arenas, and the Online card shows how many are playing.
 - SSC tells Pando whether you play on a Switch, Eden desktop or Eden Android. You can override this in `sd:/ultimate/smash-switch-connect/config.ini`.
 - The title screen shows SSC's version as a line under ARCropolis's.
+- While SSC cannot yet tell whether Nintendo's Online is sent to Pando, the Nintendo row no longer shows **Online state unclear** all the time; it shows it when you press Online. SSC keeps checking at the main menu until it can tell.
+- A room search that runs out of time now ends with no rooms found instead of looking cancelled.
 - Keeps the 0.2.8 fix for a missed network close that could keep Online unavailable.
 
 ## v0.2.8
