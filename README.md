@@ -64,7 +64,6 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 - Two guests who cannot connect directly reach each other through the room creator, or through a third guest who offered to help.
 - To offer, turn on **Let other players in this room connect through me** on the **Room by code** page. It is off by default and uses up to about 0.6 Mbit/s up and down. You cannot read or change what you carry.
 
-<!-- OPEN G7: live match where a third guest carries gameplay. -->
 
 **Leaving**
 
@@ -222,12 +221,13 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | Four players, plugin and Eden, in an Eden room; some connected directly | Match to Results |
 | Eight Eden players in one room | Match to Results, then a hand-over with seven staying |
 | Four players, one pair relayed by a third guest who turned it on | Two matches to Results |
+| Four players, a volunteer relaying between an SSC player and an Android player | About 2 min 18 s of battle with nothing missing; our test tool cut the match short |
 | Four plugin players, then the creator leaves | Match to Results; the room closed for everyone |
 | One player with 2 % packet loss added | Match to Results |
 | Pando: Quickplay and an arena | Matches to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
 
-<!-- OPEN volunteer match, seven-player match, S21 place name, Switch pass -->
+<!-- OPEN seven-player match, room of four created by the plugin, S21 place name, Switch pass -->
 
 **Not covered, or not measured**
 
