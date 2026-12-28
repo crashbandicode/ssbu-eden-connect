@@ -201,6 +201,15 @@ impl Cause {
         reason.map_or(BannerMode::Refused, |c| c.banner(name))
     }
 
+    /// What Nintendo's row paints for the redirect check while no private visit owns it: a seen
+    /// redirect names it, and a check without a definite answer says so. None leaves the row
+    /// to the rest of `banner_mode`. `failed_switch` is the cause of the last failed switch.
+    pub(crate) fn nintendo_check_banner(redirect_active: bool, retail_open: bool, _failed_switch: Option<Self>) -> Option<BannerMode> {
+        if redirect_active { return Some(Cause::Redirected.banner(None)); }
+        if !retail_open { return Some(Cause::Ownership.banner(None)); }
+        None
+    }
+
     /// Nintendo is in charge again and no switch is pending or latched. The
     /// cause of the failed switch is shown for `CAUSE_SHOWN` from the first
     /// paint of that state; then, and with no cause, nothing is painted. The cause
@@ -494,6 +503,21 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1061 B (a): Nintendo's row shows no banner for a check that is only
+    /// inconclusive when no switch failed; the text stays when one did, and a seen redirect is
+    /// still named. A check that found the row open leaves it to the rest of `banner_mode`.
+    #[test]
+    fn an_inconclusive_check_paints_nothing_on_nintendos_row_unless_a_switch_failed() {
+        let label = |mode: Option<BannerMode>| mode.map(|mode| mode.label());
+        assert_eq!(label(Cause::nintendo_check_banner(false, false, None)), Some(BannerMode::Nintendo.label()), "inconclusive, no failed switch");
+        assert_eq!(label(Cause::nintendo_check_banner(false, false, Some(Cause::Unavailable))), Some(Cause::Ownership.banner(None).label()), "a failed switch keeps the text");
+        assert_eq!(label(Cause::nintendo_check_banner(true, false, None)), Some(Cause::Redirected.banner(None).label()), "a seen redirect");
+        assert_eq!(label(Cause::nintendo_check_banner(true, false, Some(Cause::Busy))), Some(Cause::Redirected.banner(None).label()));
+        assert_eq!(label(Cause::nintendo_check_banner(false, true, None)), None, "open: as before");
+        assert_eq!(label(Cause::nintendo_check_banner(false, true, Some(Cause::Busy))), None);
+        assert_eq!(Cause::Ownership.label(), "Online state unclear");
+    }
     use crate::relay::quickplay::{
         developer,
         service::{BoundService, ServiceId},

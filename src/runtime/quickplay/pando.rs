@@ -31,10 +31,6 @@ static CHECK: Mutex<Helper<Job, Option<RouteSet>>> =Mutex::new(Helper::new("ssc-
 static LAST_POST: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
 
-const TICKS_PER_SECOND: u64 = 19_200_000;
-/// A check that found nothing definite is made again this long after, at most `MAX_RETRIES` times.
-const RETRY_TICKS: u64 = 10 * TICKS_PER_SECOND;
-const MAX_RETRIES: u64 = 30;
 /// How long a selection waits for its own check.
 pub(super) const SELECT_LIMIT: Duration = Duration::from_secs(4);
 
@@ -122,8 +118,9 @@ pub(super) fn boot(now: u64) {
 /// again every `RETRY_TICKS`, a bounded number of times. Never waits for the lock.
 #[inline(never)]
 pub(in crate::runtime) fn service(now: u64) {
-    if !REDIRECT.unknown() || REDIRECT.pending() || RETRIES.load(Relaxed) >= MAX_RETRIES
-        || now.saturating_sub(LAST_POST.load(Relaxed)) < RETRY_TICKS {
+    let nintendo = super::destination() == Some(super::ServiceId::Nintendo);
+    if !pando::retry_due(&REDIRECT, RETRIES.load(Relaxed), now.saturating_sub(LAST_POST.load(Relaxed)),
+        crate::runtime::local_scene::main_menu(), nintendo) {
         return;
     }
     let mut helper = match CHECK.try_lock() {

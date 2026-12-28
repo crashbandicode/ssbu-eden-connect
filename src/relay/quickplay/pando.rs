@@ -421,9 +421,48 @@ impl Default for Redirect {
 /// only Nintendo's row. It never reads any other service's state.
 pub fn visit_admits(answer: Option<Verdict>, routes: bool) -> bool { answer.is_some() && routes }
 
+/// The plugin's tick rate (`dashboard::tick`).
+const TICKS_PER_SECOND: u64 = 19_200_000;
+/// A check that found nothing definite is made again this long after.
+pub const RETRY_TICKS: u64 = 10 * TICKS_PER_SECOND;
+/// The number of retries after the boot check.
+pub const MAX_RETRIES: u64 = 30;
+
+/// The editor pass posts a new check of Nintendo's row: nothing definite is known, no check is
+/// out, and `RETRY_TICKS` passed since the last one. `retries` counts the retries made so far;
+/// `at_main` is the game at Main and `nintendo` Nintendo the selected row.
+pub fn retry_due(redirect: &Redirect, retries: u64, since_last: u64, _at_main: bool, _nintendo: bool) -> bool {
+    redirect.unknown() && !redirect.pending() && retries < MAX_RETRIES && since_last >= RETRY_TICKS
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1061 B (b): a check without a definite answer is made again every 10 s, with no
+    /// cap, but only at Main with Nintendo selected; never while a check is out or once an
+    /// answer is definite.
+    #[test]
+    fn an_unknown_check_is_retried_every_10_s_at_main_on_nintendo_without_a_cap() {
+        let redirect = Redirect::new();
+        assert!(retry_due(&redirect, 0, RETRY_TICKS, true, true));
+        assert!(!retry_due(&redirect, 0, RETRY_TICKS - 1, true, true), "the same 10 s step");
+        for retries in [MAX_RETRIES, MAX_RETRIES + 1, 10_000] {
+            assert!(retry_due(&redirect, retries, RETRY_TICKS, true, true), "no cap: {retries} retries");
+        }
+        assert!(!retry_due(&redirect, 0, RETRY_TICKS, false, true), "only at Main");
+        assert!(!retry_due(&redirect, 0, RETRY_TICKS, true, false), "only with Nintendo selected");
+        assert!(!retry_due(&redirect, 0, RETRY_TICKS, false, false));
+        let serial = redirect.begin();
+        assert!(!retry_due(&redirect, 0, RETRY_TICKS, true, true), "a check is out");
+        assert!(redirect.publish(serial, Verdict::Inactive));
+        assert!(!retry_due(&redirect, 0, RETRY_TICKS, true, true), "a definite answer: open");
+        let serial = redirect.begin();
+        assert!(redirect.publish(serial, Verdict::Active));
+        assert!(!retry_due(&redirect, 0, RETRY_TICKS, true, true), "a definite answer: redirected");
+        let serial = redirect.begin();
+        assert!(redirect.publish(serial, Verdict::Unknown));
+        assert!(retry_due(&redirect, 500, RETRY_TICKS, true, true), "unknown again: retried again");
+    }
 
     #[test]
     fn nsd_gives_the_auth_name_only_for_its_environment_pattern() {
