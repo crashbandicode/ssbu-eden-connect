@@ -496,15 +496,6 @@ pub(in crate::runtime) unsafe fn import_retail_ca(ctx: *mut std::ffi::c_void, ca
     unsafe { import_ca(ctx.cast(), ca) }
 }
 
-/// H1/Pando-HW: the same import for a DER root (nn::ssl CertificateFormat 2), into the checked
-/// retail callback's freshly created context only.
-pub(in crate::runtime) unsafe fn import_retail_der_root(ctx: *mut std::ffi::c_void, der: &[u8]) -> io::Result<()> {
-    if ctx.is_null() || der.is_empty() { return Err(io::ErrorKind::InvalidInput.into()); }
-    let length = u32::try_from(der.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-    let mut id = 0;
-    sdk(unsafe { import_server_pki(ctx.cast(), &mut id, der.as_ptr(), length, 2) })
-}
-
 pub(in crate::runtime) fn peer_addr(fd: i32) -> io::Result<SocketAddrV4> {
     let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     let mut len = size_of_val(&addr) as libc::socklen_t;

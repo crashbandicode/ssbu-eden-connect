@@ -97,9 +97,33 @@ fn eden_never_showed_the_console_rules() {
 
 #[test]
 fn the_pando_root_is_the_measured_issuer() {
-    assert_eq!(PANDO_ROOT_DER.len(), 1371);
-    assert_eq!(crate::https::store::digest(PANDO_ROOT_DER), PANDO_ROOT_SHA256);
-    assert_eq!(PANDO_ROOT_DER[0], 0x30, "a DER SEQUENCE");
+    // The pin is over the embedded bytes themselves.
+    assert_eq!(crate::https::store::digest(PANDO_ROOT_PEM), PANDO_ROOT_SHA256);
+    // One PEM certificate, LF lines, no NUL: the form the SSL service's PEM import takes.
+    let text = std::str::from_utf8(PANDO_ROOT_PEM).unwrap();
+    let body = text.strip_prefix("-----BEGIN CERTIFICATE-----\n").unwrap().strip_suffix("-----END CERTIFICATE-----\n").unwrap();
+    assert!(!text.contains('\r') && !text.contains('\0') && !body.contains("-----"), "one certificate, LF only");
+    assert!(body.lines().all(|line| !line.is_empty() && line.len() <= 64));
+    // Its DER is the root measured on the Pando host (`hw-tls/ca_facts.py`).
+    let der = base64(body);
+    assert_eq!(der.len(), 1371);
+    assert_eq!(der[0], 0x30, "a DER SEQUENCE");
+    assert_eq!(crate::https::store::digest(&der).to_vec(), hex("76b70f4b1eda1874e4a09628bf54b99ef1a224f5b95c42ebcbedbf0fa803aa21"));
+}
+
+/// Standard base64 with padding, line breaks skipped (test only).
+fn base64(text: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' => 62, b'/' => 63,
+        _ => panic!("not base64"),
+    };
+    let symbols: Vec<u8> = text.bytes().filter(|c| *c != b'\n' && *c != b'=').map(value).collect();
+    let mut out = Vec::new();
+    for group in symbols.chunks(4) {
+        let word = group.iter().fold(0u32, |word, v| word << 6 | u32::from(*v)) << (6 * (4 - group.len()));
+        out.extend_from_slice(&word.to_be_bytes()[1..group.len()]);
+    }
+    out
 }
 
 /// The default certificate is regenerated (its key changed between C23 and 2026-12-28), so its
@@ -133,9 +157,14 @@ fn the_pando_setup_is_written_only_at_the_existing_sites_and_only_for_the_visits
     let root = between("unsafe extern \"C\" fn pando_context(", "#[skyline::hook(offset = 0x26728");
     let stock = root.find("unsafe { create(easy, ctx, userdata) }").unwrap();
     let gate = root.find("if rc != 0 || !pando_worker() { return rc; }").unwrap();
-    let import = root.find("sdk::import_retail_der_root(ctx, PANDO_ROOT_DER)").unwrap();
+    // R1129 A1: PEM through the import OpenSmash's visit uses on a real Switch; no DER import.
+    let import = root.find("sdk::import_retail_ca(ctx, PANDO_ROOT_PEM)").unwrap();
     assert!(stock < gate && gate < import, "stock first; any other context keeps the stock result");
-    assert!(root.contains("!= PANDO_ROOT_SHA256") && root.contains("return CURL_CERT_ERROR;"), "fail closed");
+    assert!(root.contains("digest(PANDO_ROOT_PEM) != PANDO_ROOT_SHA256") && root.contains("return CURL_CERT_ERROR;"), "fail closed");
+    let sdk = include_str!("../../../../runtime/https_probe/sdk.rs");
+    assert!(!sdk.contains("der_root") && !tls.contains("der_root"));
+    assert_eq!(sdk.matches("import_server_pki(").count(), 2, "the declaration and the one PEM import");
+    assert!(sdk.contains("import_server_pki(ctx, &mut id, ca.as_ptr(), length, 1)"), "format 1 = PEM");
     let name = between("unsafe extern \"C\" fn set_name(", "#[skyline::hook(offset = 0x267bc");
     let pando = name.find("PANDO_TLS.name == Name::Auth && pando_worker()").unwrap();
     assert!(pando < name.find("fixed_names::selected().is_none()").unwrap());

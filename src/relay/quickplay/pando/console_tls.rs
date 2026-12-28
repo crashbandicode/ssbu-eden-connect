@@ -33,7 +33,7 @@ pub struct TlsSetup {
     pub skip_default_verify: bool,
     /// The mask written at Main+0x267f8 (`SetVerifyOption`).
     pub verify_mask: u32,
-    /// Whether the visit context imports Pando's root (`PANDO_ROOT_DER`) at the context callback.
+    /// Whether the visit context imports Pando's root (`PANDO_ROOT_PEM`) at the context callback.
     pub import_root: bool,
     /// The name passed to `SetHostName`.
     pub name: Name,
@@ -50,15 +50,19 @@ pub const PANDO_TLS: TlsSetup = TlsSetup {
     name: Name::Auth,
 };
 
-/// The Pando host's root certificate (DER), the issuer of the leaf it presents for the auth name.
-/// Measured 2026-12-28 from the Pando host only (`artifacts/phase23/ssc-pando/hw-tls/ca_facts.py`):
-/// self-signed, v3, CA:TRUE (critical), RSA, valid about 9.9 more years. A public certificate.
-pub static PANDO_ROOT_DER: &[u8] = include_bytes!("pando_root.der");
+/// The Pando host's root certificate, the issuer of the leaf it presents for the auth name, as
+/// PEM: the form `import_retail_ca` already imports on a real Switch for OpenSmash (nn::ssl
+/// CertificateFormat 1). Measured 2026-12-28 from the Pando host only
+/// (`artifacts/phase23/ssc-pando/hw-tls/ca_facts.py`): self-signed, v3, CA:TRUE (critical), RSA,
+/// valid until December 2036; its DER is 1371 bytes, SHA-256 76b70f4b... (`tests.rs`). A public
+/// certificate. The file is marked `-text` in `.gitattributes`: its bytes are pinned.
+pub static PANDO_ROOT_PEM: &[u8] = include_bytes!("pando_root.pem");
 
-/// SHA-256 of `PANDO_ROOT_DER`: the hooks import it only when the bytes still hash to this.
+/// SHA-256 of `PANDO_ROOT_PEM`, the embedded bytes themselves: the hooks import them only while
+/// they still hash to this.
 pub const PANDO_ROOT_SHA256: [u8; 32] = [
-    0x76, 0xb7, 0x0f, 0x4b, 0x1e, 0xda, 0x18, 0x74, 0xe4, 0xa0, 0x96, 0x28, 0xbf, 0x54, 0xb9, 0x9e,
-    0xf1, 0xa2, 0x24, 0xf5, 0xb9, 0x5c, 0x42, 0xeb, 0xcb, 0xed, 0xbf, 0x0f, 0xa8, 0x03, 0xaa, 0x21,
+    0x5b, 0x5d, 0x72, 0x9f, 0xc1, 0x6a, 0xf5, 0xd6, 0x80, 0xd2, 0x35, 0xde, 0x19, 0x9a, 0x0a, 0x3d,
+    0x4b, 0x6f, 0x95, 0xe8, 0x0b, 0xfb, 0xf7, 0x33, 0xea, 0xb9, 0x22, 0x09, 0x5c, 0x1e, 0x4a, 0xac,
 ];
 
 /// The console's rules, for host tests.

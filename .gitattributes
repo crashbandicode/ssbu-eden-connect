@@ -9,3 +9,5 @@ eden/**/*.png export-ignore
 eden/**/*.jpg export-ignore
 eden/**/*.log export-ignore
 eden/**/*.jsonl export-ignore
+# Embedded certificate: its exact bytes are pinned by hash, so no line-ending conversion.
+src/relay/quickplay/pando/pando_root.pem -text

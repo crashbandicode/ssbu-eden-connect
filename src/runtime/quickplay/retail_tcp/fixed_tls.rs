@@ -300,13 +300,14 @@ unsafe extern "C" fn private_context(easy: usize, ctx: *mut c_void, userdata: us
 /// Any other context keeps the stock result unchanged. A failed import closes the connection
 /// (curl's certificate error); the root is imported only while its bytes hash to the pin.
 unsafe extern "C" fn pando_context(easy: usize, ctx: *mut c_void, userdata: usize) -> u32 {
-    use crate::relay::quickplay::pando::{console_tls::{PANDO_ROOT_DER, PANDO_ROOT_SHA256}, visit::{StreamNote, STREAM_NOTES}};
+    use crate::relay::quickplay::pando::{console_tls::{PANDO_ROOT_PEM, PANDO_ROOT_SHA256}, visit::{StreamNote, STREAM_NOTES}};
     let Some(retail) = RETAIL.get() else { return CURL_CERT_ERROR };
     let create: ContextCallback = unsafe { std::mem::transmute(retail.base + STOCK_CONTEXT) };
     let rc = unsafe { create(easy, ctx, userdata) };
     if rc != 0 || !pando_worker() { return rc; }
-    if crate::https::store::digest(PANDO_ROOT_DER) != PANDO_ROOT_SHA256
-        || unsafe { sdk::import_retail_der_root(ctx, PANDO_ROOT_DER) }.is_err() {
+    // PEM through the import OpenSmash's visit uses: the one form proven on a real Switch.
+    if crate::https::store::digest(PANDO_ROOT_PEM) != PANDO_ROOT_SHA256
+        || unsafe { sdk::import_retail_ca(ctx, PANDO_ROOT_PEM) }.is_err() {
         STREAM_NOTES.note(StreamNote::TlsRootFailed);
         return CURL_CERT_ERROR;
     }
