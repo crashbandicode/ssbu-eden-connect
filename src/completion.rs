@@ -85,16 +85,15 @@ impl<N: Notify> Completion<N> {
     }
     /// As `wait`, but a request whose time ran out reads TIMED_OUT.
     pub fn settle(&self) -> u32 {
-        if self.status.load(Ordering::Acquire) == PENDING {
+        // A wake that brings no result is not the deadline (a timer may fire early): wait out
+        // the rest, so that only the deadline itself ends a request nobody answered.
+        while self.status.load(Ordering::Acquire) == PENDING {
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            if !remaining.is_zero() {
-                self.event.wait(remaining);
-            }
+            if remaining.is_zero() { break; }
+            self.event.wait(remaining);
         }
-        // Woken without a result: past the deadline its time ran out, before it a failure.
-        let ended = if Instant::now() >= self.deadline { TIMED_OUT } else { CONNECTION_FAILED };
-        match self.status.compare_exchange(PENDING, ended, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => ended,
+        match self.status.compare_exchange(PENDING, TIMED_OUT, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => TIMED_OUT,
             Err(rc) => rc,
         }
     }
