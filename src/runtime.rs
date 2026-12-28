@@ -1242,6 +1242,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         let p2p_failure = if full { search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing, &mut keys) } else { None };
         if full {
         flush_socket_errors();
+        if let Some(line) = title_version::noted() { event(line); }
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
             room_log.close(mode_provider::now_ms(),event);

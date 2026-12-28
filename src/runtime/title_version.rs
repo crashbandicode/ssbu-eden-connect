@@ -20,11 +20,12 @@
 //! word, or at most five with its relocated `bl` and `cbz`) is safe, and it starts past
 //! Deluxe's 28-byte entry check (0x37a28a0..0x37a28bb). Every text of the game passes here:
 //! one load of the first byte and back, unless it can begin "Ver." or "Smash Ver.".
-use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, Ordering};
 
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
+use skyline::nn::ui2d::TextBox;
 
-use crate::title_version::{compose, may_be_version, read, CAPACITY};
+use crate::title_version::{compose, is_version_pane, lines, may_be_version, moved_y, original_y, read, CAPACITY};
 
 /// The hook site, inside the function after its prologue copied the pointer to x20.
 const SITE: usize = 0x37a28bc;
@@ -49,6 +50,47 @@ unsafe fn ssc_title_version(ctx: &mut InlineCtx) {
     let Some(out) = (unsafe { TEXT.load(Ordering::Acquire).as_ref() }) else { return };
     for (slot, byte) in out.iter().zip(&line[..length]) { slot.store(*byte, Ordering::Relaxed); }
     ctx.registers[20].set_x(out.as_ptr() as u64);
+    unsafe { place(ctx.registers[19].x() as *mut TextBox, lines(&line[..length - 1])) };
+}
+
+/// Ruling 1025 A: the pane the function was given (x0, kept in x19) moves down for lines beyond
+/// two, from its original y (see `original_y`), so the first line stays below the top bar. The
+/// title layout animates this pane and its parts only by vertex colour (FLVC in
+/// `title_lct_bg_00_in/out.bflan` and `title+*_in/out/insert_01.bflan`, both regions; no FLPA),
+/// so nothing writes its position per frame. Only the pane named `set_txt_vernum`; anything
+/// else unexpected leaves the text where the layout put it and is noted for the worker's log.
+unsafe fn place(pane: *mut TextBox, lines: usize) {
+    if lines <= 2 { return; }
+    let Some(tb) = (unsafe { pane.as_mut() }) else { NOTED.store(1, Ordering::Relaxed); return };
+    let name = unsafe { &*(&raw const tb.pane.name).cast::<[u8; 25]>() };
+    if !is_version_pane(name) { NOTED.store(2, Ordering::Relaxed); return; }
+    let last = (MOVED.load(Ordering::Acquire) == pane as u64).then(|| {
+        let y = Y.load(Ordering::Relaxed);
+        (f32::from_bits((y >> 32) as u32), f32::from_bits(y as u32))
+    });
+    let original = original_y(tb.pane.pos_y, last);
+    let Some(y) = moved_y(original, lines, tb.font_size_y + tb.line_space) else { NOTED.store(3, Ordering::Relaxed); return };
+    tb.pane.pos_y = y;
+    tb.pane.flags |= 1 << 4; // the global matrix is recomputed (as `dashboard::lan_qr`)
+    Y.store(u64::from(original.to_bits()) << 32 | u64::from(y.to_bits()), Ordering::Relaxed);
+    MOVED.store(pane as u64, Ordering::Release);
+}
+
+/// The pane this hook last moved and (original, written) y, for `original_y`.
+static MOVED: AtomicU64 = AtomicU64::new(0);
+static Y: AtomicU64 = AtomicU64::new(0);
+/// Why the last version text could not be moved (1 no pane, 2 another pane, 3 its line height),
+/// for one log line on the worker; 0 for nothing to say.
+static NOTED: AtomicU8 = AtomicU8::new(0);
+
+/// The worker's line for a version text that could not be moved, once.
+pub(super) fn noted() -> Option<&'static str> {
+    match NOTED.swap(0, Ordering::Relaxed) {
+        1 => Some("title version line: no pane to move"),
+        2 => Some("title version line: not the title pane, not moved"),
+        3 => Some("title version line: line height out of range, not moved"),
+        _ => None,
+    }
 }
 
 /// Installs the hook when the window still holds the 13.0.5 instructions. False, and no line,

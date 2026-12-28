@@ -52,6 +52,36 @@ pub(crate) fn compose(text: &[u8], out: &mut [u8; CAPACITY]) -> Option<usize> {
     Some(length + 1)
 }
 
+/// The title layout's version text box (`title_lct_bg_00.bflyt`, the pane the title passes to
+/// the set-text function). Only this pane is ever moved.
+const PANE: &[u8] = b"set_txt_vernum";
+
+/// Whether a ui2d pane's 25-byte name field names the title's version text box exactly.
+pub(crate) fn is_version_pane(name: &[u8; 25]) -> bool { name.starts_with(PANE) && name[PANE.len()] == 0 }
+
+/// How many lines `text` (no NUL) has.
+pub(crate) fn lines(text: &[u8]) -> usize { 1 + text.iter().filter(|byte| **byte == b'\n').count() }
+
+/// Ruling 1025 A: where the version pane goes for `lines` lines. The text box centres its lines
+/// vertically (`text_position` 0x2 in both regions' `title_lct_bg_00.bflyt`: right, centre), so
+/// each line beyond two lifts the first line by half a line height: the pane moves down (ui2d y
+/// grows upwards) by that much from its `original` y, and the first lines stay where two lines
+/// put them. None, and nothing moves, for one or two lines or a line height outside 1..=200.
+pub(crate) fn moved_y(original: f32, lines: usize, line_height: f32) -> Option<f32> {
+    let extra = lines.checked_sub(2).filter(|extra| *extra > 0)?;
+    let sane = original.is_finite() && line_height.is_finite() && (1.0..=200.0).contains(&line_height);
+    sane.then(|| original - line_height * extra as f32 / 2.0)
+}
+
+/// The pane's original y: what it holds now, unless it still holds the y this hook last wrote
+/// to the same pane (`last`: original, written), when the move is not added again.
+pub(crate) fn original_y(current: f32, last: Option<(f32, f32)>) -> f32 {
+    match last {
+        Some((original, written)) if written.to_bits() == current.to_bits() => original,
+        _ => current,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +142,37 @@ mod tests {
         assert_eq!(unsafe { read(long.as_ptr(), &mut buf) }, None);
         long[CAPACITY - 1] = 0;
         assert_eq!(unsafe { read(long.as_ptr(), &mut buf) }, Some(CAPACITY - 1));
+    }
+
+    #[test]
+    fn the_pane_moves_down_half_a_line_per_line_beyond_two_and_never_twice() {
+        // The layout's figures: y 446, font height 40.66, line space 0.
+        let height = 40.66_f32;
+        assert_eq!(lines(b"Ver. 13.0.5"), 1);
+        let three = line("Smash Ver. 13.0.5\nARCropolis Ver. 4.1.4-patched.7");
+        assert_eq!(lines(&three[..three.len() - 1]), 3);
+        assert_eq!(moved_y(446.0, 1, height), None);
+        assert_eq!(moved_y(446.0, 2, height), None);
+        assert_eq!(moved_y(446.0, 3, height), Some(446.0 - height / 2.0));
+        assert_eq!(moved_y(446.0, 4, height), Some(446.0 - height));
+        for bad in [0.0, -1.0, 500.0, f32::NAN, f32::INFINITY] { assert_eq!(moved_y(446.0, 3, bad), None); }
+        assert_eq!(moved_y(f32::NAN, 3, height), None);
+        // Set again on the same pane: the original is kept, the move not added twice.
+        let moved = moved_y(446.0, 3, height).unwrap();
+        assert_eq!(original_y(moved, Some((446.0, moved))), 446.0);
+        assert_eq!(moved_y(original_y(moved, Some((446.0, moved))), 3, height), Some(moved));
+        // A new layout (or a pane at a y this hook did not write) is its own original.
+        assert_eq!(original_y(446.0, Some((446.0, moved))), 446.0);
+        assert_eq!(original_y(300.0, None), 300.0);
+    }
+
+    #[test]
+    fn only_the_title_version_pane_is_moved() {
+        let field = |name: &[u8]| { let mut field = [0u8; 25]; field[..name.len()].copy_from_slice(name); field };
+        assert!(is_version_pane(&field(b"set_txt_vernum")));
+        for other in [&b"set_txt_vernum0"[..], b"set_txt_vernu", b"set_txt_version", b""] {
+            assert!(!is_version_pane(&field(other)), "{other:?}");
+        }
     }
 
     #[test]
