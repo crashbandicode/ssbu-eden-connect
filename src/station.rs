@@ -418,6 +418,18 @@ mod tests {
         assert_eq!(t.wait_scan(), Ok(&[][..]));
     }
 
+    /// Review N6 end h: a worker that publishes at or after the deadline.
+    #[test]
+    fn a_scan_published_after_its_deadline_returns_no_rooms() {
+        let start = Instant::now().checked_sub(SCAN_BOUND * 2).unwrap();
+        let t = Ticket::new(Bell);
+        t.arm(47, 1, start + SCAN_BOUND).unwrap();
+        t.fail(47, 1, 0);
+        assert!(t.ran_out());
+        assert_eq!(t.wait_scan(), Ok(&[][..]));
+        assert!(t.scan_output().is_none());
+    }
+
     #[test]
     fn a_scan_ended_by_the_room_or_a_changed_epoch_keeps_its_failure() {
         let now = Instant::now();
