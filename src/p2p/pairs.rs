@@ -9508,12 +9508,19 @@ mod tests {
 
     #[test]
     fn retained_pair_offers_once_on_first_peer_data_after_install() {
-        // Start with neither direction active, then prove the path and switch only B to A.
-        let mut room = Room::secure_apart(2, &[(0, 1)]);
+        // Ruling 1088: three members. The first takes the room; the pair of the two followers
+        // is the retained pair that lives on (a follower's pair with the member that took the
+        // room ends where it follows: `handover_follower::a_follower_ends_its_pair_with_the_member_that_took_the_room_and_keeps_the_other`).
+        // Start that pair with neither direction active, then prove the path and switch only B to A.
+        let host = 0;
+        let mut room = Room::secure_apart(3, &[(1, 2)]);
         room.apart.clear();
-        let a = usize::from(room.members[0].id > room.members[1].id);
-        let b = 1 - a;
-        let probe = room.members[a].pairs.links[0].session.probe(room.now).unwrap();
+        let a = if room.members[1].id > room.members[2].id { 2 } else { 1 };
+        let b = 3 - a;
+        let (a_id, b_id) = (room.members[a].id, room.members[b].id);
+        let at = |room: &Room, at: usize, far: Id| room.members[at].pairs.links.iter().position(|link| link.member == far).unwrap();
+        let (to_b, to_a) = (at(&room, a, b_id), at(&room, b, a_id));
+        let probe = room.members[a].pairs.links[to_b].session.probe(room.now).unwrap();
         let mut flight = vec![Wire::Direct(room.members[b].socket, probe.to_vec())];
         for from in [a, b, a] {
             flight = room.carry(from, flight).pop().unwrap().1;
@@ -9521,8 +9528,8 @@ mod tests {
         let Wire::Direct(_, confirmed) = flight.pop().unwrap() else { panic!("expected confirmation") };
         let source = room.members[b].socket;
         let mut offer = [0; PAIR_FRAME];
-        let n = room.members[b].pairs.links[0].session.offer_direct(&mut offer).unwrap();
-        let link = &mut room.members[a].pairs.links[0];
+        let n = room.members[b].pairs.links[to_a].session.offer_direct(&mut offer).unwrap();
+        let link = &mut room.members[a].pairs.links[to_b];
         link.route = link.session.receive_probe(source, &confirmed, room.now).unwrap().established;
         assert_eq!(link.route, Some(source));
         let mut plain = [0; PAIR_FRAME];
@@ -9530,20 +9537,20 @@ mod tests {
             else { panic!("expected offer") };
         let n = link.session.acknowledge_direct(cut, &mut offer).unwrap();
         link.inbound = true;
-        room.deliver(a, vec![Wire::Hub(room.members[b].id, offer[..n].to_vec())]);
+        room.deliver(a, vec![Wire::Hub(b_id, offer[..n].to_vec())]);
 
-        secure_room::install_direct_pair(&mut room);
+        secure_room::install_followers(&mut room, host);
+        // Each follower keeps only the pair with the other follower.
         assert_eq!(room.members[a].pairs.links(), (1, 0));
         assert_eq!(room.members[b].pairs.links(), (1, 1));
         let forwarded = room.forwarded;
         let data = room.packet(b, a, b"after install");
         assert!(room.send(b, &data));
-        assert_eq!(room.links(), [(1, 1), (1, 1)]);
+        assert_eq!([room.members[a].pairs.links(), room.members[b].pairs.links()], [(1, 1), (1, 1)]);
         assert!(room.send(b, &data));
         assert_eq!(room.forwarded - forwarded, 2); // one OFFER and its ACCEPT
         assert_eq!(room.members[a].got, [data.clone(), data]);
     }
-
     #[test]
     fn three_members_hand_over_with_followers_over_installed_legs_and_keep_their_pairs() {
         let (mut room, kept) = Room::staged(3, true, None);

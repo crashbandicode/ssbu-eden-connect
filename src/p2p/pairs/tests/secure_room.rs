@@ -234,18 +234,17 @@ fn prepare_room(room: &mut Room, roster: Roster, graph: Reachability) -> Attempt
     Attempt { manifest, live, survivors, preparation }
 }
 
-/// Install the retained link on both ends and replace the follower's old control.
-pub(super) fn install_direct_pair(room: &mut Room) {
+/// Install the retained links of a room of any size: the member at `host` takes the room and
+/// every other member follows it, each replacing its old control (Ruling 1088: the pair of
+/// two followers is the one that lives on; a follower's pair with `host` ends, N9).
+pub(super) fn install_followers(room: &mut Room, host: usize) {
     let roster = room.members[0].pairs.roster.unwrap();
-    let (a, b) = (index(room, 0), index(room, 1));
-    let mut edges = [0; 8];
-    edges[a] = 1 << b;
-    edges[b] = 1 << a;
-    let graph = Reachability::new(&roster, edges, (1 << a) | (1 << b)).unwrap();
+    let graph = Reachability::new(&roster, [0; 8], 1 << index(room, host)).unwrap();
     let attempt = prepare_room(room, roster, graph);
     let plan = attempt.plan();
-    let host = room.members.iter().position(|member| member.id == plan.candidate).unwrap();
-    let follower = 1 - host;
+    assert_eq!(plan.candidate, room.members[host].id);
+    let followers: Vec<usize> = (0..room.members.len()).filter(|at| *at != host).collect();
+    let everyone: Vec<usize> = std::iter::once(host).chain(followers.iter().copied()).collect();
 
     let mut plain = vec![0; AUTHORITY_FRAME];
     let mut wire = vec![0; AUTHORITY_FRAME];
@@ -256,7 +255,7 @@ pub(super) fn install_direct_pair(room: &mut Room) {
         if room.members.iter().all(|member| member.pairs.succession.as_deref().unwrap().stage.as_deref().unwrap().confirmed()) { break; }
         room.now += 1;
     }
-    for at in [host, follower] {
+    for &at in &everyone {
         let frames = room.succeed(at);
         let id = room.members[at].id;
         let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == id).unwrap().control;
@@ -266,15 +265,14 @@ pub(super) fn install_direct_pair(room: &mut Room) {
     let Secure { worker, chair } = room.secure.as_deref_mut().unwrap();
     let retirement = Retirement::from_bytes(*worker.retire_planned_ready(&plan, chair, room.now, &installed).unwrap().as_bytes());
     let n = Message::encode(PLANNED_RETIRE, retirement.as_bytes(), &mut plain).unwrap();
-    for at in [host, follower] {
+    for &at in &everyone {
         let id = room.members[at].id;
         let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == id).unwrap().control;
         let size = control.seal_authority_message(&plain[..n], &mut wire).unwrap();
         hand_frame(room, at, &wire[..size]);
         assert!(room.succession(at).retired);
     }
-
-    // The old and new electorates both have a majority in these two ballots.
+    // The old and new electorates both have a majority in these ballots.
     let transition = RosterTransition::new(&attempt.live, &attempt.survivors).unwrap();
     let votes = room.members.iter_mut().map(|member| {
         member.pairs.elector.as_deref_mut().unwrap().voter_mut().vote_transition(&transition, room.now).unwrap()
@@ -286,7 +284,7 @@ pub(super) fn install_direct_pair(room: &mut Room) {
         elector.adopt(copy_of(&attempt.survivors).unwrap());
         member.pairs.succession.as_deref_mut().unwrap().installed = Some(room.now);
     }
-    for at in [host, follower, host] {
+    for &at in everyone.iter().chain([host].iter()) {
         let sent = room.succeed(at);
         room.deliver(at, sent);
     }
@@ -295,13 +293,15 @@ pub(super) fn install_direct_pair(room: &mut Room) {
     let mut sent = Vec::new();
     assert!(room.members[host].pairs.report(&mut |path, frame| { sent.push(wire_of(path, frame)); true }));
     room.deliver(host, sent);
-    let sent = room.succeed(follower);
-    room.deliver(follower, sent);
-    let pairs = &mut room.members[follower].pairs;
-    let map = pairs.map.clone();
-    assert!(matches!(pairs.succession(room.now, utc_ms), Some(Role::Guest { .. })));
-    // The test transport keeps the same game addresses.
-    pairs.map = map;
+    for &follower in &followers {
+        let sent = room.succeed(follower);
+        room.deliver(follower, sent);
+        let pairs = &mut room.members[follower].pairs;
+        let map = pairs.map.clone();
+        assert!(matches!(pairs.succession(room.now, utc_ms), Some(Role::Guest { .. })));
+        // The test transport keeps the same game addresses.
+        pairs.map = map;
+    }
 }
 
 /// A host control frame for the member at `at`, and everything sent in answer.

@@ -147,7 +147,7 @@ fn a_hand_over_keeps_the_one_broadcast_from_the_retire_until_the_roster_names_th
     // whole path from the Retire to the new host's roster is in `handover_follower.rs`.
     let other = room.members[1].id;
     let s = room.members[0].pairs.succession.as_deref_mut().unwrap();
-    (s.settled, s.host, s.following) = (true, None, Some(other));
+    (s.settled, s.following) = (true, Some(other));
     let sent = room.broadcast(0, b"stale roster");
     assert_eq!(room.stream(0, &sent), None);
     // The roster names the host this guest followed: copies again.
