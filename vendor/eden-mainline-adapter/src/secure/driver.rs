@@ -10,6 +10,7 @@ use super::{
     marks::{mark, Observer, RoomFullObservation, StepMark},
     roster_limits::{MAX_ROOM_MEMBERS, MAX_ROOM_PEERS},
     host::Invite,
+    seats::ReadyHint,
     wire::{Context, Frame, Message, CURRENT, PREVIOUS},
     Authenticated, Availability, ConfirmationReplay, Entropy, EpochSecret, EpochWindow, Guest,
     HandshakeError, Host, RoomCode, Side, Workspace, PACKET_LEN,
@@ -97,6 +98,12 @@ struct Route {
     // A provisional exchange can share an address with a separately
     // advertised route. Keep their selection and confirmation distinct.
     provisional: bool,
+}
+
+impl Route {
+    fn ready_hint(self) -> ReadyHint {
+        ReadyHint { endpoint: self.endpoint, epoch: self.epoch, room_tag: self.room_tag }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2823,6 +2830,7 @@ impl SecureRendezvous {
     ) {
         let route = Route { endpoint, epoch, room_tag, provisional: false };
         if !self.permits(endpoint)
+            || self.host.as_ref().is_some_and(|host| host.suppresses_ready(route.ready_hint()))
             || self
                 .candidates
                 .iter()

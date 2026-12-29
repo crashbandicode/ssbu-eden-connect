@@ -142,6 +142,12 @@ fn synchronize_carrier_roster(
 /// One completed join through an admitted member: the direct member joins first, is
 /// nominated, carries the guest's handshake, and the creator commits the carried seat.
 pub fn carried_join() -> CarriedJoin {
+    carried_join_with_before_commit(|_, _, _| {})
+}
+
+fn carried_join_with_before_commit(
+    before_commit: impl FnOnce(&mut SecureRendezvous, &mut SecureRendezvous, u64),
+) -> CarriedJoin {
     let mut creator = worker(Side::Host, 0, 0x91, true);
     // The direct member.
     let mut member = worker(Side::Guest, 0, 0x31, true);
@@ -211,6 +217,7 @@ pub fn carried_join() -> CarriedJoin {
     let attach = creator.next_carried_attachment(joined_at).expect("typed carried attachment");
     let proof = authenticated.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
     assert!(creator.verify_carried_attach(attach.seat, joined_at, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+    before_commit(&mut creator, &mut guest, joined_at);
     assert!(creator.commit_carried(attach.seat, joined_at));
     let mut endpoint = authenticated.take_admission_endpoint().expect("the guest's tunnel endpoint");
     assert!(endpoint.attached(joined_at));
@@ -226,6 +233,71 @@ pub fn carried_join() -> CarriedJoin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offer_discovered(creator: &mut SecureRendezvous, endpoint: SocketAddrV4, now: u64) {
+        creator.offer_values(
+            RendezvousEvent {
+                generation: creator.generation,
+                target: Some(creator.routes.peer_symmetric.into()),
+                values: vec![endpoint],
+                ..Default::default()
+            },
+            now,
+        );
+    }
+
+    fn received(worker: &mut SecureRendezvous, kind: Message) -> bool {
+        std::iter::from_fn(|| next_raw(worker))
+            .any(|(_, packet)| Frame::parse(&packet).is_some_and(|frame| frame.kind == kind))
+    }
+
+    #[test]
+    fn carried_commit_cancels_only_its_speculative_ready_until_release() {
+        for active in [false, true] {
+            let mut room = carried_join_with_before_commit(|creator, guest, now| {
+                offer_discovered(creator, guest.bound(), now);
+                assert!(creator.queued.iter().any(|(route, _)| route.endpoint == guest.bound()));
+                if active {
+                    turn(creator, now, 0x91);
+                    assert!(creator.candidates.iter().any(|candidate| candidate.route.endpoint == guest.bound()));
+                    assert!(received(guest, Message::Ready), "a provisional seat does not suppress Ready");
+                }
+            });
+            let same = room.guest_addr;
+            let cancelled = !room.creator.queued.iter().any(|(route, _)| route.endpoint == same)
+                && !room.creator.candidates.iter().any(|candidate| candidate.route.endpoint == same);
+
+            let epoch = room.creator.current.epoch();
+            let mut other_tag = room.creator.current.room_tag();
+            other_tag[0] ^= 1;
+            let now = room.joined_at + READY_MS;
+            room.creator.offer_tagged(same, epoch, other_tag, now);
+            assert!(room.creator.queued.iter().any(|(route, _)| route.room_tag == other_tag));
+            let times = [now, now + READY_TTL_MS, now + JOIN_WINDOW_MS];
+            let mut newcomers = times.map(|time| worker(Side::Guest, time, 0x73, true));
+            for (now, other) in times.into_iter().zip(&mut newcomers) {
+                offer_discovered(&mut room.creator, same, now);
+                offer_discovered(&mut room.creator, other.bound(), now);
+                turn(&mut room.creator, now, 0x91);
+                assert!(!received(&mut room.guest, Message::Ready), "held tuple received Ready (active={active})");
+                assert!(received(other, Message::Ready), "another candidate still progresses");
+            }
+
+            assert!(cancelled, "carried commit must cancel speculative Ready (active={active})");
+
+            let now = now + JOIN_WINDOW_MS + READY_MS;
+            let hello = Context::fresh(epoch, [0x71; 16])
+                .packet(Message::Hello, &room.creator.current.room_tag());
+            assert!(room.send_raw(Side3::Guest, room.creator_addr, &hello));
+            turn(&mut room.creator, now, 0x91);
+            assert!(received(&mut room.guest, Message::Challenge), "a valid Hello still gets a Challenge");
+
+            assert!(room.creator.release(room.seat));
+            offer_discovered(&mut room.creator, same, now + READY_MS);
+            turn(&mut room.creator, now + READY_MS, 0x91);
+            assert!(received(&mut room.guest, Message::Ready), "release makes the tuple eligible again");
+        }
+    }
 
     #[test]
     fn exported_carried_join_has_a_live_seat_and_three_worker_sockets() {

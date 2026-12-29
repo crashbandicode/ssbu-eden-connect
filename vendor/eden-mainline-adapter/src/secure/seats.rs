@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 
 use super::host::VisitPeer;
 use super::roster_limits::{MAX_ROOM_CAPACITY, MIN_ROOM_CAPACITY};
-use super::wire::{join_group, JoinGroup, Nonce};
+use super::wire::{join_group, JoinGroup, Nonce, RoomTag};
 
 /// An opaque reservation or membership handle issued by one host instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,11 +30,20 @@ pub struct SeatCounts {
     pub members: u8,
 }
 
+// A carrier's reported tuple can suppress a redundant Ready for this
+// invite. It is never proof of a direct endpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadyHint {
+    pub(super) endpoint: SocketAddrV4,
+    pub(super) epoch: u64,
+    pub(super) room_tag: RoomTag,
+}
+
 #[derive(Clone, Copy)]
 enum Phase {
     Reserved { until: u64 },
     Attaching { until: u64 },
-    Active,
+    Active { carried_hint: Option<ReadyHint> },
 }
 
 struct Seat {
@@ -73,7 +82,7 @@ impl Seats {
             match guest.phase {
                 Phase::Reserved { .. } => counts.reserved += 1,
                 Phase::Attaching { .. } => counts.attaching += 1,
-                Phase::Active => counts.members += 1,
+                Phase::Active { .. } => counts.members += 1,
             }
         }
         counts
@@ -103,7 +112,7 @@ impl Seats {
         }
         let id = SeatId::from_raw(self.latest_id.checked_add(1)?)?;
         self.latest_id = id.get();
-        self.guests.push(Seat { id, phase: Phase::Active, peer, attempt: None });
+        self.guests.push(Seat { id, phase: Phase::Active { carried_hint: None }, peer, attempt: None });
         Some(id)
     }
 
@@ -128,7 +137,7 @@ impl Seats {
         true
     }
 
-    pub(super) fn admit(&mut self, id: SeatId, now: u64) -> bool {
+    pub(super) fn admit(&mut self, id: SeatId, now: u64, carried_hint: Option<ReadyHint>) -> bool {
         self.expire(now);
         let Some(seat) = self.guests.iter_mut().find(|seat| seat.id == id) else {
             return false;
@@ -136,8 +145,14 @@ impl Seats {
         if !matches!(seat.phase, Phase::Attaching { .. }) {
             return false;
         }
-        seat.phase = Phase::Active;
+        seat.phase = Phase::Active { carried_hint };
         true
+    }
+
+    pub(super) fn suppresses_ready(&self, hint: ReadyHint) -> bool {
+        self.guests.iter().any(|seat| {
+            matches!(seat.phase, Phase::Active { carried_hint: Some(held) } if held == hint)
+        })
     }
 
     pub(super) fn contains(&self, id: SeatId) -> bool {
@@ -149,11 +164,11 @@ impl Seats {
     }
 
     pub(super) fn active(&self, id: SeatId) -> bool {
-        self.guests.iter().any(|seat| seat.id == id && matches!(seat.phase, Phase::Active))
+        self.guests.iter().any(|seat| seat.id == id && matches!(seat.phase, Phase::Active { .. }))
     }
 
     pub(super) fn direct_endpoint(&self, id: SeatId) -> Option<SocketAddrV4> {
-        let seat = self.guests.iter().find(|seat| seat.id == id && matches!(seat.phase, Phase::Active))?;
+        let seat = self.guests.iter().find(|seat| seat.id == id && matches!(seat.phase, Phase::Active { .. }))?;
         match seat.peer? {
             VisitPeer::Direct(endpoint) => Some(endpoint),
             VisitPeer::Carried(_) | VisitPeer::Outside(_) => None,
@@ -169,12 +184,12 @@ impl Seats {
     pub(super) fn expire(&mut self, now: u64) {
         self.guests.retain(|seat| match seat.phase {
             Phase::Reserved { until } | Phase::Attaching { until } => now < until,
-            Phase::Active => true,
+            Phase::Active { .. } => true,
         });
     }
 
     pub(super) fn cancel_provisional(&mut self) {
-        self.guests.retain(|seat| matches!(seat.phase, Phase::Active));
+        self.guests.retain(|seat| matches!(seat.phase, Phase::Active { .. }));
     }
 }
 
@@ -199,8 +214,8 @@ mod tests {
             assert_eq!(seats.counts().reserved, capacity - 1);
             for (&seat, n) in ids.iter().zip(1..capacity) {
                 assert!(seats.attaching(seat, peer(n), [n; 16], 20, 1));
-                assert!(seats.admit(seat, 2));
-                assert!(!seats.admit(seat, 2));
+                assert!(seats.admit(seat, 2, None));
+                assert!(!seats.admit(seat, 2, None));
             }
             seats.expire(30);
             assert_eq!(seats.counts().members, capacity);
@@ -217,7 +232,7 @@ mod tests {
         let mut seats = Seats::new(4).unwrap();
         let incumbent = seats.reserve(10, 0).unwrap();
         assert!(seats.attaching(incumbent, peer(1), [1; 16], 8, 1));
-        assert!(seats.admit(incumbent, 2));
+        assert!(seats.admit(incumbent, 2, None));
         let contender = seats.reserve(25, 20).unwrap();
         assert!(!seats.attaching(contender, peer(1), [2; 16], 24, 21));
         assert!(!seats.attaching(contender, peer(2), [1; 16], 24, 21));
@@ -231,12 +246,12 @@ mod tests {
         let member = seats.reserve(10, 0).unwrap();
         let timed_out = seats.reserve(5, 0).unwrap();
         assert!(seats.attaching(member, peer(1), [1; 16], 8, 1));
-        assert!(seats.admit(member, 7));
+        assert!(seats.admit(member, 7, None));
         assert!(!seats.attaching(timed_out, peer(2), [2; 16], 8, 5));
 
         let expired_attach = seats.reserve(10, 5).unwrap();
         assert!(seats.attaching(expired_attach, peer(3), [3; 16], 12, 9));
-        assert!(!seats.admit(expired_attach, 12));
+        assert!(!seats.admit(expired_attach, 12, None));
 
         let pending = seats.reserve(40, 15).unwrap();
         let attaching = seats.reserve(40, 15).unwrap();
@@ -244,6 +259,6 @@ mod tests {
         seats.cancel_provisional();
         assert_eq!(seats.counts(), SeatCounts { capacity: 4, reserved: 0, attaching: 0, members: 2 });
         assert!(!seats.attaching(pending, peer(5), [5; 16], 45, 17));
-        assert!(!seats.admit(attaching, 17));
+        assert!(!seats.admit(attaching, 17, None));
     }
 }

@@ -103,7 +103,7 @@ impl Host {
         let attach = done.seat.map(|seat| OutsideAttachment {
             seat,
             visit,
-            observed: done.observed,
+            observed: done.observed.map(|hint| hint.endpoint),
             until_ms: done.replay.until_ms,
         });
         Some(OutsideDecision {

@@ -14,7 +14,7 @@ use super::keys::EpochSecret;
 use super::marks::RoomFullCounts;
 use super::member_control::{ActiveMembers, MemberControl, MemberSide};
 use std::sync::{Arc, Mutex};
-use super::seats::{SeatCounts, SeatId, Seats};
+use super::seats::{ReadyHint, SeatCounts, SeatId, Seats};
 use super::wire::{Context, Cookie, Frame, Message, Packet, CAPABILITIES};
 
 pub(super) const COOKIE_SLOT_MS: u64 = 5_000;
@@ -99,7 +99,7 @@ struct Completion {
     attach: Option<AttachProof>,
     proof_used: bool,
     member_control: Option<Box<MemberControl>>,
-    observed: Option<SocketAddrV4>,
+    observed: Option<ReadyHint>,
 }
 
 /// A verified route allowed to complete an application Join.
@@ -862,6 +862,10 @@ impl Host {
             observed: observed.filter(|address| {
                 crate::room::public(*address)
                     || (cfg!(test) && address.ip().is_loopback() && address.port() != 0)
+            }).map(|endpoint| ReadyHint {
+                endpoint,
+                epoch: id.context.epoch,
+                room_tag: invite.keys.room_tag(),
             }),
         });
         Ok(Some(response))
@@ -932,7 +936,7 @@ impl Host {
         let attachment = CarriedAttachment {
             seat: done.seat?,
             visit,
-            observed: done.observed,
+            observed: done.observed.map(|hint| hint.endpoint),
             until_ms: done.replay.until_ms,
         };
         Some((attachment, done.key.take()?))
@@ -1242,7 +1246,8 @@ impl Host {
         }) else {
             return false;
         };
-        if self.seats.as_mut().is_some_and(|seats| seats.admit(seat, self.monotonic_ms)) {
+        let carried_hint = done.observed.filter(|_| matches!(done.id.peer, VisitPeer::Carried(_)));
+        if self.seats.as_mut().is_some_and(|seats| seats.admit(seat, self.monotonic_ms, carried_hint)) {
             self.roster_generation = self.roster_generation.saturating_add(1);
             if let Some(control) = &mut done.member_control {
                 let active = self.active_members.get_or_insert_with(Default::default);
@@ -1253,6 +1258,10 @@ impl Host {
             return true;
         }
         false
+    }
+
+    pub(super) fn suppresses_ready(&self, hint: ReadyHint) -> bool {
+        self.seats.as_ref().is_some_and(|seats| seats.suppresses_ready(hint))
     }
 
     /// Transfer the matching channel only after the application committed this seat.
