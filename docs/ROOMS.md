@@ -86,7 +86,7 @@ SSC 0.2.x and Eden 2026.12.26 use an older protocol.
 
 ## Better connections
 
-Players in a room automatically help carry each other's gameplay when that gives a better connection. On average this uses under 1 Mbit/s up and down, and it is capped at about 3 Mbit/s. You cannot read or change what you carry. The room creator can still carry traffic between guests who cannot connect directly. [How players connect](CONNECTIONS.md#how-players-connect).
+Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. You cannot read or change what you carry. The room creator can still carry traffic between guests who cannot connect directly. [How players connect](CONNECTIONS.md#how-players-connect).
 
 <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/101f4ac5a1254fa0c7dd1614510502df3815987f" autoplay muted loop playsinline controls></video><br>[0.3.0 and 0.3.1 side by side](media/ssc-031-faster-route.mp4)
 

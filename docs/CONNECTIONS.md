@@ -21,7 +21,7 @@ You do not need to know your router type. Try a room code first.
 
 - Players find each other on the public BitTorrent DHT, or directly on the same network, then open a direct path.
 - Gameplay goes straight between two players who can connect directly.
-- Players in a room automatically help carry each other's gameplay when that gives a better connection. On average this uses under 1 Mbit/s up and down, and it is capped at about 3 Mbit/s. You cannot read or change what you carry.
+- Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. You cannot read or change what you carry.
 - Two players in the same house can connect directly, even when the room's creator is somewhere else.
 - When a direct path fails, gameplay can go through another member of the same room. The room creator can still carry traffic between guests who cannot connect directly.
 - A new player who cannot reach the creator can [join through a player](ROOMS.md#if-you-cannot-reach-the-creator) who is already in.
