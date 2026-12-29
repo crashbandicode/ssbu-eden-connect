@@ -2,6 +2,17 @@
 
 Earlier versions are described on their [release pages](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases).
 
+## v0.3.2
+
+- When a direct join is blocked, another player in the room or a volunteer passes your request on and carries your connection. The creator still decides who gets in. The new player, the creator and whoever is in between need 0.3.2.
+- New setting **Volunteering**, off by default. Volunteering lets you carry another room’s connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it.
+- New menu: **Connect by** Room Code or IP Address, and **Online Settings**. Rooms by address hold eight. The Email and Password fields are gone.
+- **L3** on **Online** (GameCube: hold **X + Y**) opens a list of services instead of switching one step at a time.
+- Your chosen service is remembered after a restart and never changes to Nintendo by itself.
+- Sign-in moved to **Online Settings**; the QR code shows on the main menu.
+- You stay signed in after a restart, in Eden too.
+- A wrong console date is now named in the sign-in message.
+
 ## v0.3.1
 
 - The room code now renews by itself while you wait in the lobby, and the new code is shown there.
@@ -21,7 +32,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - The title screen shows SSC's version as a line under ARCropolis's.
 - If the game froze for a few seconds with the Rooms List open, the search could stop at **A communication error has occurred.** The search now goes on.
 - The Nintendo row no longer shows **Online state unclear** all the time only because Pando could not be looked up. It shows it when a press of **Online** was turned away, and SSC keeps checking at the main menu.
-- After an Eden host hands the room over, an SSC player's messages reach the new host again. <!-- DRAFT N9 (Ruling 1091 C): confirm with TIP 3. -->
+- After an Eden host hands the room over, an SSC player's messages reach the new host again.
 - Keeps the 0.2.8 fix for a missed network close that could keep Online unavailable.
 
 ## v0.2.8

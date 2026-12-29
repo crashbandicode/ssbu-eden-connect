@@ -1,0 +1,91 @@
+# Online services
+
+The game's **Online** button normally goes to Nintendo. This plugin can point it at a community service instead: **Pando** or **OpenSmash Online**. Each community service keeps its own save; your Nintendo save is not written.
+
+[Back to the main page](../README.md) · [Signing in](SIGN-IN.md)
+
+**In Eden, Airplane Mode must be off.** Eden 0.3.1 and newer start with it off. [Where to find it](INSTALL.md#eden-airplane-mode)
+
+## Pick a service
+
+At the main menu highlight **Online** and press **L3** (click the left stick). On a GameCube controller, hold **X and Y**, nothing else, for half a second. A list opens: **A** picks, **B** cancels.
+
+*Clip follows: the service list.*
+
+| Good to know | Detail |
+| --- | --- |
+| What is in the list | OpenSmash, Pando, services you added by file, and Nintendo last. |
+| The dot and words | Green **Signed in**, red **Signed out**, gray **Checking** or **Unknown**. Nintendo shows what SSC last saw. |
+| A signed-out service | You can pick it, then sign in. |
+| After a restart | Your choice is remembered. It never changes to Nintendo by itself: if the service cannot open, **Online** says why. |
+
+The GameCube hold can be [turned off](SETTINGS.md). A GameCube pad reaches the game as L → L, R → R, Z → ZR and C-stick → right stick; it has no ZL.
+
+## Online Settings
+
+Open the plugin's menu (**ZR**, highlight **Local Wireless**, **Left**, **A**) and choose **Online Settings**.
+
+| Row | What it does |
+| --- | --- |
+| **Selected Service** | The service **Online** uses. **A** opens the same list as **L3**. |
+| **Service** | Whose settings you are looking at. It does not change the selected service. |
+| **Sign In** / **Sign Out** | [Signing in](SIGN-IN.md). |
+| **Account** | Your account name, when known. |
+| **Region**, **Room**, **Room Code**, **Browse Rooms** | OpenSmash only, when signed in. |
+
+*Clip follows: Online Settings.*
+
+## What the button shows
+
+Every service other than Nintendo shows its name on the Online button. Nintendo shows nothing extra.
+
+| Service | It can also show |
+| --- | --- |
+| OpenSmash | Players and open rooms in your lobby, for example **12 online, 3 rooms**. With a private code set, only players using that code. |
+| OpenSmash with **Region: Auto** | The chosen region takes a turn, for example **Auto: NA East**. The Region row reads **Region: Auto (NA East)**. |
+| Pando | **Pando Online**, how many are playing (**21 online**) and how many are on each (**16 Eden, 5 Switch**). |
+
+Quickplay then uses that service and its own save.
+
+## Play
+
+| What | How | Watch |
+| --- | --- | --- |
+| **Quickplay** | Search, get matched, fight, see Results. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/de042d786757c56cedd09fbcfd6f1332bb5dca4c" autoplay muted loop playsinline controls></video><br>[Quickplay](media/v021-quickplay.mp4)<br>Watch: search, match, results. |
+| **Battle Arenas** | Pick a public arena, join, step into the ring, fight. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/935c3169a08235e66bbbda34c4007393c2e2f704" autoplay muted loop playsinline controls></video><br>[Battle Arenas](media/v021-arena.mp4)<br>Watch: join an arena and fight. |
+
+*The Online button, Quickplay and Battle Arenas clips are from a Nintendo Switch on OpenSmash Online.*
+
+## OpenSmash extras
+
+In **Online Settings** with **Service: OpenSmash**.
+
+| What | How |
+| --- | --- |
+| Choose a region | **Region**: Auto, Europe, NA East or South America. |
+| Play only friends | Set **Room** to **Private** and enter the same **Room Code** as your friends. Players with that code are matched with each other. |
+| See rooms | **Browse Rooms** opens the public list, or your private lobby. |
+| Mods | OpenSmash pairs only players whose mod lists match. Otherwise the button shows **Mods don't match**. |
+
+## Pando
+
+Pando has Quickplay and Battle Arenas: list, join, join by Arena ID and create. [Sign in](SIGN-IN.md#sign-in) first; until you do, **Online** shows **No Pando account**.
+
+*Clip follows: Pando on the Online button.*
+
+| Good to know | Detail |
+| --- | --- |
+| Where you play from | SSC tells Pando: **Nintendo Switch**, **Eden desktop** or **Eden Android**. |
+| If that is wrong | Set it in [the settings file](SETTINGS.md). |
+| Eden on Android with the dynarmic CPU | Shows as **Eden desktop**. |
+| Eden with the native CPU on an ARM computer | Shows as **Eden Android**. |
+| Switch and Eden players | Not kept apart. |
+| Arenas | An arena ends for everyone when its host leaves. That is how the game's arenas work on Pando. |
+
+## What was tried on Pando
+
+| Where | Result |
+| --- | --- |
+| Eden desktop | SSC made an arena, another player joined, and one fight ran to its normal end. |
+| Eden for Android (Galaxy S21) | SSC told Pando **Eden Android** by itself and Pando accepted it. No match was played on the phone. |
+| Nintendo Switch | SSC told Pando **Switch** by itself. Pando Online opened and a Quickplay search ran for ten minutes. It found nobody, so no Pando match has been played on a Switch. |

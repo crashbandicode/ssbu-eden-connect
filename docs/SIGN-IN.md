@@ -1,0 +1,67 @@
+# Signing in
+
+Pando and OpenSmash are community online services. Each needs its own account. You sign in once on your phone; you never type your password on the Switch. Rooms by code and rooms by address need no account.
+
+[Back to the main page](../README.md)
+
+## Before you start
+
+| You need | Why |
+| --- | --- |
+| An account with the service | OpenSmash signs in through Discord. |
+| A phone on the **same Wi-Fi** as the Switch | The phone opens a page served by the Switch. |
+| Wi-Fi you trust | Others on the network could swap the link or the account. |
+| The right date and time on the Switch | Sign-in fails when the date is wrong. |
+| In Eden only: **Airplane Mode** off | Eden 0.3.1 and newer start with it off. [Where to find it](INSTALL.md#eden-airplane-mode) |
+
+## Sign in
+
+The steps are the same for Pando and OpenSmash.
+
+| Step | What to do | Watch |
+| --- | --- | --- |
+| 1. Open the menu | At the main menu press **ZR**, highlight **Local Wireless**, press **Left**, then **A**. | *Clip follows* |
+| 2. Pick the service | Choose **Online Settings**, then set **Service** with **Left** or **Right**. | *Clip follows* |
+| 3. Start | Choose **Sign In**. A QR code appears on the main menu. Leave it open; **B** ends the sign-in. | *Clip follows* |
+| 4. Scan | Scan the QR code with your phone. A page called **Switch sign-in** opens. | *Clip follows* |
+| 5. Log in | Tap **Sign in** and finish the login. For Pando tap **Allow**; OpenSmash goes through Discord. | *Clip follows: password blocked out.* |
+| 6. Copy the address | The phone then opens an address that starts with `http://127.0.0.1`. **It does not load. That is expected.** Copy the whole address. | *Clip follows: address hidden.* |
+| 7. Send it | Go back to the first page, paste it into **Return address** and tap **Send**. | *Clip follows* |
+| 8. Done | The phone says **Received. Go back to the game.** **Online Settings** shows your **Account**. | *Clip follows* |
+
+You stay signed in, also after a restart, until you choose **Sign Out**.
+
+## In Eden
+
+It works the same way, with these differences.
+
+| Check | What to do |
+| --- | --- |
+| The phone must reach your computer | Let Eden through the computer's firewall. |
+| You are in an Eden multiplayer room | Leave it first. |
+| Eden runs on your phone | Do the phone steps on a second phone or tablet. |
+
+## If it does not work
+
+| What you see | What to do |
+| --- | --- |
+| **No Pando account** or **No OpenSmash account** on **Online** | You are not signed in yet. Follow the steps above. |
+| **The console's date is wrong. Set it in System Settings, then try again.** | Do that. |
+| The sign-in ends by itself | It has a ten-minute limit. Choose **Sign In** again. |
+| The phone page does not open | Use the same Wi-Fi as the Switch, and check the Eden rows above. |
+| **Sign in again** | Choose **Sign In** and repeat the steps. |
+
+## What is kept
+
+<details>
+<summary>Passwords, addresses and saved files</summary>
+
+- The address you copy holds a one-time sign-in code. Do not share it.
+- The console takes one address that belongs to this sign-in and exchanges the code with the service itself.
+- Your password and the phone's cookies never reach the console.
+- For Pando, only the account's access token is kept, sealed like the OpenSmash session, in `smash-switch-connect/pando/session.bin`.
+- For OpenSmash, only the renewable credential is saved. **Sign Out** removes it.
+- The saved sign-in is locked to the console's identifier. An emulator that gives none, such as stock Eden, gets one that SSC makes once and keeps in its folder (`seal.id`). On a Switch without an identifier, sign-in lasts for this boot.
+- This protects against a copied SD file being loaded on another console and against tampering; it does not protect against someone who has both the SD and that console's identifier.
+
+</details>

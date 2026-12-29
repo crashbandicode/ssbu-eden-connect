@@ -1,5 +1,22 @@
 # Hardware and Eden validation
 
+## v0.3.1
+
+**The released file** is `libsmash_switch_connect.nro`, 1,839,104 bytes, SHA-256 `b39415e336f899a90d729e723bb4bf422e320ce2c51c09dacdb489988ca10a7e`, built from `32ba014f`. Its automated tests: 1366 passed, 0 failed, 1 skipped.
+
+The runs below are from December 29, 2026. “Eden” is our build with rooms by code. Delays were added by our network test tool, on Linux.
+
+| Row | Result |
+| --- | --- |
+| Slow direct connection between two players, fast ones to the room's creator | Passed. The players' ping was 52 to 60 ms instead of 121 ms in v0.3.0, and the faster route held for the whole filmed match. In the match before it, one player's window stalled for about half a second; that pair went back to the older path for 75 seconds and nobody was disconnected. |
+| Slow connection between the creator and one player | Passed on the build before the released file: another player carried 99.8 % of it, nothing was lost, match to Results. |
+| Connections that change, get worse, fail or recover | Passed in seven of eight cases: a faster route is taken when the direct connection is slow or gets slower, and given up again when the direct one recovers. In the eighth, a room of four, the faster route started 18 seconds after the slowdown instead of within 10; after that it worked as in the others. Simulated network, no game running. |
+| Pando sign-in with a phone | Passed on a Nintendo Switch and in Eden: SSC showed “Pando: Signed in”. A test program did the phone's part against Pando's real sign-in page; a phone's own browser was not tested. |
+| The room code renews in the lobby | Passed on a Nintendo Switch: the code changed after five minutes, both players in the room stayed (one of them on v0.3.0), and a third joined with the new code. |
+| Nintendo Switch pass of the release file | Passed on December 29. The Switch showed version 0.3.1 and created a room of four by code. The other three ran the plugin in Eden: two with this file, one with v0.3.0. Two matches of four went to Results, about six and five minutes long, and nobody was disconnected. Before each match all four ran at 58 to 60 fps. A fifth player was turned away with “Room full”. After a visit to Pando, Nintendo was selected again; Nintendo Online itself was not opened. Not read: which path each pair of players used. The “Routing for …” line did not appear on the Switch in this run. |
+
+**Known:** a route through another player that is quick but uneven is kept; loss, a stall or a longer delay ends it. A player who is in the room but not in the match is not picked as a new route while that match runs.
+
 ## v0.3.0
 
 **The released file** is `libsmash_switch_connect.nro`, 1,773,568 bytes, SHA-256 `07bb62a02cef6f7b2878858c27ad062adbaaf31b6f45a17ae042dfa4bf8402aa`, built from `f6e8e7ae`. Its automated tests: 1340 passed, 0 failed, 1 skipped.
