@@ -191,7 +191,10 @@ fn nominate(room: &mut Room, at: usize) -> Vec<u8> {
     let worker = &mut room.secure.as_deref_mut().unwrap().worker;
     let (seat, _, control) = room.hub.admission_carriers().find(|(_, held, _)| *held == member).expect("a carrier");
     let mut out = [0; ADMISSION_CONTROL_MAX];
-    let n = worker.admission_nominate(SeatId::from_raw(seat).unwrap(), control, (UTC, now), &mut out).expect("the creator nominates");
+    let allowed = eden_mainline_adapter::secure::private_transfer_fixture::admission_dispatch_allowed(worker, now);
+    let open = worker.availability(now);
+    let n = worker.admission_nominate(SeatId::from_raw(seat).unwrap(), control, (UTC, now), &mut out)
+        .unwrap_or_else(|| panic!("the creator nominates: dispatch_allowed={allowed} availability={open:?} now={now}"));
     out[..n].to_vec()
 }
 

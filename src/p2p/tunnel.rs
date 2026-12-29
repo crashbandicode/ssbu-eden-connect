@@ -131,6 +131,9 @@ mod tests {
         // A datagram the socket does not write is counted and reported as unsent to ENet.
         assert_eq!(guest.send(now, &[0x34; 10], &mut |_, _| false), 0);
         assert_eq!(guest.counts().unsent, 1);
+        // One trace line for the change, then none until the next one.
+        assert!(guest.trace().is_some_and(|line| line.starts_with("p2p admission tunnel side=guest ") && line.contains(" unsent=1 ")));
+        assert!(guest.trace().is_none());
     }
 
     /// From the carrier only tunnel datagrams reach ENet: anything else from that tuple is dropped
