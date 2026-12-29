@@ -20,6 +20,7 @@ use super::admission_wire::{
 use super::crypto::Entropy;
 use super::driver::JOIN_WINDOW_MS;
 use super::guest::MAX_STEP_SENDS;
+use super::host::{HELLO_BURST, HELLO_INTERVAL_MS};
 use super::member_control::{MemberControl, MemberSide, CONTROL_OVERHEAD};
 use super::relay::Bytes;
 use super::wire::{join_group, Context, Frame, Message, Packet, PACKET_LEN};
@@ -197,8 +198,9 @@ pub(super) struct Carrier {
     owner: Weak<()>,
     creator: SocketAddrV4,
     last: u64,
+    hello_credit: u64,
     allowance: Admission,
-    publications: [Option<Publication>; 2],
+    publication: Option<Publication>,
     last_nomination: u64,
     spent_through: Option<u64>,
     visit: Option<Box<Visit>>,
@@ -227,8 +229,9 @@ impl Carrier {
             owner,
             creator,
             last: now,
+            hello_credit: HELLO_BURST,
             allowance: Admission::new(now)?,
-            publications: [None; 2],
+            publication: None,
             last_nomination: 0,
             spent_through: None,
             visit: None,
@@ -238,7 +241,7 @@ impl Carrier {
     pub(super) fn revoke(&mut self) {
         self.owner = Weak::new();
         self.cookie.key.zeroize();
-        self.publications = [None; 2];
+        self.publication = None;
         self.visit = None;
     }
 
@@ -247,11 +250,11 @@ impl Carrier {
             self.revoke();
             return false;
         }
+        self.hello_credit =
+            HELLO_BURST.min(self.hello_credit.saturating_add(now - self.last));
         self.last = now;
-        for row in &mut self.publications {
-            if row.is_some_and(|entry| now >= entry.until) {
-                *row = None;
-            }
+        if self.publication.is_some_and(|entry| now >= entry.until) {
+            self.publication = None;
         }
         if self
             .visit
@@ -275,12 +278,13 @@ impl Carrier {
 
     pub(super) fn publications(&mut self, now: u64) -> [Option<Nomination>; 2] {
         self.live(now);
-        self.publications.map(|entry| {
-            entry.map(|entry| Nomination {
+        [
+            self.publication.map(|entry| Nomination {
                 remaining_ms: (entry.until - now) as u32,
                 ..entry.nomination
-            })
-        })
+            }),
+            None,
+        ]
     }
 
     pub(super) fn occupied(&self) -> bool {
@@ -301,14 +305,11 @@ impl Carrier {
 
     fn update_nomination(&mut self, now: u64, nomination: Nomination) -> bool {
         if nomination.op == NominationOp::Revoke {
-            let old = self.publications.iter_mut().find(|entry| {
-                entry.is_some_and(|entry| {
-                    entry.nomination.serial == nomination.serial
-                        && entry.nomination.epoch == nomination.epoch
-                })
-            });
-            if let Some(old) = old {
-                *old = None;
+            if self.publication.is_some_and(|entry| {
+                entry.nomination.serial == nomination.serial
+                    && entry.nomination.epoch == nomination.epoch
+            }) {
+                self.publication = None;
                 return true;
             }
             return false;
@@ -316,17 +317,11 @@ impl Carrier {
         if nomination.serial <= self.last_nomination {
             return false;
         }
-        let index = self
-            .publications
-            .iter()
-            .position(|row| row.is_some_and(|old| old.nomination.epoch == nomination.epoch))
-            .or_else(|| self.publications.iter().position(Option::is_none));
-        let Some(index) = index else { return false };
         let Some(until) = now.checked_add(u64::from(nomination.remaining_ms)) else {
             return false;
         };
         self.last_nomination = nomination.serial;
-        self.publications[index] = Some(Publication { nomination, until });
+        self.publication = Some(Publication { nomination, until });
         true
     }
 
@@ -467,20 +462,18 @@ impl Carrier {
             return false;
         };
         let Some(publication) = self
-            .publications
-            .iter()
-            .flatten()
-            .find(|publication| publication.nomination.epoch == frame.context.epoch)
+            .publication
+            .filter(|publication| publication.nomination.epoch == frame.context.epoch)
         else {
             return false;
         };
         if self.visit.is_some() || frame.context.guest_offer & super::wire::MEMBER_ADMISSION == 0 {
             return false;
         }
-        self.allowance.reopen(now);
-        if !self.allowance.reserve_trial(*source.ip(), now) {
+        if self.hello_credit < HELLO_INTERVAL_MS {
             return false;
         }
+        self.hello_credit -= HELLO_INTERVAL_MS;
         let header = Header {
             kind: Kind::Cookie,
             nomination: publication.nomination.serial,
@@ -506,7 +499,7 @@ impl Carrier {
         let Some(frame) = Frame::parse(datagram.body) else {
             return false;
         };
-        let Some(publication) = self.publications.iter().flatten().find(|publication| {
+        let Some(publication) = self.publication.filter(|publication| {
             publication.nomination.serial == header.nomination
                 && publication.nomination.epoch == frame.context.epoch
         }) else {
@@ -517,6 +510,10 @@ impl Carrier {
         };
         let until = since.saturating_add(JOIN_WINDOW_MS).min(publication.until);
         if now >= until || self.spent_through.is_some_and(|spent| since <= spent) || !claim() {
+            return false;
+        }
+        self.allowance.reopen(now);
+        if !self.allowance.reserve_trial(*source.ip(), now) {
             return false;
         }
         // While a visit owns the place no cookies are issued. Retire all

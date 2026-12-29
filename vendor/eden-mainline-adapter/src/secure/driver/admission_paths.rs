@@ -45,16 +45,10 @@ impl SecureRendezvous {
         let (Some(admission), Some(host)) = (&mut self.admission_creator, &mut self.host) else {
             return Ok(false);
         };
-        let Some(epoch) = admission.nominated_epoch(carrier.0) else {
-            return Ok(false);
+        let window = EpochWindow::at(utc);
+        let invites = |epoch| {
+            Self::host_invites(self.rotation.as_deref(), &self.current, epoch, window, now)
         };
-        let invites = Self::host_invites(
-            self.rotation.as_deref(),
-            &self.current,
-            epoch,
-            EpochWindow::at(utc),
-            now,
-        );
         admission
             .receive(
                 host,

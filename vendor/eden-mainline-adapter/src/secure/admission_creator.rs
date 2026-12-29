@@ -36,9 +36,16 @@ struct NominationRow {
     visit: Option<Visit>,
 }
 
+#[derive(Clone, Copy)]
+struct InviteStamp {
+    epoch: u64,
+    serial: u64,
+}
+
 enum Visit {
     Flight {
         id: CarriedVisit,
+        invite: InviteStamp,
         until: u64,
         shared: bool,
     },
@@ -47,6 +54,7 @@ enum Visit {
 }
 
 struct AdmittedTunnel {
+    invite: InviteStamp,
     attachment: CarriedAttachment,
     member: [u8; 16],
     endpoint: Endpoint,
@@ -65,12 +73,12 @@ impl Visit {
 }
 
 impl NominationRow {
-    fn route(&self, route: [u8; 16]) -> CarriedVisit {
+    fn route(&self, nomination: u64, route: [u8; 16]) -> CarriedVisit {
         CarriedVisit {
             carrier: self.seat,
             carrier_ip: *self.endpoint.ip(),
             term: self.publication.term,
-            nomination: self.publication.serial,
+            nomination,
             route,
         }
     }
@@ -148,10 +156,6 @@ impl CreatorAdmission {
         count
     }
 
-    pub(super) fn nominated_epoch(&self, seat: SeatId) -> Option<u64> {
-        self.carriers.iter().find(|row| row.seat == seat).map(|row| row.publication.epoch)
-    }
-
     pub(super) fn attachment(&self, seat: SeatId) -> Option<CarriedAttachment> {
         self.carriers.iter().find_map(|row| match &row.visit {
             Some(Visit::Tunnel(tunnel)) if tunnel.attachment.seat == seat => Some(tunnel.attachment),
@@ -176,12 +180,18 @@ impl CreatorAdmission {
         out: &mut [u8],
     ) -> Option<usize> {
         self.purge(host, now);
-        if host.tick(now) != Availability::Open
-            || self.carriers.iter().any(|row| row.seat == carrier)
-        {
+        if host.tick(now) != Availability::Open {
             return None;
         }
         let owner = Self::owner(host, carrier, control)?;
+        let previous = self.carriers.iter_mut().find(|row| row.seat == carrier);
+        if previous.as_ref().is_some_and(|row| {
+            !row.owner.ptr_eq(&owner)
+                || (row.published && row.invite_serial == invite.serial
+                    && row.publication.epoch == invite.keys.epoch())
+        }) {
+            return None;
+        }
         let serial = self.serial.checked_add(1)?;
         let term = host.coordinator_generation();
         let endpoint = host.direct_carrier_endpoint(carrier)?;
@@ -195,7 +205,7 @@ impl CreatorAdmission {
         };
         let len = control.seal_admission_nomination(publication, out)?;
         self.serial = serial;
-        self.carriers.push(NominationRow {
+        let mut row = NominationRow {
             seat: carrier,
             owner,
             endpoint,
@@ -205,7 +215,13 @@ impl CreatorAdmission {
             at: now,
             published: true,
             visit: None,
-        });
+        };
+        if let Some(previous) = previous {
+            row.visit = previous.visit.take();
+            *previous = row;
+        } else {
+            self.carriers.push(row);
+        }
         Some(len)
     }
 
@@ -266,12 +282,12 @@ impl CreatorAdmission {
 
     /// Process an EDMI 23 only on the member control that owns this nomination.
     /// The callback must enqueue accepted messages in order.
-    pub(super) fn receive<const N: usize>(
+    pub(super) fn receive<'a>(
         &mut self,
         host: &mut Host,
         (carrier, control): (SeatId, &mut MemberControl),
         wire: &[u8],
-        (invites, now): ([Option<Invite<'_>>; N], u64),
+        (invites, now): (impl FnOnce(u64) -> [Option<Invite<'a>>; 4], u64),
         (entropy, clock): (&mut impl Entropy, impl FnOnce() -> u64),
         mut submit: impl FnMut(&[u8]) -> bool,
     ) -> Result<bool, HandshakeError> {
@@ -292,35 +308,39 @@ impl CreatorAdmission {
         let Some(frame) = Frame::parse(flight.inner()) else {
             return Ok(false);
         };
-        if row.publication.serial != flight.nomination
-            || row.publication.epoch != frame.context.epoch
-        {
+        let id = row.route(flight.nomination, flight.route);
+        let same = row.visit.as_ref().is_some_and(|visit| visit.id() == id);
+        let (stamp, until) = match row.visit.as_ref() {
+            None if frame.kind == Message::Hello
+                && id.nomination == row.publication.serial
+                && row.published
+                && host.tick(now) == Availability::Open => (
+                    InviteStamp { epoch: row.publication.epoch, serial: row.invite_serial },
+                    row.until,
+                ),
+            Some(Visit::Flight { invite, until, .. }) if same => (*invite, *until),
+            Some(Visit::Tunnel(tunnel))
+                if same && !tunnel.attached && frame.kind == Message::GuestConfirm =>
+                (tunnel.invite, tunnel.attachment.until_ms),
+            _ => return Ok(false),
+        };
+        if frame.context.epoch != stamp.epoch || now >= until {
             return Ok(false);
         }
-        let id = row.route(flight.route);
-        let same = row.visit.as_ref().is_some_and(|visit| visit.id() == id);
-        match row.visit.as_ref() {
-            None if frame.kind == Message::Hello
-                && row.published
-                && host.tick(now) == Availability::Open => {}
-            Some(Visit::Flight { until, .. }) if same && now < *until => (),
-            Some(Visit::Tunnel(tunnel))
-                if same
-                    && !tunnel.attached
-                    && frame.kind == Message::GuestConfirm
-                    && now < tunnel.attachment.until_ms => {}
-            _ => return Ok(false),
-        }
-        let invite = invites.into_iter().flatten().find(|invite| {
-            invite.keys.epoch() == row.publication.epoch
-                && invite.serial == row.invite_serial
-                && now < invite.until
-                && now < row.until
+        let invite = invites(stamp.epoch).into_iter().flatten().find(|invite| {
+            invite.serial == stamp.serial && now < invite.until
         });
         let Some(invite) = invite else {
             return Ok(false);
         };
         row.at = now;
+        if row.visit.is_none() && frame.body != invite.keys.room_tag() {
+            // Only a definitive mismatch on the authenticated current
+            // nomination closes the carrier's fresh visit.
+            row.visit = Some(Visit::Closing(id));
+            row.send_close(control, &mut submit);
+            return Ok(false);
+        }
         let Some(response) = host.receive_carried_timed(
             (id, flight.observed),
             flight.inner(),
@@ -336,17 +356,21 @@ impl CreatorAdmission {
         if row.visit.is_none()
             || made_share && matches!(row.visit, Some(Visit::Flight { shared: false, .. }))
         {
-            row.visit = Some(Visit::Flight {
-                id,
-                until: now.saturating_add(CONFIRM_MS).min(row.until),
-                shared: made_share,
-            });
+            let confirm_until = now.saturating_add(CONFIRM_MS).min(invite.until);
+            // Replacing the publication never extends the older visit.
+            let until = if id.nomination == row.publication.serial {
+                confirm_until
+            } else {
+                confirm_until.min(until)
+            };
+            row.visit = Some(Visit::Flight { id, invite: stamp, until, shared: made_share });
         }
         let decision = host.control_reply_carried(id, &response).copied();
         let sent = row.send_response(
             host,
             control,
             id,
+            stamp,
             frame,
             now,
             &response,
@@ -491,6 +515,7 @@ impl NominationRow {
         host: &mut Host,
         control: &mut MemberControl,
         id: CarriedVisit,
+        invite: InviteStamp,
         frame: Frame<'_>,
         now: u64,
         response: &Packet,
@@ -542,6 +567,7 @@ impl NominationRow {
                     return false;
                 }
                 self.visit = Some(Visit::Tunnel(Box::new(AdmittedTunnel {
+                    invite,
                     attachment,
                     member: attach,
                     endpoint,
