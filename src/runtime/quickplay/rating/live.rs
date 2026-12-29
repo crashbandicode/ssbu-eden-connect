@@ -95,18 +95,48 @@ impl OrdinaryRatings {
     /// history empty with data id 0, so the login loader (.1704db0) fetches the visited
     /// service's own object. The caller holds the owner idle.
     unsafe fn lend(&mut self, key: u64, owner: usize) -> io::Result<()> {
+        unsafe { self.lend_from(key, owner, None) }
+    }
+
+    /// `lend`, but the visit's history starts from `kept`: the block this service and account
+    /// ended its last visit with in this run (see `HistoryKeep`). With its data id set, the
+    /// game does not load the list again.
+    unsafe fn lend_from(
+        &mut self,
+        key: u64,
+        owner: usize,
+        kept: Option<&[u8; HISTORY_SIZE]>,
+    ) -> io::Result<()> {
         let (table, history) = unsafe { owner_blocks(owner) }?;
         self.take(key, owner, table)?;
         self.history.copy_from_slice(history);
-        history.fill(0);
+        match kept {
+            Some(kept) => history.copy_from_slice(kept),
+            None => history.fill(0),
+        }
         Ok(())
     }
 
     /// Return the home blocks the visit `key` borrowed. The visit's records and id are dropped:
     /// they belong to the visited service, which keeps its own copy.
     unsafe fn return_lent(&mut self, key: u64, owner: usize) -> io::Result<()> {
+        unsafe { self.return_keeping(key, owner, None) }
+    }
+
+    /// `return_lent`, first copying the visit's block into `keep` when one is given.
+    unsafe fn return_keeping(
+        &mut self,
+        key: u64,
+        owner: usize,
+        keep: Option<&mut [u8; HISTORY_SIZE]>,
+    ) -> io::Result<()> {
         let (table, history) = unsafe { owner_blocks(owner) }?;
         self.give_back(key, owner, table)?;
+        // Straight from the live block, before the home block goes back over it: no copy of
+        // it on this (the game's) thread's stack.
+        if let Some(keep) = keep {
+            keep.copy_from_slice(history);
+        }
         history.copy_from_slice(&self.history);
         self.history.fill(0);
         Ok(())
@@ -119,7 +149,7 @@ const TABLE_AT: usize = 0xc0;
 /// +0x1370. Filled by the load callback .16ff350, appended and uploaded by .1705170 (callback
 /// .16ffe60 stores a new id), read by login state .1682300 for the disconnect notice.
 const HISTORY_AT: usize = 0xd30;
-const HISTORY_SIZE: usize = 0x1378 - HISTORY_AT;
+pub(super) const HISTORY_SIZE: usize = 0x1378 - HISTORY_AT;
 
 /// The native busy word: the id of the job the owner started last. The history loader stores it
 /// at .1705114 (.1704eec stores 0: the job could not start) and the append at .1705b94, each
@@ -153,6 +183,44 @@ unsafe fn owner_blocks<'a>(
             &mut *((owner + HISTORY_AT) as *mut [u8; HISTORY_SIZE]),
         )
     })
+}
+
+const RECORD_STRIDE: usize = 16;
+const RECORDS: usize = 100;
+
+/// The newest record's kind (index 0), when that record is set.
+fn newest_kind(history: &[u8; HISTORY_SIZE]) -> Option<u8> {
+    (history[..8] != [0; 8]).then_some(history[8])
+}
+
+/// What state 15 (.1682460) would have done had its append not failed on the network clock:
+/// one {time, kind 0} record at index 0, the others one place down, the last of 100 dropped.
+/// Only while the newest record is a disconnect (kind 5 or 6); returns that kind. The time is
+/// the user clock, but always newer than the newest record. The data id is left alone.
+fn insert_clean_record(history: &mut [u8; HISTORY_SIZE], user: Option<u64>) -> Option<u8> {
+    let kind = newest_kind(history).filter(|&kind| kind == 5 || kind == 6)?;
+    let newest = u64::from_le_bytes(history[..8].try_into().ok()?);
+    let time = user.filter(|&t| t > newest).unwrap_or(newest.checked_add(1)?);
+    history.copy_within(..(RECORDS - 1) * RECORD_STRIDE, RECORD_STRIDE);
+    history[..RECORD_STRIDE].fill(0);
+    history[..8].copy_from_slice(&time.to_le_bytes());
+    Some(kind)
+}
+
+/// Add the record in the owner's live history block: the block lent to the current visit.
+/// The owner must be idle (busy word 0); the caller also holds the scheduler idle.
+unsafe fn add_clean_record(owner: usize, user: Option<u64>) -> io::Result<Option<u8>> {
+    let (_, history) = unsafe { owner_blocks(owner) }?;
+    Ok(insert_clean_record(history, user))
+}
+
+/// The live block's newest kind, for the log line only.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+unsafe fn live_newest_kind(owner: usize) -> Option<u8> {
+    if owner == 0 {
+        return None;
+    }
+    newest_kind(unsafe { &*((owner + HISTORY_AT) as *const [u8; HISTORY_SIZE]) })
 }
 
 unsafe fn reset_reply(ctx: usize) {
@@ -378,12 +446,40 @@ mod game {
         f(owner, ctx, epoch)
     }
 
+    /// The owner rule as it applies to the history block: the owner seen at the lend, its job
+    /// lists without a rating or history job (scheduler locks held), its busy word 0. The rating
+    /// reply map is the rating table's condition, not the history's, so it is not asked here.
+    pub(in super::super) unsafe fn add_clean_record_idle(
+        base: usize,
+        expected: usize,
+        user: Option<u64>,
+    ) -> io::Result<Option<u8>> {
+        if expected == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let root = unsafe { load(base, 0x52c4c58) };
+        let owner = unsafe { owned_rating_manager(base, root, expected) }?;
+        let system = unsafe { load(base, 0x533a0a0) };
+        if system == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let _guards = unsafe { idle_scheduler(base, system, owner) }?;
+        unsafe { add_clean_record(owner, user) }
+    }
+
+    pub(in super::super) unsafe fn newest_kind_of(base: usize, expected: usize) -> Option<u8> {
+        let root = unsafe { load(base, 0x52c4c58) };
+        let owner = unsafe { owned_rating_manager(base, root, expected) }.ok()?;
+        unsafe { live_newest_kind(owner) }
+    }
+
     impl OrdinaryRatings {
         pub(in super::super) unsafe fn claim(
             &mut self,
             base: usize,
             key: u64,
             observed_birth: usize,
+            kept: Option<&[u8; HISTORY_SIZE]>,
         ) -> io::Result<usize> {
             unsafe {
                 with_idle_owner(base, observed_birth, |owner, ctx, epoch| {
@@ -391,21 +487,26 @@ mod game {
                         // A still-connected previous DataStore client has not retired.
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
-                    self.lend(key, owner)?;
+                    self.lend_from(key, owner, kept)?;
                     self.take_reply(ctx, epoch);
                     Ok(owner)
                 })
             }
         }
 
-        pub(in super::super) unsafe fn retire(&mut self, base: usize, key: u64) -> io::Result<()> {
+        pub(in super::super) unsafe fn retire(
+            &mut self,
+            base: usize,
+            key: u64,
+            keep: Option<&mut [u8; HISTORY_SIZE]>,
+        ) -> io::Result<()> {
             unsafe {
                 with_idle_owner(base, self.owner, |owner, ctx, epoch| {
                     let disposition = reply_return(self.context, ctx, self.incarnation, epoch)?;
                     if ctx != 0 && load(ctx, 0) != 0 {
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
-                    self.return_lent(key, owner)?;
+                    self.return_keeping(key, owner, keep)?;
                     self.return_reply(ctx, disposition);
                     Ok(())
                 })
@@ -415,7 +516,7 @@ mod game {
 }
 
 #[cfg(target_os = "switch")]
-pub(super) use game::install;
+pub(super) use game::{add_clean_record_idle, install, newest_kind_of};
 
 #[cfg(test)]
 mod tests {
@@ -656,6 +757,197 @@ mod tests {
         home.load(&[(990, 0)], OPENSMASH_ID);
         unsafe { saved.return_lent(9, owner) }.unwrap();
         assert_eq!(home.history(), before);
+    }
+
+    fn record(home: &mut Owner, index: usize) -> (u64, u8) {
+        let at = RECORDS + index * 16;
+        let b = home.bytes();
+        (u64::from_le_bytes(b[at..at + 8].try_into().unwrap()), b[at + 8])
+    }
+
+    /// A full list of 100: newest kind 6 at time 1100, then 1099 .. 1001 with kinds 0..6 cycling.
+    fn full_list(newest_kind: u8) -> Vec<(u64, u8)> {
+        let mut list = vec![(1100, newest_kind)];
+        list.extend((1..100).map(|i| (1100 - i as u64, (i % 7) as u8)));
+        list
+    }
+
+    #[test]
+    fn a_failed_clock_gets_one_kind0_record_on_top_and_the_last_of_100_drops() {
+        let mut home = Owner::new();
+        let list = full_list(6);
+        home.load(&list, PANDO_ID);
+        let owner = home.address();
+        assert_eq!(unsafe { add_clean_record(owner, Some(5_000)) }.unwrap(), Some(6));
+        assert_eq!(record(&mut home, 0), (5_000, 0));
+        for i in 1..100 {
+            assert_eq!(record(&mut home, i), list[i - 1], "record {i}");
+        }
+        assert_eq!(home.newest().2, PANDO_ID, "the data id stays");
+        // Padding of the new record is clean, as a native record's.
+        assert!(home.bytes()[RECORDS + 9..RECORDS + 16].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn the_new_record_is_always_newer_than_the_disconnect() {
+        for user in [None, Some(10), Some(1100)] {
+            let mut home = Owner::new();
+            home.load(&[(1100, 5), (900, 0)], PANDO_ID);
+            assert_eq!(unsafe { add_clean_record(home.address(), user) }.unwrap(), Some(5));
+            assert_eq!(record(&mut home, 0), (1101, 0), "user clock {user:?}");
+            assert_eq!(record(&mut home, 1), (1100, 5));
+        }
+    }
+
+    #[test]
+    fn nothing_is_added_when_the_newest_record_is_not_a_disconnect_or_the_owner_is_busy() {
+        for newest in [0u8, 7] {
+            let mut home = Owner::new();
+            home.load(&[(1100, newest), (900, 6)], PANDO_ID);
+            let before = home.history();
+            assert_eq!(unsafe { add_clean_record(home.address(), Some(5_000)) }.unwrap(), None);
+            assert_eq!(home.history(), before);
+        }
+        let mut empty = Owner::new();
+        assert_eq!(unsafe { add_clean_record(empty.address(), Some(5_000)) }.unwrap(), None);
+        let mut busy = Owner::new();
+        busy.load(&[(1100, 6)], PANDO_ID);
+        busy.set_busy(2);
+        let before = busy.history();
+        assert_eq!(
+            unsafe { add_clean_record(busy.address(), Some(5_000)) }.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(busy.history(), before);
+    }
+
+    /// The game and SSC around one Online entry, with the network clock failing:
+    /// login state 14 loads the service's list when the data id is 0 (.1704db0 / .16ff350),
+    /// raises the notice when the newest record is kind 5 or 6 (.16823c0), the game's own
+    /// kind-0 append fails (.17051cc), and SSC's worker adds the record. Returns the notice.
+    fn online_entry(home: &mut Owner, server: &[(u64, u8)], id: u64) -> bool {
+        if home.newest().2 == 0 {
+            home.load(server, id);
+        }
+        let notice = matches!(home.newest().1, 5 | 6) && home.newest().0 != 0;
+        if notice {
+            assert!(unsafe { add_clean_record(home.address(), Some(5_000)) }.unwrap().is_some());
+        }
+        notice
+    }
+
+    /// One private visit as SSC lends it: from the kept block of this service, if any; kept
+    /// again at the return when it started from one or SSC added a record in it.
+    fn visit(
+        home: &mut Owner,
+        keep: &super::super::HistoryKeeping,
+        service: u64,
+        entries: usize,
+        server: &[(u64, u8)],
+        id: u64,
+    ) -> usize {
+        const SCOPE: [u8; 32] = [4; 32];
+        let owner = home.address();
+        let mut saved = OrdinaryRatings::new();
+        // The save hook's side lends straight from the kept slot, if there is one.
+        keep.claim(9, service, SCOPE, |kept| unsafe { saved.lend_from(9, owner, kept) }).unwrap();
+        let mut notices = 0;
+        for _ in 0..entries {
+            if online_entry(home, server, id) {
+                notices += 1;
+                // The worker, after it added the record: it makes the slot.
+                keep.mark_added(9);
+            }
+        }
+        // The save hook's side copies the live block straight into the slot.
+        keep.retire(9, |block| unsafe { saved.return_keeping(9, owner, block) }).unwrap();
+        notices
+    }
+
+    const PANDO: u64 = 2;
+    const OPENSMASH: u64 = 4;
+
+    #[test]
+    fn out_and_in_three_times_on_one_service_shows_one_notice() {
+        let keep = super::super::HistoryKeeping::new();
+        let mut home = Owner::new();
+        let pando = [(1100, 6), (900, 0)];
+        // Back to Main and in again inside one visit, then three separate visits.
+        assert_eq!(visit(&mut home, &keep, PANDO, 3, &pando, PANDO_ID), 1);
+        for _ in 0..3 {
+            assert_eq!(visit(&mut home, &keep, PANDO, 1, &pando, PANDO_ID), 0);
+        }
+    }
+
+    #[test]
+    fn a_switch_to_another_private_service_and_back_shows_no_second_notice() {
+        let keep = super::super::HistoryKeeping::new();
+        let mut home = Owner::new();
+        let pando = [(1100, 6), (900, 0)];
+        let opensmash = [(700, 0)];
+        let mut notices = 0;
+        for _ in 0..3 {
+            notices += visit(&mut home, &keep, PANDO, 1, &pando, PANDO_ID);
+            notices += visit(&mut home, &keep, OPENSMASH, 1, &opensmash, OPENSMASH_ID);
+        }
+        assert_eq!(notices, 1);
+        // OpenSmash never saw Pando's records: nothing of OpenSmash was kept at all.
+        assert!(keep.kept(OPENSMASH, &[4; 32]).is_none());
+    }
+
+    #[test]
+    fn a_new_disconnect_after_that_shows_one_more_notice() {
+        let keep = super::super::HistoryKeeping::new();
+        let mut home = Owner::new();
+        let pando = [(1100, 6), (900, 0)];
+        assert_eq!(visit(&mut home, &keep, PANDO, 1, &pando, PANDO_ID), 1);
+        // A new disconnect record lands in Pando's block (other time), then the entries go on.
+        let owner = home.address();
+        let mut saved = OrdinaryRatings::new();
+        let kept = keep.kept(PANDO, &[4; 32]).unwrap();
+        unsafe { saved.lend_from(9, owner, Some(&kept)) }.unwrap();
+        let mut block = *kept;
+        block.copy_within(..99 * 16, 16);
+        block[..16].fill(0);
+        block[..8].copy_from_slice(&6_000u64.to_le_bytes());
+        block[8] = 6;
+        home.bytes()[RECORDS..RECORDS + HISTORY_SIZE].copy_from_slice(&block);
+        let mut notices = 0;
+        for _ in 0..3 {
+            notices += usize::from(online_entry(&mut home, &pando, PANDO_ID));
+        }
+        assert_eq!(notices, 1);
+        assert_eq!(record(&mut home, 0), (6_001, 0));
+        unsafe { saved.return_lent(9, owner) }.unwrap();
+    }
+
+    #[test]
+    fn nintendo_keeps_its_own_history_through_all_of_it() {
+        let keep = super::super::HistoryKeeping::new();
+        let mut home = Owner::new();
+        home.load(&[(500, 6), (400, 0)], NINTENDO_ID);
+        let before = home.history();
+        for _ in 0..2 {
+            visit(&mut home, &keep, PANDO, 2, &[(1100, 6)], PANDO_ID);
+            assert_eq!(home.history(), before);
+        }
+        assert_eq!(home.newest(), (500, 6, NINTENDO_ID));
+    }
+
+    #[test]
+    fn the_added_record_stays_with_its_service_when_the_visit_switches_away() {
+        let mut home = Owner::new();
+        home.load(&[(500, 6), (400, 0)], NINTENDO_ID);
+        let before = home.history();
+        let owner = home.address();
+        let mut saved = OrdinaryRatings::new();
+        unsafe { saved.lend(7, owner) }.unwrap();
+        home.load(&[(1100, 6)], PANDO_ID); // Pando's list, loaded by the game
+        assert_eq!(unsafe { add_clean_record(owner, Some(5_000)) }.unwrap(), Some(6));
+        unsafe { saved.return_lent(7, owner) }.unwrap();
+        // Home (Nintendo) gets nothing of it, and its own disconnect record is untouched.
+        assert_eq!(home.history(), before);
+        assert_eq!(home.newest(), (500, 6, NINTENDO_ID));
     }
 
     #[test]

@@ -122,7 +122,7 @@ pub(super) fn frame(
                 return;
             }
             // The native queue is locked and empty across both copies.
-            match super::rating::claim(view.binding.service(), &mut view.ordinary_ratings) {
+            match super::rating::claim(view.binding.service(), view.binding.scope(), &mut view.ordinary_ratings) {
                 Ok(visit) => view.rating_visit = visit,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
                 Err(_) => {

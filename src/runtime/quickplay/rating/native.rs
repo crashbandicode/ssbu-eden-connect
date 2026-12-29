@@ -21,19 +21,26 @@ fn stamp(bound: BoundService) -> u64 {
     ((1 + bound.service as u64) << 32) | u64::from(bound.generation.get())
 }
 
+// The kept history blocks and the lent visit. `claim` and `retire` run on the settled Main
+// frame under the save owner (the game's thread): they only try its locks and allocate nothing.
+static KEEPING: HistoryKeeping = HistoryKeeping::new();
+
 // Both operations run on the settled Main frame under the save owner.
 pub(in crate::runtime::quickplay) fn claim(
     bound: BoundService,
+    scope: [u8; 32],
     ordinary: &mut OrdinaryRatings,
 ) -> io::Result<u64> {
     if super::super::preparing_service(u64::from(bound.generation.get())) != Some(bound) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let visit = stamp(bound);
-    JOBS.claim(visit, || {
-        let owner = unsafe { ordinary.claim(base(), visit, BIRTH.load(Acquire)) }?;
-        BIRTH.store(owner, Release);
-        Ok(())
+    KEEPING.claim(visit, bound.service as u64, scope, |kept| {
+        JOBS.claim(visit, || {
+            let owner = unsafe { ordinary.claim(base(), visit, BIRTH.load(Acquire), kept) }?;
+            BIRTH.store(owner, Release);
+            Ok(())
+        })
     })?;
     Ok(visit)
 }
@@ -42,7 +49,12 @@ pub(in crate::runtime::quickplay) fn retire(
     key: u64,
     ordinary: &mut OrdinaryRatings,
 ) -> io::Result<()> {
-    JOBS.retire(key, || unsafe { ordinary.retire(base(), key) })
+    KEEPING.retire(key, |keep| JOBS.retire(key, || unsafe { ordinary.retire(base(), key, keep) }))
+}
+
+/// The worker added a kind-0 record in visit `visit`: keep its block at the return.
+fn mark_added(visit: u64) {
+    KEEPING.mark_added(visit);
 }
 
 #[skyline::hook(offset = 0x1703304, inline)]
@@ -250,6 +262,53 @@ unsafe extern "C" fn ssc_rating_update(
 
 pub(in crate::runtime::quickplay) fn warm() {
     drop(JOBS.visit.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+}
+
+unsafe extern "C" {
+    #[link_name = "_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTimeE"]
+    fn network_clock_now(time: *mut skyline::nn::time::PosixTime) -> u32;
+}
+
+static NOTICE_GATE: std::sync::Mutex<Option<NoticeGate>> = std::sync::Mutex::new(None);
+
+/// Editor worker, every pass. A disconnect notice handed over by the error-queue hook, during a
+/// private visit whose tables are lent: if the network clock call fails, add the kind-0 record
+/// the game's own state 15 could not (one per notice and visit). Never on Nintendo: Nintendo's
+/// visits lend nothing, and the home copy kept for them is never written here.
+pub(in crate::runtime::quickplay) fn repeat_notice() {
+    let notice = NOTICE.take_notice();
+    let Ok(mut slot) = NOTICE_GATE.try_lock() else { return };
+    let gate = slot.get_or_insert_with(NoticeGate::default);
+    if !notice && gate.pending.is_none() {
+        return;
+    }
+    let visit = match super::super::service_scope() {
+        ServiceScope::Private(bound) => Some(stamp(bound)),
+        _ => None,
+    };
+    let owner = BIRTH.load(Acquire);
+    let base = base();
+    let step = gate.step(
+        notice,
+        visit,
+        || {
+            let mut time = skyline::nn::time::PosixTime::default();
+            unsafe { network_clock_now(&mut time) }
+        },
+        || {
+            let mut time = skyline::nn::time::PosixTime::default();
+            (skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut time) == 0).then_some(time.time)
+        },
+        || unsafe { super::live::newest_kind_of(base, owner) },
+        |user| {
+            let visit = visit.ok_or(io::ErrorKind::PermissionDenied)?;
+            JOBS.with_lent(visit, || unsafe { super::live::add_clean_record_idle(base, owner, user) })
+        },
+        &mut |line| crate::runtime::event(line),
+    );
+    if let (NoticeStep::Added, Some(visit)) = (step, visit) {
+        mark_added(visit);
+    }
 }
 
 pub(in crate::runtime::quickplay) fn install() -> bool {

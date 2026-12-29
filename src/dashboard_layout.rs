@@ -34,10 +34,11 @@ pub(crate) const MESSAGE_UNITS: usize = 256;
 /// has. A single pane with a 256-unit reserve (a5e5efd) was never drawn on the boot of
 /// ssc032-int-sf1, while the 96-unit status line of 573e615 was.
 const FORM_STATUS_SIZE:usize=LABEL_SIZE;
-/// The message box's lines: the status line (`eden_form_status`, also the sign-in's lines) and
-/// these four under it.
+/// The message box's lines, each its own plain pane. The status pane (`eden_form_status`) holds
+/// only a sign-in's lines: it is moved and restored by the sign-in, and as a message line its
+/// line went missing (smoke boot aa5df7d).
 pub(crate) const MESSAGE_LINES: usize = 5;
-const MESSAGE_NAMES: [&[u8]; MESSAGE_LINES - 1] = [b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4"];
+const MESSAGE_NAMES: [&[u8]; MESSAGE_LINES] = [b"eden_msg_0", b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4"];
 const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
 
@@ -583,7 +584,7 @@ mod qr_tests {
     #[test]
     fn the_panel_archive_has_room_for_its_qr_and_96_unit_lines() {
         const { assert!(CAPACITY == REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + BACKGROUND_SIZE
-            + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE + LABEL_SIZE * (MESSAGE_LINES - 1) + PICK_ADDED) };
+            + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE + LABEL_SIZE * MESSAGE_LINES + PICK_ADDED) };
         const { assert!((LABEL_SIZE - 168) / 2 == 96) };
         const { assert!(crate::signin_page::LINE_BYTES <= 96) };
         assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
@@ -667,8 +668,35 @@ mod qr_tests {
         let at = at + FORM_STATUS_SIZE;
         row_picture(&mut buffer, at, b"eden_msg_bg", (ROW_X, STATUS_Y), (ROW_WIDTH, STATUS_SIZE.1));
         assert!(buffer[at + 36..at + 44].iter().all(|b| *b == 0), "picture user data");
+    }
+
+    /// Boot ssc032-text-sfB (Surface, aa5df7d), the failing view read from memory: the status pane had
+    /// x 0, width 0, font width 0, and stale heap bytes in its user data (the game copies the
+    /// layout's user data up to its first NUL only). `menu_qr` took a nonzero byte there as "moved"
+    /// and restored a geometry it had never saved (zeros). Its moved state is now its own, kept with
+    /// the pane it moved; nothing reads a pane's user data as a flag.
+    #[test]
+    fn the_sign_in_move_is_not_read_from_pane_user_data() {
         let runtime = include_str!("runtime/dashboard.rs");
-        assert!(runtime.contains("const PANEL_MOVED: usize = 3;"), "the flag lies inside the cleared range");
+        let menu_qr = &runtime[runtime.find("unsafe fn menu_qr(").unwrap()..runtime.find("unsafe fn paint_qr(").unwrap()];
+        assert!(!menu_qr.contains("user_data"), "menu_qr reads or writes pane user data");
+        assert!(menu_qr.contains("MOVED_PANE.load(Relaxed) == status as usize"), "moved means: this pane was moved and saved");
+    }
+
+    /// Smoke boot aa5df7d (Surface): every message's first line was missing, the lines below it
+    /// drawn. The first line was the sign-in's status pane (`eden_form_status`), which the sign-in
+    /// moves and restores (`menu_qr`); the four lines that drew are plain panes. Every message line
+    /// is now its own plain pane; the status pane serves the sign-in only.
+    #[test]
+    fn message_lines_are_plain_panes_not_the_sign_in_status() {
+        let expected: [&[u8]; 5] = [b"eden_msg_0", b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4"];
+        assert_eq!(&MESSAGE_NAMES[..], &expected[..]);
+        let runtime = include_str!("runtime/dashboard.rs");
+        let panes = &runtime[runtime.find("const MESSAGE_PANES").unwrap()..];
+        let panes = &panes[..panes.find(";\n").unwrap()];
+        assert!(!panes.contains("eden_form_status") && panes.contains("c\"eden_msg_0\""), "{panes}");
+        let status = &runtime[runtime.find("unsafe fn paint_status(").unwrap()..runtime.find("unsafe fn draw(root").unwrap()];
+        assert!(!status.contains("Some(status)"), "the status pane carries no message line");
     }
 
     /// Picture 1: the Online tile's banner has no shadow, which drew it twice; the flag word keeps

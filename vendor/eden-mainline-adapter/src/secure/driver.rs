@@ -427,8 +427,8 @@ pub struct SecureRendezvous {
     room_routing: bool,
     creator_links: bool,
     member_admission: bool,
-    /// Nominated members from the member lookup before the visit: the first CANDIDATES (4) distinct filtered
-    /// values (R1316 A, R1320).
+    /// Nominated members from the member lookup before the visit: every distinct filtered value, at most the room's
+    /// other members (R1316 A, R1320, R37). The visit holds four at a time.
     admission_hints: Vec<(SocketAddrV4, u64)>,
     admission_visit: Option<Box<admission_guest::Visit>>,
     admission_creator: Option<Box<super::admission_creator::CreatorAdmission>>,
@@ -2769,7 +2769,7 @@ impl SecureRendezvous {
                 if let Some(visit) = self.admission_visit.as_mut().filter(|visit| visit.epoch == epoch) {
                     visit.offer(value);
                 } else if !self.admission_tried
-                    && self.admission_hints.len() < CANDIDATES
+                    && self.admission_hints.len() < MAX_ROOM_PEERS
                     && !self.admission_hints.contains(&(value, epoch))
                 {
                     self.admission_hints.push((value, epoch));

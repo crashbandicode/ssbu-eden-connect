@@ -210,6 +210,16 @@ impl Jobs {
         Ok(())
     }
 
+    /// Run `write` only while the tables are lent to visit `key`. The visit lock is held
+    /// throughout, so no claim or retire runs beside the write.
+    fn with_lent<T>(&self, key: u64, write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let visit = self.visit.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        if key == 0 || visit.key != key || visit.closing || self.fault.load(Acquire) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        write()
+    }
+
     #[cfg(test)]
     fn start(&self, key: u64) -> bool {
         self.start_checked(key).is_ok()
@@ -414,6 +424,286 @@ impl WriteOutcome {
     }
 }
 
+/// The disconnect notice as the game queues it: error -993, type 6, from login state 14
+/// (.16823c0, return .16823c4). The game ends a repeat of it only by adding a newer kind-0
+/// record (state 15, .1682460), and that append gives up at once when
+/// `nn::time::StandardNetworkSystemClock::GetCurrentTime` fails (.17051cc).
+const NOTICE_CODE: u32 = -993i32 as u32;
+const NOTICE_TYPE: u8 = 6;
+const NOTICE_FROM: usize = 0x16823c4;
+const NOTICE_HELD: u64 = 1 << 63;
+
+/// The word the existing error-queue hook (.167ebf0) hands over: one store, nothing else.
+pub(crate) struct NoticeWord(AtomicUsize);
+
+impl NoticeWord {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// Game hook: store the queued error, its type and the caller's text offset.
+    pub(crate) fn hand_over(&self, code: u32, kind: u8, from: usize) {
+        let word = NOTICE_HELD | u64::from(kind) << 56 | ((from as u64 >> 2) & 0xff_ffff) << 32 | u64::from(code);
+        self.0.store(word as usize, Relaxed);
+    }
+
+    /// Worker: true once for each handed-over disconnect notice.
+    fn take_notice(&self) -> bool {
+        let word = self.0.swap(0, Relaxed) as u64;
+        word & NOTICE_HELD != 0
+            && word as u32 == NOTICE_CODE
+            && (word >> 56) as u8 & 0x7f == NOTICE_TYPE
+            && ((word >> 32) & 0xff_ffff) << 2 == NOTICE_FROM as u64
+    }
+}
+
+// Read and written only by the Switch hook and worker.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+pub(crate) static NOTICE: NoticeWord = NoticeWord::new();
+
+/// What one worker pass did with a notice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoticeStep {
+    Idle,
+    /// Not a private visit with lent tables.
+    Left,
+    /// The network clock works: the game adds kind 0 itself.
+    ClockOk,
+    /// The owner was busy; the clock's answer is kept for the next pass.
+    Waiting,
+    Added,
+    /// The newest record is no longer kind 5 or 6: the game's own append got there.
+    Superseded,
+    Failed,
+}
+
+struct PendingNotice {
+    visit: u64,
+    clock: u32,
+    user: Option<u64>,
+}
+
+/// One kind-0 record per notice, only for a private visit whose tables are lent, only after
+/// the network clock call failed. The clock is asked once per notice.
+#[derive(Default)]
+struct NoticeGate {
+    pending: Option<PendingNotice>,
+}
+
+fn clock_text(result: u32) -> String {
+    format!("{:04}-{:04}", 2000 + (result & 0x1ff), (result >> 9) & 0x1fff)
+}
+
+impl NoticeGate {
+    /// `visit`: the private visit the tables are lent to, if any. `network`: the SDK network
+    /// clock call (0 = it worked). `user`: the user clock. `newest`: the newest record's kind.
+    /// `write`: add the record under the owner rule; `Ok(Some(kind))` added on top of `kind`,
+    /// `Ok(None)` the newest record is no longer 5 or 6.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        notice: bool,
+        visit: Option<u64>,
+        network: impl FnOnce() -> u32,
+        user: impl FnOnce() -> Option<u64>,
+        newest: impl FnOnce() -> Option<u8>,
+        write: impl FnOnce(Option<u64>) -> io::Result<Option<u8>>,
+        line: &mut dyn FnMut(&str),
+    ) -> NoticeStep {
+        if self.pending.as_ref().is_some_and(|p| Some(p.visit) != visit) {
+            self.pending = None; // switched away: nothing is written for the old visit
+        }
+        if notice && self.pending.is_none() {
+            let Some(visit) = visit else { return NoticeStep::Left };
+            let clock = network();
+            if clock == 0 {
+                let kind = newest().map_or_else(|| "none".to_string(), |k| k.to_string());
+                line(&format!("history notice=-993 newest_kind={kind} network_clock=ok action=none"));
+                return NoticeStep::ClockOk;
+            }
+            self.pending = Some(PendingNotice { visit, clock, user: user() });
+        }
+        let Some(pending) = self.pending.take() else { return NoticeStep::Idle };
+        let clock = clock_text(pending.clock);
+        match write(pending.user) {
+            Ok(Some(kind)) => {
+                line(&format!("history notice=-993 newest_kind={kind} network_clock={clock} action=kind0_added"));
+                NoticeStep::Added
+            }
+            Ok(None) => {
+                line(&format!("history notice=-993 newest_kind=other network_clock={clock} action=none"));
+                NoticeStep::Superseded
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.pending = Some(pending);
+                NoticeStep::Waiting
+            }
+            Err(_) => {
+                line(&format!("history notice=-993 network_clock={clock} action=not_added"));
+                NoticeStep::Failed
+            }
+        }
+    }
+}
+
+/// RAM only, for this run of the game. Per private service and account scope: the history
+/// block a visit ended with after SSC added a kind-0 record for a failing network clock (or
+/// after a visit that started from such a block). The next visit of the same service and
+/// account starts from it instead of empty. With its data id set, the game does not load the
+/// service's list again, so the notice that record answered does not come back. A game
+/// restart forgets it. Nothing here is logged.
+pub(crate) struct HistoryKeep {
+    slots: Mutex<Vec<Kept>>,
+}
+
+struct Kept {
+    service: u64,
+    scope: [u8; 32],
+    /// A visit's block was copied in: the next visit starts from it.
+    filled: bool,
+    block: Box<HistoryBlock>,
+}
+
+/// Two private services for each of a console's eight users (the coordinator's word on the
+/// review of c9f6520). Each slot is made only when a visit needs it; the oldest goes first.
+const KEEP_SLOTS: usize = 16;
+
+/// A lock taken or left alone, never waited for: the save hook's side.
+fn try_locked<T>(lock: &Mutex<T>) -> io::Result<std::sync::MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+    }
+}
+
+impl HistoryKeep {
+    pub(crate) const fn new() -> Self {
+        Self { slots: Mutex::new(Vec::new()) }
+    }
+
+    /// Worker only: the slot for this service and account, made now if there is none. The
+    /// only place a slot is allocated, and the only one that waits for the lock.
+    fn reserve(&self, service: u64, scope: &[u8; 32]) {
+        let mut slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slots.iter().any(|k| k.service == service && k.scope == *scope) {
+            return;
+        }
+        if slots.len() >= KEEP_SLOTS {
+            slots.remove(0);
+        }
+        slots.push(Kept { service, scope: *scope, filled: false, block: Box::new([0; live::HISTORY_SIZE]) });
+    }
+
+    /// Save hook's side: `with` the slot of this service and account, if one exists. The lock
+    /// is only tried (WouldBlock: the next frame tries again); nothing is allocated.
+    fn try_slot<T>(
+        &self,
+        service: u64,
+        scope: &[u8; 32],
+        with: impl FnOnce(Option<&mut Kept>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut slots = try_locked(&self.slots)?;
+        with(slots.iter_mut().find(|k| k.service == service && k.scope == *scope))
+    }
+
+    /// The block kept for this service and account (tests).
+    #[cfg(test)]
+    fn find(&self, service: u64, scope: &[u8; 32]) -> Option<Box<HistoryBlock>> {
+        let slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.iter().find(|k| k.filled && k.service == service && k.scope == *scope).map(|k| k.block.clone())
+    }
+}
+
+/// One history block: the 100 records and the data id.
+pub(crate) type HistoryBlock = [u8; live::HISTORY_SIZE];
+
+/// The lent visit, its service and account scope, and whether its history block is to be
+/// kept at its return: it started from a kept block, or SSC added a kind-0 record in it.
+struct LentHistory {
+    visit: u64,
+    service: u64,
+    scope: [u8; 32],
+    keep: bool,
+}
+
+/// The kept blocks and the visit they are lent to. `claim` and `retire` are the save hook's
+/// side (the game's thread, under the game's file mutex); `mark_added` is the worker's.
+pub(crate) struct HistoryKeeping {
+    lent: Mutex<Option<LentHistory>>,
+    kept: HistoryKeep,
+}
+
+impl HistoryKeeping {
+    pub(crate) const fn new() -> Self {
+        Self { lent: Mutex::new(None), kept: HistoryKeep::new() }
+    }
+
+    /// Save hook: lend to `visit`, starting from the block kept for this service and account,
+    /// if any. `attach` does the lend with that block.
+    pub(crate) fn claim(
+        &self,
+        visit: u64,
+        service: u64,
+        scope: [u8; 32],
+        attach: impl FnOnce(Option<&HistoryBlock>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Both locks are only tried, and the lend copies straight from the slot into the live
+        // block: no wait and no allocation on the game's thread.
+        let mut lent = try_locked(&self.lent)?;
+        let keep = self.kept.try_slot(service, &scope, |slot| {
+            let kept = slot.filter(|slot| slot.filled).map(|slot| &*slot.block);
+            attach(kept).map(|()| kept.is_some())
+        })?;
+        *lent = Some(LentHistory { visit, service, scope, keep });
+        Ok(())
+    }
+
+    /// Save hook: return visit `key`'s blocks; `restore` does it and copies the visit's
+    /// history into the block it is given, when the visit's block is to be kept.
+    pub(crate) fn retire(
+        &self,
+        key: u64,
+        restore: impl FnOnce(Option<&mut HistoryBlock>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // As `claim`: tried locks only, and the copy goes straight from the live block into the
+        // slot the worker made (or the one this visit started from).
+        let mut lent = try_locked(&self.lent)?;
+        let kept = lent.as_ref().filter(|l| l.visit == key && l.keep).map(|l| (l.service, l.scope));
+        match kept {
+            Some((service, scope)) => self.kept.try_slot(service, &scope, |slot| match slot {
+                Some(slot) => {
+                    restore(Some(&mut *slot.block))?;
+                    slot.filled = true;
+                    Ok(())
+                }
+                None => restore(None),
+            })?,
+            None => restore(None)?,
+        }
+        if lent.as_ref().is_some_and(|l| l.visit == key) {
+            *lent = None;
+        }
+        Ok(())
+    }
+
+    /// The block kept for this service and account (tests).
+    #[cfg(test)]
+    fn kept(&self, service: u64, scope: &[u8; 32]) -> Option<Box<HistoryBlock>> {
+        self.kept.find(service, scope)
+    }
+
+    /// Worker: a kind-0 record was added in visit `visit`: keep its block at the return. The
+    /// slot it will be copied into is made here, on the worker, so the hook's side finds it.
+    pub(crate) fn mark_added(&self, visit: u64) {
+        let mut lent = self.lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(l) = lent.as_mut().filter(|l| l.visit == visit) {
+            l.keep = true;
+            self.kept.reserve(l.service, &l.scope);
+        }
+    }
+}
+
 #[path = "rating/live.rs"]
 mod live;
 #[cfg(target_os = "switch")]
@@ -421,11 +711,204 @@ pub(super) use live::OrdinaryRatings;
 #[cfg(target_os = "switch")]
 mod native;
 #[cfg(target_os = "switch")]
-pub(super) use native::{claim, install, retire, warm, write_line};
+pub(super) use native::{claim, install, repeat_notice, retire, warm, write_line};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PANDO_VISIT: u64 = (2 << 32) | 7;
+    const CLOCK_MISMATCH: u32 = 116 | 102 << 9; // 2116-0102
+    const OTHER_VISIT: u64 = (3 << 32) | 8;
+
+    /// One gate pass with counted calls; `write` answers with `written`.
+    fn pass(
+        gate: &mut NoticeGate,
+        notice: bool,
+        visit: Option<u64>,
+        clock: u32,
+        written: io::Result<Option<u8>>,
+    ) -> (NoticeStep, [u32; 3], Vec<String>) {
+        let mut calls = [0u32; 3];
+        let mut lines = Vec::new();
+        let mut written = Some(written);
+        let step = {
+            let calls = std::cell::RefCell::new(&mut calls);
+            gate.step(
+                notice,
+                visit,
+                || { calls.borrow_mut()[0] += 1; clock },
+                || { calls.borrow_mut()[1] += 1; Some(5_000) },
+                || Some(6),
+                |user| {
+                    calls.borrow_mut()[2] += 1;
+                    assert_eq!(user, Some(5_000));
+                    written.take().unwrap()
+                },
+                &mut |line| lines.push(line.to_string()),
+            )
+        };
+        (step, calls, lines)
+    }
+
+    #[test]
+    fn the_hook_word_is_the_notice_only_for_minus_993_type_6_from_login_state_14() {
+        let word = NoticeWord::new();
+        assert!(!word.take_notice());
+        word.hand_over(-993i32 as u32, 6, 0x16823c4);
+        assert!(word.take_notice());
+        assert!(!word.take_notice(), "taken once");
+        for (code, kind, from) in [(-992i32 as u32, 6, 0x16823c4), (-993i32 as u32, 2, 0x16823c4), (-993i32 as u32, 6, 0x16823c8)] {
+            word.hand_over(code, kind, from);
+            assert!(!word.take_notice(), "{code:#x} {kind} {from:#x}");
+        }
+    }
+
+    #[test]
+    fn clock_fails_one_record_is_added_and_logged() {
+        let mut gate = NoticeGate::default();
+        let (step, calls, lines) = pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(Some(6)));
+        assert_eq!(step, NoticeStep::Added);
+        assert_eq!(calls, [1, 1, 1]);
+        assert_eq!(lines, ["history notice=-993 newest_kind=6 network_clock=2116-0102 action=kind0_added"]);
+        assert!(lines.iter().all(|l| !l.contains("refus")));
+    }
+
+    #[test]
+    fn clock_works_nothing_is_written() {
+        let mut gate = NoticeGate::default();
+        let (step, calls, lines) = pass(&mut gate, true, Some(PANDO_VISIT), 0, Ok(Some(6)));
+        assert_eq!(step, NoticeStep::ClockOk);
+        assert_eq!(calls, [1, 0, 0]);
+        assert_eq!(lines, ["history notice=-993 newest_kind=6 network_clock=ok action=none"]);
+    }
+
+    #[test]
+    fn nintendo_nothing_not_even_a_clock_call() {
+        let mut gate = NoticeGate::default();
+        let (step, calls, lines) = pass(&mut gate, true, None, CLOCK_MISMATCH, Ok(Some(6)));
+        assert_eq!(step, NoticeStep::Left);
+        assert_eq!(calls, [0, 0, 0]);
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn a_second_notice_in_the_same_visit_is_answered_by_the_record_not_by_a_flag() {
+        let mut gate = NoticeGate::default();
+        assert_eq!(pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(Some(6))).0, NoticeStep::Added);
+        // The newest record is now kind 0: the write finds nothing to answer.
+        let (step, calls, _) = pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(None));
+        assert_eq!(step, NoticeStep::Superseded);
+        assert_eq!(calls, [1, 1, 1]);
+        // A new disconnect in the same visit is answered again.
+        assert_eq!(pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(Some(6))).0, NoticeStep::Added);
+    }
+    #[test]
+    fn the_games_own_append_first_means_no_record() {
+        let mut gate = NoticeGate::default();
+        let (step, _, lines) = pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(None));
+        assert_eq!(step, NoticeStep::Superseded);
+        assert_eq!(lines, ["history notice=-993 newest_kind=other network_clock=2116-0102 action=none"]);
+    }
+
+    #[test]
+    fn a_busy_owner_is_waited_for_without_asking_the_clock_again_and_a_switch_drops_it() {
+        let mut gate = NoticeGate::default();
+        let busy = || Err(io::ErrorKind::WouldBlock.into());
+        assert_eq!(pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, busy()).0, NoticeStep::Waiting);
+        let (step, calls, _) = pass(&mut gate, false, Some(PANDO_VISIT), 0, Ok(Some(6)));
+        assert_eq!(step, NoticeStep::Added);
+        assert_eq!(calls, [0, 0, 1], "the clock is asked once per notice");
+        // Waiting, then the visit switches away: nothing is written for the old visit.
+        let mut gate = NoticeGate::default();
+        assert_eq!(pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, busy()).0, NoticeStep::Waiting);
+        let (step, calls, lines) = pass(&mut gate, false, Some(OTHER_VISIT), CLOCK_MISMATCH, Ok(Some(6)));
+        assert_eq!((step, calls), (NoticeStep::Idle, [0, 0, 0]));
+        assert!(lines.is_empty());
+        let (step, calls, _) = pass(&mut gate, false, None, CLOCK_MISMATCH, Ok(Some(6)));
+        assert_eq!((step, calls), (NoticeStep::Idle, [0, 0, 0]));
+    }
+
+    /// One call of the save hook's side on its own thread: its answer, or None when it had not
+    /// come back after two seconds (it waited for a lock).
+    fn on_the_hook<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = done.send(call()); });
+        wait.recv_timeout(std::time::Duration::from_secs(2)).ok()
+    }
+
+    /// Review of c9f6520: `claim` and `retire` run on the game's thread under the game's file
+    /// mutex. While the worker holds either lock they must come back at once with WouldBlock,
+    /// without lending or returning anything, and go through on the next frame.
+    #[test]
+    fn the_save_hook_never_waits_for_the_worker() {
+        static KEEPING: HistoryKeeping = HistoryKeeping::new();
+        const SCOPE: [u8; 32] = [4; 32];
+        let would_block = |answer: Option<io::Result<bool>>| answer.map(|answer| answer.map_err(|error| error.kind()));
+        let claim = || {
+            let mut ran = false;
+            KEEPING.claim(PANDO_VISIT, 2, SCOPE, |_| { ran = true; Ok(()) }).map(|()| ran)
+        };
+        let retire = || {
+            let mut ran = false;
+            KEEPING.retire(PANDO_VISIT, |_| { ran = true; Ok(()) }).map(|()| ran)
+        };
+        // The worker holds the visit's word (as in `mark_added`).
+        let worker = KEEPING.lent.lock().unwrap();
+        assert_eq!(would_block(on_the_hook(claim)), Some(Err(io::ErrorKind::WouldBlock)), "claim waited for the worker");
+        drop(worker);
+        // The worker holds the slots (as while it makes one).
+        let worker = KEEPING.kept.slots.lock().unwrap();
+        assert_eq!(would_block(on_the_hook(claim)), Some(Err(io::ErrorKind::WouldBlock)), "claim waited for the slots");
+        drop(worker);
+        // The next frame: it goes through.
+        assert_eq!(would_block(on_the_hook(claim)), Some(Ok(true)));
+        KEEPING.mark_added(PANDO_VISIT);
+        let worker = KEEPING.lent.lock().unwrap();
+        assert_eq!(would_block(on_the_hook(retire)), Some(Err(io::ErrorKind::WouldBlock)), "retire waited for the worker");
+        drop(worker);
+        let worker = KEEPING.kept.slots.lock().unwrap();
+        assert_eq!(would_block(on_the_hook(retire)), Some(Err(io::ErrorKind::WouldBlock)), "retire waited for the slots");
+        drop(worker);
+        assert_eq!(would_block(on_the_hook(retire)), Some(Ok(true)));
+    }
+
+    /// A slot is made by the worker and only when a visit needs one; a visit with a working
+    /// clock (nothing added) keeps nothing and makes none.
+    #[test]
+    fn a_slot_is_made_by_the_worker_only_when_a_record_was_added() {
+        let keeping = HistoryKeeping::new();
+        const SCOPE: [u8; 32] = [4; 32];
+        let slots = |keeping: &HistoryKeeping| keeping.kept.slots.lock().unwrap().len();
+        keeping.claim(PANDO_VISIT, 2, SCOPE, |kept| { assert!(kept.is_none()); Ok(()) }).unwrap();
+        keeping.retire(PANDO_VISIT, |keep| { assert!(keep.is_none()); Ok(()) }).unwrap();
+        assert_eq!(slots(&keeping), 0, "a working clock keeps nothing");
+        keeping.claim(PANDO_VISIT, 2, SCOPE, |kept| { assert!(kept.is_none()); Ok(()) }).unwrap();
+        assert_eq!(slots(&keeping), 0, "the hook's side makes no slot");
+        keeping.mark_added(PANDO_VISIT);
+        assert_eq!(slots(&keeping), 1, "the worker made it");
+        keeping.retire(PANDO_VISIT, |keep| { keep.expect("the visit's block is kept")[0] = 7; Ok(()) }).unwrap();
+        // The next visit of the same service and account starts from it; another does not.
+        keeping.claim(OTHER_VISIT, 3, SCOPE, |kept| { assert!(kept.is_none()); Ok(()) }).unwrap();
+        keeping.retire(OTHER_VISIT, |keep| { assert!(keep.is_none()); Ok(()) }).unwrap();
+        keeping.claim(PANDO_VISIT + 1, 2, SCOPE, |kept| { assert_eq!(kept.map(|block| block[0]), Some(7)); Ok(()) }).unwrap();
+        // A return that fails leaves the kept block as it was, and the visit lent.
+        assert!(keeping.retire(PANDO_VISIT + 1, |_| Err(io::ErrorKind::WouldBlock.into())).is_err());
+        keeping.retire(PANDO_VISIT + 1, |keep| { keep.expect("kept again")[0] = 8; Ok(()) }).unwrap();
+        assert_eq!(slots(&keeping), 1);
+    }
+
+    #[test]
+    fn the_lent_write_runs_only_for_the_visit_the_tables_are_lent_to() {
+        let jobs = Jobs::new();
+        let mut ran = 0;
+        assert!(jobs.with_lent(PANDO_VISIT, || { ran += 1; Ok(()) }).is_err(), "nothing lent: Nintendo");
+        jobs.claim(PANDO_VISIT, || Ok(())).unwrap();
+        assert!(jobs.with_lent(OTHER_VISIT, || { ran += 1; Ok(()) }).is_err());
+        assert!(jobs.with_lent(0, || { ran += 1; Ok(()) }).is_err());
+        jobs.with_lent(PANDO_VISIT, || { ran += 1; Ok(()) }).unwrap();
+        assert_eq!(ran, 1);
+    }
 
     #[test]
     fn start_names_the_first_refusing_condition_in_order() {
