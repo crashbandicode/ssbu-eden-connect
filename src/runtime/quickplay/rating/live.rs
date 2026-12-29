@@ -88,6 +88,38 @@ impl OrdinaryRatings {
         self.generation = 0;
         Ok(())
     }
+
+    /// Lend the owner's per-service blocks to visit `key`. The caller holds the owner idle.
+    unsafe fn lend(&mut self, key: u64, owner: usize) -> io::Result<()> {
+        let table = unsafe { owner_table(owner) }?;
+        self.take(key, owner, table)
+    }
+
+    /// Return the home blocks the visit `key` borrowed.
+    unsafe fn return_lent(&mut self, key: u64, owner: usize) -> io::Result<()> {
+        let table = unsafe { owner_table(owner) }?;
+        self.give_back(key, owner, table)
+    }
+}
+
+const BUSY_AT: usize = 0x10;
+const TABLE_AT: usize = 0xc0;
+
+/// The native busy word: set by every DataStore job the owner starts (.1704eec, .1705b94)
+/// and cleared by its callback only after the callback's last write (.16ff524, .16ffe70, .16ffeb8).
+unsafe fn owner_idle(owner: usize) -> io::Result<()> {
+    if owner == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    if unsafe { ((owner + BUSY_AT) as *const u32).read_volatile() } != 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(())
+}
+
+unsafe fn owner_table<'a>(owner: usize) -> io::Result<&'a mut [u8; TABLE_SIZE]> {
+    unsafe { owner_idle(owner) }?;
+    Ok(unsafe { &mut *((owner + TABLE_AT) as *mut [u8; TABLE_SIZE]) })
 }
 
 unsafe fn reset_reply(ctx: usize) {
@@ -291,7 +323,7 @@ mod game {
                         // A still-connected previous DataStore client has not retired.
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
-                    self.take(key, owner, &mut *((owner + 0xc0) as *mut [u8; TABLE_SIZE]))?;
+                    self.lend(key, owner)?;
                     self.take_reply(ctx, epoch);
                     Ok(owner)
                 })
@@ -305,7 +337,7 @@ mod game {
                     if ctx != 0 && load(ctx, 0) != 0 {
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
-                    self.give_back(key, owner, &mut *((owner + 0xc0) as *mut [u8; TABLE_SIZE]))?;
+                    self.return_lent(key, owner)?;
                     self.return_reply(ctx, disposition);
                     Ok(())
                 })
@@ -415,6 +447,130 @@ mod tests {
         saved.give_back(7, 16, &mut native).unwrap();
         assert_eq!(native, original);
         assert!(saved.table.iter().all(|&byte| byte == 0));
+    }
+
+    // The owner's penalty history: 100 records of {u64 time, u8 kind} 16 bytes apart at +0xd30,
+    // and the DataStore data id at +0x1370 (.16ff350 fills both, .1705170 appends, .1682300 reads).
+    const RECORDS: usize = 0xd30;
+    const DATA_ID: usize = 0x1370;
+    const OWNER_LEN: usize = 0x1380;
+
+    struct Owner(Vec<u64>);
+
+    impl Owner {
+        fn new() -> Self {
+            Self(vec![0; OWNER_LEN / 8])
+        }
+        fn address(&mut self) -> usize {
+            self.0.as_mut_ptr() as usize
+        }
+        fn bytes(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), OWNER_LEN) }
+        }
+        /// What the native loader callback leaves: downloaded records and the object's id.
+        fn load(&mut self, records: &[(u64, u8)], id: u64) {
+            for (i, (time, kind)) in records.iter().enumerate() {
+                let at = RECORDS + i * 16;
+                self.bytes()[at..at + 8].copy_from_slice(&time.to_le_bytes());
+                self.bytes()[at + 8] = *kind;
+            }
+            self.bytes()[DATA_ID..DATA_ID + 8].copy_from_slice(&id.to_le_bytes());
+        }
+        /// The newest record as login state 14 reads it, and the id the next upload targets.
+        fn newest(&mut self) -> (u64, u8, u64) {
+            let b = self.bytes();
+            (
+                u64::from_le_bytes(b[RECORDS..RECORDS + 8].try_into().unwrap()),
+                b[RECORDS + 8],
+                u64::from_le_bytes(b[DATA_ID..DATA_ID + 8].try_into().unwrap()),
+            )
+        }
+        fn history(&mut self) -> Vec<u8> {
+            self.bytes()[RECORDS..DATA_ID + 8].to_vec()
+        }
+        fn set_busy(&mut self, busy: u32) {
+            self.bytes()[0x10..0x14].copy_from_slice(&busy.to_le_bytes());
+        }
+    }
+
+    const NINTENDO_ID: u64 = 0x4e1;
+    const PANDO_ID: u64 = 0x9a;
+    const OPENSMASH_ID: u64 = 0x05;
+
+    #[test]
+    fn nintendo_history_stays_home_while_pando_visits_and_appends() {
+        let mut home = Owner::new();
+        home.load(&[(500, 6), (400, 0)], NINTENDO_ID);
+        let before = home.history();
+        let owner = home.address();
+        let mut saved = OrdinaryRatings::new();
+        unsafe { saved.lend(7, owner) }.unwrap();
+        // Entry: empty history and id 0, so the loader fetches Pando's own object.
+        assert_eq!(home.newest(), (0, 0, 0));
+        assert!(home.history().iter().all(|&b| b == 0));
+        home.load(&[(900, 0)], PANDO_ID);
+        home.load(&[(950, 6), (900, 0)], PANDO_ID); // an append on Pando, uploaded under Pando's id
+        unsafe { saved.return_lent(7, owner) }.unwrap();
+        assert_eq!(home.history(), before);
+        assert_eq!(home.newest(), (500, 6, NINTENDO_ID));
+    }
+
+    #[test]
+    fn pando_history_never_reaches_nintendo_and_is_fetched_again_next_visit() {
+        let mut home = Owner::new(); // Nintendo never loaded in this boot
+        let owner = home.address();
+        let mut saved = OrdinaryRatings::new();
+        unsafe { saved.lend(7, owner) }.unwrap();
+        home.load(&[(950, 6)], PANDO_ID);
+        unsafe { saved.return_lent(7, owner) }.unwrap();
+        // Home: empty and id 0, so a Nintendo login fetches its own and appends never target Pando's id.
+        assert_eq!(home.newest(), (0, 0, 0));
+        assert!(home.history().iter().all(|&b| b == 0));
+        unsafe { saved.lend(8, owner) }.unwrap();
+        assert_eq!(home.newest(), (0, 0, 0), "the next Pando visit reloads from Pando");
+        unsafe { saved.return_lent(8, owner) }.unwrap();
+    }
+
+    #[test]
+    fn opensmash_visit_after_pando_starts_from_its_own_empty_history() {
+        let mut home = Owner::new();
+        home.load(&[(100, 0)], NINTENDO_ID);
+        let before = home.history();
+        let owner = home.address();
+        let mut saved = OrdinaryRatings::new();
+        unsafe { saved.lend(7, owner) }.unwrap();
+        home.load(&[(950, 5)], PANDO_ID);
+        unsafe { saved.return_lent(7, owner) }.unwrap();
+        unsafe { saved.lend(9, owner) }.unwrap();
+        assert_eq!(home.newest(), (0, 0, 0));
+        home.load(&[(990, 0)], OPENSMASH_ID);
+        unsafe { saved.return_lent(9, owner) }.unwrap();
+        assert_eq!(home.history(), before);
+    }
+
+    #[test]
+    fn a_job_in_flight_holds_the_switch_until_its_callback_has_written_and_cleared() {
+        let mut home = Owner::new();
+        home.load(&[(500, 6)], NINTENDO_ID);
+        let before = home.history();
+        let owner = home.address();
+        let mut saved = OrdinaryRatings::new();
+        // A home loader or upload still running: nothing is lent.
+        home.set_busy(3);
+        assert_eq!(unsafe { saved.lend(7, owner) }.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(home.history(), before);
+        home.set_busy(0);
+        unsafe { saved.lend(7, owner) }.unwrap();
+        // A visit's upload still running at exit: its callback lands in the visit's block first.
+        home.set_busy(4);
+        assert_eq!(
+            unsafe { saved.return_lent(7, owner) }.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        home.load(&[(960, 6)], PANDO_ID); // .16ffe60 stores the new id, then clears the busy word
+        home.set_busy(0);
+        unsafe { saved.return_lent(7, owner) }.unwrap();
+        assert_eq!(home.history(), before);
     }
 
     #[test]
