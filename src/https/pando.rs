@@ -130,6 +130,32 @@ impl Drop for Import {
     fn drop(&mut self) { super::wipe(&mut self.code); }
 }
 
+/// Random bytes one phone sign-in takes: 48 for the PKCE verifier, 24 for the state.
+pub(crate) const SIGN_IN_RANDOM: usize = 72;
+
+/// RED STUB (replaced by the implementation commit).
+pub(crate) fn challenge(_verifier: &[u8]) -> [u8; 43] { [0; 43] }
+
+/// RED STUB (replaced by the implementation commit).
+pub(crate) enum Returned { Code(Scratch), Denied }
+
+/// RED STUB (replaced by the implementation commit).
+pub(crate) struct SignIn { deadline: std::time::Instant }
+
+impl SignIn {
+    pub(crate) fn new(random: &mut [u8; SIGN_IN_RANDOM], _port: u16, now: std::time::Instant) -> io::Result<Self> {
+        super::wipe(random);
+        Ok(Self { deadline: now })
+    }
+    pub(crate) fn deadline(&self) -> std::time::Instant { self.deadline }
+    pub(crate) fn link(&self) -> Scratch { Scratch::concat(&[]) }
+    pub(crate) fn take(&mut self, _pasted: &[u8], _now: std::time::Instant) -> io::Result<Returned> { Err(invalid()) }
+    pub(crate) fn token_request(&self, _code: &Scratch, _device: &[u8; 32]) -> io::Result<Scratch> { Err(invalid()) }
+}
+
+/// RED STUB (replaced by the implementation commit).
+pub(crate) fn token_answer(_response: &io::Result<super::Response>) -> io::Result<Scratch> { Err(invalid()) }
+
 /// SSBU's title id, as `POST /api/game-token` wants it: 16 lowercase hex characters.
 pub(crate) const TITLE_ID: &str = "01006a800016e000";
 /// The longest game proof and the longest lifetime taken.

@@ -132,56 +132,229 @@ fn one_providers_record_never_opens_as_the_others() {
     fs::remove_dir_all(opensmash).unwrap();
 }
 
+// The phone sign-in (Ruling 1252). The fixture's random bytes are 0, 1, ..., 71: the verifier
+// is base64url of the first 48, the state of the last 24 (values computed with Python's
+// base64.urlsafe_b64encode and hashlib.sha256, outside this crate).
+const VERIFIER: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v";
+const STATE: &str = "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZH";
+const CHALLENGE: &str = "kLfxiTSrox_ke7yPyjvQYBZ97Vxt2KfwU9deyoPONcI";
+const CODE: &str = "fixture-code_0123456789.abcdefghijklmnopqrs~";
+
+fn fixture_sign_in(port: u16, now: std::time::Instant) -> io::Result<SignIn> {
+    let mut random = [0u8; SIGN_IN_RANDOM];
+    for (i, b) in random.iter_mut().enumerate() { *b = i as u8; }
+    let sign_in = SignIn::new(&mut random, port, now);
+    assert_eq!(random, [0; SIGN_IN_RANDOM], "the random bytes are wiped");
+    sign_in
+}
+
+fn returned(port: u16, query: &str) -> String { format!("http://127.0.0.1:{port}/callback?{query}") }
+
 #[test]
-fn an_import_is_taken_once_only_for_its_own_code_and_only_within_five_minutes() {
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
-    let mut attempt = Import::new(*b"acdefhjk", DEVICE, start);
-    assert_eq!(attempt.deadline(), start + Duration::from_secs(300));
-    for bad in [
-        &b"pando1:acdefhjm:fixture-bearer-aaaaaaaaaaaaaaaa"[..], // another attempt's code
-        b"pando1:acdefhj:fixture-bearer-aaaaaaaaaaaaaaaa",
-        b"pando2:acdefhjk:fixture-bearer-aaaaaaaaaaaaaaaa",
-        b"pando1:acdefhjk:short",
-        b"pando1:acdefhjk",
-        b"fixture-bearer-aaaaaaaaaaaaaaaa",
-    ] {
-        assert_eq!(attempt.take(bad, start).err().map(|e| e.kind()).unwrap(), io::ErrorKind::InvalidData, "{bad:?}");
-    }
-    // A bearer may itself hold colons; only the first two separate fields.
-    let saved = attempt.take(b"pando1:acdefhjk:fixture:bearer:aaaaaaaaaaaaaaaa", start + Duration::from_secs(299)).unwrap();
-    assert_eq!(Session::parse(saved.bytes()).unwrap().bearer, b"fixture:bearer:aaaaaaaaaaaaaaaa");
-    assert_eq!(attempt.take(b"pando1:acdefhjk:fixture-bearer-aaaaaaaaaaaaaaaa", start).err().map(|e| e.kind()).unwrap(),
-               io::ErrorKind::AlreadyExists, "single use");
-    let mut late = Import::new(*b"acdefhjk", DEVICE, start);
-    assert_eq!(late.take(b"pando1:acdefhjk:fixture-bearer-aaaaaaaaaaaaaaaa", start + IMPORT_LIMIT).err().map(|e| e.kind()).unwrap(),
-               io::ErrorKind::TimedOut);
+fn the_pkce_challenge_is_rfc_7636s() {
+    // RFC 7636 Appendix B.
+    assert_eq!(&challenge(b"dBjftJeZ4CVP-mJ92IVb8hmjxi4qmRMjqiR2mGLYI8E"), b"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
 }
 
 #[test]
-fn the_emulator_handoff_takes_the_helpers_file_once_and_saves_the_session() {
-    use crate::https::handoff::{self, PANDO_CODE, PANDO_RETURN};
-    let dir = root("handoff");
-    let store_root = dir.join("pando");
-    fs::create_dir_all(&dir).unwrap();
-    let mut attempt = Import::new(*b"wxvtrpnm", DEVICE, std::time::Instant::now());
-    // What the seat writes for the helper: the code and the seat's device id.
-    fs::write(dir.join(PANDO_CODE), [&attempt.code()[..], b" ", attempt.device(), b"\n"].concat()).unwrap();
-    assert!(handoff::consume_named(&dir, PANDO_RETURN).unwrap().is_none());
-    // What the helper writes: the import and a line end.
-    fs::write(dir.join(PANDO_RETURN), b"pando1:wxvtrpnm:fixture-bearer-aaaaaaaaaaaaaaaa\n").unwrap();
-    let raw = handoff::consume_named(&dir, PANDO_RETURN).unwrap().unwrap();
-    assert!(!dir.join(PANDO_RETURN).exists(), "read once");
-    let import = raw.bytes().trim_ascii_end();
-    let value = attempt.take(import, std::time::Instant::now()).unwrap();
+fn the_sign_in_link_is_pandos_connect_page_with_pkce_and_a_loopback_redirect() {
+    let now = std::time::Instant::now();
+    let sign_in = fixture_sign_in(50000, now).unwrap();
+    assert_eq!(std::str::from_utf8(sign_in.link().bytes()).unwrap(), format!(
+        "https://pandoproject.net/connect?client_id=oe_q7Lm2Vx9Tc4R\
+         &redirect_uri=http%3A%2F%2F127.0.0.1%3A50000%2Fcallback&state={STATE}\
+         &code_challenge={CHALLENGE}&code_challenge_method=S256"));
+    // The same limit as OpenSmash's sign-in attempt.
+    assert_eq!(sign_in.deadline(), now + std::time::Duration::from_secs(600));
+    // The redirect port is a dynamic one; nothing listens there.
+    for port in [0, 80, 1024, 49151] {
+        assert!(fixture_sign_in(port, now).is_err(), "{port}");
+    }
+    assert!(fixture_sign_in(49152, now).is_ok() && fixture_sign_in(65535, now).is_ok());
+}
+
+/// The fake account server: one HTTP/1.1 exchange on a loopback socket. It records the request
+/// and answers `reply`; the seat's side parses the answer with the crate's own reader.
+fn fake_account_server(request: &[u8], reply: &'static [u8]) -> (Vec<u8>, io::Result<Response>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0; 4096];
+        // The head, then exactly Content-Length body bytes.
+        loop {
+            let n = peer.read(&mut buf).unwrap();
+            seen.extend_from_slice(&buf[..n]);
+            if let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&seen[..end]).unwrap();
+                let length = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map_or(0, |n| n.parse().unwrap());
+                if seen.len() >= end + 4 + length { break; }
+            }
+            assert_ne!(n, 0, "the request ended early");
+        }
+        peer.write_all(reply).unwrap();
+        seen
+    });
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.write_all(request).unwrap();
+    let response = crate::https::response(&mut stream);
+    (server.join().unwrap(), response)
+}
+
+const TOKEN_REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 188\r\nConnection: close\r\n\r\n\
+{\"access_token\":\"fixture-bearer-aaaaaaaaaaaaaaaa\",\"token_type\":\"Bearer\",\"scope\":\"profile friends presence\",\
+\"account\":{\"pid\":1234567,\"username\":\"fixture\",\"country\":\"US\",\"avatar_version\":0}}";
+
+#[test]
+fn a_pasted_pando_return_address_signs_in_through_a_fake_account_server() {
+    use crate::https::lan_page;
+    use std::cell::RefCell;
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let root = root("phone");
+    // The page the phone opens on the console's LAN address (here loopback), as OpenSmash's.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let SocketAddr::V4(addr) = listener.local_addr().unwrap() else { unreachable!() };
+    let port = 50000;
+    let (shown_tx, shown) = mpsc::channel();
+    let phone = std::thread::spawn(move || {
+        let line: String = shown.recv_timeout(Duration::from_secs(5)).unwrap();
+        let authority = line.rsplit("http://").next().unwrap().strip_suffix("/acdefhjk").unwrap().to_owned();
+        let mut get = TcpStream::connect(&authority).unwrap();
+        write!(get, "GET /acdefhjk HTTP/1.1\r\nHost: {authority}\r\n\r\n").unwrap();
+        let mut page = String::new();
+        get.read_to_string(&mut page).unwrap();
+        // The Sign in link is Pando's connect page; `&` is escaped for the attribute.
+        assert!(page.contains(&format!("href='https://pandoproject.net/connect?client_id=oe_q7Lm2Vx9Tc4R&amp;redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fcallback&amp;state={STATE}&amp;code_challenge={CHALLENGE}&amp;code_challenge_method=S256'>Sign in</a>")), "{page}");
+        // What the phone shows after Allow: the loopback address that does not load. Pasted.
+        let body = format!("result={}\r\n", returned(port, &format!("code={CODE}&state={STATE}")));
+        let mut post = TcpStream::connect(&authority).unwrap();
+        write!(post, "POST /acdefhjk HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{authority}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = Vec::new();
+        post.read_to_end(&mut answer).unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 200 OK"));
+    });
+    let sign_in = RefCell::new(fixture_sign_in(port, Instant::now()).unwrap());
+    let link = sign_in.borrow().link();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let code = lan_page::receive(
+        addr,
+        move || { let (s, _) = listener.accept()?; s.set_nonblocking(true)?; Ok(s) },
+        "/acdefhjk", link.bytes(),
+        || if Instant::now() < deadline { Ok(()) } else { Err(io::ErrorKind::TimedOut.into()) },
+        |line| shown_tx.send(line.to_owned()).unwrap(),
+        |raw| sign_in.borrow_mut().take(raw, Instant::now()),
+    ).unwrap();
+    phone.join().unwrap();
+    let Returned::Code(code) = code else { panic!("a code was pasted") };
+    assert_eq!(code.bytes(), CODE.as_bytes());
+    // The exchange: the exact form body, to the pinned account origin.
+    let q = sign_in.borrow().token_request(&code, &DEVICE).unwrap();
+    let body = format!("grant_type=authorization_code&code={CODE}&client_id=oe_q7Lm2Vx9Tc4R\
+        &redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fcallback&code_verifier={VERIFIER}\
+        &device_id=0123456789abcdef0123456789abcdef&device_name=Smash+Switch+Connect");
+    let expected = format!("POST /api/oauth/token HTTP/1.1\r\nHost: pandoproject.net\r\nConnection: close\r\n\
+        Accept-Encoding: identity\r\nAccept: application/json\r\nUser-Agent: SmashSwitchConnect/{}\r\n\
+        Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}", env!("CARGO_PKG_VERSION"), body.len());
+    let (seen, response) = fake_account_server(q.bytes(), TOKEN_REPLY);
+    assert_eq!(std::str::from_utf8(&seen).unwrap(), expected);
+    let bearer = token_answer(&response).unwrap();
+    assert_eq!(bearer.bytes(), BEARER_A);
+    // Saved as today: sealed, the seat's device id with it, read again after a restart.
+    let value = Session { origin: ORIGIN.as_bytes(), device: &DEVICE, bearer: bearer.bytes() }.encode().unwrap();
     let mut store = Store::<store::Pando>::default();
-    store.rotated(&store_root, store.generation(), value.bytes()).unwrap();
-    handoff::clear(&dir).unwrap();
-    assert!(!dir.join(PANDO_CODE).exists());
-    let reloaded = Store::<store::Pando>::default().load(&store_root).unwrap().unwrap();
-    assert_eq!(Session::parse(reloaded.bytes()).unwrap().bearer, BEARER_A);
-    assert_eq!(Session::parse(reloaded.bytes()).unwrap().device, &DEVICE[..], "the device id is kept with the session");
-    fs::remove_dir_all(dir).unwrap();
+    store.rotated(&root, store.generation(), value.bytes()).unwrap();
+    let reloaded = Store::<store::Pando>::default().load(&root).unwrap().unwrap();
+    let session = Session::parse(reloaded.bytes()).unwrap();
+    assert_eq!((session.device, session.bearer), (&DEVICE[..], BEARER_A));
+    // One answer is taken once.
+    let again = returned(port, &format!("code={CODE}&state={STATE}"));
+    assert_eq!(sign_in.borrow_mut().take(again.as_bytes(), Instant::now()).err().unwrap().kind(), io::ErrorKind::AlreadyExists);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wrong_state_port_or_path_second_use_denied_late_and_malformed_returns_are_refused() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let port = 50000;
+    let ok = format!("code={CODE}&state={STATE}");
+    let other_state = "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZI";
+    let wrong = [
+        returned(port, &format!("code={CODE}&state={other_state}")),
+        returned(port, &format!("code={CODE}&state={}", &STATE[..31])),
+        returned(port, &format!("code={CODE}")),
+        returned(port, &format!("code={CODE}&state={STATE}&state={STATE}")),
+        returned(port, &format!("code={CODE}&code={CODE}&state={STATE}")),
+        returned(port, &format!("code=&state={STATE}")),
+        returned(port, &format!("code={}&state={STATE}", "a".repeat(513))),
+        returned(port, &format!("code=a%20b&state={STATE}")),
+        returned(port, &format!("code=a+b&state={STATE}")),
+        returned(port, &format!("state={STATE}")),
+        returned(port, &format!("code={CODE}&error=access_denied&state={STATE}")),
+        returned(port, &format!("error=access_denied&state={other_state}")),
+        format!("{}#x", returned(port, &ok)),
+        format!("{}\0", returned(port, &ok)),
+        returned(50001, &ok),
+        format!("http://127.0.0.1:{port}/callbac?{ok}"),
+        format!("http://127.0.0.1:{port}/callback/?{ok}"),
+        format!("https://127.0.0.1:{port}/callback?{ok}"),
+        format!("http://localhost:{port}/callback?{ok}"),
+        format!("http://127.0.0.2:{port}/callback?{ok}"),
+        format!("http://127.0.0.1:{port}/callback"),
+        format!("http://127.0.0.1:{port}/callback?{ok}&{}", "x".repeat(8192)),
+        ok.clone(),
+        String::new(),
+    ];
+    let mut sign_in = fixture_sign_in(port, now).unwrap();
+    for bad in &wrong {
+        // A wrong paste leaves the attempt open (the page counts it).
+        assert_eq!(sign_in.take(bad.as_bytes(), now).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData), "{bad:?}");
+    }
+    // Clipboard whitespace and parameters Pando may add are accepted (RFC 6749 4.1.2).
+    let taken = sign_in.take(format!(" {}\n", returned(port, &format!("iss=https%3A%2F%2Fpandoproject.net&{ok}&extra"))).as_bytes(), now).unwrap();
+    assert!(matches!(&taken, Returned::Code(code) if code.bytes() == CODE.as_bytes()));
+    // Second use.
+    assert_eq!(sign_in.take(returned(port, &ok).as_bytes(), now).err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
+    // Denied: the attempt ends, once.
+    let mut denied = fixture_sign_in(port, now).unwrap();
+    assert!(matches!(denied.take(returned(port, &format!("error=access_denied&state={STATE}")).as_bytes(), now), Ok(Returned::Denied)));
+    assert_eq!(denied.take(returned(port, &ok).as_bytes(), now).err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
+    // Too late.
+    let mut late = fixture_sign_in(port, now).unwrap();
+    assert_eq!(late.take(returned(port, &ok).as_bytes(), now + Duration::from_secs(600)).err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn the_token_answer_needs_a_200_json_bearer_and_a_nonzero_account() {
+    let good = r#"{"access_token":"fixture-bearer-aaaaaaaaaaaaaaaa","token_type":"Bearer","account":{"pid":7}}"#;
+    assert_eq!(token_answer(&reply(200, good)).unwrap().bytes(), BEARER_A);
+    for (status, body) in [
+        (200, r#"{"access_token":"fixture-bearer-aaaaaaaaaaaaaaaa","account":{"pid":0}}"#),
+        (200, r#"{"access_token":"fixture-bearer-aaaaaaaaaaaaaaaa","account":{"pid":"7"}}"#),
+        (200, r#"{"access_token":"fixture-bearer-aaaaaaaaaaaaaaaa","account":{"pid":-7}}"#),
+        (200, r#"{"access_token":"fixture-bearer-aaaaaaaaaaaaaaaa","account":7}"#),
+        (200, r#"{"access_token":"fixture-bearer-aaaaaaaaaaaaaaaa"}"#),
+        (200, r#"{"access_token":"short","account":{"pid":7}}"#),
+        (200, r#"{"access_token":"fixture bearer aaaaaaaaaaaaaaaa","account":{"pid":7}}"#),
+        (200, r#"{"access_token":7,"account":{"pid":7}}"#),
+        (200, r#"{"account":{"pid":7}}"#),
+        (200, "not json"),
+        (201, good),
+        (400, r#"{"error":"invalid_grant"}"#),
+        (401, good),
+    ] {
+        assert_eq!(token_answer(&reply(status, body)).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData), "{status} {body}");
+    }
+    let plain = Ok(Response { status: 200, json_content: false, body: Scratch::concat(&[good.as_bytes()]) });
+    assert!(token_answer(&plain).is_err());
+    // No answer at all: Pando could not be reached.
+    assert_eq!(token_answer(&Err(io::ErrorKind::TimedOut.into())).err().map(|e| e.kind()), Some(io::ErrorKind::NotConnected));
 }
 
 fn reply(status: u16, body: &str) -> io::Result<Response> {
