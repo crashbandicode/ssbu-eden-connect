@@ -27,7 +27,10 @@ pub(crate) const DIRECTION: usize = WINDOW / 2;
 pub(crate) const CONTROL_SHARE: usize = 8 * 1024;
 /// What game packets may use of this direction: 179,233 B per 1.071 s.
 pub(crate) const GAME_SHARE: usize = DIRECTION - CONTROL_SHARE;
-const _: () = assert!(WINDOW == 350_000 * (TICKS * TICK_MS as usize) / 1_000 && GAME_SHARE == 179_233);/// A game packet's cost before ENet framed and sealed it: its message, ENet's reliable command
+const _: () = assert!(WINDOW == 350_000 * (TICKS * TICK_MS as usize) / 1_000 && GAME_SHARE == 179_233);
+// The helper spends one allowance for both directions (core 8d4cc0a): both ends at their game share
+// at once, each with its control part, fit in it.
+const _: () = assert!(2 * (GAME_SHARE + CONTROL_SHARE) <= WINDOW);/// A game packet's cost before ENet framed and sealed it: its message, ENet's reliable command
 /// (12 B), the tunnel's inner seal (at most 56 B), EDRA (64 B) and IPv4/UDP (28 B). ENet may put
 /// several into one datagram, so this is an upper estimate (Eden's `CopyOverhead`).
 pub(crate) const COPY_OVERHEAD: usize = 12 + 56 + 64 + IP_UDP;
@@ -177,11 +180,5 @@ mod tests {
             }
             assert_eq!(budget.counts.dropped, 0);
         }
-    }
-    /// Ruling 1346 with core 8d4cc0a: the helper spends one allowance for both directions, so the
-    /// two ENet ends at their game share at once, each with its control part, fit in it.
-    #[test]
-    fn both_ends_at_their_share_fit_the_helpers_one_allowance() {
-        assert!(2 * (GAME_SHARE + CONTROL_SHARE) <= WINDOW, "two ends offer {} B against {WINDOW} B", 2 * (GAME_SHARE + CONTROL_SHARE));
     }
 }
