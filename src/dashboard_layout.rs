@@ -128,7 +128,7 @@ fn row_picture(buffer: &mut [u8], at: usize, name: &[u8], (x, y): (f32, f32), (w
 
 /// A hidden text pane `name` of `size` bytes at (x, y), `w` x `h`, from the stock clock label.
 /// `left` aligns its text to the box's left edge, else it is centred.
-fn text_pane(buffer: &mut [u8], at: usize, size: usize, name: &[u8], (x, y): (f32, f32), (w, h): (f32, f32), font: (f32, f32), left: bool) {
+fn text_pane(buffer: &mut [u8], (at, size): (usize, usize), name: &[u8], (x, y): (f32, f32), (w, h): (f32, f32), font: (f32, f32), left: bool) {
     buffer.copy_within(LAYOUT + CLOCK_LABEL..LAYOUT + CLOCK_LABEL + 168, at);
     let label = &mut buffer[at..at + size];
     put32(label, 4, size);
@@ -187,20 +187,20 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
             putf(icon, 68, 0.70);
             putf(icon, 72, 0.70);
             at += ROW_SIZE;
-            text_pane(buffer, at, LABEL_SIZE, LABEL_NAMES[index], (-327.0, y), (310.0, 60.0), (32.0, 38.0), false);
+            text_pane(buffer, (at, LABEL_SIZE), LABEL_NAMES[index], (-327.0, y), (310.0, 60.0), (32.0, 38.0), false);
         } else {
             row_picture(buffer, at, name, (ROW_X, y), (ROW_WIDTH, ROW_HEIGHT));
             at += BACKGROUND_SIZE;
-            text_pane(buffer, at, LABEL_SIZE, LABEL_NAMES[index], (ROW_X, y), (ROW_WIDTH - 20.0, ROW_HEIGHT - 2.0), ROW_FONT, false);
+            text_pane(buffer, (at, LABEL_SIZE), LABEL_NAMES[index], (ROW_X, y), (ROW_WIDTH - 20.0, ROW_HEIGHT - 2.0), ROW_FONT, false);
         }
         at += LABEL_SIZE;
     }
-    text_pane(buffer, at, FORM_STATUS_SIZE, b"eden_form_status", (ROW_X, STATUS_Y), STATUS_SIZE, STATUS_FONT, false);
+    text_pane(buffer, (at, FORM_STATUS_SIZE), b"eden_form_status", (ROW_X, STATUS_Y), STATUS_SIZE, STATUS_FONT, false);
     at += FORM_STATUS_SIZE;
     // The QR tree right after the status line: `ssc_qr` is its next sibling, as on the Rooms List.
     qr_tree(&mut buffer[at..at + QR_SIZE], PANEL_MATERIAL, PANEL_QR);
     at += QR_SIZE;
-    text_pane(buffer, at, SMALL_SIZE, b"eden_dot", PANEL_DOT, (40.0, 40.0), ROW_FONT, false);
+    text_pane(buffer, (at, SMALL_SIZE), b"eden_dot", PANEL_DOT, (40.0, 40.0), ROW_FONT, false);
     at += SMALL_SIZE;
     debug_assert_eq!(at, REPLACEMENT + INSERT + PANEL_ADDED);
     // The picker, the RootPane's last children.
@@ -209,19 +209,19 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     let bottom = pick_y(PICK_ENTRIES) - ROW_HEIGHT / 2.0 - 6.0;
     row_picture(buffer, at, b"ssc_pick_bg", (0.0, (top + bottom) / 2.0), (ROW_WIDTH + 24.0, top - bottom));
     at += BACKGROUND_SIZE;
-    for index in 0..PICK_ROW_NAMES.len() {
+    for (index, (row, label)) in PICK_ROW_NAMES.iter().zip(PICK_LABEL_NAMES).enumerate() {
         let y = pick_y(index);
-        row_picture(buffer, at, PICK_ROW_NAMES[index], (0.0, y), (ROW_WIDTH, ROW_HEIGHT));
+        row_picture(buffer, at, row, (0.0, y), (ROW_WIDTH, ROW_HEIGHT));
         at += BACKGROUND_SIZE;
         let (x, w, left) = if index == 0 { (0.0, ROW_WIDTH - 20.0, false) } else { (PICK_TEXT.0, PICK_TEXT.1, true) };
-        text_pane(buffer, at, LABEL_SIZE, PICK_LABEL_NAMES[index], (x, y), (w, ROW_HEIGHT - 2.0), ROW_FONT, left);
+        text_pane(buffer, (at, LABEL_SIZE), label, (x, y), (w, ROW_HEIGHT - 2.0), ROW_FONT, left);
         at += LABEL_SIZE;
     }
-    for index in 0..PICK_ENTRIES {
+    for (index, (mark, dot)) in PICK_MARK_NAMES.iter().zip(PICK_DOT_NAMES).enumerate() {
         let y = pick_y(index + 1);
-        text_pane(buffer, at, SMALL_SIZE, PICK_MARK_NAMES[index], (PICK_MARK_X, y), (36.0, 40.0), ROW_FONT, false);
+        text_pane(buffer, (at, SMALL_SIZE), mark, (PICK_MARK_X, y), (36.0, 40.0), ROW_FONT, false);
         at += SMALL_SIZE;
-        text_pane(buffer, at, SMALL_SIZE, PICK_DOT_NAMES[index], (PICK_DOT_X, y), (36.0, 40.0), ROW_FONT, false);
+        text_pane(buffer, (at, SMALL_SIZE), dot, (PICK_DOT_X, y), (36.0, 40.0), ROW_FONT, false);
         at += SMALL_SIZE;
     }
     debug_assert_eq!(at, REPLACEMENT + ROOT_END + PANEL_ADDED + PICK_ADDED);
@@ -539,26 +539,29 @@ mod qr_tests {
     #[test]
     fn rows_status_and_picker_stay_clear_of_the_help_bar_and_side_menu() {
         assert_eq!(ROW_NAMES.len() - 2, crate::menu_model::MAX_ROWS, "title + the longest page");
-        assert!(ROW_HEIGHT < ROW_STEP, "rows never overlap");
+        const { assert!(ROW_HEIGHT < ROW_STEP, "rows never overlap") };
         for index in 1..ROW_NAMES.len() {
             let y = row_y(index);
             assert!(y - ROW_HEIGHT / 2.0 > STATUS_Y + STATUS_SIZE.1 / 2.0, "row {index} above the status line");
         }
-        assert!(STATUS_Y - STATUS_SIZE.1 / 2.0 >= HELP_BAR_TOP, "status line above the help bar");
-        assert!(ROW_X + ROW_WIDTH / 2.0 <= SIDE_MENU_LEFT && ROW_X - ROW_WIDTH / 2.0 >= -960.0);
-        assert!(STATUS_SIZE.0 <= ROW_WIDTH);
-        // Three status lines at 24 fit the box.
-        assert!(crate::menu_model::STATUS_LINES as f32 * STATUS_FONT.1 <= STATUS_SIZE.1);
-        // The status box takes `STATUS_EM` hundredths of an em per line at font 17 (0.97 units per
-        // em-unit, measured on the still).
-        assert!(crate::menu_model::STATUS_EM as f32 / 100.0 * STATUS_FONT.0 * 0.97 <= STATUS_SIZE.0);
+        const {
+            assert!(STATUS_Y - STATUS_SIZE.1 / 2.0 >= HELP_BAR_TOP, "status line above the help bar");
+            assert!(ROW_X + ROW_WIDTH / 2.0 <= SIDE_MENU_LEFT && ROW_X - ROW_WIDTH / 2.0 >= -960.0);
+            assert!(STATUS_SIZE.0 <= ROW_WIDTH);
+            // Three status lines at 24 fit the box.
+            assert!(crate::menu_model::STATUS_LINES as f32 * STATUS_FONT.1 <= STATUS_SIZE.1);
+            // The status box takes `STATUS_EM` hundredths of an em per line at font 17 (0.97 units per
+            // em-unit, measured on the still).
+            assert!(crate::menu_model::STATUS_EM as f32 / 100.0 * STATUS_FONT.0 * 0.97 <= STATUS_SIZE.0);
+            assert!(PICK_ENTRIES == crate::menu_model::MAX_ENTRIES);
+            assert!(PICK_MARK_X > -ROW_WIDTH / 2.0 && PICK_TEXT.0 - PICK_TEXT.1 / 2.0 > PICK_DOT_X && PICK_TEXT.0 + PICK_TEXT.1 / 2.0 <= ROW_WIDTH / 2.0);
+            assert!(PANEL_DOT.0 > ROW_X - ROW_WIDTH / 2.0);
+        }
         // The picker: title and nine entries between the top ticker (y 440) and the help bar.
         assert!(pick_y(0) + ROW_HEIGHT / 2.0 + 6.0 < 440.0);
         assert!(pick_y(PICK_ENTRIES) - ROW_HEIGHT / 2.0 - 6.0 > HELP_BAR_TOP);
-        assert_eq!(PICK_ENTRIES, crate::menu_model::MAX_ENTRIES);
-        assert!(PICK_MARK_X > -ROW_WIDTH / 2.0 && PICK_TEXT.0 - PICK_TEXT.1 / 2.0 > PICK_DOT_X && PICK_TEXT.0 + PICK_TEXT.1 / 2.0 <= ROW_WIDTH / 2.0);
-        // The panel's dot sits inside the first row under the title.
-        assert!(PANEL_DOT.0 > ROW_X - ROW_WIDTH / 2.0 && PANEL_DOT.1 == row_y(2));
+        // The panel's dot sits in the first row under the title.
+        assert_eq!(PANEL_DOT.1.to_bits(), row_y(2).to_bits());
         // The message box of the longest page is the status line's box; every page's stays above the help bar.
         let (top, bottom) = message_box(crate::menu_model::MAX_ROWS);
         assert!(top <= STATUS_Y + STATUS_SIZE.1 / 2.0 && bottom >= HELP_BAR_TOP && top - bottom >= crate::menu_model::STATUS_LINES as f32 * STATUS_FONT.1);
