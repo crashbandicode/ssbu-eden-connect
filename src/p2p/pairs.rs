@@ -6947,6 +6947,9 @@ mod tests {
     /// R1332 5: a tunneled member's room connection with the tunnel's limits.
     mod tunnel_limits;
 
+    /// Ruling 1342: room pairs from the room-route step only; a carried seat's collection.
+    mod room_step;
+
     /// 0.3.2 volunteering: the pass's outside places, nominations after a full room, reclaim.
     mod volunteer;
 

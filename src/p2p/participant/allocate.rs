@@ -221,6 +221,12 @@ pub(crate) struct Granted {
     room_route: bool,
 }
 
+impl Granted {
+    /// Whether the room-route step made it (not the consent path).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn room_route(&self) -> bool { self.room_route }
+}
+
 pub(crate) const RELAY_BIT: u8 = 0b100;
 
 /// The members of `granted` the coordinator tells by notice: all three but the coordinator
