@@ -943,6 +943,13 @@ uint32_t eden_room_m3b_relay_forwarder_install_room(eden_room_m3b_relay_forwarde
     const eden_room_m3b_relay_consent*, const uint8_t grant[EDEN_ROOM_M3B_RELAY_GRANT],
     eden_room_m3b_relay_room_grant* out);
 uint32_t eden_room_m3b_relay_forwarder_clear_room(eden_room_m3b_relay_forwarder*, const uint8_t nonce[16]);
+/* A grant naming this member as relay that no install path took: OK seals the
+   existing release (EDMI 16) for it, to send on the same control; the
+   coordinator frees the pair's slot. Once per grant; NO_RESULT for a forged,
+   replayed, already held or foreign grant, or over the release allowance. */
+uint32_t eden_room_m3b_relay_forwarder_refusal_seal(eden_room_m3b_relay_forwarder*, eden_room_m2_control*,
+    const eden_room_m3b_relay_consent*, const uint8_t grant[EDEN_ROOM_M3B_RELAY_GRANT], uint64_t now_ms,
+    uint8_t out[EDEN_ROOM_M3B_RELAY_RELEASE]);
 /* OK if this exact room allocation is still installed, NO_RESULT if absent. */
 uint32_t eden_room_m3b_relay_forwarder_has_room(const eden_room_m3b_relay_forwarder*, const uint8_t nonce[16]);
 /* Call only after install_room returned OK, with the returned nonce and

@@ -2,7 +2,10 @@
 
 use std::cmp::Reverse;
 
-use super::{AllocationPool, EndpointPath, FORWARD_LIMIT, MemberControl, MemberId, RelayForwarder, RouteOption, Scope};
+use super::{
+    AllocationPool, Consent, EndpointPath, FORWARD_LIMIT, Installed, MemberControl, MemberId, RelayForwarder, RouteOption,
+    Scope,
+};
 use super::route_sample::UNKNOWN_LOSS;
 use crate::secure::member_control::{CONTROL_OVERHEAD, MemberSide};
 use crate::secure::roster_limits::MAX_ROOM_MEMBERS;
@@ -750,6 +753,35 @@ impl RelayForwarder {
     pub fn seal_release(&self, control: &mut MemberControl, standby: bool, now: u64, out: &mut [u8]) -> Option<usize> {
         let carrier = if standby { self.standby.as_ref() } else { self.current.as_ref() }?;
         control.seal_relay_release(carrier.scope, self.local, carrier.promoted, now, out)
+    }
+
+    /// The existing release (EDMI 16) for a grant naming this member as relay
+    /// that it received and did not install, so the coordinator frees the
+    /// pair's slot. The grant is opened with the install checks; its material
+    /// is neither installed nor committed. Once per grant: grants arrive in
+    /// order on the admitted control, so a stamp at or below the last refused
+    /// one, or a grant this forwarder holds, gets nothing.
+    pub fn seal_refusal(
+        &mut self, control: &mut MemberControl, consent: Consent, frame: &[u8], now: u64, out: &mut [u8],
+    ) -> Option<usize> {
+        let own = control.grant();
+        if own.member != self.local {
+            return None;
+        }
+        let (_, payload) = control.open_relay_material(frame)?;
+        let Installed::Relay(carrier) = Installed::decode_for(
+            &control.relay_roster()?, consent, (own.room, own.coordinator_generation, self.local), &payload, None,
+            control.room_routing(), control.member_admission(),
+        )? else { return None };
+        let scope = carrier.scope;
+        let held = self.current.iter().chain(&self.standby).chain(self.room_routes.iter().flatten())
+            .any(|route| route.scope.nonce == scope.nonce);
+        if scope.relay != self.local || held || scope.stamp() <= self.last_refusal {
+            return None;
+        }
+        let len = control.seal_relay_release(scope, self.local, None, now, out)?;
+        self.last_refusal = scope.stamp();
+        Some(len)
     }
 
     /// Retain the exact stream carrier with the unspent credit at release.
@@ -1963,6 +1995,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Ruling 1344 point 1: while A or B reaches the creator through a helper
+    /// or volunteer, the creator is never their latency detour, either way.
+    /// The same rows choose the creator at round 2 without the mark (above).
+    #[test]
+    fn a_carried_seat_never_gets_the_creator_as_its_detour() {
+        for carried in [A, B] {
+            let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+            let evidence = chair_carrier_evidence();
+            for round in 0..6 {
+                let now = round * MIN_INTERVAL_MS;
+                assert!(pool.observe_local_route_report(carrier_legs([leg(15, 0, 0); 2]), 2_048, 0, now, now));
+                submit_chair_pair_reports(&mut pool, &mut controls, [leg(62, 0, 0); 2], now);
+                assert!(pool.set_carried_creator_members(ROOM, 1, &[carried]));
+                let decision = pool.relay_route_step(&evidence, now);
+                assert!(decision.is_none_or(|decision| decision.relay != CHAIR), "round {round}: {decision:?}");
+                assert!(pool.set_carried_creator_members(ROOM, 1, &[]));
+            }
+        }
+        // Unmarked, the same rows still choose the creator (direct and room ways unchanged).
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let evidence = chair_carrier_evidence();
+        let mut chosen = None;
+        for round in 0..6 {
+            let now = round * MIN_INTERVAL_MS;
+            assert!(pool.observe_local_route_report(carrier_legs([leg(15, 0, 0); 2]), 2_048, 0, now, now));
+            submit_chair_pair_reports(&mut pool, &mut controls, [leg(62, 0, 0); 2], now);
+            chosen = chosen.or(pool.relay_route_step(&evidence, now).map(|decision| decision.relay));
+        }
+        assert_eq!(chosen, Some(CHAIR));
     }
 
     /// One report round of a room of the creator, A and B: the creator's pair
@@ -3610,6 +3673,55 @@ mod tests {
                 }
                 within_limits(&fixture, NOW);
             }
+        }
+
+        /// Ruling 1343: a relay that installs a grant on no path releases it
+        /// with the existing EDMI 16, once, and the coordinator frees the slot.
+        #[test]
+        fn a_refused_grant_is_released_once_and_frees_the_pairs_slot() {
+            let mut fixture = Fixture::new();
+            let _tunnel = fixture.tunnel();
+            permit(&mut fixture.pool, &mut fixture.controls[CARRIER], true);
+            fixture.forwarder.set_consent(true);
+            let option = RouteOption { relay: C, leg_rtt_ms: [0; 2], spare_bytes_per_second: 1 };
+            let slot = fixture.pool.allocate([A, NEWCOMER], &[option], &mut entropy).expect("a consent grant");
+            let carrier = &mut fixture.controls[CARRIER];
+            let snapshot = consent(&fixture.pool, carrier);
+            let mut grant = [0; RELAY_GRANT_BYTES];
+            fixture.pool.seal_grant(slot, &mut carrier.hub, &mut grant).unwrap();
+            // As at R in st-m4-green: neither install path takes it while the tunnel is held.
+            assert!(fixture.forwarder.install_room_grant(&mut carrier.guest, snapshot, &grant).is_none());
+            assert!(fixture.forwarder.install(&mut carrier.guest, snapshot, &grant).is_none());
+
+            let mut release = [0; RELAY_RELEASE_BYTES];
+            let mut forged = grant;
+            forged[60] ^= 1;
+            assert!(fixture.forwarder.seal_refusal(&mut carrier.guest, snapshot, &forged, NOW, &mut release).is_none());
+            assert!(fixture.forwarder.seal_refusal(&mut carrier.guest, snapshot, &grant, NOW, &mut release).is_some(),
+                "the refused grant is released");
+            let mut again = [0; RELAY_RELEASE_BYTES];
+            assert!(fixture.forwarder.seal_refusal(&mut carrier.guest, snapshot, &grant, NOW + 1, &mut again).is_none(),
+                "once per grant");
+            assert!(fixture.pool.accept_release(&mut carrier.hub, &release, NOW).is_some());
+            assert_eq!(fixture.pool.allocation_serial(slot), None, "the pair's slot is free at once");
+            assert!(fixture.pool.accept_release(&mut carrier.hub, &release, NOW).is_none(), "a replayed release changes nothing");
+        }
+
+        #[test]
+        fn only_a_grant_this_relay_did_not_take_is_released() {
+            let mut fixture = Fixture::new();
+            let mut wire = [0; RELAY_GRANT_BYTES];
+            let mut release = [0; RELAY_RELEASE_BYTES];
+            let slot = fixture.pool.allocate_room_scope([A, B], C, true, &mut entropy).unwrap();
+            let carrier = &mut fixture.controls[CARRIER];
+            fixture.pool.seal_grant(slot, &mut carrier.hub, &mut wire).unwrap();
+            assert!(fixture.forwarder.install_room_grant(&mut carrier.guest, fixture.pool.consent(), &wire).is_some());
+            assert!(fixture.forwarder.seal_refusal(&mut carrier.guest, fixture.pool.consent(), &wire, NOW, &mut release).is_none(),
+                "an installed grant is not released");
+            let slot = fixture.pool.allocate_room_scope([C, NEWCOMER], A, true, &mut entropy).unwrap();
+            fixture.pool.seal_grant(slot, &mut carrier.hub, &mut wire).unwrap();
+            assert!(fixture.forwarder.seal_refusal(&mut carrier.guest, fixture.pool.consent(), &wire, NOW, &mut release).is_none(),
+                "a grant naming this member as an endpoint is not its to refuse");
         }
     }
 }

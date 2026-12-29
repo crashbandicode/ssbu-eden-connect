@@ -604,7 +604,12 @@ impl AllocationPool {
     ) -> bool {
         let id = self.roster.members()[relay];
         let pair = pair_index(left, right);
+        // A seat that reaches the creator through a helper or volunteer
+        // never gets the creator as its intermediary: its copies would
+        // cross that carrier's tunnel unasked (Ruling 1344 point 1).
+        let carried = self.carried_creator_members & (1 << left | 1 << right) != 0;
         relay != left && relay != right && evidence.includes(relay)
+            && !(carried && id == self.roster.coordinator())
             && !self.routing.as_ref().is_some_and(|state| state.pairs[pair].barred(relay, now))
             && !evidence.hub_fallback(left, relay) && !evidence.hub_fallback(right, relay)
             && (!on_hub || (id != self.roster.coordinator()
