@@ -202,58 +202,6 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
 
 mod waiting;
 
-#[cfg(test)]
-mod qr_tests {
-    use super::*;
-
-    fn f32_at(bytes: &[u8], at: usize) -> f32 { f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) }
-
-    #[test]
-    fn the_panel_qr_tree_is_the_rooms_list_tree_at_its_own_place() {
-        let mut panel = vec![0xaa; QR_SIZE];
-        let mut local = vec![0xaa; QR_SIZE];
-        qr_tree(&mut panel, PANEL_MATERIAL, PANEL_QR);
-        qr_tree(&mut local, 7, (0.0, 100.0));
-        // The backing: named ssc_qr, hidden until a sign-in shows it, at its place.
-        assert_eq!(&panel[..4], b"pic1");
-        assert!(panel[12..].starts_with(b"ssc_qr\0"));
-        assert_eq!(panel[8] & 1, 0);
-        assert_eq!((f32_at(&panel, 44), f32_at(&panel, 48)), PANEL_QR);
-        assert_eq!((f32_at(&local, 44), f32_at(&local, 48)), (0.0, 100.0), "the Rooms List's place is unchanged");
-        // Its children: one hidden strip per run, between pas1 and pae1.
-        assert_eq!(&panel[PICTURE..PICTURE + 4], b"pas1");
-        assert_eq!(&panel[QR_SIZE - 8..QR_SIZE - 4], b"pae1");
-        let strips = panel[PICTURE + 8..QR_SIZE - 8].as_chunks::<PICTURE>().0;
-        assert_eq!(strips.len(), QR_RUNS);
-        assert!(strips.iter().all(|s| s.starts_with(b"pic1") && s[12..].starts_with(b"qr_run\0") && s[8] & 1 == 0
-            && u16::from_le_bytes([s[100], s[101]]) == PANEL_MATERIAL));
-        // The two trees differ only in the backing's place and the material.
-        let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i % PICTURE).collect::<std::collections::BTreeSet<_>>();
-        assert!(differ(&panel, &local).iter().all(|i| (44..52).contains(i) || (100..102).contains(i)));
-    }
-
-    #[test]
-    fn the_panel_archive_has_room_for_its_qr_and_96_unit_lines() {
-        assert_eq!(CAPACITY, REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE);
-        assert_eq!((LABEL_SIZE - 168) / 2, 96);
-        assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
-        assert!(crate::signin_page::LINE_BYTES <= 96);
-    }
-}
-#[cfg(any(test, target_os = "switch"))]
-pub(crate) enum BannerMode {
-    Nintendo,
-    Private(&'static str),
-    Pending,
-    Refused,
-    /// A switch or open that did not finish, named by its cause.
-    Cause(&'static str),
-    /// A cause on a file-defined service: the text around the service's name.
-    Named { before: &'static str, name: &'static str, after: &'static str },
-    RestartForSwitch,
-    RecoveryClosed,
-}
-
 /// Bytes the banner text may have.
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) const BANNER_BYTES: usize = 21;
@@ -415,4 +363,47 @@ fn insert_status(archive: &mut [u8], edit: waiting::Edit, banner: Option<(f32, f
     pane[112..116].copy_from_slice(&font_x.to_le_bytes());
     pane[116..120].copy_from_slice(&font_y.to_le_bytes());
     reserve_text(pane);
+}
+
+#[cfg(test)]
+mod qr_tests {
+    use super::*;
+
+    fn f32_at(bytes: &[u8], at: usize) -> f32 { f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) }
+
+    #[test]
+    fn the_panel_qr_tree_is_the_rooms_list_tree_at_its_own_place() {
+        let mut panel = vec![0xaa; QR_SIZE];
+        let mut local = vec![0xaa; QR_SIZE];
+        qr_tree(&mut panel, PANEL_MATERIAL, PANEL_QR);
+        qr_tree(&mut local, 7, (0.0, 100.0));
+        // The backing: named ssc_qr, hidden until a sign-in shows it, at its place.
+        assert_eq!(&panel[..4], b"pic1");
+        assert!(panel[12..].starts_with(b"ssc_qr\0"));
+        assert_eq!(panel[8] & 1, 0);
+        assert_eq!((f32_at(&panel, 44), f32_at(&panel, 48)), PANEL_QR);
+        assert_eq!((f32_at(&local, 44), f32_at(&local, 48)), (0.0, 100.0), "the Rooms List's place is unchanged");
+        // Its children: one hidden strip per run, between pas1 and pae1.
+        assert_eq!(&panel[PICTURE..PICTURE + 4], b"pas1");
+        assert_eq!(&panel[QR_SIZE - 8..QR_SIZE - 4], b"pae1");
+        let strips = |tree: &[u8]| tree[PICTURE + 8..QR_SIZE - 8].as_chunks::<PICTURE>().0.to_vec();
+        assert_eq!(strips(&panel).len(), QR_RUNS);
+        assert!(strips(&panel).iter().all(|s| s.starts_with(b"pic1") && s[12..].starts_with(b"qr_run\0") && s[8] & 1 == 0
+            && u16::from_le_bytes([s[100], s[101]]) == PANEL_MATERIAL));
+        // The two trees differ only in the backing's place and in the material.
+        let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect::<Vec<_>>();
+        assert!(differ(&panel[..PICTURE], &local[..PICTURE]).iter().all(|i| (44..52).contains(i) || (100..102).contains(i)));
+        assert_eq!(panel[PICTURE..PICTURE + 8], local[PICTURE..PICTURE + 8]);
+        for (p, l) in strips(&panel).iter().zip(strips(&local)) {
+            assert!(differ(p, &l).iter().all(|i| (100..102).contains(i)));
+        }
+    }
+
+    #[test]
+    fn the_panel_archive_has_room_for_its_qr_and_96_unit_lines() {
+        const { assert!(CAPACITY == REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE) };
+        const { assert!((LABEL_SIZE - 168) / 2 == 96) };
+        const { assert!(crate::signin_page::LINE_BYTES <= 96) };
+        assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
+    }
 }

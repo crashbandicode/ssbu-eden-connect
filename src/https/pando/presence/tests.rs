@@ -327,6 +327,7 @@ fn report_is_guarded(visit_rs: &str, account_rs: &str, quickplay_rs: &str, probe
     let Some(visit) = part(quickplay_rs, "fn pando_account_visit()", "\n}\n") else { return false };
     let Some(current) = part(probe_rs, "fn current() -> Option<Visit> {", "\n}\n") else { return false };
     let Some(check) = part(probe_rs, "fn check(&self) -> io::Result<()> {", "\n    }\n") else { return false };
+    let Some(live) = part(probe_rs, "pub(in crate::runtime) fn live(visit: Visit) -> Option<Visit> {", "\n}\n") else { return false };
     let order = [report.find("store.load(Path::new(ROOT))"), report.find("pando::Session::parse(value.bytes())"),
                  report.find("pando::presence::request(&session, report)"), report.find("request_pinned(visit, serial, host, &q)")];
     // Inside the Pando account visit only, which needs Pando selected.
@@ -339,7 +340,9 @@ fn report_is_guarded(visit_rs: &str, account_rs: &str, quickplay_rs: &str, probe
         // The request belongs to the visit: one current visit at a time, checked at every step.
         && pinned.contains("Attempt::new(visit, 12)") && pinned.contains("sdk::exchange(&mut a,")
         && current.contains("(Some(visit), None, None) | (None, Some(visit), None) | (None, None, Some(visit)) => Some(visit),")
-        && check.contains("self.visit.check(current(), self.deadline)")
+        && check.contains("self.visit.check(live(self.visit), self.deadline)")
+        // A visit that is not a main-menu sign-in's is live only as the one current visit.
+        && live.contains("if crate::signin_page::is_menu(visit) { menu_visit() } else { current() }")
 }
 
 /// Rulings 994 A6 and 996: nothing is sent while another service is selected or without a
@@ -364,7 +367,10 @@ fn nothing_is_sent_while_another_service_is_selected_or_without_a_sign_in() {
         assert!(!report_is_guarded(VISIT_RS, &ACCOUNT_RS.replace(guard, without), quickplay, probe), "{guard}");
     }
     // A request that outlives its visit.
-    let outliving = probe.replace("self.visit.check(current(), self.deadline)", "Ok(())");
+    let outliving = probe.replace("self.visit.check(live(self.visit), self.deadline)", "Ok(())");
+    assert!(!report_is_guarded(VISIT_RS, ACCOUNT_RS, quickplay, &outliving), "after the visit");
+    // A visit taken as live without being the current one.
+    let outliving = probe.replace("{ menu_visit() } else { current() }", "{ menu_visit() } else { Some(visit) }");
     assert!(!report_is_guarded(VISIT_RS, ACCOUNT_RS, quickplay, &outliving), "after the visit");
     // And in the request itself: another origin's session is refused before anything is built.
     let other = Session { origin: b"example.net", device: DEVICE, bearer: BEARER };
