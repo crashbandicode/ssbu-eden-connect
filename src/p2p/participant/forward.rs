@@ -242,7 +242,8 @@ impl Forward {
     /// this member holds one now.
     pub(crate) fn admission_begin(&mut self, control: &mut MemberControl, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
-        self.relay.admission_begin(control, now, &mut fill).unwrap_or(false)
+        // Ruling 1285 D: a core error is counted; no place is held then.
+        self.relay.admission_begin(control, now, &mut fill).unwrap_or_else(|_| { crate::p2p::carried::LOST.count(crate::p2p::carried::BEGIN_ERROR); false })
     }
 
     /// A creator's control for the admission place (a nomination, a route notice or a joiner's

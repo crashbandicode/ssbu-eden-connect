@@ -99,6 +99,8 @@ const DIRECT_WINDOW: usize = wire_view::DIRECT_WINDOW;
 const _: () = assert!(DIRECT_WINDOW == 8 && HAND_OVER_MS == 20_000);
 /// The pair datagrams one worker pass keeps for the links: the socket's read budget.
 const HELD: usize = 32;
+/// Ruling 1285 C: the held places admission datagrams may take at most.
+const ADMISSION_HELD: usize = HELD / 2;
 /// The largest control frame: a roster.
 const ROSTER_FRAME: usize = 8 + MEMBER_ID + 8 * MEMBER_ID + CONTROL_OVERHEAD;
 /// 0.3.2 admission (R1259 F): the largest control the creator seals for a carrying member, an
@@ -1554,6 +1556,10 @@ impl Hub {
             .map(|seat| (seat.seat, seat.member, &mut *seat.control))
     }
 
+    /// 0.3.2 admission (Ruling 1285 B): a hand-over ends member admission for this room. From
+    /// the start of a transfer, and in a room taken over, the creator nominates nobody.
+    pub(crate) fn nominates(&self) -> bool { self.transfer.is_none() && self.taken.is_none() }
+
     /// 0.3.2 admission: the seat and control of `member` when it may carry joins.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn admission_carrier(&mut self, member: &Id) -> Option<(u64, &mut MemberControl)> {
@@ -1989,7 +1995,10 @@ impl Inbox {
     fn offer_admission(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         let Ok(mut queue) = self.0.queue.try_lock() else { self.0.busy.fetch_add(1, Relaxed); return false };
         if !queue.admission || datagram.len() > eden_mainline_adapter::secure::ADMISSION_WIRE_MAX { return false; }
-        if queue.held.len() + queue.transit.len() >= HELD {
+        // Ruling 1285 C: the member's own game goes first: admission datagrams take at most
+        // half of the held places, the rest stays for its pair frames.
+        let admission = queue.held.iter().filter(|(_, kept)| kept.starts_with(b"EDRA")).count();
+        if admission >= ADMISSION_HELD || queue.held.len() + queue.transit.len() >= HELD {
             self.0.full.fetch_add(1, Relaxed);
             return false;
         }
@@ -3429,6 +3438,8 @@ impl Pairs {
     /// admission place on this member's forwarder. Only a directly joined member whose control
     /// agreed member admission holds one; the core keeps the place it already has.
     fn admission_control(&mut self, frame: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        // Ruling 1285 B: nothing new for the place once a hand-over began.
+        if self.succession.is_some() { self.inbox.admit(false); return; }
         let Self { participant, control, inbox, tunneled, .. } = self;
         // A member that joined through a carrier never carries a join itself.
         let forward = participant.as_deref_mut().and_then(Participant::forwarder).filter(|_| !*tunneled && control.member_admission());
@@ -3442,7 +3453,8 @@ impl Pairs {
     /// forwarder and this member's control; nothing without a forwarder or after leaving.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn admission_sync(&mut self, sync: impl FnOnce(&mut eden_mainline_adapter::secure::relay::RelayForwarder, &mut MemberControl)) {
-        if self.leaving || self.tunneled { return; }
+        // Ruling 1285 B: a hand-over ends member admission; the worker is dropped as on leave.
+        if self.leaving || self.tunneled || self.succession.is_some() { return; }
         let Self { participant, control, .. } = self;
         if let Some(forward) = participant.as_deref_mut().and_then(Participant::forwarder) { sync(forward.relay_mut(), control); }
     }
@@ -4179,7 +4191,7 @@ impl Pairs {
             Some(FrameView::Pair(view)) if view.kind == PairKind::Stream)
         {
             let n = link.chair_stream.as_deref_mut()?.open(&mut link.session, control, sealed, now, &mut packet[..])?;
-            if n == 0 { return None; }
+            // A bare feedback frame (n == 0) still takes its place in the trace's sequence.
             let n = link.streamed(sealed, &packet[..], n, own)?;
             bump(&mut link.stream.counts.via_received);
             return Some(&packet[..n]);
@@ -10460,6 +10472,52 @@ mod tests {
         room.step(&mut driver, &[]);
         assert_eq!(room.step(&mut driver, &[]), Some(Handover::Cancelled));
         assert_eq!((driver.signed, driver.cancels.len()), (0, 1));
+    }
+
+    /// Ruling 1285 B: a hand-over ends member admission for the room. The creator nominates
+    /// nobody from the start of the transfer, and a member in the hand-over syncs no
+    /// publication any more (its kept worker goes as on leave).
+    #[test]
+    fn a_hand_over_ends_member_admission_on_both_sides() {
+        let mut room = Room::planned(3);
+        for member in &mut room.members { member.pairs.relay_consent(true); }
+        assert!(room.hub.nominates());
+        let mut synced = false;
+        room.members[0].pairs.admission_sync(|_, _| synced = true);
+        assert!(synced, "before the hand-over the member's worker syncs");
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        assert!(!room.hub.nominates(), "the creator nominates nobody once the transfer began");
+        room.run(&mut driver, |room| room.members[0].pairs.succession.is_some());
+        let mut synced = false;
+        room.members[0].pairs.admission_sync(|_, _| synced = true);
+        assert!(!synced, "a member in the hand-over syncs nothing");
+        // A room taken over by a successor nominates nobody either.
+        assert!(!Hub::taken([7; MEMBER_ID], Box::from(&b"note"[..]), None, 1).nominates());
+    }
+
+    /// Ruling 1285 C: a flood of admission datagrams takes at most half of the held places; the
+    /// member's own pair frames still get theirs.
+    #[test]
+    fn an_admission_flood_leaves_the_members_own_pair_frames_their_places() {
+        let inbox = Inbox::new();
+        let pair = [0x5a; MEMBER_ID];
+        let mut pairs = [[0; MEMBER_ID]; LINKS];
+        pairs[0] = pair;
+        inbox.watch(pairs, [[0; 16]; NONCES], false);
+        inbox.admit(true);
+        let joiner = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+        let mut flood = [0; 64];
+        flood[..6].copy_from_slice(b"EDRA\x01\x01");
+        for _ in 0..HELD { assert!(inbox.offer(joiner, &flood)); }
+        let mut frame = vec![0; PAIR_OVERHEAD + 1];
+        frame[..5].copy_from_slice(b"EDMT\x02");
+        frame[8..24].copy_from_slice(&pair);
+        let peer = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 5), 5);
+        for _ in 0..HELD - ADMISSION_HELD { assert!(inbox.offer(peer, &frame)); }
+        let kept: Vec<_> = std::iter::from_fn(|| inbox.take()).collect();
+        assert_eq!(kept.iter().filter(|(_, datagram)| datagram.starts_with(b"EDRA")).count(), ADMISSION_HELD);
+        assert_eq!(kept.iter().filter(|(_, datagram)| datagram.starts_with(b"EDMT")).count(), HELD - ADMISSION_HELD, "every own pair frame kept");
     }
 
     /// Live and peak heap bytes of the thread that turned counting on (host tests only).

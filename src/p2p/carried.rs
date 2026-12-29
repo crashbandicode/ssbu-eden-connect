@@ -5,7 +5,69 @@
 //! ENet's answers, on its own pass. Only the room worker takes the lock, and never blocks on it.
 
 use eden_mainline_adapter::secure::{SeatId, SecureRendezvous, ADMISSION_DATAGRAM_MAX, ADMISSION_WIRE_MAX};
-use std::{collections::VecDeque, net::{Ipv4Addr, SocketAddrV4}, sync::{Arc, Mutex}};
+use std::{collections::VecDeque, net::{Ipv4Addr, SocketAddrV4}, sync::{atomic::{AtomicU32, Ordering::Relaxed}, Arc, Mutex}};
+
+/// Ruling 1285 D: core results and lock attempts that change nothing but were dropped without a
+/// trace before: a creator's flight the core failed on, a carrier's tunnel datagram whose queue
+/// was busy, a member place the core could not begin, and a carried seat's address that could
+/// not be taken or freed for a busy queue. Counts only, for one trace line per change.
+pub(crate) struct Lost { counts: [AtomicU32; 5] }
+
+pub(crate) const CONTROL_ERROR: usize = 0;
+pub(crate) const OFFER_BUSY: usize = 1;
+pub(crate) const BEGIN_ERROR: usize = 2;
+pub(crate) const ADD_BUSY: usize = 3;
+pub(crate) const REMOVE_BUSY: usize = 4;
+
+pub(crate) static LOST: Lost = Lost { counts: [const { AtomicU32::new(0) }; 5] };
+
+impl Lost {
+    pub(crate) fn count(&self, what: usize) { self.counts[what].fetch_add(1, Relaxed); }
+    pub(crate) fn read(&self) -> [u32; 5] { std::array::from_fn(|at| self.counts[at].load(Relaxed)) }
+    /// One count-only line when a count changed since `was`.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn line(&self, was: &mut [u32; 5]) -> Option<String> {
+        let now = self.read();
+        if now == *was { return None; }
+        *was = now;
+        Some(format!("p2p admission lost control_error={} offer_busy={} begin_error={} add_busy={} remove_busy={}", now[0], now[1], now[2], now[3], now[4]))
+    }
+}
+
+/// The creator's carried seats: each one's local address (`Carried`) and the observed address
+/// its carrier reported, from its attachment to its release (Ruling 1285 point 4).
+#[derive(Default)]
+pub(crate) struct CarriedSeats {
+    pub(crate) queues: Carried,
+    hints: Vec<(u64, Option<SocketAddrV4>)>,
+}
+
+impl CarriedSeats {
+    /// A carried attachment: a local address only when a held place is free, so a seat that
+    /// finds no place takes none.
+    pub(crate) fn attach(&mut self, seat: u64, observed: Option<SocketAddrV4>, place_free: bool) -> Option<SocketAddrV4> {
+        if !place_free { return None; }
+        let local = self.queues.add(seat)?;
+        self.hints.push((seat, observed));
+        Some(local)
+    }
+
+    /// The seat is gone (released, or its guest left by its own Leave): address and hint free.
+    pub(crate) fn release(&mut self, seat: u64) {
+        self.queues.remove(seat);
+        self.hints.retain(|(held, _)| *held != seat);
+    }
+
+    /// Whether `seat` joined through a carrier.
+    pub(crate) fn holds(&self, seat: u64) -> bool { self.hints.iter().any(|(held, _)| *held == seat) }
+
+    /// The observed address the carrier reported for `seat`.
+    pub(crate) fn hint(&self, seat: u64) -> Option<Option<SocketAddrV4>> { self.hints.iter().find(|(held, _)| *held == seat).map(|&(_, hint)| hint) }
+
+    /// Ruling 1284: whether the creator's admission turn goes past its carriers: only with a
+    /// carrier or a carried seat.
+    pub(crate) fn active(&self, carriers: bool) -> bool { carriers || !self.hints.is_empty() }
+}
 
 /// The most datagrams each queue holds; the oldest is dropped beyond it, like a lost datagram.
 const HELD: usize = 32;
@@ -76,7 +138,7 @@ impl Carried {
 
     /// A carried seat the creator committed: its local address.
     pub(crate) fn add(&self, seat: u64) -> Option<SocketAddrV4> {
-        let mut queues = self.queues()?;
+        let Some(mut queues) = self.queues() else { LOST.count(ADD_BUSY); return None };
         let slot = queues.seats.iter().position(|held| *held == Some(seat))
             .or_else(|| queues.seats.iter().position(Option::is_none))?;
         queues.seats[slot] = Some(seat);
@@ -85,7 +147,7 @@ impl Carried {
 
     /// The seat left: its local address is free again, and nothing queued for it stays.
     pub(crate) fn remove(&self, seat: u64) {
-        let Some(mut queues) = self.queues() else { return };
+        let Some(mut queues) = self.queues() else { LOST.count(REMOVE_BUSY); return };
         let Some(slot) = queues.seats.iter().position(|held| *held == Some(seat)) else { return };
         queues.seats[slot] = None;
         let gone = local_address(slot);
@@ -106,7 +168,7 @@ impl Carried {
     /// The gate: a tunnel datagram from an admitted member, for the worker. Whether it was kept.
     pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         if !datagram.starts_with(b"EDRA") || datagram.len() > ADMISSION_WIRE_MAX { return false; }
-        let Some(mut queues) = self.queues() else { return false };
+        let Some(mut queues) = self.queues() else { LOST.count(OFFER_BUSY); return false };
         queues.counts.read += 1;
         if queues.inbound.len() >= HELD { queues.inbound.pop_front(); queues.counts.dropped += 1; }
         queues.inbound.push_back((from, datagram.into()));
@@ -163,6 +225,52 @@ const _: () = assert!(ADMISSION_WIRE_MAX > ADMISSION_DATAGRAM_MAX);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1285 point 4 (a0d9 27760b2): a carried guest that leaves by its own Leave frees its
+    /// address and hint, so seven such leaves still let an eighth carried join be seated; an
+    /// attachment with no held place free keeps no address.
+    #[test]
+    fn carried_seats_free_their_address_on_leave_and_take_none_without_a_place() {
+        let mut seats = CarriedSeats::default();
+        let hint = Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 7));
+        for seat in 1..=7 {
+            assert!(seats.attach(seat, hint, true).is_some());
+            assert!(seats.holds(seat) && seats.hint(seat) == Some(hint));
+            seats.release(seat);
+            assert!(!seats.holds(seat) && seats.queues.seat_of(local_address(0)).is_none());
+        }
+        assert!(seats.attach(8, hint, true).is_some(), "the eighth carried join is seated");
+        seats.release(8);
+        // No held place: nothing is taken, so all seven addresses stay free.
+        for seat in 10..20 { assert!(seats.attach(seat, hint, false).is_none()); }
+        assert!(!seats.active(false));
+        for seat in 20..27 { assert!(seats.attach(seat, hint, true).is_some()); }
+        assert!(seats.attach(27, hint, true).is_none(), "seven at once");
+    }
+
+    /// Ruling 1284 (a0d9 8f2df82): a room without a carrier and without a carried seat goes no
+    /// further than the carriers' loop; one with either does.
+    #[test]
+    fn only_a_room_with_a_carrier_or_a_carried_seat_asks_for_carried_attachments() {
+        let mut seats = CarriedSeats::default();
+        assert!(!seats.active(false));
+        assert!(seats.active(true));
+        assert!(seats.attach(3, None, true).is_some());
+        assert!(seats.active(false));
+        seats.release(3);
+        assert!(!seats.active(false));
+    }
+
+    /// Ruling 1285 D: a count-only line when a lost result was counted, none otherwise.
+    #[test]
+    fn lost_results_are_counted_in_one_line() {
+        let mut was = LOST.read();
+        assert!(LOST.line(&mut was).is_none());
+        LOST.count(CONTROL_ERROR);
+        let line = LOST.line(&mut was).unwrap();
+        assert!(line.starts_with("p2p admission lost control_error=") && !line.contains("refus"));
+        assert!(LOST.line(&mut was).is_none());
+    }
     use eden_mainline_adapter::secure::admission_fixture::{carried_join, Side3};
 
     /// A guest's ENet datagram through the carrier reaches ENet at the seat's local address, and

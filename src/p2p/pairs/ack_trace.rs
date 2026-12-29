@@ -350,4 +350,13 @@ mod tests {
         trace.lines(0, (0, 1), 11_000, &mut |text| lines.push(text.to_owned()));
         assert_eq!(lines.len(), 3);
     }
+
+    /// The false missing count: a bare chair feedback frame takes its place in the sequence, so
+    /// data, feedback, data leaves no hole.
+    #[test]
+    fn a_bare_feedback_frame_leaves_no_hole() {
+        let mut trace = StreamTrace::default();
+        for (sequence, data) in [(1, true), (2, false), (3, true), (4, false), (5, false), (6, true)] { trace.opened(sequence, 7, data); }
+        assert_eq!((trace.counts.missing, trace.counts.late), (0, 0));
+    }
 }
