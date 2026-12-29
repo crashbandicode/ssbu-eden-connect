@@ -2,7 +2,9 @@
 
 ## v0.3.1
 
-**The released file** is `libsmash_switch_connect.nro`, 1,839,104 bytes, SHA-256 `b39415e336f899a90d729e723bb4bf422e320ce2c51c09dacdb489988ca10a7e`, built from `32ba014f`. Its automated tests: 1366 passed, 0 failed, 1 skipped.
+**The file to download** is `libsmash_switch_connect.nro`, 1,839,104 bytes, SHA-256 `ef24eb270433a90da3167605bc4ef3a3ce28a2729405866975072bed23e754c2`, built from `9ba3abef`. Its automated tests: 1396 passed, 0 failed, 1 skipped. It replaced the first 0.3.1 file on December 29. One thing changed: each online service now keeps its own record of disconnected battles.
+
+**The first file**, called “released file” below, was 1,839,104 bytes, SHA-256 `b39415e336f899a90d729e723bb4bf422e320ce2c51c09dacdb489988ca10a7e`, built from `32ba014f`. Its automated tests: 1366 passed, 0 failed, 1 skipped.
 
 The runs below are from December 29, 2026. “Eden” is our build with rooms by code. Delays were added by our network test tool, on Linux.
 
@@ -14,12 +16,16 @@ The runs below are from December 29, 2026. “Eden” is our build with rooms by
 | Pando sign-in with a phone | Passed on a Nintendo Switch and in Eden: SSC showed “Pando: Signed in”. A test program did the phone's part against Pando's real sign-in page; a phone's own browser was not tested. |
 | The room code renews in the lobby | Passed on a Nintendo Switch: the code changed after five minutes, both players in the room stayed (one of them on v0.3.0), and a third joined with the new code. |
 | Nintendo Switch pass of the release file | Passed on December 29. The Switch showed version 0.3.1 and created a room of four by code. The other three ran the plugin in Eden: two with this file, one with v0.3.0. Two matches of four went to Results, about six and five minutes long, and nobody was disconnected. Before each match all four ran at 58 to 60 fps. A fifth player was turned away with “Room full”. After a visit to Pando, Nintendo was selected again; Nintendo Online itself was not opened. Not read: which path each pair of players used. The “Routing for …” line did not appear on the Switch in this run. |
+| Nintendo Switch pass of the file to download | Passed on December 29. The Switch showed version 0.3.1 and created a room by code. A player in Eden joined, and their match of two ran to Results. Before that, two attempts to join did not find the room; the cause is not known. Online was not opened in this run. |
+| A disconnect stays with the service it happened on | Passed in Eden, against our own test servers. A real battle was cut off on the second service, and the disconnect was recorded only there. With the first file, the same steps also stored it on the first service. |
 
 **Known:** a route through another player that is quick but uneven is kept; loss, a stall or a longer delay ends it. A player who is in the room but not in the match is not picked as a new route while that match runs.
 
 ## v0.3.0
 
-**The released file** is `libsmash_switch_connect.nro`, 1,773,568 bytes, SHA-256 `07bb62a02cef6f7b2878858c27ad062adbaaf31b6f45a17ae042dfa4bf8402aa`, built from `f6e8e7ae`. Its automated tests: 1340 passed, 0 failed, 1 skipped.
+**The file to download** is `libsmash_switch_connect.nro`, 1,773,568 bytes, SHA-256 `56ac8d7b11cf5e86afcc15e90fcf80c88799d49aa4ba531ff5a9d9072da1ca2f`, built from `f7bde87a`. Its automated tests: 1370 passed, 0 failed, 1 skipped. It replaced the first 0.3.0 file on December 29. One thing changed: each online service now keeps its own record of disconnected battles.
+
+**The first file**, called “released file” below, was 1,773,568 bytes, SHA-256 `07bb62a02cef6f7b2878858c27ad062adbaaf31b6f45a17ae042dfa4bf8402aa`, built from `f6e8e7ae`. Its automated tests: 1340 passed, 0 failed, 1 skipped.
 
 Eden rows below that say “released file” ran an earlier build of 0.3.0 (SHA-256 `3b279a44cbce88a6aa57cdb984523cd0183ca8a6483d18ebb637a6153121fe2c`, from `2a3a7b8a`). Two things changed after that. On a real Switch, Nintendo Online stays available when Pando’s address cannot be looked up. A Pando connection now passes the certificate check that a real Switch requires. Rooms and gameplay are the same.
 
@@ -37,6 +43,8 @@ The runs below are from December 27 and 28, 2026. Unless a row says otherwise, t
 | Two guests behind the same router | Passed: they connected directly over the home network. |
 | Internet: players in different places, with a phone | Passed with four players, one a phone over the internet: match to Results. A VPN exit was not part of this run. |
 | Nintendo Switch pass of the release file | Passed on December 28. The released file started on a Switch and showed version 0.3.0. Pando Online opened; a Quickplay search ran for ten minutes and found nobody, so there was no Pando match. A room created on the Switch played a match of two to Results with the released Windows build of Eden. Two matches of four to Results ran before that with an earlier 0.3.0 file, which differs only in how Pando’s certificate is checked: one in a room the Switch created, one in a room an Eden player created and then handed to the Switch. In all three matches nobody steered the Switch’s fighter. Ping on the Switch was not read. |
+| Nintendo Switch pass of the file to download | Passed on December 29. The Switch showed version 0.3.0 and created a room by code. A player on the released Eden 0.3.1 joined, and their match of two ran to Results. Online was not opened in this run. |
+| A disconnect stays with the service it happened on | Passed in automated tests. The battle that was cut off on purpose ran with the corrected 0.3.1 file, which has the same fix. |
 | A player with 2 % packet loss added | Passed: match to Results. |
 | Match with a volunteer relaying | Passed live: a volunteer carried the play of an SSC player and an Android player, both ways, in the waiting room and for about 2 min 18 s of a four-player battle, with nothing missing. Our own test tool then cut the match short, so it has no Results. |
 | Room of five (two Eden, three plugin players), matches of four | Passed: two matches to Results, then the hand-over and a third match to Results. Each match had three plugin players and one Eden player. The plugin players ran the released file and connected directly, with nothing missing or late between them in the last match. The creator ran an Eden test build, the other Eden player the released Windows build. |
