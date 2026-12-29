@@ -1,4 +1,4 @@
-//! 0.3.2 admission (Ruling 1333 C, as Eden's 96471c90f2 `tunnel_budget.h`): a room connection that
+//! 0.3.2 admission (Ruling 1333 C, as Eden's `tunnel_budget.h` at e3786b17e3): a room connection that
 //! runs in a carrier's tunnel (a member's or an outside volunteer's) shares that carrier's byte
 //! window in its direction. Everything on SSC's room connection is reliable ENet data, so under
 //! overload the game's copies queue behind the window and the room's control waits behind them.
@@ -43,7 +43,7 @@ pub(crate) struct TunnelBudget {
     rotations: [usize; TICKS],
     tick: u64,
     started: bool,
-    /// Admitted game packets not yet sent in a datagram (estimated cost).
+    /// Game packets admitted in the current tick, not yet sent in a datagram (estimated cost).
     pending: usize,
     pub(crate) counts: GameCounts,
 }
@@ -81,10 +81,12 @@ impl TunnelBudget {
             return;
         }
         if now_tick <= self.tick { return; }
+        // Eden 264b94c2ba: what was admitted in an earlier tick has gone out with ENet's next
+        // service (or was not sent at all). From here only the datagrams actually sent count,
+        // so an estimate above what was written never holds the share.
+        self.pending = 0;
         if now_tick - self.tick >= TICKS as u64 {
             self.rotations = [0; TICKS];
-            // A whole window without a send: nothing admitted is still on its way.
-            self.pending = 0;
         } else {
             for tick in self.tick + 1..=now_tick { self.rotations[(tick % TICKS as u64) as usize] = 0; }
         }
@@ -121,17 +123,35 @@ mod tests {
         assert!(!held.admit_game(190, 0));
     }
 
+    /// Review (Eden 264b94c2ba): ENet packs the room packets of one pass into one datagram, so
+    /// what is written is less than the estimates (one seal per packet). The difference must
+    /// not pile up: three 60 B packets a pass, 30 passes a second, write about 11.7 KB a window,
+    /// under half the game share, and none of them may be dropped in 30 s.
+    #[test]
+    fn packed_datagrams_under_half_the_share_lose_nothing() {
+        let mut budget = TunnelBudget::default();
+        for pass in 0..900u64 {
+            let now = pass * 33;
+            for _ in 0..3 { assert!(budget.admit_game(60, now), "dropped in pass {pass} with {} B in the window", budget.sum()); }
+            // One datagram: three reliable commands, one inner seal, one EDRA.
+            budget.sent(3 * (60 + 12) + 56 + 64, now);
+        }
+        assert_eq!(budget.counts.dropped, 0);
+        assert!((budget.counts.peak as usize) < GAME_SHARE / 2);
+    }
+
     /// The window rolls by 63 ms ticks over 17 of them: a tick's bytes leave the sum 17 ticks
-    /// later, and a whole window without a send clears what was still pending.
+    /// later, and what was admitted but not sent is pending only within its own tick.
     #[test]
     fn the_window_rolls_over_seventeen_ticks_of_63_ms() {
         let mut budget = TunnelBudget::default();
         budget.sent(GAME_SHARE - IP_UDP, 0);
         assert!(!budget.admit_game(1, 16 * TICK_MS));
         assert!(budget.admit_game(1, 17 * TICK_MS), "the first tick's bytes left the window");
-        // Admitted and never sent: pending until a whole window passes without a call (Eden's rule).
+        // Admitted and never sent: pending within its own tick only (Eden 264b94c2ba).
         let mut idle = TunnelBudget::default();
         while idle.admit_game(190, 0) {}
-        assert!(idle.admit_game(190, 17 * TICK_MS), "a whole window without a send: nothing pending");
+        assert!(!idle.admit_game(190, TICK_MS - 1), "the same tick: still pending");
+        assert!(idle.admit_game(190, TICK_MS), "the next tick: nothing pending");
     }
 }

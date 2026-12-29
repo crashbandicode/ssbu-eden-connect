@@ -155,8 +155,11 @@ impl TunnelCounts {
     /// R1265 D: one count-only trace line for side when a count other than the throughput
     /// changed, or at most every 256 datagrams carried each way; was is the last one logged.
     pub(crate) fn line(self, side: &str, was: &mut Self) -> Option<String> {
-        let quiet = |c: Self| (c.unopened, c.oversize, c.unsealed, c.unsent, c.dropped, c.renewal_unsent, c.foreign, c.game_dropped);
-        let moved = self.opened >= was.opened.saturating_add(256) || self.sealed >= was.sealed.saturating_add(256);
+        let quiet = |c: Self| (c.unopened, c.oversize, c.unsealed, c.unsent, c.dropped, c.renewal_unsent, c.foreign);
+        // Dropped game packets come on most passes of an overloaded tunnel, and the room worker
+        // writes this line to the log file: the first one, then as the throughput.
+        let moved = self.opened >= was.opened.saturating_add(256) || self.sealed >= was.sealed.saturating_add(256)
+            || (was.game_dropped == 0 && self.game_dropped != 0) || self.game_dropped >= was.game_dropped.saturating_add(256);
         if quiet(self) == quiet(*was) && !moved { return None; }
         *was = self;
         Some(format!("p2p admission tunnel side={side} read={} opened={} unopened={} sealed={} oversize={} unsealed={} unsent={} dropped={} renewals={} renewal_unsent={} renewal_acks={} foreign={} game_admitted={} game_dropped={}",
@@ -363,6 +366,19 @@ mod tests {
         assert!(seats.active(false));
         seats.release(3);
         assert!(!seats.active(false));
+    }
+
+    /// Review of Ruling 1333 C: under overload a game packet is dropped on most passes. The
+    /// trace line is written to the log file by the room worker, so drops must not write one
+    /// line a pass: the first drop is logged, then one line per 256, as for the throughput.
+    #[test]
+    fn dropped_game_packets_do_not_write_a_trace_line_each_pass() {
+        let (mut counts, mut was, mut lines) = (TunnelCounts::default(), TunnelCounts::default(), 0);
+        for _ in 0..600 {
+            counts.game_dropped += 1;
+            if counts.line("creator", &mut was).is_some() { lines += 1; }
+        }
+        assert_eq!(lines, 3, "the first drop, then one line per 256 of 600");
     }
 
     /// Ruling 1285 D: a count-only line when a lost result was counted, none otherwise.

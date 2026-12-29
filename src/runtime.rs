@@ -587,8 +587,15 @@ fn admitted_line(at: u64, members: u32) {
 // address reaches the transport from then on. An address whose member left, or whose held
 // seat lapsed, no longer does; that player has to prove the code again.
 fn follow_seats(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>) {
+    if let Some(hub) = search.hub() {
+        server.socket_mut().4 = hub;
+        // Ruling 1333 C: a game packet for a carried seat goes to ENet only while that seat's
+        // tunnel window has game room for it; no other member is asked. Set with the gate that
+        // queues the carried seats' datagrams, so a room this console took over has it too.
+        let carried = search.carried_queues();
+        server.game_gate = Some(Box::new(move |to: &SocketAddrV4, len| carried.admit_game(*to, len, mode_provider::now_ms())));
+    }
     let gate = &mut server.socket_mut().4;
-    if let Some(hub) = search.hub() { *gate = hub; }
     // Ruling 1250 Goal A: the creator's own links' queue, once they exist.
     if let p2p::Gate::Hub { own, .. } = gate { if own.is_none() { *own = search.own_inbox(); } }
     gate.pause(search.paused());
@@ -1243,10 +1250,6 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
                     let port = socket.0.bound_address().map_or(0, |bound| bound.port());
                     let mut host = crate::server::Server::by_code(socket, port, nick, crate::model::RoomSeats::BY_CODE)?;
                     host.profile = Profile::Eden;
-                    // Ruling 1333 C: a room packet for a carried seat goes to ENet only while that
-                    // seat's tunnel window has game room for it; no other member is asked.
-                    let carried = search.carried_queues();
-                    host.game_gate = Some(Box::new(move |to: &SocketAddrV4, len| carried.admit_game(*to, len, mode_provider::now_ms())));
                     Ok(Session::Host(host, port))
                 })();
                 match room {
