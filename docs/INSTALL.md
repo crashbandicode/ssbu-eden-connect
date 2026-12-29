@@ -2,7 +2,14 @@
 
 [Back to the main page](../README.md)
 
-You need Super Smash Bros. Ultimate **13.0.5**, [Skyline](https://github.com/skyline-dev/skyline/releases/latest) and [ARCropolis](https://github.com/Raytwo/ARCropolis/releases/latest), on a modded Nintendo Switch or in the Eden emulator.
+You need Super Smash Bros. Ultimate **13.0.5** on a modded Nintendo Switch or in the Eden emulator, plus these.
+
+| You need | Original | Our fork (optional) |
+| --- | --- | --- |
+| Skyline, which lets the game load plugins | [Skyline](https://github.com/skyline-dev/skyline/releases/latest) | [Skyline fork](https://github.com/crashbandicode/skyline): protects the log when several parts write at once |
+| ARCropolis (the menu needs it) | [ARCropolis](https://github.com/Raytwo/ARCropolis/releases/latest) | [4.1.4-patched.7](https://github.com/crashbandicode/ARCropolis/releases/tag/v4.1.4-patched.7): new installs start with update checks off |
+
+On a Switch, tested with firmware [23.6.0](https://en-americas-support.nintendo.com/app/answers/detail/a_id/22525) and Atmosphère [1.12.3](https://github.com/Atmosphere-NX/Atmosphere/releases/latest).
 
 ## Install
 

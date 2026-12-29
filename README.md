@@ -12,12 +12,12 @@ New in 0.3.1: an old room code is replaced while you wait, Pando sign-in needs o
 
 ## What you need
 
-| You need | Note |
-| --- | --- |
-| A modded Nintendo Switch, or the Eden emulator | Play with people you trust |
-| Super Smash Bros. Ultimate **13.0.5** | |
-| [Skyline](https://github.com/skyline-dev/skyline/releases/latest) | Lets the game load plugins |
-| [ARCropolis](https://github.com/Raytwo/ARCropolis/releases/latest) | The menu needs it |
+| You need | Original | Our fork (optional) |
+| --- | --- | --- |
+| A modded Nintendo Switch, or the Eden emulator | | |
+| Super Smash Bros. Ultimate **13.0.5** | | |
+| Skyline, which lets the game load plugins | [Skyline](https://github.com/skyline-dev/skyline/releases/latest) | [Skyline fork](https://github.com/crashbandicode/skyline): safer logging |
+| ARCropolis (the menu needs it) | [ARCropolis](https://github.com/Raytwo/ARCropolis/releases/latest) | [4.1.4-patched.7](https://github.com/crashbandicode/ARCropolis/releases/tag/v4.1.4-patched.7): new installs start with update checks off |
 
 ## Install
 
