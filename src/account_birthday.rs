@@ -68,6 +68,8 @@ mod tests {
 
     #[test]
     fn the_pointer_must_leave_room_for_the_date_inside_the_object() {
+        // The object ends where the title's next 0xcc0-byte record starts.
+        assert_eq!(OBJECT_AT + OBJECT, 0xcc0);
         let object = 0x1000;
         assert_eq!(offset(object, object), Some(0));
         assert_eq!(offset(object, object + OBJECT - NEUTRAL.len()), Some(OBJECT - NEUTRAL.len()));
