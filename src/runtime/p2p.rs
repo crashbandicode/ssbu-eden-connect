@@ -244,6 +244,8 @@ struct GuestLinks {
     released: u32,
     /// The forwarder's stream counts last logged (Ruling 1006 B8).
     forwarded: (u64, u64, u64),
+    /// R1265 D: the admission place's counts last logged.
+    admission: crate::p2p::participant::forward::AdmissionCounts,
 }
 
 /// Eden test seats only: the seat's file names the member whose direct path it drops. One
@@ -269,7 +271,7 @@ pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: N
     #[cfg(feature = "test-block-direct")]
     let pairs = block_direct(pairs);
     gate.link(pairs.inbox());
-    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0) })
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0), admission: Default::default() })
 }
 
 impl GuestLinks {
@@ -325,6 +327,17 @@ impl GuestLinks {
         if forwarded != self.forwarded && (forwarded.1 != self.forwarded.1 || forwarded.2 != self.forwarded.2 || forwarded.0 >= self.forwarded.0.saturating_add(256)) {
             self.forwarded = forwarded;
             event(&format!("p2p via stream forwarded={} budget_dropped={} send_dropped={}", forwarded.0, forwarded.1, forwarded.2));
+        }
+        // R1265 D: this member's admission place, one count-only line per change of a count;
+        // bytes alone write a line at most every 256 forwarded datagrams, as above.
+        let admission = self.pairs.admission_counts();
+        let was = self.admission;
+        let counted = (admission.controls, admission.declined, admission.handshakes, admission.dropped, admission.udp_unsent, admission.control_unsent);
+        if counted != (was.controls, was.declined, was.handshakes, was.dropped, was.udp_unsent, was.control_unsent) || admission.forwarded >= was.forwarded.saturating_add(256) {
+            self.admission = admission;
+            event(&format!("p2p admission carrier controls={} declined={} received={} handshakes={} forwarded={} dropped={} udp_unsent={} control_unsent={} up_bytes={} down_bytes={} up_peak={} down_peak={}",
+                admission.controls, admission.declined, admission.received, admission.handshakes, admission.forwarded, admission.dropped,
+                admission.udp_unsent, admission.control_unsent, admission.bytes[0], admission.bytes[1], admission.peak[0], admission.peak[1]));
         }
         // R828 ACK-path trace: each link's ACK-wait lines and rate-bounded counts.
         self.pairs.ack_trace(now_ms(), &mut |line| event(line));

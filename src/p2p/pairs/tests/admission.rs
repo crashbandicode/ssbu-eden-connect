@@ -7,7 +7,7 @@
 //! - an optional control that the room connection's queue cannot take is not sealed, and the
 //!   member keeps its seat and its control order (R1259 E).
 
-use super::secure_room::TUNNELED_HINT;
+use super::secure_room::{TUNNELED_HINT, UTC};
 use super::*;
 
 fn creator(room: &Room) -> Id { room.hub.creator.unwrap() }
@@ -181,4 +181,99 @@ fn only_direct_members_with_the_admission_bit_are_carriers() {
     let at = room.hub.seats.iter().position(|seat| seat.member == d).unwrap();
     room.hub.seats[at].direct = false;
     assert!(room.hub.admission_carrier(&d).is_none());
+}
+
+/// The creator's nomination of the member at `at` for its admission place, sealed on that
+/// member's control at the creator.
+fn nominate(room: &mut Room, at: usize) -> Vec<u8> {
+    use eden_mainline_adapter::secure::ADMISSION_CONTROL_MAX;
+    let (now, member) = (room.now, room.members[at].id);
+    let worker = &mut room.secure.as_deref_mut().unwrap().worker;
+    let (seat, _, control) = room.hub.admission_carriers().find(|(_, held, _)| *held == member).expect("a carrier");
+    let mut out = [0; ADMISSION_CONTROL_MAX];
+    let n = worker.admission_nominate(SeatId::from_raw(seat).unwrap(), control, (UTC, now), &mut out).expect("the creator nominates");
+    out[..n].to_vec()
+}
+
+/// A creator control told to the member at `at`; what it sent.
+fn tell(room: &mut Room, at: usize, frame: &[u8]) -> Vec<Wire> {
+    let now = room.now;
+    let (seed, member) = (&mut room.seed, &mut room.members[at]);
+    let mut sent = Vec::new();
+    member.pairs.control(frame, member.room, now, &mut |bytes| { fill(seed, bytes); true }, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).unwrap();
+    sent
+}
+
+/// One pass of the member at `at` over what its socket kept; what it sent.
+fn pass(room: &mut Room, at: usize) -> Vec<Wire> {
+    let now = room.now;
+    let (seed, member) = (&mut room.seed, &mut room.members[at]);
+    let mut sent = Vec::new();
+    let _ = member.pairs.direct(now, &mut |bytes| { fill(seed, bytes); true }, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+    sent
+}
+
+/// 0.3.2 step 3: a directly joined member whose control agreed member admission (bit 4) takes
+/// the creator's nomination into its existing forwarder; from then on, and only then, its
+/// socket keeps a joiner's admission datagrams (EDRA) for the place, from any address, and the
+/// core judges each on the next pass. A member without the bit takes nothing, and leaving
+/// ends the place at once.
+#[test]
+fn a_nominated_member_holds_one_admission_place_on_its_forwarder() {
+    let mut room = Room::secure_admission(3, (1 << B) | (1 << C) | (1 << D), (1 << B) | (1 << D));
+    room.settle();
+    for at in [B, C, D] { room.members[at].pairs.relay_consent(true); }
+    let joiner = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 40), 40_040);
+    let mut stray = [0; 64];
+    stray[..6].copy_from_slice(b"EDRA\x01\x01");
+    // Before any nomination: an admission datagram is nobody's, and never the transport's.
+    let inbox = room.members[B].pairs.inbox();
+    assert!(inbox.offer(joiner, &stray));
+    assert!(pass(&mut room, B).is_empty());
+    assert_eq!(room.members[B].pairs.admission_counts().received, 0);
+    // The nomination opens under B's control and is the forwarder's.
+    let nomination = nominate(&mut room, B);
+    assert!(tell(&mut room, B, &nomination).is_empty(), "a nomination sends nothing");
+    let counts = room.members[B].pairs.admission_counts();
+    assert_eq!((counts.controls, counts.declined), (1, 0));
+    // C has no admission bit: the same frame finds no place there, and nothing is kept for it.
+    assert!(tell(&mut room, C, &nomination).is_empty());
+    assert_eq!(room.members[C].pairs.admission_counts(), Default::default());
+    let c_inbox = room.members[C].pairs.inbox();
+    assert!(c_inbox.offer(joiner, &stray));
+    assert!(pass(&mut room, C).is_empty());
+    assert_eq!(room.members[C].pairs.admission_counts().received, 0);
+    // B keeps a joiner's datagram now; a malformed one gets no answer and is counted.
+    assert!(inbox.offer(joiner, &stray));
+    assert!(pass(&mut room, B).is_empty());
+    let counts = room.members[B].pairs.admission_counts();
+    assert_eq!((counts.received, counts.handshakes, counts.forwarded, counts.dropped), (1, 0, 0, 1));
+    // An oversized one is not even kept.
+    let mut oversized = vec![0; 1145];
+    oversized[..6].copy_from_slice(b"EDRA\x01\x01");
+    assert!(inbox.offer(joiner, &oversized));
+    // Leaving ends the place: nothing more is kept.
+    let _ = room.members[B].pairs.leave();
+    assert!(inbox.offer(joiner, &stray));
+    assert!(pass(&mut room, B).is_empty());
+    assert_eq!(room.members[B].pairs.admission_counts().received, 1);
+}
+
+/// R1265 D: the trace's byte window mirrors the core's (17 x 63 ms, payload plus 28 B of
+/// headers per datagram): 27 maximal tunnel datagrams in one window are 31,644 B, and the
+/// window empties as the clock passes it.
+#[test]
+fn the_admission_trace_counts_charged_bytes_per_direction_and_window() {
+    use crate::p2p::participant::forward::AdmissionCounts;
+    let mut counts = AdmissionCounts::default();
+    let maximal = eden_mainline_adapter::secure::ADMISSION_WIRE_MAX;
+    for i in 0..27 { counts.record(true, true, maximal, 10_000 + i * 30); }
+    assert_eq!((counts.bytes[1], counts.peak[1]), (31_644, 31_644));
+    assert_eq!((counts.bytes[0], counts.peak[0]), (0, 0));
+    // A whole window later the earlier datagrams are out of it.
+    counts.record(true, true, maximal, 10_000 + 27 * 30 + 17 * 63);
+    assert_eq!((counts.bytes[1], counts.peak[1]), (31_644 + 1_172, 31_644));
+    // A datagram the socket did not take is counted as such and charges nothing.
+    counts.record(false, false, maximal, 20_000);
+    assert_eq!((counts.udp_unsent, counts.bytes[0]), (1, 0));
 }

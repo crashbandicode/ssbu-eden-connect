@@ -1812,6 +1812,9 @@ struct Queue {
     transit: VecDeque<(SocketAddrV4, Box<[u8]>)>,
     room_routing: bool,
     held: VecDeque<(SocketAddrV4, Box<[u8]>)>,
+    /// 0.3.2 admission: this member holds an admission place, so a joiner's admission
+    /// datagrams (EDRA) are kept for it, from any address, within the same bound.
+    admission: bool,
 }
 
 /// Per forwarding grant slot (current, standby): its nonce and its endpoints' proved addresses.
@@ -1834,9 +1837,17 @@ struct Shared {
 #[derive(Clone)]
 pub(crate) struct Inbox(Arc<Shared>);
 
+/// 0.3.2 admission: the member-control headers of the creator's controls for a member's
+/// admission place (EDMI 22 nomination, 23 flight, 24 route). The core opens them; this routes.
+const ADMISSION_CONTROLS: [[u8; 6]; 3] = [
+    participant::member_header(MemberKind::AdmissionNomination),
+    participant::member_header(MemberKind::AdmissionFlight),
+    participant::member_header(MemberKind::AdmissionRoute),
+];
+
 impl Inbox {
     fn new() -> Self {
-        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; FORWARD_SLOTS], transit: VecDeque::new(), room_routing: false, held: VecDeque::new() };
+        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; FORWARD_SLOTS], transit: VecDeque::new(), room_routing: false, held: VecDeque::new(), admission: false };
         Self(Arc::new(Shared { queue: Mutex::new(queue), dropped: AtomicU32::new(0), busy: AtomicU32::new(0), full: AtomicU32::new(0) }))
     }
 
@@ -1938,6 +1949,11 @@ impl Inbox {
             // A relay envelope (EDMR): this member's participant's or nobody's.
             self.offer_relay(from, datagram);
             return true;
+        } else if datagram.starts_with(b"EDRA") {
+            // 0.3.2 admission: a joiner's or the creator's datagram for this member's admission
+            // place, kept only while it holds one; never the room transport's either way.
+            self.offer_admission(from, datagram);
+            return true;
         } else {
             return false;
         };
@@ -1952,11 +1968,34 @@ impl Inbox {
         true
     }
 
+    /// 0.3.2 admission: whether `datagram` (EDRA) was kept for the admission place: only while
+    /// this member holds one, and while the pass has room (the bound of its own datagrams).
+    fn offer_admission(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        let Ok(mut queue) = self.0.queue.try_lock() else { self.0.busy.fetch_add(1, Relaxed); return false };
+        if !queue.admission || datagram.len() > eden_mainline_adapter::secure::ADMISSION_WIRE_MAX { return false; }
+        if queue.held.len() + queue.transit.len() >= HELD {
+            self.0.full.fetch_add(1, Relaxed);
+            return false;
+        }
+        queue.held.push_back((from, datagram.into()));
+        true
+    }
+
+    /// 0.3.2 admission: this member holds an admission place (true) or no longer does.
+    pub(crate) fn admit(&self, on: bool) {
+        if let Ok(mut queue) = self.0.queue.try_lock() {
+            queue.admission = on;
+            if !on { queue.held.retain(|(_, datagram)| !datagram.starts_with(b"EDRA")); }
+        }
+    }
+
     fn watch(&self, pairs: [Id; LINKS], nonces: [Nonce; NONCES], room_routing: bool) {
         if let Ok(mut queue) = self.0.queue.try_lock() {
             (queue.pairs, queue.nonces, queue.room_routing) = (pairs, nonces, room_routing);
             let forwarded = queue.forwarded;
             queue.held.retain(|(_, datagram)| {
+                // 0.3.2 admission: `admit` decides about these.
+                if datagram.starts_with(b"EDRA") { return true; }
                 if participant::envelope(datagram) {
                     // An endpoint's own envelope, or a Stream envelope kept for forwarding.
                     let keep = nonces.iter().any(|known| *known != [0; 16] && known[..] == datagram[8..24])
@@ -3104,6 +3143,11 @@ impl Pairs {
             if !self.answered { self.background_certification(frame, now); }
             return Ok(());
         }
+        // 0.3.2 admission (R1260): the creator's controls for this member's admission place.
+        if ADMISSION_CONTROLS.iter().any(|header| frame.starts_with(header)) {
+            self.admission_control(frame, now, entropy, send);
+            return Ok(());
+        }
         if let Some(roster) = self.control.open_roster(frame) {
             self.left(roster.members());
             self.links.retain(|link| roster.members().contains(&link.member));
@@ -3353,9 +3397,29 @@ impl Pairs {
     /// sealed for the host before is dropped (the host's control takes later frames after a
     /// gap). Whether it has a vote the host may still ask for.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    /// 0.3.2 admission (R1260): a nomination, route notice or flight from the creator, for the
+    /// admission place on this member's forwarder. Only a directly joined member whose control
+    /// agreed member admission holds one; the core keeps the place it already has.
+    fn admission_control(&mut self, frame: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        let Self { participant, control, inbox, tunneled, .. } = self;
+        // A member that joined through a carrier never carries a join itself.
+        let forward = participant.as_deref_mut().and_then(Participant::forwarder).filter(|_| !*tunneled && control.member_admission());
+        let Some(forward) = forward else { return };
+        let held = forward.admission_begin(control, now, entropy);
+        inbox.admit(held);
+        if held { forward.admission_control(control, now, frame, send); }
+    }
+
+    /// R1265 D: what this member's admission place carried and refused so far.
+    pub(crate) fn admission_counts(&self) -> participant::forward::AdmissionCounts {
+        self.participant.as_deref().map(Participant::admission_counts).unwrap_or_default()
+    }
+
     pub(crate) fn leave(&mut self) -> bool {
         self.leaving = true;
         self.outbox.clear();
+        // 0.3.2 admission: the place ends with forwarding below; nothing more is kept for it.
+        self.inbox.admit(false);
         // Nothing more about consent (step S3); forwarding for others ends at once, whatever
         // the host hears (step S5).
         if let Some(party) = self.participant.as_deref_mut() {
@@ -4110,8 +4174,16 @@ impl Pairs {
         let (own, quiet) = (self.own(), self.recovery_held(now));
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
-        let Self { links, frame, inbox, packet, mail, participant: party, roster, succession, declined, .. } = self;
+        let Self { links, frame, inbox, packet, mail, participant: party, roster, succession, declined, control, host, .. } = self;
         while let Some((from, datagram)) = inbox.take() {
+            // 0.3.2 admission: a joiner's datagram, or the creator's for the joiner, for this
+            // member's admission place; the core checks scope, source, window and replay.
+            if datagram.starts_with(b"EDRA") {
+                if let Some(forward) = party.as_deref_mut().and_then(Participant::forwarder) {
+                    forward.admission_datagram(control, now, (from, *host), &datagram, send);
+                }
+                continue;
+            }
             // Test seats only: the named member's probes and direct pair datagrams are dropped
             // as a lossy network would; relay envelopes are not.
             #[cfg(feature = "test-block-direct")]

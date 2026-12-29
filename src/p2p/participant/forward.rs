@@ -59,6 +59,8 @@ pub(crate) struct Forward {
     /// Ruling 1250 Goal B: the deadline of a room grant that drains after a healthy return.
     room_drain: [Option<u64>; 2],
     permitted: bool,
+    /// R1265 D: the admission place's counts and byte windows.
+    admission: AdmissionCounts,
 }
 
 impl Forward {
@@ -67,7 +69,7 @@ impl Forward {
     pub(crate) fn new(local: Id) -> Box<Self> {
         let mut relay = RelayForwarder::new(local);
         relay.set_consent(true);
-        Box::new(Self { relay, consent: None, out: Box::new([0; MAX_FRAME]), room_grants: [None; 2], room_drain: [None; 2], permitted: true })
+        Box::new(Self { relay, consent: None, out: Box::new([0; MAX_FRAME]), room_grants: [None; 2], room_drain: [None; 2], permitted: true, admission: AdmissionCounts::default() })
     }
 
     /// The member's own relay setting. Off clears the grants and every queued envelope at once.
@@ -234,6 +236,77 @@ impl Forward {
         relay.forward_stream((&roster, consent), legs, (from, datagram), now, &mut out[..], |to, frame| send(Path::Via(to), frame)).is_some()
     }
 
+    /// 0.3.2 admission (R1260): this member's one admission place, on this forwarder's own
+    /// transport allowance, while its control agreed member admission. The core keeps a place
+    /// it already holds for the same control; it makes a new one only for a new scope. Whether
+    /// this member holds one now.
+    pub(crate) fn admission_begin(&mut self, control: &mut MemberControl, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+        let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
+        self.relay.admission_begin(control, now, &mut fill).unwrap_or(false)
+    }
+
+    /// A creator's control for the admission place (a nomination, a route notice or a joiner's
+    /// next flight): the core opens it under this member's control. A flight goes on to the
+    /// joiner as a datagram. Whether the core took it.
+    pub(crate) fn admission_control(&mut self, control: &mut MemberControl, now: u64, wire: &[u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        let Self { relay, admission, .. } = self;
+        let taken = relay.admission_control(control, now, wire, |to, datagram| {
+            let sent = send(Path::Direct(to), datagram);
+            admission.record(sent, false, datagram.len(), now);
+            sent
+        });
+        if taken { admission.controls += 1; } else { admission.declined += 1; }
+        taken
+    }
+
+    /// A joiner's admission datagram (EDRA) from `from`: a tunnel datagram of the place's
+    /// granted route goes on at once (to the creator, or from the creator to the joiner); any
+    /// other is the joiner's handshake, which the core answers (its cookie) or seals for the
+    /// creator on this member's control. Whether the core took it.
+    pub(crate) fn admission_datagram(&mut self, control: &mut MemberControl, now: u64, (from, creator): (SocketAddrV4, Option<SocketAddrV4>), wire: &[u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        self.admission.received += 1;
+        let down = creator == Some(from);
+        let Self { relay, out, admission, .. } = self;
+        let forwarded = relay.admission_forward(control, now, (from, wire), &mut out[..], |to, datagram| {
+            let sent = send(Path::Via(to), datagram);
+            admission.record(sent, down, datagram.len(), now);
+            sent
+        });
+        if forwarded.is_some() {
+            admission.forwarded += 1;
+            return true;
+        }
+        // Two callbacks, never both on one datagram: the cookie goes back to the joiner, a
+        // flight to the creator on the room connection.
+        let shared = std::cell::RefCell::new((send, &mut *admission));
+        let taken = relay.admission_receive(control, now, (from, wire),
+            |to, datagram| {
+                let (send, admission) = &mut *shared.borrow_mut();
+                let sent = send(Path::Direct(to), datagram);
+                admission.record(sent, false, datagram.len(), now);
+                sent
+            },
+            |frame| {
+                let (send, admission) = &mut *shared.borrow_mut();
+                let sent = send(Path::Host, frame);
+                if !sent { admission.control_unsent += 1; }
+                sent
+            });
+        drop(shared);
+        if taken { admission.handshakes += 1; } else { admission.dropped += 1; }
+        taken
+    }
+
+    /// This member's admission place ends at once (leave, room close, a scope it no longer has).
+    pub(crate) fn clear_admission(&mut self) { self.relay.clear_member_admission(); }
+
+    /// The core forwarder, for the member's own worker to sync the place's publication.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn relay_mut(&mut self) -> &mut RelayForwarder { &mut self.relay }
+
+    /// R1265 D: what the admission place carried and refused so far.
+    pub(crate) fn admission_counts(&self) -> AdmissionCounts { self.admission }
+
     /// The core's stream forwarding counts: forwarded, dropped over the allowance, dropped by
     /// the socket.
     pub(crate) fn stream_stats(&self) -> (u64, u64, u64) {
@@ -279,5 +352,56 @@ impl Forward {
             }
         }
         sent
+    }
+}
+
+/// R1265 D: the core's byte window, mirrored for the trace only: 17 bins of 63 ms.
+const BIN_MS: u64 = 63;
+const BINS: usize = 17;
+/// IPv4 and UDP headers, charged once per datagram sent, as the load plan counts them.
+const HEADERS: u64 = 28;
+
+/// R1265 D: what a member's admission place carried and refused, for the existing trace path.
+/// Counts and bytes only: no address, no identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AdmissionCounts {
+    /// Creator controls the core took (nominations, route notices, flights), and those it did not.
+    pub(crate) controls: u32,
+    pub(crate) declined: u32,
+    /// Admission datagrams handed to the place; of those, handshakes the core took, tunnel
+    /// datagrams it forwarded, and the rest (another scope, replayed, over the window, late).
+    pub(crate) received: u32,
+    pub(crate) handshakes: u32,
+    pub(crate) forwarded: u32,
+    pub(crate) dropped: u32,
+    /// Datagrams the room socket did not take, and flights the room connection did not queue.
+    pub(crate) udp_unsent: u32,
+    pub(crate) control_unsent: u32,
+    /// Charged bytes sent (payload and headers), towards the creator and towards the joiner,
+    /// and the largest sum of any 17 x 63 ms window in each direction.
+    pub(crate) bytes: [u64; 2],
+    pub(crate) peak: [u64; 2],
+    window: [[u32; BINS]; 2],
+    bin: [u64; 2],
+}
+
+impl AdmissionCounts {
+    /// One datagram the place sent (sent) or the socket refused; down towards the joiner.
+    pub(crate) fn record(&mut self, sent: bool, down: bool, len: usize, now: u64) {
+        if !sent {
+            self.udp_unsent += 1;
+            return;
+        }
+        let (side, charged, bin) = (usize::from(down), len as u64 + HEADERS, now / BIN_MS);
+        let window = &mut self.window[side];
+        // Bins the clock passed since the last datagram are empty.
+        for gone in self.bin[side].saturating_add(1)..=bin.min(self.bin[side].saturating_add(BINS as u64)) {
+            window[(gone % BINS as u64) as usize] = 0;
+        }
+        self.bin[side] = self.bin[side].max(bin);
+        let at = (bin % BINS as u64) as usize;
+        window[at] = window[at].saturating_add(charged as u32);
+        self.bytes[side] = self.bytes[side].saturating_add(charged);
+        self.peak[side] = self.peak[side].max(window.iter().map(|&b| u64::from(b)).sum());
     }
 }

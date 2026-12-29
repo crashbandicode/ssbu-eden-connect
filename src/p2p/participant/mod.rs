@@ -219,6 +219,13 @@ impl Participant {
         self.forward.as_deref_mut().is_some_and(|forward| forward.forward_stream(links, from, datagram, now, send))
     }
 
+    /// 0.3.2 admission: the forwarder, whose transport allowance carries this member's one
+    /// admission place; None while the member has none.
+    pub(crate) fn forwarder(&mut self) -> Option<&mut Forward> { self.forward.as_deref_mut() }
+
+    /// R1265 D: the admission place's counts; zero without a forwarder.
+    pub(crate) fn admission_counts(&self) -> forward::AdmissionCounts { self.forward.as_deref().map(Forward::admission_counts).unwrap_or_default() }
+
     /// The forwarder's stream counts (forwarded, over the allowance, refused by the socket).
     pub(crate) fn stream_forwarded(&self) -> (u64, u64, u64) { self.forward.as_deref().map_or((0, 0, 0), Forward::stream_stats) }
 
