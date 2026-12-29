@@ -1046,6 +1046,54 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
     }
 }
 
+/// 0.3.2 volunteering: the core's code-free worker comes with its review (Ruling 1283); until
+/// then none opens, and the setting, the eligible screens and the stop rules run as they will.
+enum NoVolunteerCore {}
+
+impl crate::p2p::volunteer::Core for NoVolunteerCore {
+    fn service(&mut self, _: u64, _: crate::p2p::volunteer::Activity) -> io::Result<()> { match *self {} }
+    fn forward(&mut self, _: u64, _: SocketAddrV4, _: &[u8], _: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> bool { match *self {} }
+    fn counts(&self) -> (u64, u64) { match *self {} }
+}
+
+/// The volunteering setting's file on the card: read once, written only when the player
+/// changes it.
+const VOLUNTEER_FILE: &str = "volunteer";
+
+/// One full pass of volunteering: the player's setting (read from the card once, written when
+/// it changes), an eligible screen (one that runs SSC's P2P), the own match, and the stop.
+fn volunteer_turn(volunteer: &mut crate::p2p::volunteer::Volunteer<NoVolunteerCore>, stored: &mut Option<bool>) {
+    use crate::p2p::volunteer;
+    let path = Path::new(P2P_ROOT).join(VOLUNTEER_FILE);
+    let on = volunteer::enabled();
+    match *stored {
+        // Absent or unreadable: off. Only "on" turns it on.
+        None => {
+            let read = std::fs::read(&path).is_ok_and(|text| text.starts_with(b"on"));
+            if read { volunteer::set(true); }
+            *stored = Some(read);
+        }
+        Some(was) if was != on => {
+            let text: &[u8] = if on { b"on\n" } else { b"off\n" };
+            // The card file is created with its length before the write, as elsewhere.
+            let _ = crate::https::store::remove(&path);
+            let written = crate::https::store::reserve(&path, text.len()).map(|mut file| io::Write::write_all(&mut file, text));
+            event(&format!("p2p volunteer setting={} stored={}", if on { "on" } else { "off" }, u8::from(matches!(written, Ok(Ok(()))))));
+            *stored = Some(on);
+        }
+        Some(_) => {}
+    }
+    let inputs = volunteer::Inputs {
+        setting: volunteer::enabled(),
+        eligible: crate::p2p::admission::code_screen_up::<dashboard::Scene>(),
+        own_match: dashboard::WAITING.read() == 0,
+        exiting: false,
+        reclaim: false,
+        refresh: false,
+    };
+    volunteer.turn(inputs, mode_provider::now_ms(), || None);
+}
+
 fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<Box<p2p::Attempt>>, routing: &mut Routing) {
     // An occupied room by code already renews its invitation in the lobby. Create there
     // leaves its room, members and socket in place. Other rooms follow the usual Create path.
@@ -1250,6 +1298,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
     // A pass woken by an event serves only the room socket and the outbox; the full pass
     // keeps its period. Any `continue` makes the next pass a full one.
     let mut light_next = false;
+    let mut volunteer = crate::p2p::volunteer::Volunteer::<NoVolunteerCore>::default();
+    let mut volunteer_stored = None;
     let mut next_full = Instant::now();
     let mut not_before = None;
     loop {
@@ -1261,6 +1311,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
         wake.begin();
         if full {
         mode_provider.service();
+        // 0.3.2 volunteering (Ruling 1283): the setting, the screens and the same-pass stop.
+        volunteer_turn(&mut volunteer, &mut volunteer_stored);
         // Include a suspend across the transition from the live to the retired room.
         let last = std::mem::replace(&mut previous_pass, mode_provider::now_ms());
         // As the last pass left them: a room that ended there writes its routing snapshot now.

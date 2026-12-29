@@ -52,7 +52,10 @@ pub(crate) struct Inputs {
 }
 
 /// The activity for this pass.
-pub(crate) fn activity(_inputs: Inputs) -> Activity { Activity::default() }
+pub(crate) fn activity(inputs: Inputs) -> Activity {
+    let opted_in = inputs.setting && inputs.eligible && !inputs.exiting;
+    Activity { opted_in, allow_new: opted_in && !inputs.own_match, reclaim: opted_in && inputs.reclaim, refresh: opted_in && inputs.refresh }
+}
 
 /// The core's code-free worker, as SSC uses it.
 pub(crate) trait Core {
@@ -77,10 +80,31 @@ impl<C: Core> Default for Volunteer<C> {
 impl<C: Core> Volunteer<C> {
     /// One pass: opens the worker with `open` when it may run, services it, and stops and
     /// drops it in the same pass when it may not. Whether a worker runs after the pass.
-    pub(crate) fn turn(&mut self, _inputs: Inputs, _now: u64, _open: impl FnOnce() -> Option<C>) -> bool { false }
+    pub(crate) fn turn(&mut self, inputs: Inputs, now: u64, open: impl FnOnce() -> Option<C>) -> bool {
+        let activity = activity(inputs);
+        if !activity.opted_in {
+            // Opt-out, exit or navigation out: told once, then gone, in this pass.
+            if let Some(mut core) = self.core.take() { let _ = core.service(now, activity); }
+            self.activity = activity;
+            return false;
+        }
+        if self.core.is_none() { self.core = open(); }
+        let Some(core) = self.core.as_mut() else { return false };
+        // A core that fails its pass is stopped as on opt-out.
+        if core.service(now, activity).is_err() {
+            if let Some(mut core) = self.core.take() { let _ = core.service(now, Activity::default()); }
+            self.activity = Activity::default();
+            return false;
+        }
+        self.activity = activity;
+        true
+    }
 
     /// After the pass's own gameplay: a datagram for the outside route. Never while stopped.
-    pub(crate) fn forward(&mut self, _now: u64, _from: SocketAddrV4, _wire: &[u8], _send: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> bool { false }
+    pub(crate) fn forward(&mut self, now: u64, from: SocketAddrV4, wire: &[u8], send: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> bool {
+        if !self.activity.opted_in { return false; }
+        self.core.as_mut().is_some_and(|core| core.forward(now, from, wire, send))
+    }
 
     /// Busy answers and unused tickets of the running worker.
     pub(crate) fn counts(&self) -> Option<(u64, u64)> { self.core.as_ref().map(Core::counts) }

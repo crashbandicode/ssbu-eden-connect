@@ -16,7 +16,7 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, CodeForm, CodeCreate, Code, OpenSmashMenu=40, InternalOnline, NextService, SoloSettings=48, SoloService, SoloPrivacy, SoloSave }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, CodeForm, CodeCreate, Code, OpenSmashMenu=40, InternalOnline, NextService, SoloSettings=48, SoloService, SoloPrivacy, SoloSave, Volunteer }
 
 pub(crate) const SOLO_ACTIONS: [Action; 5] = [
     Action::SoloService, Action::Region, Action::SoloPrivacy, Action::Password, Action::SoloSave,
@@ -29,7 +29,8 @@ pub(crate) const PRIVATE_ACTIONS: [Action; 4] = [
 ];
 
 /// The Room by code actions, in display order.
-pub(crate) const CODE_ACTIONS: [Action; 3] = [Action::CodeCreate, Action::Code, Action::Submit];
+/// 0.3.2: the volunteering setting is the page's last row (Ruling 1283); the menu toggles it.
+pub(crate) const CODE_ACTIONS: [Action; 4] = [Action::CodeCreate, Action::Code, Action::Submit, Action::Volunteer];
 
 pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
 
@@ -188,13 +189,14 @@ mod tests {
         assert_eq!(q.take(), Some((9, Action::Submit as u8)));
     }
 
-    const KINDS: [Action; 28] = [
+    const KINDS: [Action; 29] = [
         Action::JoinForm, Action::HostForm, Action::Address, Action::Port, Action::Password,
         Action::Submit, Action::Players, Action::AccountForm, Action::Email, Action::AccountPassword,
         Action::PrivateJoin, Action::PrivateHost, Action::SignIn, Action::SignOut, Action::FewerSeats,
         Action::MoreSeats, Action::OfficialForm, Action::Region, Action::OpenSmashMenu,
         Action::InternalOnline, Action::NextService, Action::SoloSettings, Action::SoloService,
         Action::SoloPrivacy, Action::SoloSave, Action::CodeForm, Action::CodeCreate, Action::Code,
+        Action::Volunteer,
     ];
 
     #[test]
@@ -216,7 +218,7 @@ mod tests {
     #[test]
     fn room_code_input_keeps_ownership_until_the_keyboard_button_is_released() {
         assert!(Page::Code.has_keyboard());
-        assert!(CODE_ACTIONS == [Action::CodeCreate, Action::Code, Action::Submit]);
+        assert!(CODE_ACTIONS == [Action::CodeCreate, Action::Code, Action::Submit, Action::Volunteer]);
         let q = FormRequests::new();
         for action in CODE_ACTIONS {
             assert!(q.post(7, action));

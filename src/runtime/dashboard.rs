@@ -240,10 +240,13 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Private,5) => "Quickplay settings",
             (Page::Menu,1)=>"Smash Switch\nConnect",(Page::Menu,2)=>"Join Eden room",(Page::Menu,3)=>"Host Eden room",
             (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",(Page::Menu,6)=>"Room by code",
+            // 0.3.2: on the volunteering row, what volunteering means (Ruling 1283).
+            (Page::Code,1) if nav.index==3 => crate::p2p::volunteer::SETTING_TEXT,
             (Page::Code,1)=>if labels.message.is_empty() {"Room by code"} else {labels.message},
             (Page::Code,2)=>"Create room",
             (Page::Code,3)=>if labels.has_password {"Room code  ••••••••"} else {"Room code\nnot set"},
             (Page::Code,4)=>"Join",
+            (Page::Code,5)=>if crate::p2p::volunteer::enabled() {"Volunteering: on"} else {"Volunteering: off"},
             (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official rooms",
             (Page::SoloSettings,1)=>if labels.message.is_empty() {"Solo lobby settings"} else {labels.message},
             (Page::SoloSettings,2)=>labels.solo_service.map_or("Select service", |service| service.banner()),
@@ -491,7 +494,11 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
                     editor::request(crate::form_input::account_action(nav.index + 2));
                 }
                 Page::Code=>{
-                    editor::request(crate::form_input::CODE_ACTIONS[nav.index]);
+                    // 0.3.2: the volunteering row toggles its setting at once (one atomic store).
+                    match crate::form_input::CODE_ACTIONS[nav.index] {
+                        crate::form_input::Action::Volunteer => crate::p2p::volunteer::set(!crate::p2p::volunteer::enabled()),
+                        action => editor::request(action),
+                    }
                 }
                 _=>(),
             }
