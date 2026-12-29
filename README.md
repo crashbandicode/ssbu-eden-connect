@@ -8,7 +8,7 @@
 
 The Online tile, Quickplay and Battle Arenas clips are from a Nintendo Switch on OpenSmash Online; the other captures are from Eden. [Hardware and Eden results](VALIDATION.md) · [Topologies covered](#topologies-covered)
 
-[What ran on a Nintendo Switch and in Eden for 0.3.0](VALIDATION.md).
+[What ran on a Nintendo Switch and in Eden for 0.3.1 and 0.3.0](VALIDATION.md).
 
 **In Eden, turn off Airplane Mode first** (it is on by default). While it is on, Pando and OpenSmash Online cannot connect.
 PC: **Emulation → Configure... → Network → Enable Airplane Mode**. Android: **Settings → Advanced settings → Applets → Airplane Mode**.
@@ -218,6 +218,15 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | Stock upstream Eden v0.2.1 for Linux | See below | All connected |
 
 **Stock upstream Eden.** v0.2.6 was tested on stock upstream Eden v0.2.1 for Linux on December 23, 2026, with Skyline, ARCropolis and this plugin only: upstream on a VPN exit with upstream on the home network, upstream with a Nintendo Switch, and upstream with a phone on mobile data. The maintainer confirmed all three connections by hand, without timing them. Upstream Eden's own room window has no room codes; the codes come from this plugin.
+
+**0.3.1** (December 29, 2026)
+
+| What was run | Result |
+| --- | --- |
+| A Nintendo Switch creates a room; three plugin players in Eden join, one of them still on 0.3.0 | Two matches of four to Results; nobody was disconnected |
+| The code runs out while players wait in the Switch's lobby | A new code after five minutes; both players stayed, a third joined with the new code |
+| Pando sign-in with a phone, on the Switch and in Eden | Signed in. A test program did the phone's part; a phone's own browser was not tested |
+| Two players with a slow connection to each other, and a third in the room who is close to both (simulated network, in Eden) | Ping 52 to 60 ms; with 0.3.0 it was 121 ms |
 
 **0.3.0 rooms and matches** (December 27 and 28, 2026; most on test builds made before the released file)
 
