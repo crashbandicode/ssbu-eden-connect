@@ -640,12 +640,12 @@ impl Carrier {
         now: u64,
         (source, input): (SocketAddrV4, &[u8]),
         output: &mut [u8],
-        windows: &mut [Bytes; 2],
+        allowances: (&mut [Bytes; 2], Option<(&mut Bytes, usize)>),
         send_udp: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> Option<usize> {
         self.live(now).then_some(())?;
         let (_, tunnel) = self.visit.as_mut()?.tunnel.as_mut()?;
-        tunnel.forward(now, (source, input), output, windows, send_udp)
+        tunnel.forward_with(now, (source, input), output, allowances, send_udp)
     }
 }
 

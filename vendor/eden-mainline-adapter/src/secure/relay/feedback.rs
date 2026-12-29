@@ -3189,7 +3189,7 @@ mod tests {
             admission_wire::{Datagram, Header as Edra, Kind, Nomination, NominationOp},
             member_control::RELAY_GRANT_BYTES,
             pair_session::{CURRENT, STREAM, STREAM_OVERHEAD},
-            relay::{seal, FrameClass, Header, MAX_FRAME, STREAM_FORWARD_LIMIT},
+            relay::{seal, FrameClass, Header, MAX_FRAME, STREAM_FORWARD_LIMIT, TICK_MS},
             wire::{Context, Message, MEMBER_ADMISSION},
         };
 
@@ -3206,6 +3206,44 @@ mod tests {
             controls: Vec<Controls>,
             _active: Arc<Mutex<ActiveMembers>>,
             forwarder: Box<RelayForwarder>,
+            /// Next stream sequence per room route and direction.
+            sequences: [[u64; 2]; 2],
+        }
+
+        struct Tunnel {
+            _life: Arc<()>,
+            guest: Endpoint,
+            creator: Endpoint,
+        }
+
+        /// Bytes held in each allowance of the forwarder at `now`.
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        struct Spent {
+            stream: [usize; 2],
+            queued: usize,
+        }
+
+        impl Spent {
+            fn of(forwarder: &RelayForwarder, now: u64) -> Self {
+                let held = |bytes: &crate::secure::relay::Bytes| {
+                    let mut live = bytes.clone();
+                    assert!(live.spend(now, 0, u16::MAX));
+                    live.rotations.iter().map(|&value| usize::from(value)).sum()
+                };
+                let stream = &forwarder.forwarding.stream.bytes;
+                Self { stream: [held(&stream[0]), held(&stream[1])], queued: held(&forwarder.forwarding.bytes) }
+            }
+
+            fn minus(self, before: Self) -> Self {
+                Self {
+                    stream: [self.stream[0] - before.stream[0], self.stream[1] - before.stream[1]],
+                    queued: self.queued - before.queued,
+                }
+            }
+
+            fn total(self) -> usize {
+                self.stream[0] + self.stream[1] + self.queued
+            }
         }
 
         impl Fixture {
@@ -3215,23 +3253,64 @@ mod tests {
                 let admission = Admission::new(NOW, &mut controls[CARRIER].guest, CREATOR, &mut entropy)
                     .unwrap().expect("the carrier's admitted control");
                 forwarder.admission = Some(Box::new(admission));
-                Self { pool, controls, _active, forwarder }
+                Self { pool, controls, _active, forwarder, sequences: [[0; 2]; 2] }
             }
 
             /// The creator granted the newcomer's tunnel through C.
-            fn tunnel(&mut self) -> (Arc<()>, Endpoint) {
+            fn tunnel(&mut self) -> Tunnel {
                 let scope = TunnelScope::new(ROOM, 1, 1, [7; 16], [3; 8]).unwrap();
                 let guest_hop = scope.guest_hop_key(&[5; 32]);
                 let inner = scope.end_to_end_key(&[5; 32]);
                 let admission = self.forwarder.admission.as_deref_mut().unwrap();
                 assert!(admission.granted_for_fixture(NOW, NEWCOMER, GUEST, scope, [&*guest_hop, &[6; 32]]));
                 let life = Arc::new(());
-                let mut guest = Endpoint::new(
-                    scope, EndpointRole::Guest, MEMBER, (&*guest_hop, &*inner), (NOW, NOW + 60_000), Arc::downgrade(&life),
-                ).unwrap();
-                assert!(guest.attached(NOW));
+                let mut ends = [(EndpointRole::Guest, &*guest_hop), (EndpointRole::Creator, &[6; 32])].map(|(role, hop)| {
+                    Endpoint::new(scope, role, MEMBER, (hop, &*inner), (NOW, NOW + 60_000), Arc::downgrade(&life)).unwrap()
+                });
+                assert!(ends.iter_mut().all(|end| end.attached(NOW)));
                 assert!(self.forwarder.admission_occupied());
-                (life, guest)
+                let [guest, creator] = ends;
+                Tunnel { _life: life, guest, creator }
+            }
+
+            /// One tunnel datagram; `up` is guest to creator. Returns whether
+            /// it was forwarded and what it cost each allowance.
+            fn through_tunnel(&mut self, tunnel: &mut Tunnel, up: bool, payload: &[u8], now: u64) -> (bool, Spent) {
+                let (end, from, to) = if up {
+                    (&mut tunnel.guest, GUEST, CREATOR)
+                } else {
+                    (&mut tunnel.creator, CREATOR, GUEST)
+                };
+                let mut wire = [0; MAX_FRAME];
+                let mut out = [0; MAX_FRAME];
+                let (member, len) = end.seal(now, payload, &mut wire).unwrap();
+                assert_eq!(member, MEMBER);
+                let before = Spent::of(&self.forwarder, now);
+                let carrier = &mut self.controls[CARRIER];
+                let sent = self.forwarder.admission_forward(&mut carrier.guest, now, (from, &wire[..len]), &mut out,
+                    |target, _| target == to).is_some();
+                (sent, Spent::of(&self.forwarder, now).minus(before))
+            }
+
+            /// One stream frame on room route `index` from its endpoint `direction`.
+            fn through_route(&mut self, index: usize, direction: u8, payload: usize, now: u64) -> (bool, Spent) {
+                let before = Spent::of(&self.forwarder, now);
+                let RelayForwarder { room_routes, forwarding, .. } = &mut *self.forwarder;
+                let route = room_routes[index].as_deref_mut().unwrap();
+                let side = usize::from(direction);
+                self.sequences[index][side] += 1;
+                let size = STREAM_OVERHEAD + payload;
+                let header = Header { direction, hop: 1, class: FrameClass::Stream, sequence: self.sequences[index][side], size };
+                let mut wire = [0; MAX_FRAME];
+                let mut out = [0; MAX_FRAME];
+                let inner = &mut wire[48..48 + size];
+                inner.fill(0x5a);
+                inner[..CURRENT.len()].copy_from_slice(CURRENT);
+                inner[5] = STREAM;
+                let len = seal(header, route.scope, &route.receive[side], size, &mut wire).unwrap();
+                let from = route.scope.endpoints[side];
+                let sent = route.forward_stream(&mut forwarding.stream, from, &wire[..len], now, &mut out, |_| true).is_some();
+                (sent, Spent::of(&self.forwarder, now).minus(before))
             }
 
             /// A real sealed room grant for `members` through C; a refused
@@ -3272,7 +3351,7 @@ mod tests {
         #[test]
         fn a_tunnel_holder_installs_both_needed_routes_of_its_newcomer() {
             let mut fixture = Fixture::new();
-            let (_life, _guest) = fixture.tunnel();
+            let _tunnel = fixture.tunnel();
             let creator_pair = fixture.grant([CHAIR, NEWCOMER], true).expect("the first needed route");
             let third_pair = fixture.grant([A, NEWCOMER], true)
                 .expect("the second needed route keeps its own place beside the tunnel");
@@ -3289,7 +3368,7 @@ mod tests {
         #[test]
         fn a_latency_detour_beside_the_tunnel_gives_its_place_only_by_the_healthy_return() {
             let mut fixture = Fixture::new();
-            let (_life, _guest) = fixture.tunnel();
+            let _tunnel = fixture.tunnel();
             let needed = fixture.grant([CHAIR, NEWCOMER], true).expect("needed route");
             let detour = fixture.grant([B, NEWCOMER], false).expect("the free place may carry a latency detour");
             assert!(fixture.grant([A, NEWCOMER], true).is_none(), "a live route is never ended for another");
@@ -3304,7 +3383,7 @@ mod tests {
         #[test]
         fn when_the_tunnel_ends_its_routes_stand_and_the_places_are_two_again() {
             let mut fixture = Fixture::new();
-            let (_life, _guest) = fixture.tunnel();
+            let _tunnel = fixture.tunnel();
             let creator_pair = fixture.grant([CHAIR, NEWCOMER], true).expect("first needed route");
             let third_pair = fixture.grant([A, NEWCOMER], true).expect("second needed route");
 
@@ -3378,68 +3457,159 @@ mod tests {
             assert!(fixture.stands(first, [A, B]) && fixture.stands(second, [CHAIR, NEWCOMER]));
         }
 
-        fn window_sum(bytes: &crate::secure::relay::Bytes) -> usize {
-            bytes.rotations.iter().map(|&value| usize::from(value)).sum()
+        const LIMIT: usize = STREAM_FORWARD_LIMIT as usize;
+        const QUEUED: usize = crate::secure::relay::FORWARD_LIMIT as usize;
+
+        /// Within one allowance window: every allowance at or under its limit, 81,920 B in all.
+        fn within_limits(fixture: &Fixture, now: u64) -> Spent {
+            let held = Spent::of(&fixture.forwarder, now);
+            assert!(held.stream.iter().all(|&bytes| bytes <= LIMIT) && held.queued <= QUEUED, "{held:?}");
+            assert!(held.total() <= 81_920);
+            held
         }
 
         #[test]
-        fn three_users_never_exceed_the_shared_stream_window() {
+        fn three_users_never_exceed_the_shared_allowances() {
             let mut fixture = Fixture::new();
-            let (_life, mut guest) = fixture.tunnel();
+            let mut tunnel = fixture.tunnel();
             fixture.grant([CHAIR, NEWCOMER], true).expect("first needed route");
             fixture.grant([A, NEWCOMER], true).expect("second needed route");
 
-            let limit = usize::from(STREAM_FORWARD_LIMIT);
-            let mut sequence = [0_u64; 2];
-            let mut wire = [0; MAX_FRAME];
-            let mut out = [0; MAX_FRAME];
-            let mut forwarded = [0_usize; 3];
+            let mut forwarded = [Spent::default(); 3];
             let mut costs = [0_usize; 3];
             let mut refused = [false; 3];
             let payload = [0x5a; 300];
             while refused.contains(&false) {
                 for user in 0..3 {
-                    let before = window_sum(&fixture.forwarder.forwarding.stream.bytes[0]);
-                    let sent = if user == 0 {
-                        let (to, len) = guest.seal(NOW, &payload, &mut wire).unwrap();
-                        assert_eq!(to, MEMBER);
-                        let carrier = &mut fixture.controls[CARRIER];
-                        fixture.forwarder.admission_forward(&mut carrier.guest, NOW, (GUEST, &wire[..len]), &mut out,
-                            |to, _| to == CREATOR).is_some()
+                    let before = within_limits(&fixture, NOW);
+                    let (sent, cost) = if user == 0 {
+                        fixture.through_tunnel(&mut tunnel, true, &payload, NOW)
                     } else {
-                        let RelayForwarder { room_routes, forwarding, .. } = &mut *fixture.forwarder;
-                        let route = room_routes[user - 1].as_deref_mut().unwrap();
-                        sequence[user - 1] += 1;
-                        let size = STREAM_OVERHEAD + payload.len();
-                        let header = Header { direction: 0, hop: 1, class: FrameClass::Stream, sequence: sequence[user - 1], size };
-                        let inner = &mut wire[48..48 + size];
-                        inner.fill(0x5a);
-                        inner[..CURRENT.len()].copy_from_slice(CURRENT);
-                        inner[5] = STREAM;
-                        let len = seal(header, route.scope, &route.receive[0], size, &mut wire).unwrap();
-                        let from = route.scope.endpoints[0];
-                        route.forward_stream(&mut forwarding.stream, from, &wire[..len], NOW, &mut out, |_| true).is_some()
+                        fixture.through_route(user - 1, 0, payload.len(), NOW)
                     };
-                    let after = window_sum(&fixture.forwarder.forwarding.stream.bytes[0]);
-                    assert!(after <= limit, "the window holds {after} B");
+                    within_limits(&fixture, NOW);
                     if sent {
-                        assert!(after > before);
-                        costs[user] = after - before;
-                        forwarded[user] += after - before;
+                        assert!(cost.total() > 0 && cost.stream[1] == 0);
+                        assert!(user == 0 || cost.queued == 0, "a room route never spends the queued allowance");
+                        costs[user] = cost.total();
+                        let f = &mut forwarded[user];
+                        *f = Spent { stream: [f.stream[0] + cost.stream[0], 0], queued: f.queued + cost.queued };
                     } else {
-                        assert_eq!(after, before);
-                        assert!(costs[user] != 0 && before + costs[user] > limit, "refused only when full");
+                        assert_eq!(cost, Spent::default());
                         refused[user] = true;
+                        // Refused only when the allowances it may use are full.
+                        assert!(costs[user] != 0 && before.stream[0] + costs[user] > LIMIT, "{before:?}");
+                        if user == 0 {
+                            assert!(before.queued + costs[0] > QUEUED, "the tunnel may go on in the queued allowance: {before:?}");
+                        }
                     }
                 }
             }
-            let total = window_sum(&fixture.forwarder.forwarding.stream.bytes[0]);
-            assert_eq!(forwarded.iter().sum::<usize>(), total, "every forwarded byte is in the one window");
-            assert!(forwarded.iter().all(|&bytes| bytes > 0), "all three users share it: {forwarded:?}");
-            assert_eq!(window_sum(&fixture.forwarder.forwarding.stream.bytes[1]), 0);
-            assert_eq!(window_sum(&fixture.forwarder.forwarding.bytes), 0, "the queued allowance is untouched");
-            assert!(total + limit + usize::from(super::super::super::FORWARD_LIMIT) <= 81_920,
-                "both stream windows and the queued allowance stay within 81,920 B");
+            let held = within_limits(&fixture, NOW);
+            assert_eq!(forwarded.iter().map(|f| f.stream[0]).sum::<usize>(), held.stream[0]);
+            assert_eq!(forwarded[0].queued, held.queued, "only the tunnel spends the queued allowance");
+            assert!(forwarded.iter().all(|f| f.stream[0] > 0), "all three share the stream window: {forwarded:?}");
+            assert!(forwarded[0].queued > 0, "the tunnel went on in the queued allowance: {forwarded:?}");
+        }
+
+        /// Ruling 1336 point 2: the two routes keep both stream windows full
+        /// for 30 s while the tunnel carries only control; every control
+        /// datagram passes, in the queued allowance, and the routes lose nothing to it.
+        #[test]
+        fn tunnel_control_passes_while_routes_fill_the_stream_windows_for_30_s() {
+            let mut fixture = Fixture::new();
+            let mut tunnel = fixture.tunnel();
+            fixture.grant([CHAIR, NEWCOMER], true).expect("first needed route");
+            fixture.grant([A, NEWCOMER], true).expect("second needed route");
+
+            let control = [0xc1; 64];
+            let route_cost = crate::secure::relay::stream_wire_cost(STREAM_OVERHEAD + 400);
+            let ticks = 30_000 / TICK_MS;
+            let (mut offered, mut passed) = (0, 0);
+            let mut route_bytes = [0_usize; 2];
+            let mut tunnel_bytes = Spent::default();
+            for tick in 0..ticks {
+                let now = NOW + tick * TICK_MS;
+                for direction in 0..2_u8 {
+                    for route in 0..2 {
+                        loop {
+                            let before = within_limits(&fixture, now);
+                            let (sent, cost) = fixture.through_route(route, direction, 400, now);
+                            if !sent {
+                                assert!(before.stream[usize::from(direction)] + route_cost > LIMIT,
+                                    "a route is refused only on a full window");
+                                break;
+                            }
+                            assert_eq!(cost.queued, 0);
+                            route_bytes[usize::from(direction)] += cost.total();
+                        }
+                    }
+                }
+                for up in [true, false] {
+                    offered += 1;
+                    let (sent, cost) = fixture.through_tunnel(&mut tunnel, up, &control, now);
+                    within_limits(&fixture, now);
+                    if sent {
+                        passed += 1;
+                        tunnel_bytes = Spent {
+                            stream: [tunnel_bytes.stream[0] + cost.stream[0], tunnel_bytes.stream[1] + cost.stream[1]],
+                            queued: tunnel_bytes.queued + cost.queued,
+                        };
+                    }
+                }
+            }
+            println!("30 s: tunnel control {passed}/{offered}, tunnel bytes {tunnel_bytes:?}, route bytes {route_bytes:?}");
+            assert!(route_bytes.iter().all(|&bytes| bytes > 0));
+            assert_eq!(passed, offered, "every control datagram passes; tunnel bytes {tunnel_bytes:?}");
+            assert!(tunnel_bytes.queued > 0);
+        }
+
+        /// Frames already queued keep the queued allowance's bytes and their order.
+        #[test]
+        fn queued_frames_keep_their_bytes_before_a_tunnel_datagram() {
+            for queued_frame in [false, true] {
+                let mut fixture = Fixture::new();
+                let mut tunnel = fixture.tunnel();
+                fixture.grant([CHAIR, NEWCOMER], true).expect("first needed route");
+                fixture.grant([A, NEWCOMER], true).expect("second needed route");
+                let control = [0xc1; 64];
+                let (sent, cost) = fixture.through_tunnel(&mut tunnel, true, &control, NOW);
+                assert!(sent && cost.queued == 0, "with room in the stream window the tunnel spends that");
+                let tunnel_cost = cost.stream[0];
+                let held = Spent::of(&fixture.forwarder, NOW).stream[0];
+                assert!(fixture.forwarder.forwarding.stream.bytes[0].spend(NOW, LIMIT - held, STREAM_FORWARD_LIMIT),
+                    "the room routes' stream window is full");
+
+                // One control frame waits for the queued allowance, which has
+                // room for it or for the tunnel datagram, not for both.
+                let size = 100;
+                let frame_cost = size + 48 + 16 + 28;
+                let left = tunnel_cost + frame_cost - 1;
+                assert!(fixture.forwarder.forwarding.bytes.spend(NOW, QUEUED - left, crate::secure::relay::FORWARD_LIMIT));
+                let RelayForwarder { room_routes, forwarding, .. } = &mut *fixture.forwarder;
+                let route = room_routes[1].as_deref_mut().unwrap();
+                if queued_frame {
+                    let header = Header { direction: 0, hop: 1, class: FrameClass::Control, sequence: 1, size };
+                    let mut wire = [0; MAX_FRAME];
+                    wire[48..48 + size].fill(0);
+                    wire[48..53].copy_from_slice(b"EDMI\x01");
+                    let len = seal(header, route.scope, &route.receive[0], size, &mut wire).unwrap();
+                    let from = route.scope.endpoints[0];
+                    assert!(route.receive(forwarding, from, &wire[..len]).is_some());
+                    assert_eq!(forwarding.queue.len(), 1);
+                }
+                let (sent, _) = fixture.through_tunnel(&mut tunnel, true, &control, NOW);
+                assert_eq!(sent, !queued_frame, "the tunnel takes only what the queued frames leave");
+                if queued_frame {
+                    let RelayForwarder { room_routes, forwarding, .. } = &mut *fixture.forwarder;
+                    let route = room_routes[1].as_deref_mut().unwrap();
+                    let target = route.scope.endpoints[1];
+                    let mut out = [0; MAX_FRAME];
+                    assert!(route.dispatch(forwarding, NOW, target, &mut out, |_| true).is_some(), "the queued frame goes first");
+                    assert!(forwarding.queue.is_empty());
+                }
+                within_limits(&fixture, NOW);
+            }
         }
     }
 }

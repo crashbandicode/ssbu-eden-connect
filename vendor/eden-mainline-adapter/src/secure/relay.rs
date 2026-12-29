@@ -43,6 +43,11 @@ pub(super) const fn stream_wire_cost(inner: usize) -> usize {
     inner + HEADER + TAG + 28
 }
 
+/// A queued frame's charge to the queued allowance, IP and UDP included.
+const fn queued_wire_cost(inner: usize) -> usize {
+    inner + HEADER + TAG + 28
+}
+
 mod assignment;
 pub(super) mod feedback;
 mod routing;
@@ -449,6 +454,11 @@ impl Forwarding {
         }).count() < MAX_DIRECTION - reserved
     }
 
+    /// What the frames already queued will spend from the queued allowance.
+    pub(super) fn waiting(&self) -> usize {
+        self.queue.iter().map(|item| queued_wire_cost(item.header.size)).sum()
+    }
+
     fn next(&self, scope: Scope, direction: Option<u8>) -> Option<usize> {
         self.queue.iter().enumerate().filter(|(_, item)| {
             item.scope == scope.nonce && direction.is_none_or(|side| side == item.header.direction)
@@ -538,7 +548,7 @@ impl RelayCarrier {
         let size = queued.header.size;
         let frame_len = size + HEADER + TAG;
         let mut budget = queue.bytes.clone();
-        if frame_len > out.len() || !budget.spend(now_ms, frame_len + 28, FORWARD_LIMIT) {
+        if frame_len > out.len() || !budget.spend(now_ms, queued_wire_cost(size), FORWARD_LIMIT) {
             return None;
         }
         let sequence = self.tx[side].checked_add(1)?;
