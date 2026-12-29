@@ -580,7 +580,7 @@ mod qr_tests {
         assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
         // Boot ssc032-int-sf1, picture 4: every message line is a 96-unit pane, as the status line
         // that was drawn on 573e615; the lines together hold the 256-unit message.
-        const { assert!(FORM_STATUS_SIZE == LABEL_SIZE) };
+        assert_eq!(FORM_STATUS_SIZE, LABEL_SIZE, "the status line keeps the drawn 96-unit reserve");
         const { assert!(MESSAGE_LINES * 95 >= crate::menu_model::MESSAGE_UNITS) };
         const { assert!((LABEL_SIZE - 168) / 2 == crate::menu_model::TEXT_UNITS) };
     }
