@@ -7,9 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RECEIVED: &[u8] = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nReceived — return to the Switch.".as_bytes();
+const RECEIVED: &[u8] = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nReceived. Go back to the game.".as_bytes();
 const FORM: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Switch sign-in</title><h1>Switch sign-in</h1><p>Use your trusted Wi-Fi. <a target=_blank rel='noopener noreferrer' href='";
-const END: &[u8] = b"'>Sign in</a>. The return address contains a sign-in token. Do not share it. When the loopback page fails, copy its complete address. Return here and paste it once.</p><form method=post enctype='text/plain' autocomplete=off><label>Return address <input name=result type=password required autocomplete=off></label> <button>Send to Switch</button></form>";
+const END: &[u8] = b"'>Sign in</a>. The return address contains a sign-in token. Do not share it. When the next page doesn't load, copy its whole address, come back here and paste it.</p><form method=post enctype='text/plain' autocomplete=off><label>Return address <input name=result type=password required autocomplete=off></label> <button>Send</button></form>";
 
 // Sixteen distinct lowercase letters. Four independent csrng bytes encode
 // eight characters without modulo bias or a transcription-sensitive digit.
