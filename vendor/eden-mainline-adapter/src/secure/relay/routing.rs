@@ -471,12 +471,16 @@ impl AllocationPool {
     /// The stamp of the newest valid row that reports high loss on a leg of
     /// the detour through `index`.
     fn detour_loss_stamp(&self, left: usize, right: usize, index: usize, now: u64) -> Option<u64> {
-        if self.roster.members()[index] == self.roster.coordinator() {
-            return self.sampled_route_row(index, now).and_then(|(stamp, row)| {
-                (row.legs[left].high_loss() || row.legs[right].high_loss()).then_some(stamp)
-            });
-        }
-        self.leg_loss_stamp(left, index, now).max(self.leg_loss_stamp(right, index, now))
+        let chair = self.roster.members()[index] == self.roster.coordinator();
+        let loss = |peer| {
+            if chair && self.direct_cost(peer, index, now).is_none() {
+                // Reliable transport loss includes late ACKs. A leg with
+                // only a room-transport cost has no datagram loss sample.
+                return None;
+            }
+            self.leg_loss_stamp(peer, index, now)
+        };
+        loss(left).max(loss(right))
     }
 
     fn detour_cost(&self, left: usize, right: usize, index: usize, now: u64) -> Option<RankedDetour> {
@@ -486,9 +490,16 @@ impl AllocationPool {
             return None;
         }
         let (sum, stamp) = if relay == self.roster.coordinator() {
-            // The existing room transport gives an RTT per admitted seat.
-            // Its own reliable ACK turnaround is part of this carrier cost.
-            (row.legs[left].cost(0)? + row.legs[right].cost(0)?, stamp)
+            // Prefer the same delay-normalised datagram cost used for
+            // member carriers. Only a leg without a pair sample uses its
+            // reliable room-transport RTT and variance.
+            let cost = |peer: usize| {
+                self.direct_cost(peer, index, now)
+                    .or_else(|| row.legs[peer].cost(0).map(|cost| (cost, stamp)))
+            };
+            let (first, first_stamp) = cost(left)?;
+            let (second, second_stamp) = cost(right)?;
+            (first + second, first_stamp.min(second_stamp))
         } else {
             let (first, first_stamp) = self.direct_cost(left, index, now)?;
             let (second, second_stamp) = self.direct_cost(right, index, now)?;
