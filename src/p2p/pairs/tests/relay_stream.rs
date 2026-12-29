@@ -265,3 +265,104 @@ fn expired_room_relay_stops_while_its_release_waits_behind_older_control() {
     pairs.participate(now, &mut send);
     assert_eq!(releases, 1);
 }
+
+/// Ruling 1248: real grants on a direct pair. The report fixture supplies measured legs.
+fn room_detour(guest_carrier: bool) -> Room {
+    let capable = (1 << B) | (1 << D) | if guest_carrier { 1 << C } else { 0 };
+    let mut room = Room::secure_with_routing(3, &[], capable);
+    room.settle();
+    let start = room.now + 10_000;
+    for round in 0..3 {
+        room.now = start + 2_000 * round;
+        let now = room.now;
+        super::release::coordinator_mut(&mut room).at(now);
+        if guest_carrier {
+            route_samples(&mut room, B, &[(D, 100, 0), (C, 10, 0)]);
+            route_samples(&mut room, D, &[(B, 100, 0), (C, 10, 0)]);
+            route_samples(&mut room, C, &[(B, 10, 0), (D, 10, 0)]);
+        } else {
+            route_sample(&mut room, B, D, 100, 0);
+            route_sample(&mut room, D, B, 100, 0);
+            room.hub.round_trips(&mut |_, _| RelayLegSample { srtt_ms: 20, rttvar_ms: 0, loss_basis_points: 0 });
+        }
+        assert_eq!(room.announce().grants, if round != 2 { 0 } else if guest_carrier { 3 } else { 2 });
+    }
+    if guest_carrier { super::release::pump(&mut room); }
+    room
+}
+
+fn captured(room: &mut Room, wire: &[u8]) -> Vec<Wire> {
+    let mut sent = Vec::new();
+    assert_eq!(room.members[B].pairs.route(wire, room.now, &mut |path, frame| {
+        sent.push(wire_of(path, frame));
+        true
+    }), Some(true));
+    sent
+}
+
+fn pair_kind(frame: &[u8], kind: PairKind) -> bool {
+    matches!(wire_view::classify(frame), Some(FrameView::Pair(view)) if view.kind == kind)
+}
+
+fn check_one_to_one_detour(guest_carrier: bool) {
+    let mut room = room_detour(guest_carrier);
+    let broadcast = room.broadcast(B, b"room detour broadcast");
+    assert_eq!(room.stream(B, &broadcast), Some(true));
+    if guest_carrier { super::release::pump(&mut room); }
+    assert_eq!(arrived(&room, D, &broadcast), 1);
+    assert_eq!(counts(&room, B, D).via_sent, 1, "the broadcast takes the detour");
+
+    let unicast = room.packet(B, D, b"room detour one to one");
+    let sent = captured(&mut room, &unicast);
+    assert_eq!(sent.len(), 1);
+    let via_room = |wire: &Wire| match wire {
+        Wire::Direct(to, _) if guest_carrier => *to == room.members[C].socket,
+        Wire::Hub(member, frame) if !guest_carrier => {
+            *member == room.members[D].id && pair_kind(frame, PairKind::Stream)
+        }
+        _ => false,
+    };
+    assert!(via_room(&sent[0]), "one-to-one must follow the broadcast's room route");
+    room.deliver(B, sent);
+    if guest_carrier { super::release::pump(&mut room); }
+    assert_eq!(arrived(&room, D, &unicast), 1);
+    assert_eq!(counts(&room, B, D).via_sent, 2);
+
+    // Blackhole only the detour copies. Direct remains available. Find the first pass
+    // which can deliver each kind again, and inspect the restored one-to-one lane.
+    let start = room.now;
+    let mut recovered = None;
+    for elapsed in (0u64..=ACK_WAIT_MS * 2).step_by(10) {
+        room.now = start + elapsed;
+        let broadcast = room.broadcast(B, &[&[0x89], &elapsed.to_be_bytes()[..]].concat());
+        let unicast = room.packet(B, D, &[&[0x8a], &elapsed.to_be_bytes()[..]].concat());
+        let mut copies = captured(&mut room, &broadcast);
+        let addressed = captured(&mut room, &unicast);
+        assert_eq!(addressed.len(), 1);
+
+        let d = room.members[D].socket;
+        let straight = |wire: &Wire, kind| matches!(wire, Wire::Direct(to, data)
+            if *to == d && pair_kind(data, kind));
+        let stream_returned = copies.iter().any(|wire| straight(wire, PairKind::Stream));
+        assert_eq!(stream_returned, straight(&addressed[0], PairKind::Data), "unicast and stream return in the same pass");
+        if stream_returned {
+            copies.extend(addressed);
+            room.deliver(B, copies);
+            assert_eq!(arrived(&room, D, &broadcast), 1);
+            assert_eq!(arrived(&room, D, &unicast), 1);
+            recovered = Some(elapsed);
+            break;
+        }
+    }
+    assert!(recovered.is_some(), "carrier loss returns both classes within the existing stream bound");
+}
+
+#[test]
+fn r1248_one_to_one_follows_the_guest_carrier_and_returns_once() {
+    check_one_to_one_detour(true);
+}
+
+#[test]
+fn r1248_one_to_one_follows_the_creator_and_returns_once() {
+    check_one_to_one_detour(false);
+}
