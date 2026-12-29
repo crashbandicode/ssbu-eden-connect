@@ -76,7 +76,7 @@ impl Drop for Scratch {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Visit {
     pub scene: std::num::NonZeroU64,
     pub admission: std::num::NonZeroU64,

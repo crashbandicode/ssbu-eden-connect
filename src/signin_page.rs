@@ -1,0 +1,164 @@
+//! A sign-in opened from the main menu's Account page (Ruling 1307 B2): the QR code and its text
+//! are drawn on the side panel where the player pressed Sign in, and B closes it there.
+//!
+//! The account jobs check that their visit is still live at every step. A main-menu sign-in has
+//! its own visit: open while the player has not closed it and the Account page keeps being
+//! drawn at the main menu. Leaving the page, the menu or the panel ends it as leaving Local
+//! Wireless ends an account visit there. The frame hook only loads and stores atomics and reads
+//! the line with `try_lock`; the account helper writes the line.
+use crate::https::Visit;
+use std::num::NonZeroU64;
+use std::sync::{atomic::{AtomicU64, Ordering::{AcqRel, Acquire, Release}}, Mutex};
+
+/// The scene of a main-menu sign-in's visit. Local Wireless visits count up from 1.
+pub(crate) const SCENE: NonZeroU64 = NonZeroU64::MAX;
+/// The system tick runs at 19.2 MHz.
+const TICKS_PER_SECOND: u64 = 19_200_000;
+/// How long the page may go undrawn before its sign-in counts as closed: longer than a
+/// loading hitch at the main menu, short against the sign-in's 600 s.
+pub(crate) const STALE_TICKS: u64 = 2 * TICKS_PER_SECOND;
+/// The status line's bytes, as the Local Wireless line's.
+pub(crate) const LINE_BYTES: usize = 96;
+
+/// Whether `visit` is a main-menu sign-in's.
+pub(crate) fn is_menu(visit: Visit) -> bool { visit.scene == SCENE }
+
+pub(crate) struct MenuSignIn {
+    /// The open sign-in's number, 0 when none.
+    open: AtomicU64,
+    next: AtomicU64,
+    /// The tick of the last frame that drew the open sign-in.
+    shown: AtomicU64,
+    /// The open sign-in's number and its two-line text (message, then the page's address).
+    line: Mutex<(u64, [u8; LINE_BYTES])>,
+}
+
+impl Default for MenuSignIn {
+    fn default() -> Self { Self::new() }
+}
+
+impl MenuSignIn {
+    pub(crate) const fn new() -> Self {
+        Self { open: AtomicU64::new(0), next: AtomicU64::new(1), shown: AtomicU64::new(0), line: Mutex::new((0, [0; LINE_BYTES])) }
+    }
+
+    /// A new sign-in, shown from `now`. Its number never reaches the top bit, so it is never
+    /// taken for a selected service's account visit (`park::account_owner`).
+    pub(crate) fn open(&self, now: u64) -> Visit {
+        let id = (self.next.fetch_add(1, AcqRel) & (u64::MAX >> 1)).max(1);
+        if let Ok(mut line) = self.line.lock() { *line = (id, [0; LINE_BYTES]); }
+        self.shown.store(now, Release);
+        self.open.store(id, Release);
+        Visit { scene: SCENE, admission: NonZeroU64::new(id).unwrap_or(NonZeroU64::MIN) }
+    }
+
+    /// The page drew the open sign-in at `now` (frame hook: one load, one store).
+    pub(crate) fn shown(&self, now: u64) {
+        if self.open.load(Acquire) != 0 { self.shown.store(now, Release); }
+    }
+
+    /// The tick of the last frame that drew it.
+    pub(crate) fn shown_tick(&self) -> u64 { self.shown.load(Acquire) }
+
+    /// A sign-in is open (it may already have gone stale).
+    pub(crate) fn is_open(&self) -> bool { self.open.load(Acquire) != 0 }
+
+    /// Whether `visit` is the open one.
+    pub(crate) fn holds(&self, visit: Visit) -> bool { is_menu(visit) && self.open.load(Acquire) == visit.admission.get() }
+
+    /// B on the page: close whatever is open. True if one was (frame hook: one swap).
+    pub(crate) fn cancel(&self) -> bool { self.open.swap(0, AcqRel) != 0 }
+
+    /// The editor collected `visit`'s end: close it if it is still the open one.
+    pub(crate) fn close(&self, visit: Visit) {
+        if is_menu(visit) { let _ = self.open.compare_exchange(visit.admission.get(), 0, AcqRel, Acquire); }
+    }
+
+    /// The live visit: open, at the main menu, and drawn within `STALE_TICKS` of `now`.
+    pub(crate) fn visit(&self, now: u64, main_menu: bool) -> Option<Visit> {
+        let id = self.open.load(Acquire);
+        if id == 0 || !main_menu || now.saturating_sub(self.shown.load(Acquire)) > STALE_TICKS { return None; }
+        Some(Visit { scene: SCENE, admission: NonZeroU64::new(id)? })
+    }
+
+    /// The account helper's line for `visit` (message and address). Dropped once it is not
+    /// the open sign-in, or when it does not fit.
+    pub(crate) fn set_line(&self, visit: Visit, text: &str) {
+        let mut line = self.line.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.holds(visit) || text.len() >= LINE_BYTES || line.0 != visit.admission.get() { return; }
+        line.1 = [0; LINE_BYTES];
+        line.1[..text.len()].copy_from_slice(text.as_bytes());
+    }
+
+    /// The open sign-in's line for the frame (try_lock: a busy frame keeps its last picture).
+    pub(crate) fn line(&self) -> Option<[u8; LINE_BYTES]> {
+        let open = self.open.load(Acquire);
+        if open == 0 { return None; }
+        self.line.try_lock().ok().filter(|line| line.0 == open).map(|line| line.1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_menu_sign_in_lives_while_its_page_is_drawn_at_the_main_menu() {
+        let page = MenuSignIn::new();
+        assert_eq!(page.visit(5, true), None);
+        let visit = page.open(100);
+        assert!(is_menu(visit) && page.holds(visit) && page.is_open());
+        assert_eq!(visit.admission.get() >> 63, 0, "never a selected service's account visit");
+        assert_eq!(page.visit(100 + STALE_TICKS, true), Some(visit));
+        assert_eq!(page.visit(101 + STALE_TICKS, true), None, "the page stopped being drawn");
+        assert_eq!(page.visit(100, false), None, "not at the main menu");
+        page.shown(200 + STALE_TICKS);
+        assert_eq!(page.visit(200 + 2 * STALE_TICKS, true), Some(visit), "drawn again");
+    }
+
+    #[test]
+    fn b_closes_it_and_a_late_close_of_an_old_one_leaves_the_new_one() {
+        let page = MenuSignIn::new();
+        let first = page.open(1);
+        assert!(page.cancel());
+        assert!(!page.cancel(), "nothing left to close");
+        assert_eq!(page.visit(1, true), None);
+        page.shown(2);
+        assert_eq!(page.shown_tick(), 1, "a closed sign-in is not drawn");
+        let second = page.open(3);
+        assert_ne!(first, second);
+        page.close(first);
+        assert_eq!(page.visit(3, true), Some(second));
+        page.close(second);
+        assert!(!page.is_open());
+    }
+
+    #[test]
+    fn the_line_belongs_to_the_open_sign_in_only() {
+        let page = MenuSignIn::new();
+        assert_eq!(page.line(), None);
+        let first = page.open(1);
+        assert_eq!(page.line(), Some([0; LINE_BYTES]), "a new sign-in starts with an empty line");
+        page.set_line(first, "Message\nhttp://10.0.0.2:50000/abcd");
+        let line = page.line().unwrap();
+        assert!(line.starts_with(b"Message\nhttp://10.0.0.2:50000/abcd\0"));
+        page.set_line(first, &"x".repeat(LINE_BYTES));
+        assert_eq!(page.line(), Some(line), "too long: kept as it was");
+        let second = page.open(2);
+        page.set_line(first, "late");
+        assert_eq!(page.line(), Some([0; LINE_BYTES]), "an old sign-in's helper writes nothing");
+        page.set_line(second, "Second");
+        assert!(page.line().unwrap().starts_with(b"Second\0"));
+        assert!(page.cancel());
+        assert_eq!(page.line(), None);
+    }
+
+    #[test]
+    fn a_menu_visit_is_never_a_local_wireless_one() {
+        let local = Visit { scene: NonZeroU64::new(7).unwrap(), admission: NonZeroU64::new(1).unwrap() };
+        assert!(!is_menu(local));
+        let page = MenuSignIn::new();
+        page.open(1);
+        assert!(!page.holds(local));
+    }
+}

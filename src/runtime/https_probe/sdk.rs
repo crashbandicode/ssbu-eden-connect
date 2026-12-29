@@ -187,7 +187,7 @@ pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> 
     let serial = a.trial_serial;
     if !dns.start("ssc-https-dns", Some(32 * 1024), move || {
             visit
-                .check(super::current().filter(|_|serial.is_none_or(super::trial::valid)), deadline)
+                .check(super::live(visit).filter(|_|serial.is_none_or(super::trial::valid)), deadline)
                 .and_then(|_| {
                     let owner = park::account_owner(visit)?;
                     let _permit = owner.map(park::permit).transpose()?;

@@ -108,7 +108,8 @@ pub(super) struct Editor {
     code: Option<bool>,
     official: Option<crate::relay::official::Choice>,
     profile: Profile,
-    signin: Option<bool>,
+    /// The main-menu sign-in this editor started, and whether it is Pando's (Ruling 1307 B2).
+    menu_signin: Option<(crate::https::Visit, bool)>,
     editing_account: bool,
     account_initialized: bool,
     pub(super) trial: super::https_probe::Trial,
@@ -137,7 +138,7 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,code:None,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
+        Self {visit:0,submitted:false,hosting:false,menu_signin:None,private:false,code:None,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None,keyboard:Helper::new("eden-keyboard",None,show)}
     }
@@ -401,6 +402,45 @@ impl Editor {
         true
     }
 
+    /// Sign in from the Account page (Ruling 1307 B2): a visit of the page's own, and the job of
+    /// the service the page shows. Its line and QR code are drawn on the side panel.
+    fn start_menu_signin(&mut self) {
+        use super::https_probe::{pando_account, pando_page, MENU};
+        if self.menu_signin.is_some() || MENU.is_open() { return; }
+        let pando = pando_page();
+        let visit = MENU.open(super::dashboard::tick());
+        let (running, message) = if pando {
+            let mut account = pando_account();
+            account.start_menu(visit);
+            (account.signing_in(), account.message())
+        } else {
+            self.trial.start_menu(visit);
+            (self.trial.signing_in(), self.trial.message())
+        };
+        if running { self.menu_signin = Some((visit, pando)); } else { MENU.close(visit); }
+        self.publish(message);
+    }
+
+    /// The main-menu sign-in's job has ended: close its page and show the account. A sign-in
+    /// that ended without an account and was not closed with B shows why it ended.
+    fn finish_menu_signin(&mut self) {
+        use super::https_probe::{pando_account, MENU};
+        let Some((visit, pando)) = self.menu_signin else { return };
+        let running = if pando { pando_account().signing_in() } else { self.trial.signing_in() };
+        if running { return; }
+        self.menu_signin = None;
+        let closed = !MENU.holds(visit);
+        MENU.close(visit);
+        let (signed_in, status, ended) = if pando {
+            let mut account = pando_account();
+            (account.has_session(), account.account_status(), account.message())
+        } else {
+            (self.trial.has_session(), self.trial.account_status(), self.trial.message())
+        };
+        self.account_note = if signed_in || closed { status } else { ended };
+        if self.editing_account { self.publish(self.account_note); }
+    }
+
     /// True while a native Online visit forwards datagrams on this loop.
     pub(super) fn forwarding(&self) -> bool {
         self.online.as_ref().is_some_and(super::quickplay::Entry::forwarding)
@@ -412,6 +452,7 @@ impl Editor {
         super::quickplay::pando::service(super::dashboard::tick());
         self.trial.service(scratch);
         super::https_probe::pando_account().service();
+        self.finish_menu_signin();
         if let Some(generation) = self.preparing_region { self.open_quickplay(generation, false); }
         if let Some(online) = &mut self.online {
             match online.service(scratch) {
@@ -477,9 +518,7 @@ impl Editor {
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
-                    if let Some(file) = self.signin.take() {
-                        dispatch(Command::SignIn {file},Profile::Eden);
-                    } else if let Some(create) = self.code {
+                    if let Some(create) = self.code {
                         dispatch(if create { Command::CodeHost } else { Command::CodeJoin(&self.password) }, Profile::Eden);
                     } else if let Some(region) = self.official {
                         dispatch(Command::OfficialJoin(region, &self.password), Profile::OpenSmash);
@@ -632,7 +671,6 @@ impl Editor {
             }
             n if n==Action::Code as u8 && self.code.is_some() => self.edit(Field::Code),
             n if n==Action::CodeCreate as u8 && self.code.is_some() => {
-                self.signin=None;
                 self.code=Some(true);
                 room_status::publish(room_status::Status::Pending);
                 self.submitted=true;
@@ -649,11 +687,8 @@ impl Editor {
                 self.account_note = if pando { super::https_probe::pando_account().account_status() } else { self.trial.account_status() };
                 self.publish(self.account_note);
             }
-            n if self.editing_account && n==Action::SignIn as u8 => {
-                self.signin=Some(false);
-                self.submitted=true;
-                SUBMITTED.store(visit,Ordering::Release);
-            }
+            // Ruling 1307 B2: the sign-in opens on this page; the game stays at the main menu.
+            n if self.editing_account && n==Action::SignIn as u8 => self.start_menu_signin(),
             n if n==Action::SignOut as u8 && self.editing_account => {
                 self.account_note = if super::https_probe::pando_page() {
                     super::https_probe::pando_account().sign_out()
@@ -677,7 +712,6 @@ impl Editor {
             n if n==Action::Port as u8 =>self.edit(Field::Port),
             n if n==Action::Password as u8 =>self.edit(Field::Password),
             n if n==Action::Submit as u8 => {
-                self.signin=None;
                 if self.code.is_some() {
                     if crate::p2p::code::normalise(&self.password).is_none() {self.publish("Enter the room code");return;}
                     self.code=Some(false);

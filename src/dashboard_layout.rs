@@ -11,7 +11,8 @@ const ROW_SIZE: usize = 700;
 // Sibling of the native clipping pane, in the same animated dashboard panel.
 const INSERT: usize = 7528;
 const CLOCK_LABEL: usize = 3172;
-const LABEL_SIZE: usize = 168 + 128;
+// 96 UTF-16 units: a sign-in's two lines and the longest approved message fit whole.
+const LABEL_SIZE: usize = 168 + 192;
 const LABEL_NAMES: [&[u8]; 7] = [b"eden_label0", b"eden_label1", b"eden_label2", b"eden_label3", b"eden_label4", b"eden_label5", b"eden_label6"];
 // Seven sibling rows, each with room for a worker-formatted address or prompt.
 const ROW_NAMES: [&[u8];7] = [b"eden_btn",b"eden_title",b"eden_field_1",b"eden_field_2",b"eden_field_3",b"eden_field_4",b"eden_field_5"];
@@ -20,7 +21,12 @@ const BACKGROUND_SIZE:usize = 136;
 const FORM_STATUS_SIZE:usize=LABEL_SIZE;
 const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
-pub const CAPACITY: usize = REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE;
+// Ruling 1307 B2: the QR code of a main-menu sign-in follows the form status line.
+pub const CAPACITY: usize = REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE;
+/// Where the panel's QR code sits: under the title row, centred on the rows.
+const PANEL_QR: (f32, f32) = (-367.0, 40.0);
+/// The panel rows' material: untextured, so the vertex colours give white and black.
+const PANEL_MATERIAL: u16 = 3;
 pub const HASH40: u64 = 0x313cbe0d89;
 
 fn signature(bytes: &[u8]) -> u32 {
@@ -51,7 +57,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         return None;
     }
     buffer[actual..REPLACEMENT].fill(0);
-    let added = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE;
+    let added = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE;
     buffer.copy_within(LAYOUT..LAYOUT + INSERT, REPLACEMENT);
     buffer.copy_within(LAYOUT + INSERT..LAYOUT + BFLYT_SIZE, REPLACEMENT + INSERT + added);
     for (index, name) in ROW_NAMES.iter().enumerate() {
@@ -98,7 +104,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         label[90..92].copy_from_slice(&0u16.to_le_bytes());
         reserve_text(label);
     }
-    let status=REPLACEMENT+INSERT+added-FORM_STATUS_SIZE;
+    let status=REPLACEMENT+INSERT+added-FORM_STATUS_SIZE-QR_SIZE;
     let title=REPLACEMENT+INSERT+CUSTOM_SIZE+ROW_SIZE+BACKGROUND_SIZE;
     buffer.copy_within(title..title+LABEL_SIZE,status);
     let pane=&mut buffer[status..status+LABEL_SIZE];
@@ -107,9 +113,11 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     pane[48..52].copy_from_slice(&318f32.to_le_bytes());
     pane[112..116].copy_from_slice(&22f32.to_le_bytes());
     pane[116..120].copy_from_slice(&31f32.to_le_bytes());
+    // The QR tree right after the status line: `ssc_qr` is its next sibling, as on the Rooms List.
+    qr_tree(&mut buffer[status+FORM_STATUS_SIZE..status+FORM_STATUS_SIZE+QR_SIZE], PANEL_MATERIAL, PANEL_QR);
     let layout=&mut buffer[REPLACEMENT..CAPACITY];
     put32(layout,12,BFLYT_SIZE+added);
-    layout[16..18].copy_from_slice(&(45+2*ROW_NAMES.len() as u16).to_le_bytes());
+    layout[16..18].copy_from_slice(&(45+2*ROW_NAMES.len() as u16 + QR_RUNS as u16 + 3).to_le_bytes());
     // All other SARC members stay in place with their original alignment.
     put32(buffer, NODE+8, REPLACEMENT - DATA);
     put32(buffer, NODE+12, CAPACITY - DATA);
@@ -132,6 +140,18 @@ pub(crate) const QR_RUNS: usize = 29 * 15;
 const PICTURE: usize = 104;
 const QR_SIZE: usize = PICTURE * (1 + QR_RUNS) + 16; // parent, pas1, children, pae1
 pub const LOCAL_CAPACITY:usize=LOCAL_NEW+LOCAL_LEN+LOCAL_TEXT+QR_SIZE;
+
+/// The backing Picture at `at`, its `pas1`, the hidden strips and `pae1`.
+fn qr_tree(qr: &mut [u8], material: u16, at: (f32, f32)) {
+    qr_picture(&mut qr[..PICTURE], material, true);
+    qr[..PICTURE][44..48].copy_from_slice(&at.0.to_le_bytes());
+    qr[..PICTURE][48..52].copy_from_slice(&at.1.to_le_bytes());
+    qr[PICTURE..PICTURE+8].copy_from_slice(b"pas1\x08\0\0\0");
+    for strip in qr[PICTURE+8..QR_SIZE-8].as_chunks_mut::<PICTURE>().0 {
+        qr_picture(strip, material, false);
+    }
+    qr[QR_SIZE-8..].copy_from_slice(b"pae1\x08\0\0\0");
+}
 
 fn qr_picture(dst: &mut [u8], material: u16, backing: bool) {
     dst.fill(0);
@@ -173,13 +193,7 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     reserve_text(t);
     // The status TextBox's native material already supplies the solid endpoints.
     let material = u16::from_le_bytes([t[88], t[89]]);
-    let qr = &mut layout[INSERT+LOCAL_TEXT..INSERT+LOCAL_TEXT+QR_SIZE];
-    qr_picture(&mut qr[..PICTURE], material, true);
-    qr[PICTURE..PICTURE+8].copy_from_slice(b"pas1\x08\0\0\0");
-    for strip in qr[PICTURE+8..QR_SIZE-8].as_chunks_mut::<PICTURE>().0 {
-        qr_picture(strip, material, false);
-    }
-    qr[QR_SIZE-8..].copy_from_slice(b"pae1\x08\0\0\0");
+    qr_tree(&mut layout[INSERT+LOCAL_TEXT..INSERT+LOCAL_TEXT+QR_SIZE], material, (0.0, 100.0));
     put32(buffer,832+8,LOCAL_NEW-LOCAL_DATA);
     put32(buffer,832+12,LOCAL_CAPACITY-LOCAL_DATA);
     put32(buffer,8,LOCAL_CAPACITY);
@@ -188,6 +202,44 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
 
 mod waiting;
 
+#[cfg(test)]
+mod qr_tests {
+    use super::*;
+
+    fn f32_at(bytes: &[u8], at: usize) -> f32 { f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) }
+
+    #[test]
+    fn the_panel_qr_tree_is_the_rooms_list_tree_at_its_own_place() {
+        let mut panel = vec![0xaa; QR_SIZE];
+        let mut local = vec![0xaa; QR_SIZE];
+        qr_tree(&mut panel, PANEL_MATERIAL, PANEL_QR);
+        qr_tree(&mut local, 7, (0.0, 100.0));
+        // The backing: named ssc_qr, hidden until a sign-in shows it, at its place.
+        assert_eq!(&panel[..4], b"pic1");
+        assert!(panel[12..].starts_with(b"ssc_qr\0"));
+        assert_eq!(panel[8] & 1, 0);
+        assert_eq!((f32_at(&panel, 44), f32_at(&panel, 48)), PANEL_QR);
+        assert_eq!((f32_at(&local, 44), f32_at(&local, 48)), (0.0, 100.0), "the Rooms List's place is unchanged");
+        // Its children: one hidden strip per run, between pas1 and pae1.
+        assert_eq!(&panel[PICTURE..PICTURE + 4], b"pas1");
+        assert_eq!(&panel[QR_SIZE - 8..QR_SIZE - 4], b"pae1");
+        let strips = panel[PICTURE + 8..QR_SIZE - 8].as_chunks::<PICTURE>().0;
+        assert_eq!(strips.len(), QR_RUNS);
+        assert!(strips.iter().all(|s| s.starts_with(b"pic1") && s[12..].starts_with(b"qr_run\0") && s[8] & 1 == 0
+            && u16::from_le_bytes([s[100], s[101]]) == PANEL_MATERIAL));
+        // The two trees differ only in the backing's place and the material.
+        let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i % PICTURE).collect::<std::collections::BTreeSet<_>>();
+        assert!(differ(&panel, &local).iter().all(|i| (44..52).contains(i) || (100..102).contains(i)));
+    }
+
+    #[test]
+    fn the_panel_archive_has_room_for_its_qr_and_96_unit_lines() {
+        assert_eq!(CAPACITY, REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE);
+        assert_eq!((LABEL_SIZE - 168) / 2, 96);
+        assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
+        assert!(crate::signin_page::LINE_BYTES <= 96);
+    }
+}
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) enum BannerMode {
     Nintendo,

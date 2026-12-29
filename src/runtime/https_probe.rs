@@ -15,6 +15,28 @@ pub(in crate::runtime) use pando_account::visit_presence as pando_visit_presence
 pub(in crate::runtime) fn trial_serial() -> u64 { trial::serial() }
 static BUSY: AtomicBool=AtomicBool::new(false);
 
+/// The sign-in opened from the main menu's Account page (Ruling 1307 B2).
+pub(in crate::runtime) static MENU: crate::signin_page::MenuSignIn = crate::signin_page::MenuSignIn::new();
+
+/// The main-menu sign-in's visit while it is live.
+pub(in crate::runtime) fn menu_visit() -> Option<Visit> {
+    MENU.visit(super::dashboard::tick(), super::local_scene::main_menu())
+}
+
+/// The live visit of `visit`'s kind: a main-menu sign-in's own, or the one current visit.
+/// A main-menu sign-in does not take the place of a selected service's account visit: each
+/// job checks only its own.
+pub(in crate::runtime) fn live(visit: Visit) -> Option<Visit> {
+    if crate::signin_page::is_menu(visit) { menu_visit() } else { current() }
+}
+
+/// The tick of the last frame showing `visit`'s sign-in page: the side panel for a main-menu
+/// sign-in, the stable Rooms List for a Local Wireless one. A job waits for one after it
+/// starts before it opens its listener, so the code is on screen first.
+pub(in crate::runtime) fn page_tick(visit: Visit) -> u64 {
+    if crate::signin_page::is_menu(visit) { MENU.shown_tick() } else { super::dashboard::list_tick() }
+}
+
 fn current() -> Option<Visit> {
     // Exactly one visit may be current; two at once give none.
     match (super::local_scene::account_visit(), super::quickplay::regional_account_visit(),
@@ -57,11 +79,12 @@ impl Attempt {
             };
         }
         if self.trial_serial.is_some_and(|s| !trial::valid(s)) { return Err(io::ErrorKind::Interrupted.into()); }
-        self.visit.check(current(), self.deadline)
+        self.visit.check(live(self.visit), self.deadline)
     }
 }
 
 pub(in crate::runtime) use trial::{cancel_and_is_busy, clear_handoff};
 pub(in crate::runtime) fn trial_live(visit: Visit, serial: u64) -> bool {
-    trial::valid(serial) && current() == Some(visit) && super::local_scene::account_visit() == Some(visit)
+    trial::valid(serial) && live(visit) == Some(visit)
+        && (crate::signin_page::is_menu(visit) || super::local_scene::account_visit() == Some(visit))
 }

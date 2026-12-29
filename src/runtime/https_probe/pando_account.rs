@@ -150,7 +150,19 @@ impl PandoAccount {
     // Out of line: the worker loop's frame stays as it was.
     #[inline(never)]
     pub(in crate::runtime) fn start(&mut self) {
-        let Some(visit) = super::super::local_scene::account_visit().filter(|v| current() == Some(*v)) else { return };
+        self.start_in(super::super::local_scene::account_visit().filter(|v| current() == Some(*v)));
+    }
+
+    /// A sign-in on the main menu's Account page, in its own visit (Ruling 1307 B2).
+    // Out of line: the worker loop's frame stays as it was.
+    #[inline(never)]
+    pub(in crate::runtime) fn start_menu(&mut self, visit: https::Visit) { self.start_in(Some(visit)); }
+
+    /// True while a sign-in job is running.
+    pub(in crate::runtime) fn signing_in(&self) -> bool { self.job.is_some() }
+
+    fn start_in(&mut self, visit: Option<https::Visit>) {
+        let Some(visit) = visit else { return };
         if self.job.is_some() { return; }
         if BUSY.swap(true, Ordering::AcqRel) {
             self.message = Some("Applet already active");
@@ -215,10 +227,11 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
     }
     let set_line = |line: &str| super::super::room_status::lan_signin_line(visit, serial, trial::LAN_MESSAGE, line);
     budget.check()?;
-    // Wait for a Rooms List frame from this attempt before opening a socket, as OpenSmash's.
-    use super::super::dashboard::{list_tick, tick};
+    // Wait for a frame of this attempt's page (the Rooms List, or the main menu's side panel)
+    // before opening a socket, as OpenSmash's.
+    use super::super::dashboard::tick;
     let armed_at = tick();
-    while list_tick() <= armed_at {
+    while super::page_tick(visit) <= armed_at {
         budget.check()?;
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

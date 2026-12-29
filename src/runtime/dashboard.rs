@@ -84,13 +84,20 @@ unsafe fn show(p:*mut Pane, visible:bool) {
 }
 // The backing Picture immediately follows the status TextBox. Its native
 // children are the black strips, in file order. No game pointer is retained.
-unsafe fn lan_qr(status: *mut Pane, text: &str) {
+unsafe fn qr_backing(status: *mut Pane) -> Option<*mut Pane> {
     let link = (*status).link.next;
     if link.is_null() || (*status).parent.is_null()
-        || link == std::ptr::addr_of_mut!((*(*status).parent).children_list) { return; }
+        || link == std::ptr::addr_of_mut!((*(*status).parent).children_list) { return None; }
     let backing = link.byte_sub(std::mem::offset_of!(Pane, link)).cast::<Pane>();
-    if CStr::from_ptr((*backing).name.as_ptr().cast()) != c"ssc_qr" { return; }
-    let url = text.split_once('\n').map(|(_, line)| line).filter(|line| line.starts_with("http://"));
+    (CStr::from_ptr((*backing).name.as_ptr().cast()) == c"ssc_qr").then_some(backing)
+}
+/// The page's address: the second line of a sign-in's two-line text.
+fn qr_url(text: &str) -> Option<&str> {
+    text.split_once('\n').map(|(_, line)| line).filter(|line| line.starts_with("http://"))
+}
+unsafe fn lan_qr(status: *mut Pane, text: &str) {
+    let Some(backing) = qr_backing(status) else { return };
+    let url = qr_url(text);
     let signing_in = url.is_some();
     // Use the existing status textbox for both lines. Its center and the QR's
     // center share the root's x=0. Native UI coordinates increase upwards.
@@ -119,6 +126,56 @@ unsafe fn lan_qr(status: *mut Pane, text: &str) {
         tb.flags |= 1 << 4;
         tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;
     }
+    paint_qr(backing, url);
+}
+
+/// The panel status line's own geometry while a main-menu sign-in moves it: position, size,
+/// font size (f32 bits) and its two alignment bytes with the alignment bits.
+static PANEL_IDLE: [std::sync::atomic::AtomicU32; 7] = [const { std::sync::atomic::AtomicU32::new(0) }; 7];
+/// The user-data byte that marks the panel's status line as moved for a sign-in.
+const PANEL_MOVED: usize = 3;
+
+// Ruling 1307 B2: a main-menu sign-in on the side panel. While its address is shown, the status
+// line becomes two smaller centred lines above the code; when it is gone, the line is as it was.
+unsafe fn menu_qr(status: *mut Pane, text: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(backing) = qr_backing(status) else { return };
+    let url = qr_url(text);
+    let tb = &mut *status.cast::<TextBox>();
+    let moved = tb.user_data[PANEL_MOVED] != 0;
+    if url.is_some() && !moved {
+        let saved = [tb.pos_x, tb.pos_y, tb.size_x, tb.size_y, tb.font_size_x, tb.font_size_y];
+        for (slot, value) in PANEL_IDLE.iter().zip(saved) { slot.store(value.to_bits(), Relaxed); }
+        PANEL_IDLE[6].store(u32::from(tb.base_position) | u32::from(tb.text_position) << 8 | u32::from(tb.bits & 3) << 16, Relaxed);
+        tb.base_position = 0;
+        tb.text_position = 0; // ui2d horizontal center, vertical center
+        tb.bits &= !3;
+        tb.pos_x = -367.0;
+        tb.pos_y = 262.0;
+        tb.size_x = 560.0;
+        tb.size_y = 96.0;
+        tb.font_size_x = 17.0;
+        tb.font_size_y = 24.0;
+        tb.user_data[PANEL_MOVED] = 1;
+    } else if url.is_none() && moved {
+        let [x, y, w, h, fx, fy] = std::array::from_fn(|i| f32::from_bits(PANEL_IDLE[i].load(Relaxed)));
+        let packed = PANEL_IDLE[6].load(Relaxed);
+        tb.pos_x = x; tb.pos_y = y; tb.size_x = w; tb.size_y = h; tb.font_size_x = fx; tb.font_size_y = fy;
+        tb.base_position = packed as u8;
+        tb.text_position = (packed >> 8) as u8;
+        tb.bits = (tb.bits & !3) | ((packed >> 16) & 3) as u16;
+        tb.user_data[PANEL_MOVED] = 0;
+    } else {
+        paint_qr(backing, url);
+        return;
+    }
+    tb.flags |= 1 << 4;
+    tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;
+    paint_qr(backing, url);
+}
+
+/// The QR code of the address on the backing's strips, or the backing hidden without one.
+unsafe fn paint_qr(backing: *mut Pane, url: Option<&str>) {
     let Some(url) = url else { show(backing, false); return; };
     // Cache the last attempt on the pane, so an unchanged frame only checks
     // the displayed URL. A new layout starts with zeroed user data.
@@ -179,7 +236,7 @@ fn field<'a>(buffer:&'a mut [u8;64],prefix:&str,bytes:&[u8])->&'a str {
 }
 
 unsafe fn hide_controls(root:*mut Pane) {
-    for &name in NAMES.iter().chain(LABELS.iter()).chain([ICON_NAME,c"eden_form_status"].iter()) {
+    for &name in NAMES.iter().chain(LABELS.iter()).chain([ICON_NAME,c"eden_form_status",c"ssc_qr"].iter()) {
         if let Some(pane)=find(root,name){show(pane,false);}
     }
 }
@@ -205,7 +262,23 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(label)=find(root,LABELS[0]) else{return false;};
     show(label,!form);
     if !form {let focused=nav.page==Page::Button;paint_text(label,"Smash Switch\nConnect",focused);}
+    // Ruling 1307 B2: a sign-in opened on the Account page is drawn here: its two lines and
+    // its QR code in place of the rows below the title. Drawing it keeps it open.
+    let signing = nav.page == Page::Account && super::https_probe::MENU.is_open();
+    if signing { super::https_probe::MENU.shown(tick()); }
     if let Some(status)=find(root,c"eden_form_status"){
+        if signing {
+            // A frame that finds the line busy keeps its last picture.
+            if let Some(line) = super::https_probe::MENU.line() {
+                let end = line.iter().position(|b| *b == 0).unwrap_or(line.len());
+                let text = std::str::from_utf8(&line[..end]).unwrap_or("");
+                menu_qr(status, text);
+                show(status, !text.is_empty());
+                if !text.is_empty() { paint_text(status, text, false); }
+            }
+            return draw_rows(root, nav, true);
+        }
+        menu_qr(status, "");
         let on_form=matches!(nav.page,Page::Host|Page::Join|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::SoloSettings|Page::Account|Page::Code);
         let active = super::room_status::line();
         let message = active.as_ref().and_then(|line| {
@@ -232,6 +305,11 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             },false);
         }
     }
+    draw_rows(root, nav, signing)
+}
+
+/// The rows below the panel's button; with `signing` only the title row.
+unsafe fn draw_rows(root:*mut Pane, nav:&Navigation, signing:bool)->bool {
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
         let Some(pane)=find(root,name) else{continue;};
@@ -278,6 +356,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Join|Page::Host,5)=>field(&mut scratch,"Players: ",labels.profile.name().as_bytes()),
             (Page::Join,6)=>"Join",(Page::Host,6)=>"Host",_=>"",
         };
+        let line = if signing && i >= 2 { "" } else { line };
         row_color(pane,i==nav.index+2);
         show(pane,!line.is_empty());
         if let Some(label)=find(root,LABELS[i]) {
@@ -420,6 +499,12 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         }
     } else if nav.page==Page::Departing {
         // The native decision was already submitted; wait for the observed scene entry.
+    } else if nav.page==Page::Account && super::https_probe::MENU.is_open() {
+        // Ruling 1307 B2: while a sign-in is open on this page, B closes it and the page stays;
+        // no other press is taken. Atomics only: the account helper sees its visit end.
+        stock=false;
+        decided.write(-1);
+        if edge&B!=0 && super::https_probe::MENU.cancel() { super::https_probe::cancel_and_is_busy(); }
     } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::SoloSettings|Page::Account|Page::Code) && edge&B!=0 {
         editor::close();
         nav.page=match nav.page{Page::Menu=>Page::Button,Page::PrivateJoin|Page::PrivateHost|Page::Official|Page::SoloSettings=>Page::Private,_=>Page::Menu};

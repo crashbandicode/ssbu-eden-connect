@@ -54,6 +54,8 @@ pub(in crate::runtime) struct Trial {
     /// The renewal that `maintenance` describes, on one helper thread kept for good.
     ticket: Runner<(Login, io::Result<()>)>,
     native: Option<NativeAttempt>,
+    /// The main-menu sign-in this trial's job and login belong to (Ruling 1307 B2).
+    menu: Option<Visit>,
 }
 struct NativeAttempt {
     game: Visit,
@@ -277,8 +279,13 @@ impl Trial {
             let _ = self.ticket.join();
         }
         let was = self.login.signed_in();
-        self.login.release_closed_visit(current);
-        if was && !self.login.signed_in() {
+        // A main-menu sign-in's login lives as long as its page; when the page closes, the
+        // saved account stays and nothing says "Signed out".
+        let menu = self.menu.filter(|visit| super::live(*visit).is_none());
+        let live_menu = self.menu.and_then(super::live);
+        self.login.release_closed_visit(|| live_menu.or_else(current));
+        if menu.is_some() && self.job.is_none() { self.menu = None; }
+        else if was && !self.login.signed_in() && menu.is_none() {
             self.message = Some("Signed out");
         }
         if self.job.is_finished() {
@@ -292,7 +299,8 @@ impl Trial {
                 None => Some(Cause::of_sign_in(None)),
             };
             let outcome = result.and_then(Result::ok);
-            let ok=outcome.is_some_and(|grant| self.login.install(grant,current()).is_ok());
+            let live = self.menu.and_then(super::live).or_else(current);
+            let ok=outcome.is_some_and(|grant| self.login.install(grant,live).is_ok());
             self.ended = if ok { None } else { ended.or(Some(Cause::LoginFailed)) };
             // Without a readable device key the record lives in memory only:
             // say so here as the Account status line already does.
@@ -310,9 +318,20 @@ impl Trial {
     }
 
     pub(in crate::runtime) fn start(&mut self, require_saved: bool, file: bool) {
+        self.menu = None;
+        self.start_in(current(), require_saved, file);
+    }
+
+    /// A sign-in on the main menu's Account page, in its own visit (Ruling 1307 B2).
+    pub(in crate::runtime) fn start_menu(&mut self, visit: Visit) {
+        self.menu = Some(visit);
+        self.start_in(Some(visit), false, false);
+    }
+
+    fn start_in(&mut self, visit: Option<Visit>, require_saved: bool, file: bool) {
         self.ended = None;
         self.leave_region();
-        let Some(visit) = current() else { return };
+        let Some(visit) = visit else { return };
         // A lobby-ticket renewal in flight rotates the same saved record: no
         // second renewal starts from the old record until its answer is saved.
         let ticket_renewal = self.maintenance.is_some() && !self.ticket.is_finished();
@@ -485,7 +504,7 @@ fn run(
     let deadline = Some(a.deadline);
     budget.deadline = a.deadline;
     budget.check()?;
-    let scope = || current().filter(|_| valid(serial)).map(|v| (v, generation));
+    let scope = || super::live(visit).filter(|_| valid(serial)).map(|v| (v, generation));
     let started = storage.started;
     let launch = a.launcher_url();
     let exchange = |stage: &str, q: &Scratch| {
@@ -516,11 +535,11 @@ fn run(
         }
         let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, LAN_MESSAGE, text);
         budget.check()?;
-        // The outer Local Wireless parent also owns Waiting and gameplay.
-        // Wait for a Rooms List frame from this attempt before opening a socket.
-        use super::super::dashboard::{list_tick, tick};
+        // The outer Local Wireless parent also owns Waiting and gameplay. Wait for a frame of
+        // this attempt's page (the Rooms List, or the main menu's side panel) before opening a socket.
+        use super::super::dashboard::tick;
         let armed_at = tick();
-        while list_tick() <= armed_at {
+        while super::page_tick(visit) <= armed_at {
             budget.check()?;
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
