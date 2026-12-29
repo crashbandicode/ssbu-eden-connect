@@ -105,3 +105,34 @@ fn a_refused_consent_grant_is_not_asked_of_the_same_member_before_its_next_repor
     }
     super::admission::assert_refusals(&passes);
 }
+
+/// Ruling 1292 after Ruling 1342 1: a blocked pair of the own room now takes the room way. B, C
+/// and D take room routes and can carry joins; B-D is stranded and C proved to both. The grant
+/// comes from the room step, C installs it through its `Pairs` as the product does, and C then
+/// asks for its outside place back (`take_reclaim`, read by the volunteer turn). The pair's ends
+/// install no forwarder grant and ask nothing.
+#[test]
+fn a_blocked_room_pairs_grant_from_the_room_step_takes_cs_outside_place_back() {
+    let all = (1 << B) | (1 << C) | (1 << D);
+    let mut room = Room::secure_admission(3, all, all);
+    consented(&mut room);
+    let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
+    let (mut granted, mut reclaimed) = (false, false);
+    for _ in 0..600 {
+        b_d_stranded_c_proved(&mut room);
+        room.now += 50;
+        // Gameplay on every pair, so the members have legs to report.
+        for (from, to) in [(B, C), (C, B), (C, D), (D, C), (B, D), (D, B)] {
+            let wire = room.packet(from, to, b"play");
+            room.stream(from, &wire);
+        }
+        room.play_pass();
+        granted |= room.coordinator().granted().any(|grant| grant.room_route() && grant.relay == Some(c)
+            && grant.endpoints.contains(&b) && grant.endpoints.contains(&d));
+        assert!(!room.members[B].pairs.take_reclaim() && !room.members[D].pairs.take_reclaim(), "an end of the pair asked for a place back");
+        reclaimed |= room.members[C].pairs.take_reclaim();
+        if reclaimed { break; }
+    }
+    assert!(granted, "the room step gave B-D no route through C");
+    assert!(reclaimed, "C installed the blocked pair's room grant and did not ask for its outside place back");
+}
