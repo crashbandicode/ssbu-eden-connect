@@ -44,7 +44,7 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 
 A room made by this plugin holds four players. You can also join a room made in Eden, which holds up to eight.
 
-Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down.
+Players in a room automatically help carry each other's gameplay when that gives a better connection. On average this uses under 1 Mbit/s up and down, and it is capped at about 3 Mbit/s.
 
 Cannot reach the room's creator? Another player in the room or a volunteer can let you in through their connection. [How it works](docs/ROOMS.md#if-you-cannot-reach-the-creator)
 
