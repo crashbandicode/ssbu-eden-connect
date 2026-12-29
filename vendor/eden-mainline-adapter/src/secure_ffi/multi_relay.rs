@@ -1072,6 +1072,16 @@ pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_has_room(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_room_reclaims(
+    relay: *const RelayForwarder, control: *const MemberControl, consent: *const Consent, nonce: *const [u8; 16],
+) -> u32 {
+    let (Some(relay), Some(control), Some(consent), Some(nonce)) = (
+        unsafe { relay.as_ref() }, unsafe { control.as_ref() }, unsafe { consent.as_ref() }, unsafe { nonce.as_ref() },
+    ) else { return INVALID; };
+    result(relay.room_grant_reclaims(control, *consent, *nonce))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_path_is_room_route(path: *const EndpointPath) -> u32 {
     let Some(path) = (unsafe { path.as_ref() }) else { return INVALID; };
     result(path.is_room_route())

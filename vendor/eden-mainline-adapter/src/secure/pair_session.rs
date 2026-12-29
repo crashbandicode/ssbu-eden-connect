@@ -1559,7 +1559,7 @@ impl PairSession {
             super::relay::Installed::decode_for(
                 &roster, consent,
                 (grant.room, grant.coordinator_generation, grant.member),
-                &payload, None, control.room_routing(),
+                &payload, None, control.room_routing(), control.member_admission(),
             )?
         };
         let super::relay::Installed::Endpoint(carrier) = installed else { return None };

@@ -945,6 +945,13 @@ uint32_t eden_room_m3b_relay_forwarder_install_room(eden_room_m3b_relay_forwarde
 uint32_t eden_room_m3b_relay_forwarder_clear_room(eden_room_m3b_relay_forwarder*, const uint8_t nonce[16]);
 /* OK if this exact room allocation is still installed, NO_RESULT if absent. */
 uint32_t eden_room_m3b_relay_forwarder_has_room(const eden_room_m3b_relay_forwarder*, const uint8_t nonce[16]);
+/* Call only after install_room returned OK, with the returned nonce and
+   current admitted control and consent. OK means this live grant serves a
+   blocked pair: reclaim the outside place through the existing Close path.
+   NO_RESULT means no reclaim (including latency, unspecified, or stale).
+   Never reuse a nonce from an earlier install when processing a refusal. */
+uint32_t eden_room_m3b_relay_forwarder_room_reclaims(const eden_room_m3b_relay_forwarder*,
+    const eden_room_m2_control*, const eden_room_m3b_relay_consent*, const uint8_t nonce[16]);
 /* OK for an authenticated room grant, NO_RESULT for a legacy or transfer grant. */
 uint32_t eden_room_m3b_relay_path_is_room_route(const eden_room_m3b_relay_path*);
 /* Pass the two proved legs in grant member order. All grants on a

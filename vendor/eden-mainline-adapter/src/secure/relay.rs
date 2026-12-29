@@ -176,10 +176,15 @@ pub(super) struct Scope {
 // The high revision bit is authenticated in the grant scope and key
 // derivation. Ordinary and standby consent revisions never use it.
 const ROOM_ROUTING_SCOPE: u64 = 1 << 63;
+const BLOCKED_ROOM_ROUTING_SCOPE: u64 = ROOM_ROUTING_SCOPE | 1;
 
 impl Scope {
     pub(super) fn room_routing(self) -> bool {
-        self.consent_revision == ROOM_ROUTING_SCOPE
+        matches!(self.consent_revision, ROOM_ROUTING_SCOPE | BLOCKED_ROOM_ROUTING_SCOPE)
+    }
+
+    fn blocked_room_pair(self) -> bool {
+        self.consent_revision == BLOCKED_ROOM_ROUTING_SCOPE
     }
 
     pub(super) fn stamp(self) -> (u64, u64, u64) {
@@ -640,15 +645,16 @@ impl Installed {
         roster: &Roster, consent: Consent, room: [u8; 16], term: u64,
         member: MemberId, wire: &[u8; GRANT_PAYLOAD], standby: Option<[u8; 32]>,
     ) -> Option<Self> {
-        Self::decode_for(roster, consent, (room, term, member), wire, standby, false)
+        Self::decode_for(roster, consent, (room, term, member), wire, standby, false, false)
     }
 
     pub(super) fn decode_for(
         roster: &Roster, consent: Consent, (room, term, member): ([u8; 16], u64, MemberId),
-        wire: &[u8; GRANT_PAYLOAD], standby: Option<[u8; 32]>, room_routing: bool,
+        wire: &[u8; GRANT_PAYLOAD], standby: Option<[u8; 32]>, room_routing: bool, member_admission: bool,
     ) -> Option<Self> {
         let scope = Scope::decode(wire)?;
-        if (scope.room_routing() && (!room_routing || scope.relay == roster.coordinator()))
+        if (scope.blocked_room_pair() && !member_admission)
+            || (scope.room_routing() && (!room_routing || scope.relay == roster.coordinator()))
             || scope.room != room || !scope.matches(roster, consent)
         {
             return None;
@@ -995,7 +1001,7 @@ impl AllocationPool {
     }
 
     fn allocate_room_scope(
-        &mut self, endpoints: [MemberId; 2], relay: MemberId, entropy: &mut impl Entropy,
+        &mut self, endpoints: [MemberId; 2], relay: MemberId, blocked: bool, entropy: &mut impl Entropy,
     ) -> Option<u8> {
         if self.active_slot(endpoints).is_some()
             || self.standby.iter().flatten().any(|item| item.scope.endpoints == endpoints)
@@ -1013,7 +1019,8 @@ impl AllocationPool {
         ).ok()?;
         let scope = Scope {
             room: self.room, term: self.term, roster: self.roster.generation(), serial, nonce,
-            consent_revision: ROOM_ROUTING_SCOPE, endpoints, relay, transfer: [0; 32],
+            consent_revision: if blocked { BLOCKED_ROOM_ROUTING_SCOPE } else { ROOM_ROUTING_SCOPE },
+            endpoints, relay, transfer: [0; 32],
         };
         if !scope.matches(&self.roster, self.consent) {
             return None;
@@ -1050,7 +1057,7 @@ impl AllocationPool {
         let mut payload = Zeroizing::new([0; GRANT_PAYLOAD]);
         scope.material(chair, allocation.secret.as_ref()?, &mut payload)?;
         let Installed::Endpoint(carrier) = Installed::decode_for(
-            &self.roster, self.consent, (self.room, self.term, chair), &payload, None, true,
+            &self.roster, self.consent, (self.room, self.term, chair), &payload, None, true, true,
         )? else { return None };
         let mut path = pair.open_own_room_grant(chair, carrier, now, entropy)?;
         let live = std::sync::Arc::new(());
@@ -1120,6 +1127,7 @@ impl AllocationPool {
         let grant = control.grant();
         if grant.room != self.room || grant.coordinator_generation != self.term
             || control.relay_roster()? != self.roster
+            || (item.scope.blocked_room_pair() && !control.member_admission())
             || (item.scope.room_routing() && (!control.room_routing()
                 || item.scope.endpoints.contains(&self.roster.coordinator())
                     && item.scope.endpoints.contains(&grant.member) && !control.creator_links()))
@@ -1596,7 +1604,7 @@ impl RelayForwarder {
         let (sequence, payload) = control.open_relay_material(frame)?;
         let Installed::Relay(carrier) = Installed::decode_for(
             &control.relay_roster()?, consent, (own.room, own.coordinator_generation, self.local),
-            &payload, None, true,
+            &payload, None, true, control.member_admission(),
         )? else { return None };
         let nonce = self.install_room_carrier(carrier)?;
         control.commit_relay_material(sequence);
@@ -1650,6 +1658,24 @@ impl RelayForwarder {
     pub fn room_grant_members(&self, nonce: [u8; 16]) -> Option<[MemberId; 2]> {
         self.room_routes.iter().flatten().find(|carrier| carrier.scope.nonce == nonce)
             .map(|carrier| carrier.scope.endpoints)
+    }
+
+    /// Read the coordinator's authenticated blocked-pair reason after a
+    /// successful install. Draining, revoked and superseded grants cannot
+    /// reclaim an outside route.
+    pub fn room_grant_reclaims(
+        &self, control: &MemberControl, consent: Consent, nonce: [u8; 16],
+    ) -> bool {
+        if !control.member_admission() {
+            return false;
+        }
+        let Some(current) = control.relay_feedback_scope(super::member_control::MemberSide::Member) else { return false; };
+        current.member == self.local && self.room_routes.iter().flatten().any(|carrier| {
+            let scope = carrier.scope;
+            scope.nonce == nonce && carrier.drain.is_none() && scope.blocked_room_pair()
+                && (scope.room, scope.term) == (current.room, current.term)
+                && scope.matches(&current.roster, consent)
+        })
     }
 
     pub fn clear_room_grant(&mut self, nonce: [u8; 16]) -> bool {

@@ -325,7 +325,9 @@ impl AllocationPool {
         {
             return None;
         }
-        self.allocate_room_scope(decision.endpoints, decision.relay, entropy)
+        let blocked = evidence.hub_fallback(left, right)
+            && self.room_grant_members_support_admission([decision.endpoints[0], decision.endpoints[1], decision.relay]);
+        self.allocate_room_scope(decision.endpoints, decision.relay, blocked, entropy)
     }
 
     fn pair_endpoints_eligible(&self, [left, right]: [usize; 2]) -> bool {

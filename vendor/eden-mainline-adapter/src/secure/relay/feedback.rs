@@ -370,6 +370,7 @@ struct Source {
     pending_report: Option<RouteReport>,
     routes: RouteRows,
     creator_links: bool,
+    member_admission: bool,
     releases: ReleaseWindow,
 }
 
@@ -485,8 +486,10 @@ impl AllocationPool {
             return false;
         }
         let feedback = self.feedback.get_or_insert_with(Feedback::boxed);
-        feedback.sources[index].creator_links = control.creator_links();
-        let stored = feedback.sources[index].routes.store(row, now);
+        let source = &mut feedback.sources[index];
+        source.creator_links = control.creator_links();
+        source.member_admission = control.member_admission();
+        let stored = source.routes.store(row, now);
         if !stored { feedback.stats.report_throttled = feedback.stats.report_throttled.saturating_add(1); }
         stored
     }
@@ -533,6 +536,18 @@ impl AllocationPool {
     pub(super) fn creator_pair_capable(&self, guest: usize) -> bool {
         self.feedback.as_ref().and_then(|state| state.sources.get(guest))
             .is_some_and(|source| source.creator_links)
+    }
+
+    pub(super) fn room_grant_members_support_admission(&self, members: [MemberId; 3]) -> bool {
+        let Some(feedback) = self.feedback.as_ref() else { return false; };
+        let chair = self.roster.coordinator();
+        members.into_iter().all(|member| {
+            // The admitted controls record the intersection of the chair's
+            // and guest's offers. When a chair is an endpoint, the other
+            // two controls already prove its offer.
+            member == chair || self.roster.members().binary_search(&member).ok()
+                .is_some_and(|index| feedback.sources[index].member_admission)
+        })
     }
 
     pub(super) fn creator_pair_row(&self, now: u64, window: u64) -> Option<(u64, RouteReportV2)> {
@@ -792,6 +807,10 @@ mod tests {
     }
 
     fn fixture_with_routing(capacity: u8, routing: bool) -> (AllocationPool, Vec<Controls>, Arc<Mutex<ActiveMembers>>) {
+        fixture_with_admission(capacity, routing, 0)
+    }
+
+    fn fixture_with_admission(capacity: u8, routing: bool, admission: u8) -> (AllocationPool, Vec<Controls>, Arc<Mutex<ActiveMembers>>) {
         let mut members = [CHAIR, A, B, C, D, [0; 16], [0; 16], [0; 16]];
         if capacity == 4 { members[4] = [0; 16]; }
         let roster = Roster::new(4, CHAIR, members).unwrap();
@@ -809,9 +828,9 @@ mod tests {
             };
             let exporter = [member[0]; 32];
             let mut hub = MemberControl::new(grant, &exporter, MemberSide::Coordinator)
-                .with_room_routing(routing);
+                .with_room_routing(routing).with_member_admission(admission & (1 << controls.len()) != 0);
             let mut guest = MemberControl::new(grant, &exporter, MemberSide::Member)
-                .with_room_routing(routing);
+                .with_room_routing(routing).with_member_admission(admission & (1 << controls.len()) != 0);
             hub.bind(seat(member), &active);
             synchronize(&mut hub, &mut guest, roster);
             controls.push(Controls { hub, guest });
@@ -1464,6 +1483,92 @@ mod tests {
         assert_eq!(decided, [None, None, None, Some((ROUTE_REQUEST_DETOUR, C))]);
     }
 
+    fn installed_room_grant_fixture(blocked: bool, legacy: Option<usize>) -> ([u8; 32], bool) {
+        use sha2::{Digest, Sha256};
+        use super::super::{GRANT_PAYLOAD, Installed, RelayRouteEvidence};
+        let admission = legacy.map_or(0b111, |index| 0b111 & !(1 << index));
+        let (mut pool, mut controls, _active) = fixture_with_admission(4, true, admission);
+        let mut evidence = RelayRouteEvidence {
+            roster_generation: 4, capable: 0b1111, ..Default::default()
+        };
+        evidence.proved = [0, 0b1000, 0b1000, 0b0110, 0, 0, 0, 0];
+        if blocked {
+            evidence.stranded[1] = 1 << 2;
+            evidence.stranded[2] = 1 << 1;
+        } else {
+            evidence.proved[1] |= 1 << 2;
+            evidence.proved[2] |= 1 << 1;
+        }
+
+        let mut decision = None;
+        let slots = if blocked { 1 } else { 3 };
+        let now = slots * MIN_INTERVAL_MS;
+        for step in 1..=slots {
+            let stamp = step * MIN_INTERVAL_MS;
+            let slow = 90 + u16::try_from(step).unwrap() * 10;
+            let path = [[0, 0, slow, 10], [0, slow, 0, 12], [0, 10, 12, 0]];
+            for (index, sides) in controls.iter_mut().enumerate() {
+                let legs = std::array::from_fn(|other| RelayLegSample {
+                    srtt_ms: path[index].get(other).copied().unwrap_or_default(), ..Default::default()
+                });
+                let mut row = [0; ROUTE_REPORT_V2_BYTES];
+                sides.guest.seal_route_report_v2(pool.consent(), legs, 2_048, 0, stamp, stamp, &mut row).unwrap();
+                assert!(pool.accept_route_report_v2(&mut sides.hub, &row, stamp));
+            }
+            decision = pool.relay_route_step(&evidence, stamp);
+        }
+        let choice = decision.expect("room route qualified");
+        assert_eq!((choice.endpoints, choice.relay), (ENDPOINTS, C));
+        let slot = pool.allocate_room_route(&evidence, choice, now, &mut entropy).unwrap();
+        let mut wire = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
+        for sides in &mut controls[..2] {
+            let snapshot = consent(&pool, sides);
+            assert_eq!(pool.seal_grant(slot, &mut sides.hub, &mut wire), Some(wire.len()));
+            let (sequence, body) = sides.guest.open_relay_material(&wire).unwrap();
+            let body: &[u8; GRANT_PAYLOAD] = &body;
+            assert!(matches!(Installed::decode_for(&pool.roster, snapshot,
+                (ROOM, pool.term, sides.guest.grant().member), body, None, true, sides.guest.member_admission()), Some(Installed::Endpoint(_))));
+            sides.guest.commit_relay_material(sequence);
+        }
+        let mut sides = controls.pop().unwrap();
+        let snapshot = consent(&pool, &mut sides);
+        assert_eq!(pool.seal_grant(slot, &mut sides.hub, &mut wire), Some(wire.len()));
+        let digest = Sha256::digest(wire).into();
+        let mut forwarder = RelayForwarder::new(C);
+        let nonce = forwarder.install_room_grant(&mut sides.guest, snapshot, &wire).unwrap();
+        let reclaims = forwarder.room_grant_reclaims(&sides.guest, snapshot, nonce);
+        let replay = forwarder.install_room_grant(&mut sides.guest, snapshot, &wire);
+        assert!(replay.is_none(), "a replay did not install");
+
+        assert!(forwarder.clear_room_grant(nonce));
+        assert!(!forwarder.room_grant_reclaims(&sides.guest, snapshot, nonce));
+        assert_eq!(pool.seal_grant(slot, &mut sides.hub, &mut wire), Some(wire.len()));
+        assert!(forwarder.install_room_grant(&mut sides.guest, snapshot, &wire).is_none(),
+            "a newer message carrying the old allocation did not reinstall");
+        assert!(!forwarder.room_grant_reclaims(&sides.guest, snapshot, nonce));
+        (digest, reclaims)
+    }
+
+    #[test]
+    fn room_grant_reason_marks_only_a_blocked_pair_of_capable_members() {
+        assert!(installed_room_grant_fixture(true, None).1, "blocked pair reclaims");
+        assert!(!installed_room_grant_fixture(false, None).1, "latency detour leaves outside route in place");
+    }
+
+    #[test]
+    fn room_grant_reason_keeps_the_legacy_frame_for_any_older_recipient() {
+        for legacy in 0..3 {
+            let (digest, reclaims) = installed_room_grant_fixture(true, Some(legacy));
+            assert!(!reclaims, "an unspecified grant never reclaims");
+            // SHA-256 of the intermediary frame sealed by 7b9d0c8 for these inputs.
+            assert_eq!(digest, [
+                0x2b, 0x53, 0x3e, 0x72, 0x86, 0x72, 0x55, 0x09, 0xb6, 0x57, 0xa9, 0xcc, 0x58, 0x37, 0x80, 0x88,
+                0xab, 0xe6, 0xa0, 0x29, 0x02, 0x5e, 0x30, 0x8c, 0xa2, 0x6f, 0xf3, 0xb2, 0xd3, 0xcb, 0x2f, 0x76,
+            ]);
+        }
+    }
+
+
     #[test]
     fn a_released_room_route_that_never_carried_is_not_granted_again_within_the_bar() {
         use super::super::RelayRouteEvidence;
@@ -1513,7 +1618,7 @@ mod tests {
         use super::super::ROUTE_RETURN_DIRECT;
         for persistent in [false, true] {
             let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
-            let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, &mut entropy).unwrap();
+            let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, false, &mut entropy).unwrap();
             let serial = pool.allocation_serial(slot).unwrap();
             let mut evidence = chair_carrier_evidence();
             evidence.forwarding[1] = 1 << 2;
@@ -1667,7 +1772,7 @@ mod tests {
         let chair_consent = pool.consent();
         let peer_consent = consent(&pool, guest);
         let carrier_consent = consent(&pool, carrier);
-        let slot = pool.allocate_room_scope([CHAIR, A], B, &mut entropy).unwrap();
+        let slot = pool.allocate_room_scope([CHAIR, A], B, false, &mut entropy).unwrap();
         let mut chair_path = pool.own_endpoint_path(slot, &mut chair, 10, &mut entropy).unwrap();
         let mut grant = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
         pool.seal_grant(slot, &mut guest.hub, &mut grant).unwrap();
@@ -2039,7 +2144,7 @@ mod tests {
 
         let mut sealed_a = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
         let mut sealed_b = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
-        let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, &mut entropy).unwrap();
+        let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, false, &mut entropy).unwrap();
         let serial = pool.allocation_serial(slot).unwrap();
         pool.seal_grant(slot, &mut a.hub, &mut sealed_a).unwrap();
         pool.seal_grant(slot, &mut b.hub, &mut sealed_b).unwrap();
@@ -2090,7 +2195,7 @@ mod tests {
         receipt.seal_notice(&mut b.hub, &mut notice).unwrap();
         assert_eq!(b.guest.open_relay_release_notice(&notice).unwrap().nonce(), b_carried.grant_nonce());
         assert!(!pool.forward_chair_stream(&a.hub, &b.hub, &frame[..size], 11, |_| panic!("released")));
-        let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, &mut entropy).unwrap();
+        let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, false, &mut entropy).unwrap();
         pool.seal_grant(slot, &mut b.hub, &mut sealed_b).unwrap();
         let mut next = b_pair.open_chair_grant(&mut b.guest, consent, &sealed_b).unwrap();
         assert_ne!(b_carried.grant_nonce(), next.grant_nonce());
@@ -2103,7 +2208,7 @@ mod tests {
         let (mut pool, mut controls, _active) = fixture_with_routing(8, true);
         let mut relay = RelayForwarder::new(C);
         let mut wire = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
-        let first = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).unwrap();
+        let first = pool.allocate_room_scope(ENDPOINTS, C, false, &mut entropy).unwrap();
         let (_, mut old_controls, _old_active) = fixture_with_routing(8, false);
         assert!(pool.seal_grant(first, &mut old_controls[0].hub, &mut wire).is_none());
 
@@ -2113,7 +2218,7 @@ mod tests {
         assert_eq!(relay.room_grant_members(first_nonce), Some(ENDPOINTS));
         assert!(relay.install_room_grant(&mut forward.guest, pool.consent(), &wire).is_none());
 
-        let second = pool.allocate_room_scope([A, D], C, &mut entropy).unwrap();
+        let second = pool.allocate_room_scope([A, D], C, false, &mut entropy).unwrap();
         assert!(pool.seal_grant(second, &mut forward.hub, &mut wire).is_some());
         let second_nonce = relay.install_room_grant(&mut forward.guest, pool.consent(), &wire).unwrap();
         assert_eq!(relay.room_grant_members(second_nonce), Some([A, D]));
@@ -2138,7 +2243,7 @@ mod tests {
         let [a, b, c, ..] = controls.as_mut_slice() else { panic!("fixture seats") };
         let mut forwarder = RelayForwarder::new(C);
         let mut wire = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
-        let slot = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).unwrap();
+        let slot = pool.allocate_room_scope(ENDPOINTS, C, false, &mut entropy).unwrap();
         let serial = pool.allocation_serial(slot).unwrap();
         pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
         let nonce = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire).unwrap();
@@ -2150,7 +2255,7 @@ mod tests {
         assert!(forwarder.begin_return_drain(returned));
         assert_eq!(forwarder.room_grant_members(nonce), Some(ENDPOINTS),
             "a healthy return keeps the exact carrier for in-flight frames");
-        assert!(pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).is_none(),
+        assert!(pool.allocate_room_scope(ENDPOINTS, C, false, &mut entropy).is_none(),
             "the draining grant cannot overlap a replacement for the same pair");
         let mut lost = pool.release_with_notice(ROOM, 1, pool.roster.generation(), serial).unwrap();
         lost.seal_notice(&mut c.hub, &mut notice).unwrap();
@@ -2165,7 +2270,7 @@ mod tests {
         let [a, b, c, ..] = controls.as_mut_slice() else { panic!("fixture seats") };
         let mut forwarder = RelayForwarder::new(C);
         let mut wire = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
-        let slot = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).unwrap();
+        let slot = pool.allocate_room_scope(ENDPOINTS, C, false, &mut entropy).unwrap();
         let serial = pool.allocation_serial(slot).unwrap();
         pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
         let nonce = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire).unwrap();
@@ -2178,7 +2283,7 @@ mod tests {
         assert!(forwarder.begin_return_drain(returned));
         // The coordinator's drain is over, and nobody told the carrier to drop its own.
         assert_eq!(pool.relay_route_step(&Default::default(), now + super::super::RETURN_DRAIN_MS), None);
-        let again = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).expect("the pair's place is free again");
+        let again = pool.allocate_room_scope(ENDPOINTS, C, false, &mut entropy).expect("the pair's place is free again");
         pool.seal_grant(again, &mut c.hub, &mut wire).unwrap();
         let next = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire)
             .expect("the next grant for the pair installs");
@@ -2196,7 +2301,7 @@ mod tests {
 
         let mut returned = Vec::new();
         for (members, t) in [(ENDPOINTS, 1_000), ([A, D], 1_050)] {
-            let slot = pool.allocate_room_scope(members, C, &mut entropy).unwrap();
+            let slot = pool.allocate_room_scope(members, C, false, &mut entropy).unwrap();
             let serial = pool.allocation_serial(slot).unwrap();
             pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
             let nonce = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire).unwrap();
@@ -2210,7 +2315,7 @@ mod tests {
 
         // The coordinator can grant another pair before either carrier drain expires.
         assert_eq!(pool.relay_route_step(&Default::default(), 1_550), None);
-        let slot = pool.allocate_room_scope([B, D], C, &mut entropy).unwrap();
+        let slot = pool.allocate_room_scope([B, D], C, false, &mut entropy).unwrap();
         pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
         let nonce = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire).unwrap();
         assert_eq!(forwarder.room_grant_members(nonce), Some([B, D]));
@@ -2489,7 +2594,7 @@ mod tests {
         scope.material(member, allocation.secret.as_ref().unwrap(), &mut body).unwrap();
         // A room grant opens only for a member that negotiated room routing.
         let Installed::Endpoint(carrier) = Installed::decode_for(
-            &pool.roster, pool.consent(), (ROOM, pool.term, member), &body, None, scope.room_routing(),
+            &pool.roster, pool.consent(), (ROOM, pool.term, member), &body, None, scope.room_routing(), true,
         ).unwrap() else { panic!("wrong grant role") };
         let identity = PairIdentity {
             room: ROOM, pair: [6; 16], coordinator_generation: pool.term,
@@ -2505,7 +2610,7 @@ mod tests {
 
         for (prove, acknowledge) in [(false, false), (true, false), (true, true)] {
             let (mut pool, mut peers, _active) = fixture_with_routing(4, true);
-            let slot = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).unwrap();
+            let slot = pool.allocate_room_scope(ENDPOINTS, C, false, &mut entropy).unwrap();
             let scope = pool.allocations[usize::from(slot)].as_ref().unwrap().scope;
             let mut path = endpoint(&pool, scope, A);
             let expiry = path.until;
