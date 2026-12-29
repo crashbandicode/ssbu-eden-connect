@@ -117,7 +117,9 @@ impl Tunnel {
     /// The next item the window lets cross in `direction` at `now`.
     fn next(&mut self, direction: usize, now: u64) -> Option<Item> {
         let crossed = &mut self.crossed[direction];
-        while crossed.front().is_some_and(|&(at, _)| now.saturating_sub(at) >= WINDOW_MS) { crossed.pop_front(); }
+        // As the core spends it (relay.rs `Bytes::spend`): 17 rotations of 63 ms, a tick's bytes leaving
+        // the sum whole, 17 ticks after their own.
+        while crossed.front().is_some_and(|&(at, _)| now / 63 - at / 63 >= WINDOW_MS / 63) { crossed.pop_front(); }
         let used: usize = crossed.iter().map(|&(_, bytes)| bytes).sum();
         let cost = self.queues[direction].front()?.len + ENET_COMMAND + OVERHEAD;
         if used + cost > WINDOW_BYTES { return None; }
