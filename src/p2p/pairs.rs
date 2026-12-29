@@ -2082,6 +2082,119 @@ impl Link {
     /// This guest's packets for the member go through the host.
     fn on_host(&self) -> bool { self.ended && !self.direct }
 
+    /// The first part of a link's turn on a worker pass, for any owner of links (a guest's
+    /// `Pairs`, the creator's own links): route probes, the first proof's deadline, a fallback
+    /// prefix still pending, and this end's acknowledgements. `hold`: whether a relay route of
+    /// the pair keeps the acknowledgement for its own turn. False: the host's queue refused,
+    /// and the pass ends here.
+    fn turn_head(
+        &mut self, now: u64, (quiet, room_routing): (bool, bool),
+        #[cfg(feature = "test-block-direct")] peer: Option<Ipv4Addr>,
+        frame: &mut [u8], hold: &mut dyn FnMut(&Id, &[u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool,
+    ) -> bool {
+        let link = self;
+        if !quiet && !link.ended && now >= link.probe_at && (link.candidates.iter().any(Option::is_some) || link.local.as_ref().is_some_and(|hint| hint.permits(hint.endpoint, false))) {
+            if let Some(probe) = link.session.probe(now) {
+                for candidate in link.candidates[..1].iter().flatten().copied()
+                    .chain(link.local.as_ref().map(|hint| hint.endpoint))
+                    .chain(link.candidates[2..].iter().flatten().copied()) {
+                    // Test seats only: no route probe to the dropped pair.
+                    #[cfg(feature = "test-block-direct")]
+                    if link.blocked(peer) { break; }
+                    link.send_direct(candidate, &probe[..], send);
+                }
+            }
+            link.probe_at = now + PROBE_EVERY_MS;
+        }
+        // Ruling 835 (never-direct pairs): a link whose first proof never completed by
+        // its deadline can no longer complete it (the core takes no first-flight datagram
+        // from then on). It gives the direct route up the way a route that failed does:
+        // the same FALLBACK on the host path, which the creator's hub observes, so the pair
+        // can be collected and relayed like a fallen pair, and the adapter's recovery
+        // schedule (`recover`) keeps trying the direct path. A proof that completed in
+        // time never comes here.
+        if !quiet && !link.ended && link.route.is_none() && now >= link.proof_until && !link.fall_back(frame, send) { return false; }
+        // A full reliable queue can leave a fallback prefix pending even
+        // after its carrier disappeared. Retry it before any newer data.
+        if link.on_host() && link.session.next_relay().is_some() && !link.flush(send) { return false; }
+        if let Some((path, n)) = link.session.delivery_ack(frame) {
+            // The acknowledgement is sealed once. One the direct route did not take
+            // goes through the host, which takes it as it is.
+            let direct = match path {
+                Transport::Direct(to) => link.send_direct(to, &frame[..n], send),
+                Transport::Hub => false,
+            };
+            // On the host path, a pair with a proved relay route has it carried on the
+            // relay's turn this pass (step S4). R828 trace: the same calls in the same
+            // order, each outcome counted.
+            if direct {
+                bump(&mut link.trace.counts.ack_out_direct);
+            } else if hold(&link.member, &frame[..n]) {
+                bump(&mut link.trace.counts.ack_out_relay);
+            } else if send(Path::Hub(&link.member), &frame[..n]) {
+                bump(&mut link.trace.counts.ack_out_hub);
+            } else {
+                return false;
+            }
+        }
+        // Ruling 1002 C4: the stream's feedback goes straight or not at all, and stream
+        // copies the member stopped confirming (the core's reading) send the pair back to
+        // the host path by the same fallback as a route that failed. The drain's fence
+        // holds for it as for the ACK wait below: a hand-over's leg is not revoked.
+        if let Some((to, n)) = link.session.stream_ack(frame, now) {
+            bump(&mut link.stream.counts.acks);
+            if link.send_direct(to, &frame[..n], send) && room_routing {
+                link.session.note_route_stream_dispatch(&frame[..n], now);
+            }
+        }
+        true
+    }
+
+    /// The rest of a link's turn: a stalled stream, the strikes and the ACK wait. `draining`:
+    /// a hand-over's drain holds this link. False: the host's queue refused, and the pass ends.
+    fn turn_tail(&mut self, now: u64, draining: bool, frame: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        let link = self;
+        let on_host = link.on_host();
+        if !link.ended && link.session.stream_stalled(now) && !draining {
+            bump(&mut link.stream.counts.stalls);
+            return link.fall_back(frame, send);
+        }
+        // Ruling 1003 B3: stream progress since the struck wait began shows that the pair
+        // carries both ways (the figure is clamped to what this end sent): no strike.
+        if link.strikes != 0 && link.session.stream_last_progress().is_some_and(|at| at >= link.struck) {
+            (link.strikes, link.waiting) = (0, None);
+        }
+        // Ruling 1004 A1: a window still full at the deadline after the first is the
+        // second strike, timed from the first deadline.
+        let full = link.strikes != 0 && link.direct && !link.ended && link.session.send_blocked() && !link.session.handover_pending();
+        if full && link.waiting.is_none() { link.waiting = Some(link.struck.saturating_add(ACK_WAIT_MS)); }
+        // Ruling 1003 B2: otherwise, after a strike only a frame that went straight and
+        // only straight (sent after the copy round) can earn the second; with none
+        // outstanding the wait stops and the strike stays for the next such frame.
+        let straight = link.strikes == 0 || full || link.sent.iter().any(|kept| sequence_of(kept) > link.hedged);
+        // The drain owns delivery progress until install or cancellation, ahead of all of
+        // the above (Ruling 1004 A4). Keep acknowledging old data, but a delayed ACK
+        // cannot revoke its route.
+        if on_host || !straight || (link.strikes == 0 && !link.session.awaiting_delivery()) || draining {
+            link.waiting = None;
+        } else if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS {
+            // Pair-direct-hold (Ruling 828): the last timeout of ACK_STRIKES gives the
+            // route up as before; an earlier one copies through the host and keeps it.
+            // Anchor the second timeout to the first deadline, not the
+            // worker pass that noticed it. Never send a late catch-up hedge.
+            let deadline = link.waiting.unwrap_or(now).saturating_add(ACK_WAIT_MS);
+            let hedge = link.strikes.saturating_add(1) < ACK_STRIKES && now.saturating_sub(deadline) < ACK_WAIT_MS;
+            // R828 trace: what the wait looked like, before the hedge or fallback acts.
+            link.trace.waited(!hedge, link.delivered, link.waiting.unwrap_or(now), now);
+            if hedge {
+                let since = link.waiting.unwrap_or(now);
+                link.hedge(since, send);
+            } else if !link.fall_back(frame, send) {
+                return false;
+            }
+        }
+        true
+    }
     /// Test seats only: this link's direct path is the one the seat drops.
     #[cfg(feature = "test-block-direct")]
     fn blocked(&self, peer: Option<Ipv4Addr>) -> bool { peer.is_some() && self.address == peer }
@@ -4271,72 +4384,23 @@ impl Pairs {
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
         let roster = self.roster;
-        let Self { links, frame, participant: party, control, .. } = self;
+        let Self { links, frame, participant: party, control, outbox, succession, .. } = self;
         let room_routing = control.room_routing();
         for link in links.iter_mut() {
-            if !quiet && !link.ended && now >= link.probe_at && (link.candidates.iter().any(Option::is_some) || link.local.as_ref().is_some_and(|hint| hint.permits(hint.endpoint, false))) {
-                if let Some(probe) = link.session.probe(now) {
-                    for candidate in link.candidates[..1].iter().flatten().copied()
-                        .chain(link.local.as_ref().map(|hint| hint.endpoint))
-                        .chain(link.candidates[2..].iter().flatten().copied()) {
-                        // Test seats only: no route probe to the dropped pair.
-                        #[cfg(feature = "test-block-direct")]
-                        if link.blocked(peer) { break; }
-                        link.send_direct(candidate, &probe[..], send);
-                    }
-                }
-                link.probe_at = now + PROBE_EVERY_MS;
-            }
-            // Ruling 835 (never-direct pairs): a link whose first proof never completed by
-            // its deadline can no longer complete it (the core takes no first-flight datagram
-            // from then on). It gives the direct route up the way a route that failed does:
-            // the same FALLBACK on the host path, which the creator's hub observes, so the pair
-            // can be collected and relayed like a fallen pair, and the adapter's recovery
-            // schedule (`recover`) keeps trying the direct path. A proof that completed in
-            // time never comes here.
-            if !quiet && !link.ended && link.route.is_none() && now >= link.proof_until && !link.fall_back(&mut frame[..], send) { return; }
-            // A full reliable queue can leave a fallback prefix pending even
-            // after its carrier disappeared. Retry it before any newer data.
-            let on_host = link.on_host();
-            if on_host && link.session.next_relay().is_some() && !link.flush(send) { return; }
-            if let Some((path, n)) = link.session.delivery_ack(&mut frame[..]) {
-                // The acknowledgement is sealed once. One the direct route did not take
-                // goes through the host, which takes it as it is.
-                let direct = match path {
-                    Transport::Direct(to) => link.send_direct(to, &frame[..n], send),
-                    Transport::Hub => false,
-                };
-                // On the host path, a pair with a proved relay route has it carried on the
-                // relay's turn this pass (step S4). R828 trace: the same calls in the same
-                // order, each outcome counted.
-                if direct {
-                    bump(&mut link.trace.counts.ack_out_direct);
-                } else if Self::hold_ack(party.as_deref_mut(), &link.member, &frame[..n]) {
-                    bump(&mut link.trace.counts.ack_out_relay);
-                } else if send(Path::Hub(&link.member), &frame[..n]) {
-                    bump(&mut link.trace.counts.ack_out_hub);
-                } else {
-                    return;
-                }
-            }
-            // Ruling 1002 C4: the stream's feedback goes straight or not at all, and stream
-            // copies the member stopped confirming (the core's reading) send the pair back to
-            // the host path by the same fallback as a route that failed. The drain's fence
-            // holds for it as for the ACK wait below: a hand-over's leg is not revoked.
-            if let Some((to, n)) = link.session.stream_ack(&mut frame[..], now) {
-                bump(&mut link.stream.counts.acks);
-                if link.send_direct(to, &frame[..n], send) && room_routing {
-                    link.session.note_route_stream_dispatch(&frame[..n], now);
-                }
-            }
+            let mut hold = |member: &Id, ack: &[u8]| Self::hold_ack(party.as_deref_mut(), member, ack);
+            #[cfg(feature = "test-block-direct")]
+            let head = link.turn_head(now, (quiet, room_routing), peer, &mut frame[..], &mut hold, send);
+            #[cfg(not(feature = "test-block-direct"))]
+            let head = link.turn_head(now, (quiet, room_routing), &mut frame[..], &mut hold, send);
+            if !head { return; }
             if let Some(until) = link.chair_drain {
                 // Ruling 1250 Goal B: no feedback, no release while it drains; gone after.
                 if now >= until { (link.chair_stream, link.chair_drain) = (None, None); }
             } else if let Some(chair) = link.chair_stream.as_deref_mut() {
                 if chair.stalled(now) || !link.direct || link.ended {
-                    if self.outbox.is_empty() {
+                    if outbox.is_empty() {
                         if let Some(n) = chair.seal_release(control, now, &mut frame[..]) {
-                            if !send(Path::Host, &frame[..n]) { self.outbox.push_back(frame[..n].into()); }
+                            if !send(Path::Host, &frame[..n]) { outbox.push_back(frame[..n].into()); }
                             link.chair_stream = None;
                         }
                     }
@@ -4344,47 +4408,8 @@ impl Pairs {
                     send(Path::Hub(&link.member), &frame[..n]);
                 }
             }
-            let draining = || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member));
-            if !link.ended && link.session.stream_stalled(now) && !draining() {
-                bump(&mut link.stream.counts.stalls);
-                if !link.fall_back(&mut frame[..], send) { return; }
-                continue;
-            }
-            // Ruling 1003 B3: stream progress since the struck wait began shows that the pair
-            // carries both ways (the figure is clamped to what this end sent): no strike.
-            if link.strikes != 0 && link.session.stream_last_progress().is_some_and(|at| at >= link.struck) {
-                (link.strikes, link.waiting) = (0, None);
-            }
-            // Ruling 1004 A1: a window still full at the deadline after the first is the
-            // second strike, timed from the first deadline.
-            let full = link.strikes != 0 && link.direct && !link.ended && link.session.send_blocked() && !link.session.handover_pending();
-            if full && link.waiting.is_none() { link.waiting = Some(link.struck.saturating_add(ACK_WAIT_MS)); }
-            // Ruling 1003 B2: otherwise, after a strike only a frame that went straight and
-            // only straight (sent after the copy round) can earn the second; with none
-            // outstanding the wait stops and the strike stays for the next such frame.
-            let straight = link.strikes == 0 || full || link.sent.iter().any(|kept| sequence_of(kept) > link.hedged);
-            // The drain owns delivery progress until install or cancellation, ahead of all of
-            // the above (Ruling 1004 A4). Keep acknowledging old data, but a delayed ACK
-            // cannot revoke its route.
-            if on_host || !straight || (link.strikes == 0 && !link.session.awaiting_delivery())
-                || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member)) {
-                link.waiting = None;
-            } else if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS {
-                // Pair-direct-hold (Ruling 828): the last timeout of ACK_STRIKES gives the
-                // route up as before; an earlier one copies through the host and keeps it.
-                // Anchor the second timeout to the first deadline, not the
-                // worker pass that noticed it. Never send a late catch-up hedge.
-                let deadline = link.waiting.unwrap_or(now).saturating_add(ACK_WAIT_MS);
-                let hedge = link.strikes.saturating_add(1) < ACK_STRIKES && now.saturating_sub(deadline) < ACK_WAIT_MS;
-                // R828 trace: what the wait looked like, before the hedge or fallback acts.
-                link.trace.waited(!hedge, link.delivered, link.waiting.unwrap_or(now), now);
-                if hedge {
-                    let since = link.waiting.unwrap_or(now);
-                    link.hedge(since, send);
-                } else if !link.fall_back(&mut frame[..], send) {
-                    return;
-                }
-            }
+            let draining = succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member));
+            if !link.turn_tail(now, draining, &mut frame[..], send) { return; }
         }
         // Ruling 1007 6(c): feedback for what a volunteer carried, by that volunteer.
         if let Some(party) = party.as_deref_mut() { Self::via_stream_ack(party, roster, links, now, send); }
