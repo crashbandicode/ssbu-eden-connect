@@ -152,7 +152,7 @@ mod tests {
         Some(route)
     }
 
-    /// Pando's Email and Password rows show the helper note and open no keyboard, so they must
+    /// Pando's Email and Password rows show the sign-in note and open no keyboard, so they must
     /// not keep the queue: each press is taken and the page's input is free again.
     #[test]
     fn pandos_email_and_password_rows_show_the_note_and_free_the_page_every_time() {
