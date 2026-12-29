@@ -105,8 +105,9 @@ impl FormRequests {
 /// Where the editor sends a request it took from the queue (after the stale-generation check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
-    /// Pando's Email and Password rows: "Pando uses the PC helper". No keyboard opens.
-    PandoHelperNote,
+    /// Pando's Email and Password rows: "Pando: Choose Sign in" (Pando signs in with a phone).
+    /// No keyboard opens.
+    PandoSignInNote,
     /// A private visit owns the editor through its terminal cleanup: dropped.
     Owned,
     /// The editor's own handling.
@@ -126,7 +127,7 @@ pub(crate) fn route(action: u8, pando_page: bool, private_owner: bool) -> Route 
     if private_owner && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
         return Route::Owned;
     }
-    if pando_page && (action == Action::Email as u8 || action == Action::AccountPassword as u8) { return Route::PandoHelperNote; }
+    if pando_page && (action == Action::Email as u8 || action == Action::AccountPassword as u8) { return Route::PandoSignInNote; }
     Route::Editor
 }
 
@@ -158,7 +159,7 @@ mod tests {
         assert!(account_action(4) == Action::Email && account_action(5) == Action::AccountPassword);
         let q = FormRequests::new();
         for row in [4, 5, 4, 5, 4, 5] {
-            assert_eq!(press(&q, 7, row, true, false), Some(Route::PandoHelperNote), "row {row}");
+            assert_eq!(press(&q, 7, row, true, false), Some(Route::PandoSignInNote), "row {row}");
             assert!(!q.keyboard_owns_input(0));
         }
         // While Pando's visit owns the editor both are dropped, and the page stays free too.

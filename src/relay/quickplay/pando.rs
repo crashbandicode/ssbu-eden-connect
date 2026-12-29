@@ -66,12 +66,12 @@ pub mod text {
     /// Not in the DESIGN table (added in P1, also a proposal): the Nintendo row's banner while
     /// the emulator sends the retail path to Pando, so Nintendo Online stays closed.
     pub const REDIRECTED: &str = "Redirected to Pando";
-    /// Account page (P2 part 1): the Pando account's status lines and the sign-in progress.
+    /// Account page (P2 part 1): the Pando account's status lines. While the sign-in page is
+    /// open the line is OpenSmash's own (`trial::LAN_MESSAGE`, Ruling 1252).
     pub const STATUS_SIGNED_IN: &str = "Pando: Signed in";
     pub const STATUS_THIS_BOOT: &str = "Pando: Signed in for this boot";
     pub const STATUS_SIGN_IN: &str = "Pando: Choose Sign in";
     pub const STATUS_STORAGE: &str = "Pando account storage error";
-    pub const SIGNING_IN: &str = "Pando sign-in open: run the PC helper";
     pub const SIGNED_OUT: &str = "Signed out of Pando";
     pub const SIGN_IN_ENDED: &str = "Pando sign-in ended";
 }
@@ -1089,7 +1089,7 @@ mod tests {
             assert!(banner.len() <= 21, "{banner}");
         }
         for any in [BANNER, NO_ACCOUNT, UNREACHABLE, NOT_SET_UP, OPEN_FAILED, TIMED_OUT, SIGN_IN_FIRST, NOT_ACTIVE, REDIRECTED,
-                    STATUS_SIGNED_IN, STATUS_THIS_BOOT, STATUS_SIGN_IN, STATUS_STORAGE, SIGNING_IN, SIGNED_OUT, SIGN_IN_ENDED] {
+                    STATUS_SIGNED_IN, STATUS_THIS_BOOT, STATUS_SIGN_IN, STATUS_STORAGE, SIGNED_OUT, SIGN_IN_ENDED] {
             assert!(!any.to_ascii_lowercase().contains("refus"), "{any}");
             assert!(any.contains("Pando"), "{any}");
         }

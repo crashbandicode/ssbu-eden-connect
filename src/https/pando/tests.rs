@@ -164,8 +164,9 @@ fn the_sign_in_link_is_pandos_connect_page_with_pkce_and_a_loopback_redirect() {
         "https://pandoproject.net/connect?client_id=oe_q7Lm2Vx9Tc4R\
          &redirect_uri=http%3A%2F%2F127.0.0.1%3A50000%2Fcallback&state={STATE}\
          &code_challenge={CHALLENGE}&code_challenge_method=S256"));
-    // The same limit as OpenSmash's sign-in attempt.
+    // The same limit as OpenSmash's sign-in attempt; the LAN page uses the redirect's port.
     assert_eq!(sign_in.deadline(), now + std::time::Duration::from_secs(600));
+    assert_eq!(sign_in.port(), 50000);
     // The redirect port is a dynamic one; nothing listens there.
     for port in [0, 80, 1024, 49151] {
         assert!(fixture_sign_in(port, now).is_err(), "{port}");

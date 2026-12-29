@@ -1,15 +1,16 @@
-//! Pando account sign-in on this seat (P2 part 1). The PC helper `tools/pando_sign_in.py`
-//! signs in in the operator's browser and hands back `pando1:<code>:<bearer>`; this seat takes
-//! one import for its own attempt code and saves it sealed (`Store<Pando>`).
+//! Pando account sign-in on this seat (P2 part 1), with a phone and no PC (Ruling 1252).
 //!
-//! Two ways in, both open for the same attempt and whichever answers first is taken once:
-//! the emulator handoff file (`<code> <device>` written for the helper, the answer polled) and
-//! the LAN page inside the Local Wireless account visit, as the OpenSmash sign-in serves it,
-//! whose link carries `#pando-device=<hex>`. The seat's device id lives in its own file
-//! (`device.id`) beside the session, so signing out does not change it.
+//! Inside the Local Wireless account visit the console serves OpenSmash's LAN sign-in page
+//! (same page, status line and QR code). Its **Sign in** link is Pando's connect page with
+//! PKCE S256, a state and a loopback redirect on a dynamic port where nothing listens. The
+//! player signs in on the phone, copies the address the phone lands on, and pastes it into the
+//! page. The console checks it, exchanges the code itself with the seat's device id, and saves
+//! only the access bearer, sealed (`Store<Pando>`). The seat's device id lives in its own file
+//! (`device.id`) beside the session, so signing out does not change it. Eden serves the same
+//! page on its host's network address.
 //!
 //! Written from fact documents only; no code of any GPL or AGPL Pando client is used. No log
-//! line here names a code, device id, bearer, account or address.
+//! line here names a code, verifier, state, device id, bearer, account or address.
 use super::{current, sdk, trial, Attempt, BUSY};
 use crate::helper::Runner;
 use crate::https::{self, handoff, pando, store::{Pando, Store}, Scratch};
@@ -20,7 +21,7 @@ use std::{
     net::SocketAddrV4,
     path::Path,
     sync::{atomic::Ordering, Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// The sealed Pando session and the seat's device id.
@@ -52,11 +53,14 @@ pub(in crate::runtime) struct PandoAccount {
     message: Option<&'static str>,
 }
 
+/// Deletes what 0.3.0's PC-helper sign-in left behind (`handoff::LEGACY_PANDO`).
 fn clear_files() -> io::Result<()> {
     let dir = Path::new(HANDOFF);
-    https::store::remove(&dir.join(handoff::PANDO_CODE))
-        .and(https::store::remove(&dir.join(handoff::PANDO_RETURN)))
-        .and(https::store::remove(&dir.join("pando-sign-in-return.part")))
+    let mut result = Ok(());
+    for name in handoff::LEGACY_PANDO {
+        result = result.and(https::store::remove(&dir.join(name)));
+    }
+    result
 }
 
 /// The seat's device id: read from its file, or made once and kept (staged, synced, renamed).
@@ -89,7 +93,7 @@ pub(in crate::runtime) fn seat_device() -> io::Result<[u8; 32]> {
 impl PandoAccount {
     // Out of line: the worker loop's frame stays as it was.
     #[inline(never)]
-    pub(in crate::runtime) fn message(&self) -> &'static str { self.message.unwrap_or(text::SIGNING_IN) }
+    pub(in crate::runtime) fn message(&self) -> &'static str { self.message.unwrap_or(trial::LAN_MESSAGE) }
 
     // Out of line: the worker loop's frame stays as it was.
     #[inline(never)]
@@ -128,7 +132,7 @@ impl PandoAccount {
         if !self.job.is_finished() { return; }
         let result = self.job.join();
         // Sign-out owns the status even if the helper finished just before it.
-        if self.message != Some(text::SIGNING_IN) { return; }
+        if self.message != Some(trial::LAN_MESSAGE) { return; }
         let ok = matches!(result, Some(Ok(())));
         // Saved, but the account API could not be reached: the session stays.
         let unreachable = matches!(&result, Some(Err(e)) if e.kind() == io::ErrorKind::NotConnected);
@@ -150,90 +154,84 @@ impl PandoAccount {
         }
         let fail = |this: &mut Self, message| { BUSY.store(false, Ordering::Release); this.message = Some(message); };
         let device = match seat_device() { Ok(d) => d, Err(_) => return fail(self, text::STATUS_STORAGE) };
-        let mut seed = [0; 4];
+        // The verifier and state bytes, two port bytes and four page-path bytes.
+        let mut random = [0u8; pando::SIGN_IN_RANDOM + 2 + 4];
         // restriction: PANDO-SIGN-IN
-        if crate::entropy::fill(&mut seed).is_err() { return fail(self, "Random source unavailable"); }
-        let path = https::lan_page::short_path(&seed);
-        https::wipe(&mut seed);
+        if crate::entropy::fill(&mut random).is_err() { return fail(self, "Random source unavailable"); }
+        let (secret, rest) = random.split_first_chunk_mut::<{ pando::SIGN_IN_RANDOM }>().unwrap();
+        // One dynamic port for the page and the redirect, as OpenSmash's sign-in.
+        let port = 49152 + (u16::from_le_bytes([rest[0], rest[1]]) & 0x3fff);
+        let path = https::lan_page::short_path(rest[2..].first_chunk().unwrap());
+        let sign_in = pando::SignIn::new(secret, port, Instant::now());
+        https::wipe(&mut random);
+        // The port is always dynamic, so this cannot fail; if it did, nothing is opened.
+        let Ok(sign_in) = sign_in else { return fail(self, text::SIGN_IN_ENDED) };
         let generation = self.saved.lock().unwrap().generation();
         let saved = self.saved.clone();
         let serial = trial::serial();
         let started = self.job.start("ssc-pando-account", Some(64 * 1024), move || {
-            let result = run(visit, serial, path, device, saved, generation);
-            let result = result.and(clear_files());
+            let result = run(visit, serial, path, device, sign_in, saved, generation);
             BUSY.store(false, Ordering::Release);
             result
         });
-        if started { self.message = Some(text::SIGNING_IN); } else { fail(self, "Sign-in job failed") }
+        if started { self.message = Some(trial::LAN_MESSAGE); } else { fail(self, "Sign-in job failed") }
     }
 }
 
-fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], saved: Saved, generation: u64) -> io::Result<()> {
-    let mut budget = Attempt::new(visit, pando::IMPORT_LIMIT.as_secs());
+fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], sign_in: pando::SignIn, saved: Saved, generation: u64)
+    -> io::Result<()>
+{
+    let mut budget = Attempt::new(visit, pando::SIGN_IN_LIMIT.as_secs());
     budget.trial_serial = Some(serial);
+    budget.deadline = sign_in.deadline();
     budget.check()?;
-    let code: [u8; 8] = path[1..].try_into().unwrap();
-    let import = RefCell::new(pando::Import::new(code, device, Instant::now()));
-    let directory = Path::new(HANDOFF);
     {
-        // Sign-out takes this lock after cancelling the serial: no code file after its wipe.
+        // Sign-out takes this lock after cancelling the serial.
         let _owner = saved.lock().unwrap();
         budget.check()?;
         clear_files()?;
-        std::fs::create_dir_all(directory)?;
-        let line = Scratch::concat(&[&code, b" ", &device]);
-        let mut file = https::store::reserve(&directory.join(handoff::PANDO_CODE), line.bytes().len())?;
-        file.write_all(line.bytes())?;
-        file.sync_all()?;
     }
-    // One import, from the file or the page, whichever comes first.
-    let from_file = || -> io::Result<Option<Scratch>> {
-        let Some(raw) = handoff::consume_named(directory, handoff::PANDO_RETURN)? else { return Ok(None) };
-        let line = raw.bytes().strip_suffix(b"\n").unwrap_or(raw.bytes());
-        // A malformed or foreign import leaves the attempt open, as on the page.
-        match import.borrow_mut().take(line, Instant::now()) {
-            Ok(value) => Ok(Some(value)),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
-            Err(error) => Err(error),
-        }
-    };
-    let link = Scratch::concat(&[b"#pando-device=", &device]);
-    let lan = super::super::room_status::lan_address().filter(|ip| crate::relay::unicast(*ip));
-    let value = match lan.and_then(|ip| {
-        let port = 49152 + (u16::from_le_bytes([path[1], path[2]]) & 0x3fff);
-        let addr = SocketAddrV4::new(ip, port);
-        sdk::listen(addr).ok().map(|listener| (addr, listener))
-    }) {
-        Some((addr, listener)) => {
-            let found = RefCell::new(None);
-            let set_line = |line: &str| super::super::room_status::lan_signin_line(visit, serial, text::SIGNING_IN, line);
-            let result = https::lan_page::receive(
-                addr, listener, std::str::from_utf8(&path).unwrap(), link.bytes(),
-                || {
-                    budget.check()?;
-                    if found.borrow().is_none() {
-                        if let Some(value) = from_file().unwrap_or(None) { *found.borrow_mut() = Some(value); }
-                    }
-                    if found.borrow().is_some() { return Err(io::ErrorKind::Interrupted.into()); }
-                    Ok(())
-                },
-                set_line,
-                |raw| import.borrow_mut().take(raw, Instant::now()),
-            );
-            match (result, found.into_inner()) {
-                (_, Some(value)) | (Ok(value), None) => value,
-                (Err(error), None) => return Err(error),
-            }
-        }
-        // No LAN listener (the emulator): the handoff file only.
-        None => loop {
-            budget.check()?;
-            if let Some(value) = from_file()? { break value; }
-            std::thread::sleep(Duration::from_millis(150));
-        },
-    };
-    https::wipe(&mut path);
+    // As OpenSmash's LAN sign-in (`trial::run`): the console's own address in any range serves
+    // the page (Ruling 502); only one nothing can reach is refused.
+    let lan = super::super::room_status::lan_address()
+        .filter(|ip| crate::relay::unicast(*ip))
+        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+    if !(lan.is_private() || lan.is_link_local()) {
+        crate::net_state::widened(crate::net_state::Wide::Host);
+    }
+    let set_line = |line: &str| super::super::room_status::lan_signin_line(visit, serial, trial::LAN_MESSAGE, line);
     budget.check()?;
+    // Wait for a Rooms List frame from this attempt before opening a socket, as OpenSmash's.
+    use super::super::dashboard::{list_tick, tick};
+    let armed_at = tick();
+    while list_tick() <= armed_at {
+        budget.check()?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    budget.check()?;
+    let link = sign_in.link();
+    let addr = SocketAddrV4::new(lan, sign_in.port());
+    let sign_in = RefCell::new(sign_in);
+    let returned = sdk::listen(addr).and_then(|listener| {
+        https::lan_page::receive(
+            addr, listener, std::str::from_utf8(&path).unwrap(), link.bytes(),
+            || budget.check(),
+            set_line,
+            |raw| sign_in.borrow_mut().take(raw, Instant::now()),
+        )
+    });
+    https::wipe(&mut path);
+    drop(link);
+    set_line("Finishing sign-in");
+    // A denial from Pando ends the attempt.
+    let pando::Returned::Code(code) = returned? else { return Err(io::ErrorKind::PermissionDenied.into()) };
+    budget.check()?;
+    let exchange = sign_in.into_inner().token_request(&code, &device);
+    drop(code);
+    let bearer = pando::token_answer(&request(visit, serial, &exchange?))?;
+    budget.check()?;
+    let value = pando::Session { origin: pando::ORIGIN.as_bytes(), device: &device, bearer: bearer.bytes() }.encode()?;
+    drop(bearer);
     let generation = {
         let mut store = saved.lock().unwrap();
         store.rotated(Path::new(ROOT), generation, value.bytes())?;

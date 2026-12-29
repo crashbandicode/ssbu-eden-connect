@@ -108,6 +108,18 @@ fn request_with_auth(
     // `Accept: application/json` and this `User-Agent`, for an API that asks for them.
     client: Option<&str>,
 ) -> io::Result<Scratch> {
+    request_with_body(host, target, json_body.map(|body| ("application/json", body)), auth, client)
+}
+
+// As `request_with_auth`, with the body's own fixed content type.
+fn request_with_body(
+    host: &str,
+    target: &str,
+    body: Option<(&'static str, &[u8])>,
+    auth: Option<AuthHeaders<'_>>,
+    client: Option<&str>,
+) -> io::Result<Scratch> {
+    let (content_type, json_body) = (body.map_or("", |b| b.0), body.map(|b| b.1));
     if client.is_some_and(|c| c.is_empty() || c.len() > 64 || !c.bytes().all(|b| b.is_ascii_graphic() || b == b' ')) {
         return Err(invalid());
     }
@@ -130,7 +142,7 @@ fn request_with_auth(
         return Err(invalid());
     }
     // Includes all fixed fields and a decimal length; one allocation, no copies on grow.
-    let mut head_cap = host.len() + target.len() + 160 + client.map_or(0, |c| c.len() + 48);
+    let mut head_cap = host.len() + target.len() + 160 + content_type.len() + client.map_or(0, |c| c.len() + 48);
     if let Some((key, bearer)) = auth {
         for value in [key, bearer].into_iter().flatten() {
             if value.is_empty()
@@ -166,7 +178,7 @@ fn request_with_auth(
     if let Some(body) = json_body {
         write!(
             out.0,
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
             body.len()
         )?;
     }
