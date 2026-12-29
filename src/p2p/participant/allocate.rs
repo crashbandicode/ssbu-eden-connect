@@ -330,6 +330,8 @@ pub(crate) struct Routes {
     pub(crate) fallen: [u8; MEMBERS],
     /// Ruling 1303 B: (creator, member) pairs whose member joined through a carrier (both bits).
     pub(crate) carried: [u8; MEMBERS],
+    /// Ruling 1342 3: carried members (by roster index) whose first live leg asked a collection.
+    leg_asked: u8,
     pub(crate) granted: [Option<Granted>; 3],
     clock: Instant,
     #[cfg(test)]
@@ -390,7 +392,7 @@ pub(crate) struct Asking {
 impl Routes {
     pub(crate) fn new(room: [u8; 16], term: u64) -> Self {
         Self {
-            evidence: Evidence::default(), capable: 0, fallen: [0; MEMBERS], carried: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
+            evidence: Evidence::default(), capable: 0, fallen: [0; MEMBERS], carried: [0; MEMBERS], leg_asked: 0, granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
             reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, opened: None, asking: None, collections: 0, asked: 0, reached: 0,
             released: 0, unreleased: 0, notices: [None, None, None], untold: 0, hub_rtt: [([0; 16], 0); MEMBERS], rtt_refused: 0, rtt_sums: (0, 0), rtt_shown: (0, 0), own_return: None,
         }
@@ -423,6 +425,7 @@ impl consent::Coordinator {
             _ => false,
         };
         if taken { self.routes.reports = self.routes.reports.saturating_add(1); } else { self.routes.unreported = self.routes.unreported.saturating_add(1); }
+        if taken && frame.len() == ROUTE_REPORT_V2_BYTES { self.leg_reported(&control.grant().member); }
         true
     }
 
@@ -538,6 +541,7 @@ impl consent::Coordinator {
             let Some(state) = leg(member) else { continue };
             let carried = state == CreatorLeg::Carried;
             Evidence::set(&mut routes.carried, chair, at, carried);
+            if !carried { routes.leg_asked &= !(1 << at); }
             match state {
                 CreatorLeg::Direct | CreatorLeg::Down => Evidence::set(&mut routes.evidence.proved, chair, at, state == CreatorLeg::Direct),
                 CreatorLeg::Carried => {
@@ -553,6 +557,24 @@ impl consent::Coordinator {
                     Evidence::set(&mut routes.evidence.stranded, chair, at, false);
                 }
             }
+        }
+    }
+
+    /// Ruling 1342 3: a member's route report was taken. A member seals one only once it has a live
+    /// leg (`room_report`), so the first from a member that joined through a carrier, while its
+    /// creator pair is stranded without a grant and no leg of it is proved yet, says that the
+    /// carried seat's leg to a member has come through since its collection: a collection is due
+    /// now, not at the next stranded pair or a steady window later. Once per carried seat.
+    fn leg_reported(&mut self, member: &Id) {
+        let members = self.roster.members();
+        let (Ok(chair), Ok(at)) = (members.binary_search(&self.roster.coordinator()), members.binary_search(member)) else { return };
+        let routes = &mut self.routes;
+        if at == chair || !Evidence::bit(&routes.carried, chair, at) || routes.leg_asked & (1 << at) != 0 { return; }
+        let proved = routes.evidence.proved[at] & !(1 << chair) != 0;
+        let granted = routes.granted.iter().flatten().any(|granted| granted.endpoints.contains(member));
+        if routes.evidence.stranded(chair, at) && !proved && !granted {
+            routes.wanted = true;
+            routes.leg_asked |= 1 << at;
         }
     }
 
@@ -765,6 +787,12 @@ impl consent::Coordinator {
         for (a, first) in members.iter().enumerate() {
             for (b, second) in members.iter().enumerate().skip(a + 1) {
                 if [first, second].iter().any(|id| **id == roster.coordinator() || !seated.contains(id)) || !evidence.stranded(a, b) { continue; }
+                // Ruling 1342 1: a pair whose two ends take room routes gets its route from the room
+                // step only, whatever a member's consent says. The consent path stays for a pair the
+                // room step cannot serve (an end that speaks no room routing): a consent grant a relay
+                // does not install would hold the pair's slot with nothing to free it.
+                let both = (1 << a) | (1 << b);
+                if self.routes.capable & both == both { continue; }
                 // Each SSC endpoint has one current carrier. Its other slot is
                 // standby, not a second current route for an overlapping pair.
                 if self.routes.granted.iter().flatten().any(|g| g.endpoints.contains(first) || g.endpoints.contains(second)) { continue; }
