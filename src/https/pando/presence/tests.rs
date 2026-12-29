@@ -283,6 +283,34 @@ fn the_default_ini_is_written_by_asking_for_the_file_before_opening_it() {
     assert!(body.contains("Ok(false) => {") && body.contains("store::reserve(&path, INI_DEFAULT.len())"));
     assert!(!body.contains("ErrorKind::NotFound"), "no NotFound arm");
 }
+/// Ruling 1322, point 7: where the two kernel facts already decide, nsd is not asked at the
+/// worker's start, so nothing new runs at start on a console. Either fact saying emulator
+/// decides (Ruling 1000), and so do both saying console (Ruling 1062 C2).
+#[test]
+fn nsd_is_not_asked_at_start_where_the_kernel_facts_decide() {
+    use Fact::{Console, Emulator, Unknown};
+    for (b, c, decided) in [
+        (Console, Console, true),   // a Switch
+        (Console, Emulator, true),  // our Eden
+        (Emulator, Emulator, true), // eden-nx
+        (Emulator, Unknown, true),
+        (Unknown, Emulator, true),
+        (Console, Unknown, false),
+        (Unknown, Console, false),
+        (Unknown, Unknown, false),
+    ] {
+        assert_eq!(kernel_decides(b, c), decided, "{b:?} {c:?}");
+    }
+    let source = include_str!("../../../runtime/quickplay/platform_facts.rs");
+    let body = &source[source.find("pub(super) fn read_host()").unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert!(body.contains("if kernel_decides(b, c) { Fact::Unknown } else { fact_a("), "nsd only when undecided");
+    assert_eq!(body.matches("sdk_resolve(").count(), 1);
+    // The plugin-start publication asks no service at all.
+    let start = &source[source.find("pub(super) fn publish_at_start()").unwrap()..];
+    let start = &start[..start.find("\n}\n").unwrap()];
+    assert!(!start.contains("sdk_resolve") && !start.contains("read()"));
+}
 /// The Switch-only sources this module's rules run in.
 const VISIT_RS: &str = include_str!("../../../runtime/quickplay/pando_visit.rs");
 const ACCOUNT_RS: &str = include_str!("../../../runtime/https_probe/pando_account.rs");

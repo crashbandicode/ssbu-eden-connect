@@ -165,6 +165,12 @@ pub(crate) const fn fact_c(code_start: u64, aslr_start: u64) -> Fact {
     }
 }
 
+/// Ruling 1322: the two kernel facts decide alone when either says emulator (Ruling 1000) or
+/// both say console (Ruling 1062 C2). Then nsd's fact is not asked for at the worker's start.
+pub(crate) fn kernel_decides(b: Fact, c: Fact) -> bool {
+    matches!((b, c), (Fact::Emulator, _) | (_, Fact::Emulator) | (Fact::Console, Fact::Console))
+}
+
 /// Memory states of a module's mappings (`svc::MemoryState` Code and CodeData).
 const CODE_STATES: [u32; 2] = [0x03, 0x04];
 /// The most mappings walked back; a module has three or four.

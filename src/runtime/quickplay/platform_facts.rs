@@ -2,7 +2,7 @@
 //! account stores may use SSC's own id (Ruling 1307 B1). Read on SSC's worker before its first pass
 //! and once on the Pando visit's helper thread, never on a game thread. The verdicts are in
 //! `https::pando::presence`; no value read here is kept, logged or sent.
-use crate::https::pando::presence::{fact_a, fact_b, fact_c, first_code_start, Fact, MESOSPHERE_META, NSD_QUERY};
+use crate::https::pando::presence::{fact_a, fact_b, fact_c, first_code_start, kernel_decides, Fact, MESOSPHERE_META, NSD_QUERY};
 
 /// The current process's pseudo-handle.
 const CURRENT_PROCESS: u32 = 0xFFFF_8001;
@@ -72,9 +72,15 @@ pub(super) fn store_host(facts: [Fact; 3]) -> crate::https::store::Host {
     crate::https::store::Host::of(facts.contains(&Fact::Emulator), facts.contains(&Fact::Console))
 }
 
-/// A, B and C now, for the account stores: SSC's worker before its first pass. nsd's fact may
-/// not be readable yet; the Pando visit publishes its own read later.
-pub(super) fn read_host() -> crate::https::store::Host { store_host(read()) }
+/// The facts now, for the account stores: SSC's worker before its first pass. Where the two
+/// kernel facts already decide (a Switch, either Eden), nsd is not asked (Ruling 1322): nothing
+/// new runs at start on a console. Otherwise nsd's fact is read too; it may not be readable
+/// yet, and the Pando visit publishes its own read later.
+pub(super) fn read_host() -> crate::https::store::Host {
+    let (b, c) = (fact_b(get_info(MESOSPHERE_META, 0, 0)), code_fact());
+    let a = if kernel_decides(b, c) { Fact::Unknown } else { fact_a(super::retail_tcp::fixed_names::sdk_resolve(NSD_QUERY).as_ref()) };
+    store_host([a, b, c])
+}
 
 /// The emulator verdict for the birthday hook (Ruling 1308 A): set once any read says emulator.
 static EMULATOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
