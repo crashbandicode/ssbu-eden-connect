@@ -144,7 +144,9 @@ fn the_gate_prefix_takes_admission_datagrams() {
 fn the_exported_carried_join_fixture_gives_a_working_tunnel() {
     use eden_mainline_adapter::secure::{admission_fixture::{carried_join, Side3}, ADMISSION_DATAGRAM_MAX, ADMISSION_WIRE_MAX};
     let mut join = carried_join();
-    assert_eq!(join.observed, Some(join.guest_addr));
+    // Ruling 1281 C (core 7b9d0c8): the core hands on a carrier's observed address only when it
+    // is public; the fixture's loopback address is never one, so the seat has no hint.
+    assert!(!join.guest_addr.ip().is_loopback() || join.observed.is_none());
     let now = join.joined_at + 1;
     let (mut wire, mut forwarded, mut scratch, mut plain) = ([0; ADMISSION_WIRE_MAX], [0; ADMISSION_WIRE_MAX], vec![0; ADMISSION_WIRE_MAX], [0; ADMISSION_DATAGRAM_MAX]);
     let (to, n) = join.endpoint.seal(now, &[0x5a; 64], &mut wire).unwrap();
