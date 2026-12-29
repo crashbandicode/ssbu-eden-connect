@@ -1210,6 +1210,10 @@ impl Attempt {
     pub(super) fn visit(&self) -> NonZeroU64 { self.visit }
     /// The room socket, to hand to the room transport.
     pub(super) fn socket(&self) -> Arc<BoundUdp> { self.socket.clone() }
+
+    /// Ruling 1333 C: the carried seats' queues, whose windows the room server asks before a room
+    /// packet goes to a carried seat.
+    pub(super) fn carried_queues(&self) -> crate::p2p::carried::Carried { self.carried.queues.clone() }
     /// For the host's screen only: the code of the adapter's last snapshot with its seconds
     /// left, or the refreshing state while an eligible lobby awaits a new code.
     pub(super) fn on_screen(&self) -> Option<Shown> {

@@ -261,6 +261,10 @@ fn string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(&(s.len() as u32).to_be_bytes());
     out.extend_from_slice(s);
 }
+/// 0.3.2 admission (Ruling 1333 C): `Server::game_gate`, asked with a member's address and a room
+/// packet's length.
+pub type GameGate<A> = Box<dyn FnMut(&A, usize) -> bool + Send>;
+
 pub struct Server<S: Socket> {
     pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget,
     host: Host<ClientSocket<S>>,
@@ -297,6 +301,11 @@ pub struct Server<S: Socket> {
     retiring: bool,
     /// Frames between two members that a retiring room did not forward.
     unforwarded: u64,
+    /// 0.3.2 admission (Ruling 1333 C): asked for each room packet to a member whose room
+    /// connection runs in a carrier's tunnel (only such a member's address answers): whether the
+    /// tunnel's window has game room for it. False: that member's copy is dropped before ENet,
+    /// so the room's control to it keeps its room. None: no member is ever asked.
+    pub game_gate: Option<GameGate<S::Address>>,
     // At most one receive batch. Each entry reuses the existing carried message
     // allocation. The same pass drains these only after the host's own gameplay.
     #[cfg(target_os = "switch")]
@@ -565,6 +574,7 @@ impl<S: Socket> Server<S> {
             quarantine: Vec::new(),
             retiring: false,
             unforwarded: 0,
+            game_gate: None,
             #[cfg(target_os = "switch")]
             chair: Vec::new(),
             port, seats, access,
@@ -935,13 +945,18 @@ impl<S: Socket> Server<S> {
         if unknown { self.delivery.unknown_dst += 1; }
         let mut sent=0;
         let mut failed=0;
+        let mut dropped=0;
         let pkt=self.budget.packet(wire);
         for m in self.members.iter().filter(|m|m.peer!=source && (all || m.ip==to)) {
             if let Some(id)=m.peer {
+                // Ruling 1333 C: a member's copy its tunnel's window has no game room for is
+                // dropped here, as a lost datagram; it is neither sent nor a failure.
+                let gate=&mut self.game_gate;
+                if gate.as_mut().is_some_and(|gate| self.host.peer_mut(id).address().is_some_and(|to| !gate(&to, wire.len()))) {dropped+=1;continue;}
                 if pkt.as_ref().is_some_and(|p|self.host.peer_mut(id).send(0,p).is_ok()) {sent+=1;} else {failed+=1;}
             } else {local=true;}
         }
-        if !all && !unknown && !local && sent==0 && failed==0 {failed=1;}
+        if !all && !unknown && !local && sent==0 && failed==0 && dropped==0 {failed=1;}
         self.delivery.failures+=failed;
         self.delivery.partial+=u64::from(failed>0 && (sent>0 || local));
         if failed > 0 || (all && !broadcast) || unknown {

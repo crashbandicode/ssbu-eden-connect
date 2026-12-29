@@ -10,7 +10,16 @@ pub enum State { Connecting, Admitting, Joined(Ipv4Addr), End(&'static str) }
 impl State {
     fn deadline(self) -> Self { match self { Self::Connecting => Self::End("unreachable"), Self::Admitting => Self::End("admission_timeout"), other => other } }
 }
-pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<ClientSocket<S>>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Join>, /** A room by code: this guest's links to the other guests. */ pub links: Option<Box<dyn Links>>, /** Member control held until Joined, and what the channels dropped. */ pub order: Box<ControlOrder> }
+pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<ClientSocket<S>>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Join>, /** A room by code: this guest's links to the other guests. */ pub links: Option<Box<dyn Links>>, /** Member control held until Joined, and what the channels dropped. */ pub order: Box<ControlOrder>, /** 0.3.2 admission (Ruling 1333 C): a room connection in a carrier's tunnel asks this before a room packet of this length goes to ENet; false drops it as a lost datagram. None: nothing is asked. */ pub game_gate: Option<GameGate> }
+
+/// `Client::game_gate`: asked with a room packet's length.
+pub type GameGate = Box<dyn FnMut(usize) -> bool + Send>;
+
+/// Ruling 1333 C: whether the room packet `message` (kinds 5 and 6, the game's own data) may go to
+/// ENet. Anything else (control, pair frames) is never asked.
+fn game_admits(gate:&mut Option<GameGate>, message:&[u8]) -> bool {
+    !matches!(message.first(),Some(5|6)) || gate.as_mut().is_none_or(|gate| gate(message.len()))
+}
 
 /// The order of member control against admission (Ruling 732). ENet orders each channel
 /// alone, so the host's first control on `model::CONTROL_CHANNEL` can overtake this guest's
@@ -190,11 +199,13 @@ type OnRoom<'a> = dyn FnMut(&[u8],&mut [u8])->Option<usize> + 'a;
 /// host sent, and its answer goes to the host. False when the room is closing. The answer's
 /// buffer stays out of the caller's frame.
 #[inline(never)]
-fn hand_on<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<S>, wire:&[u8], running:&dyn Fn()->bool, on_room:&mut OnRoom<'_>) -> Result<bool,&'static str> {
+fn hand_on<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<S>, gate:&mut Option<GameGate>, wire:&[u8], running:&dyn Fn()->bool, on_room:&mut OnRoom<'_>) -> Result<bool,&'static str> {
     let mut response=[0u8;15+0x480];
     let Some(n)=on_room(wire,&mut response) else {return Ok(true)};
     if !running() {return Ok(false);}
     let bytes=response.get(..n).ok_or("protocol_error")?;
+    // Ruling 1333 C: over a tunnel without game room, dropped as a lost datagram.
+    if !game_admits(gate,bytes) {return Ok(true);}
     let packet=budget.packet(bytes).ok_or("send_budget")?;
     peer.send(0,&packet).map_err(|_| "send_failed")?;
     #[cfg(target_os = "switch")]
@@ -384,7 +395,7 @@ impl<S: Socket> Client<S> {
         let mut host=Host::new(socket, HostSettings {peer_limit:1,channel_limit:channels,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
         if let Some(mtu) = mtu { host.set_mtu(mtu).map_err(|_| "transport_init")?; }
         host.connect(addr,channels,0).map_err(|_| "transport_connect")?;
-        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join),links:None,order:Box::default()})
+        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join),links:None,order:Box::default(),game_gate:None})
     }
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }
     /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0;
@@ -395,6 +406,8 @@ impl<S: Socket> Client<S> {
     pub fn send_room(&mut self, wire:&[u8]) -> bool {
         if !matches!(self.state,State::Joined(_)) || !matches!(wire.first(),Some(5|6)){return false;}
         if let Some(sent)=self.linked(wire) {return sent;}
+        // Ruling 1333 C: over a tunnel without game room, dropped as a lost datagram.
+        if !game_admits(&mut self.game_gate,wire) {return true;}
         let Some(packet)=self.budget.packet(wire) else{return false;};
         self.host.peers_mut().next().is_some_and(|peer|peer.send(0,&packet).is_ok())
     }
@@ -417,8 +430,10 @@ impl<S: Socket> Client<S> {
     /// A link's frame that the host's queue does not take would leave the other guest a gap
     /// that nothing fills: the visit ends.
     fn linked(&mut self, wire:&[u8]) -> Option<bool> {
-        let (links,budget,peer,mut unsent)=(self.links.as_mut()?,&self.budget,self.host.peers_mut().next()?,false);
-        let sent=links.route(wire,&|count,len| budget.half_holds(count,len),&mut |message| offer(budget,peer,message,&mut unsent));
+        let (links,budget,peer,gate,mut unsent)=(self.links.as_mut()?,&self.budget,self.host.peers_mut().next()?,&mut self.game_gate,false);
+        // Ruling 1333 C: a copy that goes as a room packet over a tunnel without game room is
+        // dropped as a lost datagram; pair frames and control are never asked.
+        let sent=links.route(wire,&|count,len| budget.half_holds(count,len),&mut |message| !game_admits(gate,message) || offer(budget,peer,message,&mut unsent));
         if unsent {self.state=State::End("send_failed");}
         sent
     }
@@ -488,7 +503,7 @@ impl<S: Socket> Client<S> {
                     }
                     let (budget,mut unsent)=(&self.budget,false);
                     let carried=links.relayed(body,&mut |message| offer(budget,peer,message,&mut unsent));
-                    let handed=match carried {Some(wire) if !unsent=>hand_on(budget,peer,wire,&running,&mut on_room),_=>Ok(true)};
+                    let handed=match carried {Some(wire) if !unsent=>hand_on(budget,peer,&mut self.game_gate,wire,&running,&mut on_room),_=>Ok(true)};
                     match handed {
                         _ if unsent=>{self.state=State::End("send_failed");break},
                         Err(reason)=>{self.state=State::End(reason);break},
@@ -537,10 +552,10 @@ impl<S: Socket> Client<S> {
         // then the links' own turn. Everything this pass read is taken first, so that an
         // acknowledgement among it counts before a link's wait for one is judged.
         if let (true,State::Joined(_),Some(links),Some(peer))=(running(),self.state,self.links.as_mut(),self.host.peers_mut().next()) {
-            let (budget,mut unsent,mut end)=(&self.budget,false,None);
+            let (budget,gate,mut unsent,mut end)=(&self.budget,&mut self.game_gate,false,None);
             while end.is_none() && !unsent {
                 let Some(wire)=links.direct(&mut |message| offer(budget,peer,message,&mut unsent)) else {break};
-                match hand_on(budget,peer,wire,&running,&mut on_room) {Ok(true)=>(),Ok(false)=>break,Err(reason)=>end=Some(reason)}
+                match hand_on(budget,peer,gate,wire,&running,&mut on_room) {Ok(true)=>(),Ok(false)=>break,Err(reason)=>end=Some(reason)}
             }
             if end.is_none() && !unsent {links.service(&mut |message| offer(budget,peer,message,&mut unsent));}
             if let Some(reason)=end.or(unsent.then_some("send_failed")) {self.state=State::End(reason);}
@@ -967,5 +982,19 @@ impl<S: Socket> Client<S> {
         // A guest without links has no note; its connection is not closed for one.
         let mut plain = Client::new(UdpSocket::bind("127.0.0.1:0").unwrap(), to, "Other", "").unwrap();
         assert!(!plain.part());
+    }
+    /// Ruling 1333 C: over a tunnel only the game's room packets (kinds 5 and 6) are asked for
+    /// game room; member control and pair frames never are. A refused room packet is dropped.
+    #[test]
+    fn only_room_packets_ask_the_tunnels_game_room() {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let mut gate: Option<GameGate> = Some(Box::new(move |_| { counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed); false }));
+        assert!(game_admits(&mut gate, &[model::CONTROL_MESSAGE, 1, 2]));
+        assert!(game_admits(&mut gate, &[model::PAIR_MESSAGE, 1, 2]));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!game_admits(&mut gate, &[5, 0, 0]) && !game_admits(&mut gate, &[6, 0, 0]));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(game_admits(&mut None, &[5, 0, 0]), "no tunnel: nothing asked");
     }
 }

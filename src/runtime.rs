@@ -1033,6 +1033,11 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
                     Ok(mut guest) => {
                         guest.profile = Profile::Eden;
                         let tunneled = guest.socket_mut().6.is_some();
+                        // Ruling 1333 C: through a carrier, a room packet goes to ENet only while the
+                        // tunnel's up window has game room for it; nothing is asked otherwise.
+                        if let Some(window) = guest.socket_mut().6.as_deref().map(crate::p2p::tunnel::GuestTunnel::game_window) {
+                            guest.game_gate = Some(Box::new(move |len| window.admit(len, mode_provider::now_ms())));
+                        }
                         if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer, tunneled, kept)); }
                         *session = Some(Session::Guest(guest, peer));
                     }
@@ -1238,6 +1243,10 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
                     let port = socket.0.bound_address().map_or(0, |bound| bound.port());
                     let mut host = crate::server::Server::by_code(socket, port, nick, crate::model::RoomSeats::BY_CODE)?;
                     host.profile = Profile::Eden;
+                    // Ruling 1333 C: a room packet for a carried seat goes to ENet only while that
+                    // seat's tunnel window has game room for it; no other member is asked.
+                    let carried = search.carried_queues();
+                    host.game_gate = Some(Box::new(move |to: &SocketAddrV4, len| carried.admit_game(*to, len, mode_provider::now_ms())));
                     Ok(Session::Host(host, port))
                 })();
                 match room {

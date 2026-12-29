@@ -392,3 +392,144 @@ fn a_carried_guests_creator_pair_is_stranded_and_collects_its_carriers_legs() {
     let evidence = room.coordinator().routes().evidence;
     assert!(!both(&evidence.stranded[..], h, ib) && !both(&evidence.proved[..], h, ib));
 }
+/// Ruling 1331 follow-up (Eden's proof rows: a carried joiner's gameplay ~96 % missing). SSC's
+/// pair layer with a carried joiner AND two other members over 30 s of play: B joined through
+/// C (no direct leg to the creator) and reaches D only through others (B-D lost both ways).
+/// Every member and the creator stream a broadcast every 50 ms; every copy of B's reaches C, D
+/// and the creator, and every copy of the others' reaches B: direct where a leg is proved,
+/// otherwise on the room connection (the hub), which in a real room is B's tunnel through C.
+/// What this harness does not model: the tunnel's own byte window and ENet over it.
+#[test]
+fn a_carried_joiner_plays_30_seconds_with_two_members_and_the_creator() {
+    let (room, sent) = carried_room_plays(false, 1, 6);
+    assert_eq!(missing(&room, &sent), [0; 6], "missing copies of 600 for B>C, B>D, B>creator, C>B, D>B, creator>B");
+}
+
+/// R1332 5 found SSC's answer to the tunnel's limits under the rig's `smash` load: nothing lost,
+/// but every room packet through B's tunnel waited in its reliable queue, which grew by about 36
+/// a second each way (13 s behind at 31 s), and room control waited behind it (Ruling 1333 C).
+/// The same 30 s, run as the product runs (`play_pass`), with the rig's one-to-one messages (4 a
+/// second per ordered pair) beside the broadcasts, and a consent change of D's at 10 s and back
+/// at 12 s, so control goes down to B while the tunnel is loaded. Required: B keeps its seat;
+/// nothing waits in the tunnel at the end; control crosses on the pass it was sent; the direct
+/// pair is whole; every room packet that did not arrive was dropped by its sending end, none is
+/// late; and B–D takes its member route through C no later than in the same room without the
+/// tunnel (when its 10 s introduction ends unproved: fallback, one-to-one data, collection and
+/// grant in one pass, as Eden's guest pair at +14.6 s; HANDOFF-core-032-slots).
+#[test]
+fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overload() {
+    let (room, sent, granted) = carried_room_overload();
+    let counts = missing(&room, &sent);
+    let tunnel = room.tunnel();
+    let report = format!("missing of 1,800 B>C B>D B>creator C>B D>B creator>B = {counts:?}; queued up/down = {:?}; dropped up/down = {:?}; refused = {:?}; crossed = {:?}; peak = {:?}; longest control wait up/down ms = {:?}; ended = {:?}; B-D granted via C at ms = {granted:?}",
+        tunnel.queued(), tunnel.dropped, tunnel.refused, tunnel.carried, tunnel.peak, tunnel.control_wait_ms, tunnel.ended);
+    assert!(tunnel.ended.is_none(), "B's seat ended: {report}");
+    assert_eq!(tunnel.queued(), [0, 0], "nothing may wait in the tunnel: {report}");
+    assert!(tunnel.control_wait_ms.iter().all(|ms| *ms <= 50), "control waited behind the game: {report}");
+    assert_eq!((counts[0], counts[3]), (0, 0), "the direct pair lost copies: {report}");
+    // Nothing is late (the tunnel is empty after the last second); every copy the sending ends
+    // dropped is one that did not arrive.
+    assert!(tunnel.dropped[0] as usize <= counts[1] + counts[2] && tunnel.dropped[1] as usize <= counts[4] + counts[5], "{report}");
+    let (_, _, untunneled) = carried_room_load(false, &mut |_, _| ());
+    assert!(granted.is_some() && granted <= untunneled, "B-D's member route through C came later than without the tunnel ({untunneled:?}): {report}");
+}
+
+/// Every broadcast sent, with its sender.
+type Sent = Vec<(usize, Vec<u8>)>;
+
+/// The overload case: the room of the 30 s case with B's room connection held to the tunnel's
+/// limits, the rig's load both ways, the product's pass. The room, every broadcast sent, and when
+/// (ms after the load began) the creator granted B–D a route through C.
+fn carried_room_overload() -> (Room, Sent, Option<u64>) { carried_room_load(true, &mut |_, _| ()) }
+
+/// The overload case's room and load; with `tunneled` B's room connection crosses the tunnel's limits.
+/// `watch` sees the room after every pass, with the ms since the load began.
+fn carried_room_load(tunneled: bool, watch: &mut dyn FnMut(&Room, u64)) -> (Room, Sent, Option<u64>) {
+    let all = (1 << B) | (1 << C) | (1 << D);
+    let mut room = Room::secure_tunneled_apart(3, &[(B, D)], all, all, 1 << B);
+    room.settle();
+    for at in [B, C, D] { room.members[at].pairs.relay_consent(true); }
+    if tunneled { room.tunnel_member(B); }
+    let (start, senders) = (room.now, [B, C, D, CREATOR]);
+    let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
+    let (mut sent, mut granted) = (Vec::new(), None);
+    for step in 0..600u32 {
+        room.now += 50;
+        if step == 200 || step == 240 { room.members[D].pairs.relay_consent(step == 240); }
+        for (&from, copy) in senders.iter().flat_map(|from| (0..3u32).map(move |copy| (from, copy))) {
+            let mut payload = vec![0xa5, from as u8];
+            payload.extend_from_slice(&(step * 3 + copy).to_be_bytes());
+            payload.resize(190, 0x5a);
+            let wire = if from == CREATOR { room.host_broadcast(&payload) } else { room.broadcast(from, &payload) };
+            if from == CREATOR { room.host_send(&wire); } else { room.stream(from, &wire); }
+            sent.push((from, wire));
+        }
+        if step % 5 == 0 {
+            for &from in &senders {
+                for &to in senders.iter().filter(|to| **to != from) {
+                    let mut payload = vec![0xb6, from as u8, to as u8];
+                    payload.extend_from_slice(&step.to_be_bytes());
+                    payload.resize(190, 0x5b);
+                    if from == CREATOR { let wire = room.host_packet(to, &payload); room.host_send(&wire); }
+                    else if to == CREATOR { let wire = room.packet_to_host(from, &payload); room.stream(from, &wire); }
+                    else { let wire = room.packet(from, to, &payload); room.stream(from, &wire); }
+                }
+            }
+        }
+        room.play_pass();
+        watch(&room, room.now - start);
+        if granted.is_none() && room.coordinator().granted().any(|g| g.endpoints.contains(&b) && g.endpoints.contains(&d) && g.relay == Some(c)) {
+            granted = Some(room.now - start);
+        }
+    }
+    // A second to land what is still on its way.
+    for _ in 0..20 { room.now += 50; room.play_pass(); }
+    (room, sent, granted)
+}
+/// The room of the 30 s case, B joined through C (no direct leg to the creator, B-D lost both
+/// ways); with `tunneled`, B's room connection crosses the tunnel's limits. Every member and the
+/// creator stream `per_step` broadcasts of `size` B every 50 ms for 30 s. The room and every copy sent.
+fn carried_room_plays(tunneled: bool, per_step: u32, size: usize) -> (Room, Vec<(usize, Vec<u8>)>) {
+    let all = (1 << B) | (1 << C) | (1 << D);
+    let mut room = Room::secure_tunneled_apart(3, &[(B, D)], all, all, 1 << B);
+    room.settle();
+    for at in [B, C, D] { room.members[at].pairs.relay_consent(true); }
+    if tunneled { room.tunnel_member(B); }
+    let senders = [B, C, D, CREATOR];
+    let mut sent: Vec<(usize, Vec<u8>)> = Vec::new();
+    for step in 0..600u32 {
+        room.now += 50;
+        for (&from, copy) in senders.iter().flat_map(|from| (0..per_step).map(move |copy| (from, copy))) {
+            let mut payload = vec![0xa5, from as u8];
+            payload.extend_from_slice(&(step * per_step + copy).to_be_bytes());
+            payload.resize(size.max(payload.len()), 0x5a);
+            let wire = if from == CREATOR { room.host_broadcast(&payload) } else { room.broadcast(from, &payload) };
+            if from == CREATOR { room.host_send(&wire); } else { room.stream(from, &wire); }
+            sent.push((from, wire));
+        }
+        room.pass();
+        if step % 20 == 0 { room.announce(); }
+    }
+    // A second to land what is still on its way.
+    for _ in 0..20 { room.now += 50; room.pass(); }
+    (room, sent)
+}
+
+/// Copies that never arrived, for B>C, B>D, B>creator, C>B, D>B, creator>B.
+fn missing(room: &Room, sent: &[(usize, Vec<u8>)]) -> [usize; 6] {
+    let got = |room: &Room, at: usize, wire: &[u8]| if at == CREATOR { host_arrived(room, wire) } else { arrived(room, at, wire) };
+    let count = |from: usize, to: usize| sent.iter().filter(|(by, wire)| *by == from && got(room, to, wire) == 0).count();
+    [(B, C), (B, D), (B, CREATOR), (C, B), (D, B), (CREATOR, B)].map(|(from, to)| count(from, to))
+}
+
+/// How often the game frame of `sent` reached the member at `at`.
+fn arrived(room: &Room, at: usize, sent: &[u8]) -> usize {
+    let (route, body) = Route::read(sent).unwrap();
+    room.members[at].got.iter().filter(|wire| Route::read(wire).is_some_and(|(r, b)| r.from == route.from && b == body)).count()
+}
+
+/// How often the game frame of `sent` reached the creator's own game.
+fn host_arrived(room: &Room, sent: &[u8]) -> usize {
+    let (route, body) = Route::read(sent).unwrap();
+    room.host_got.iter().filter(|wire| Route::read(wire).is_some_and(|(r, b)| r.from == route.from && b == body)).count()
+}
