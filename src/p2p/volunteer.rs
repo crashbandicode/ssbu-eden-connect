@@ -167,6 +167,8 @@ mod tests {
         let mut sent = 0;
         assert!(volunteer.forward(2, GUEST, b"EDRA", &mut |_, _| { sent += 1; true }));
         assert_eq!(sent, 1);
+        // The core's counts of busy answers and unused tickets are read through.
+        assert_eq!(volunteer.counts(), Some((0, 1)));
     }
 
     /// The volunteer's own match: nothing new, the route it carries goes on.

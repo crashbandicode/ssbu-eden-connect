@@ -496,8 +496,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
                 Page::Code=>{
                     // 0.3.2: the volunteering row toggles its setting at once (one atomic store).
                     match crate::form_input::CODE_ACTIONS[nav.index] {
-                        crate::form_input::Action::Volunteer => crate::p2p::volunteer::set(!crate::p2p::volunteer::enabled()),
-                        action => editor::request(action),
+                        crate::form_input::Action::Volunteer => { crate::p2p::volunteer::set(!crate::p2p::volunteer::enabled()); }
+                        action => { editor::request(action); }
                     }
                 }
                 _=>(),
