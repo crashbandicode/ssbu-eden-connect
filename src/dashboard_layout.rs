@@ -28,8 +28,16 @@ const ROW_NAMES: [&[u8]; 10] = [b"eden_btn", b"eden_title", b"eden_field_1", b"e
 const BACKGROUND:usize = 2892;
 const BACKGROUND_SIZE:usize = 136;
 /// The message box: 256 UTF-16 units, so the approved volunteering text fits whole.
+#[cfg(any(test, target_os = "switch"))]
 pub(crate) const MESSAGE_UNITS: usize = 256;
-const FORM_STATUS_SIZE:usize=168 + 2 * MESSAGE_UNITS;
+/// The message box is one 96-unit text pane per line, the reserve every other panel text pane
+/// has. A single pane with a 256-unit reserve (a5e5efd) was never drawn on the boot of
+/// ssc032-int-sf1, while the 96-unit status line of 573e615 was.
+const FORM_STATUS_SIZE:usize=LABEL_SIZE;
+/// The message box's lines: the status line (`eden_form_status`, also the sign-in's lines) and
+/// these four under it.
+pub(crate) const MESSAGE_LINES: usize = 5;
+const MESSAGE_NAMES: [&[u8]; MESSAGE_LINES - 1] = [b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4"];
 const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
 
@@ -39,8 +47,14 @@ const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
 /// the left of it, the longest row ("Room Type: ◀ OpenSmash (Yuzu Room) ▶", 570 units at font 26)
 /// fits, and title + 8 rows + the status line stay above -425 at 720p and 1080p alike (the
 /// layout is 1920 x 1080 units at either resolution).
-pub(crate) const ROW_X: f32 = -467.0;
-pub(crate) const ROW_WIDTH: f32 = 600.0;
+/// The rows end `BORDER_CLEAR` left of the side menu: its border leans left towards the top
+/// (boot ssc032-int-sf1: the longest row's ▶ sat on it at 1080).
+pub(crate) const ROW_X: f32 = -532.0;
+pub(crate) const ROW_WIDTH: f32 = 640.0;
+#[cfg(test)]
+const BORDER_CLEAR: f32 = 45.0;
+/// A row's text box: 20 units inside the row on each side.
+const ROW_TEXT_WIDTH: f32 = ROW_WIDTH - 40.0;
 pub(crate) const ROW_HEIGHT: f32 = 78.0;
 pub(crate) const ROW_STEP: f32 = 82.0;
 pub(crate) const TITLE_Y: f32 = 365.5;
@@ -54,6 +68,23 @@ pub(crate) const STATUS_FONT: (f32, f32) = (17.0, 24.0);
 /// row and the help bar (top, bottom). The longest page leaves the status line's own box.
 pub(crate) fn message_box(rows: usize) -> (f32, f32) {
     (row_y(rows.max(1) + 1) - ROW_HEIGHT / 2.0 - 4.0, HELP_BAR_TOP + 4.0)
+}
+
+/// The space above and below the message box's lines, inside its backing.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const MESSAGE_PAD: f32 = 6.0;
+
+/// The message box for `lines` lines under a page of `rows` rows: its backing's centre and height,
+/// and the centre of each line, from the top. None when there is no line, more lines than panes,
+/// or they do not fit above the help bar.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn message_layout(rows: usize, lines: usize) -> Option<(f32, f32, [f32; MESSAGE_LINES])> {
+    if lines == 0 || lines > MESSAGE_LINES { return None; }
+    let (top, bottom) = message_box(rows);
+    let height = lines as f32 * STATUS_FONT.1 + 2.0 * MESSAGE_PAD;
+    if top - height < bottom { return None; }
+    let first = top - MESSAGE_PAD - STATUS_FONT.1 / 2.0;
+    Some((top - height / 2.0, height, core::array::from_fn(|i| first - i as f32 * STATUS_FONT.1)))
 }
 
 /// The help bar's top and the side menu's left edge.
@@ -79,7 +110,8 @@ const PICK_MARK_X: f32 = -270.0;
 const PICK_DOT_X: f32 = -232.0;
 const PICK_TEXT: (f32, f32) = (45.0, 490.0);
 
-const PANEL_ADDED: usize = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE;
+const PANEL_ADDED: usize = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + BACKGROUND_SIZE + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE
+    + LABEL_SIZE * MESSAGE_NAMES.len();
 // Ruling 1307 B2: the QR code of a main-menu sign-in follows the form status line.
 pub const CAPACITY: usize = REPLACEMENT + BFLYT_SIZE + PANEL_ADDED + PICK_ADDED;
 /// Where the panel's QR code sits: under the title row, centred on the rows.
@@ -191,10 +223,13 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         } else {
             row_picture(buffer, at, name, (ROW_X, y), (ROW_WIDTH, ROW_HEIGHT));
             at += BACKGROUND_SIZE;
-            text_pane(buffer, (at, LABEL_SIZE), LABEL_NAMES[index], (ROW_X, y), (ROW_WIDTH - 20.0, ROW_HEIGHT - 2.0), ROW_FONT, false);
+            text_pane(buffer, (at, LABEL_SIZE), LABEL_NAMES[index], (ROW_X, y), (ROW_TEXT_WIDTH, ROW_HEIGHT - 2.0), ROW_FONT, false);
         }
         at += LABEL_SIZE;
     }
+    // The message box's backing first, so its lines draw over it.
+    row_picture(buffer, at, b"eden_msg_bg", (ROW_X, STATUS_Y), (ROW_WIDTH, STATUS_SIZE.1));
+    at += BACKGROUND_SIZE;
     text_pane(buffer, (at, FORM_STATUS_SIZE), b"eden_form_status", (ROW_X, STATUS_Y), STATUS_SIZE, STATUS_FONT, false);
     at += FORM_STATUS_SIZE;
     // The QR tree right after the status line: `ssc_qr` is its next sibling, as on the Rooms List.
@@ -202,6 +237,10 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     at += QR_SIZE;
     text_pane(buffer, (at, SMALL_SIZE), b"eden_dot", PANEL_DOT, (40.0, 40.0), ROW_FONT, false);
     at += SMALL_SIZE;
+    for name in MESSAGE_NAMES {
+        text_pane(buffer, (at, LABEL_SIZE), name, (ROW_X, STATUS_Y), (STATUS_SIZE.0, STATUS_FONT.1 + 2.0), STATUS_FONT, false);
+        at += LABEL_SIZE;
+    }
     debug_assert_eq!(at, REPLACEMENT + INSERT + PANEL_ADDED);
     // The picker, the RootPane's last children.
     let mut at = REPLACEMENT + ROOT_END + PANEL_ADDED;
@@ -213,7 +252,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         let y = pick_y(index);
         row_picture(buffer, at, row, (0.0, y), (ROW_WIDTH, ROW_HEIGHT));
         at += BACKGROUND_SIZE;
-        let (x, w, left) = if index == 0 { (0.0, ROW_WIDTH - 20.0, false) } else { (PICK_TEXT.0, PICK_TEXT.1, true) };
+        let (x, w, left) = if index == 0 { (0.0, ROW_TEXT_WIDTH, false) } else { (PICK_TEXT.0, PICK_TEXT.1, true) };
         text_pane(buffer, (at, LABEL_SIZE), label, (x, y), (w, ROW_HEIGHT - 2.0), ROW_FONT, left);
         at += LABEL_SIZE;
     }
@@ -227,7 +266,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     debug_assert_eq!(at, REPLACEMENT + ROOT_END + PANEL_ADDED + PICK_ADDED);
     let layout=&mut buffer[REPLACEMENT..CAPACITY];
     put32(layout,12,BFLYT_SIZE+PANEL_ADDED+PICK_ADDED);
-    let sections = 45 + 2 * ROW_NAMES.len() + QR_RUNS + 3 + 1 + PICK_SECTIONS;
+    let sections = 45 + 2 * ROW_NAMES.len() + 1 + QR_RUNS + 3 + 1 + MESSAGE_NAMES.len() + PICK_SECTIONS;
     layout[16..18].copy_from_slice(&(sections as u16).to_le_bytes());
     // All other SARC members stay in place with their original alignment.
     put32(buffer, NODE+8, REPLACEMENT - DATA);
@@ -487,6 +526,16 @@ fn insert_status(archive: &mut [u8], edit: waiting::Edit, banner: Option<(f32, f
     pane[112..116].copy_from_slice(&font_x.to_le_bytes());
     pane[116..120].copy_from_slice(&font_y.to_le_bytes());
     reserve_text(pane);
+    // The Online tile's banner: its source caption's shadow (offset for the caption's large font)
+    // drew the small text a second time a few pixels away (boot ssc032-int-sf1, picture 1).
+    if banner.is_some() { clear_shadow(pane); }
+}
+
+/// The txt1 flag word (beside ForceAssignTextLength, bit 1): bit 0 draws the text's shadow.
+fn clear_shadow(pane: &mut [u8]) {
+    const SHADOW_ENABLED: u16 = 1;
+    let flags = u16::from_le_bytes([pane[94], pane[95]]) & !SHADOW_ENABLED;
+    pane[94..96].copy_from_slice(&flags.to_le_bytes());
 }
 
 #[cfg(test)]
@@ -525,11 +574,15 @@ mod qr_tests {
 
     #[test]
     fn the_panel_archive_has_room_for_its_qr_and_96_unit_lines() {
-        const { assert!(CAPACITY == REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE + PICK_ADDED) };
+        const { assert!(CAPACITY == REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + BACKGROUND_SIZE
+            + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE + LABEL_SIZE * (MESSAGE_LINES - 1) + PICK_ADDED) };
         const { assert!((LABEL_SIZE - 168) / 2 == 96) };
         const { assert!(crate::signin_page::LINE_BYTES <= 96) };
         assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
-        const { assert!((FORM_STATUS_SIZE - 168) / 2 == crate::menu_model::MESSAGE_UNITS) };
+        // Boot ssc032-int-sf1, picture 4: every message line is a 96-unit pane, as the status line
+        // that was drawn on 573e615; the lines together hold the 256-unit message.
+        assert_eq!(FORM_STATUS_SIZE, LABEL_SIZE, "the status line keeps the drawn 96-unit reserve");
+        const { assert!(MESSAGE_LINES * 95 >= crate::menu_model::MESSAGE_UNITS) };
         const { assert!((LABEL_SIZE - 168) / 2 == crate::menu_model::TEXT_UNITS) };
     }
 
@@ -546,7 +599,8 @@ mod qr_tests {
         }
         const {
             assert!(STATUS_Y - STATUS_SIZE.1 / 2.0 >= HELP_BAR_TOP, "status line above the help bar");
-            assert!(ROW_X + ROW_WIDTH / 2.0 <= SIDE_MENU_LEFT && ROW_X - ROW_WIDTH / 2.0 >= -960.0);
+            // Picture 3: clear space between the rows and the side menu's border.
+            assert!(ROW_X + ROW_WIDTH / 2.0 <= SIDE_MENU_LEFT - BORDER_CLEAR && ROW_X - ROW_WIDTH / 2.0 >= -960.0);
             assert!(STATUS_SIZE.0 <= ROW_WIDTH);
             // Three status lines at 24 fit the box.
             assert!(crate::menu_model::STATUS_LINES as f32 * STATUS_FONT.1 <= STATUS_SIZE.1);
@@ -567,5 +621,41 @@ mod qr_tests {
         assert!(top <= STATUS_Y + STATUS_SIZE.1 / 2.0 && bottom >= HELP_BAR_TOP && top - bottom >= crate::menu_model::STATUS_LINES as f32 * STATUS_FONT.1);
         // The QR code (296 units) stays inside the rows and above the status line.
         assert!(PANEL_QR.1 - 148.0 > STATUS_Y + STATUS_SIZE.1 / 2.0 + 24.0 * 3.0);
+    }
+
+    /// Picture 4 / finding D: the message box under every page's rows. Three lines fit under the
+    /// longest page, all five under Main; the box starts under the last row and ends above the
+    /// help bar; its lines lie inside its backing, one font line apart.
+    #[test]
+    fn the_message_box_fits_under_every_page() {
+        for rows in 1..=crate::menu_model::MAX_ROWS {
+            let last_row_bottom = row_y(rows + 1) - ROW_HEIGHT / 2.0;
+            for lines in 1..=MESSAGE_LINES {
+                let Some((y, h, at)) = message_layout(rows, lines) else {
+                    assert!(rows > 5, "{lines} lines under {rows} rows");
+                    continue;
+                };
+                assert!(y + h / 2.0 < last_row_bottom && y - h / 2.0 >= HELP_BAR_TOP, "{rows} rows, {lines} lines");
+                for (i, line) in at[..lines].iter().enumerate() {
+                    assert!(line + STATUS_FONT.1 / 2.0 <= y + h / 2.0 && line - STATUS_FONT.1 / 2.0 >= y - h / 2.0);
+                    if i > 0 { assert_eq!(at[i - 1] - line, STATUS_FONT.1); }
+                }
+            }
+            assert!(message_layout(rows, crate::menu_model::STATUS_LINES).is_some(), "the status line's three lines under {rows} rows");
+        }
+        assert!(message_layout(5, 0).is_none() && message_layout(5, MESSAGE_LINES + 1).is_none());
+    }
+
+    /// Picture 1: the Online tile's banner has no shadow, which drew it twice; the flag word keeps
+    /// its other bits (ForceAssignTextLength).
+    #[test]
+    fn the_banner_is_drawn_once() {
+        let mut pane = [0u8; LOCAL_TEXT];
+        pane[94..96].copy_from_slice(&0x0013u16.to_le_bytes());
+        clear_shadow(&mut pane);
+        assert_eq!(u16::from_le_bytes([pane[94], pane[95]]), 0x0012);
+        let source = include_str!("dashboard_layout.rs");
+        let insert = &source[source.find("fn insert_status(").unwrap()..source.find("fn clear_shadow(").unwrap()];
+        assert!(insert.contains("if banner.is_some() { clear_shadow(pane); }"));
     }
 }

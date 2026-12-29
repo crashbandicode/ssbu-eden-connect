@@ -558,6 +558,21 @@ mod tests {
         assert_eq!(check_verdict(&Addresses::default(), &Addresses::default(), true), Verdict::Unknown, "no retail answer");
     }
 
+    /// Boot ssc032-int-sf1, finding B: "Nintendo selected" for the retry is Nintendo as the route
+    /// AND as the player's choice. After a failed private pick the route stays on Nintendo while
+    /// the private service is chosen; the retry must not ask Nintendo's name then. The start
+    /// check (`boot`) and a Pando pick's own check (`select`) are Ruling 1330 D and stay.
+    #[test]
+    fn the_retry_follows_the_choice_as_well_as_the_route() {
+        let runtime = include_str!("../../runtime/quickplay/pando.rs");
+        let service = &runtime[runtime.find("pub(in crate::runtime) fn service(").unwrap()..runtime.find("pub(super) fn select(").unwrap()];
+        assert!(service.contains("let nintendo = super::destination() == Some(super::ServiceId::Nintendo) && super::selection::nintendo_selected();"), "{service}");
+        assert_eq!(service.matches("post(&mut helper").count(), 1, "one retry post, under that guard");
+        assert!(service.find("let nintendo =").unwrap() < service.find("pando::retry_due(").unwrap());
+        // No other caller posts a check: only `boot`, `service` and `select`.
+        assert_eq!(runtime.matches("post(&mut helper").count(), 3);
+    }
+
     /// Ruling 1061 B (b): a check without a definite answer is made again every 10 s, with no
     /// cap, but only at Main with Nintendo selected; never while a check is out or once an
     /// answer is definite.

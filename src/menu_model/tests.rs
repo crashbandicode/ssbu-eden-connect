@@ -112,6 +112,83 @@ fn the_volunteering_text_fits_the_message_box_whole() {
     let (top, bottom) = crate::dashboard_layout::message_box(rows);
     assert!(lines as f32 * 24.0 <= top - bottom, "{lines} lines in {}", top - bottom);
     assert!(bottom >= crate::dashboard_layout::HELP_BAR_TOP);
+    // Finding D: drawn as it is wrapped, one 96-unit pane per line, word for word, in a box under
+    // Main's rows.
+    let panes = message_lines(wrapped);
+    let shown: Vec<&str> = panes.iter().map_while(|line| *line).collect();
+    assert_eq!(shown.join(" "), text, "every word, in order");
+    assert!(crate::dashboard_layout::message_layout(rows, shown.len()).is_some(), "{} lines fit under Main", shown.len());
+}
+
+/// Finding D: the idle texts and the other messages fit the box on every page they show on.
+#[test]
+fn every_message_fits_its_box() {
+    let v = view();
+    for (page, text) in [(Page::Main, "Not connected"), (Page::Ip, "Not connected"), (Page::Settings, "Switch account")] {
+        let mut out = [0; 2 * MESSAGE_UNITS];
+        let (wrapped, _) = crate::signin_page::wrap(text, STATUS_EM, &mut out);
+        let n = message_lines(wrapped).iter().map_while(|line| *line).count();
+        assert_eq!(n, 1);
+        assert!(crate::dashboard_layout::message_layout(rows(page, &v).len(), n).is_some(), "{page:?}");
+    }
+    // A text the panes cannot hold is not drawn in part.
+    assert_eq!(message_lines("a\nb\nc\nd\ne\nf"), [None; crate::dashboard_layout::MESSAGE_LINES]);
+    assert_eq!(message_lines(&"x".repeat(96)), [None; crate::dashboard_layout::MESSAGE_LINES]);
+    assert_eq!(message_lines(""), [None; crate::dashboard_layout::MESSAGE_LINES]);
+}
+
+/// Finding C: B on the IP page (and on Online Settings) goes back to Main with the cursor on the
+/// row that opened it ("Preserve cursor position").
+#[test]
+fn back_returns_to_the_row_that_opened_the_page() {
+    let mut v = view();
+    for connect in [ConnectBy::Code, ConnectBy::Ip] {
+        v.connect = connect;
+        let main = rows(Page::Main, &v);
+        for opener in [Row::CreateRoom, Row::JoinRoom, Row::OnlineSettings] {
+            assert_eq!(back(Page::Ip, None), Some(Page::Main));
+            let row = back_row(Some(opener));
+            assert_eq!(main.get(follow(main.as_slice(), row, 0)), Some(opener), "{connect:?} {opener:?}");
+        }
+    }
+    assert_eq!(back_row(None), None);
+    assert_eq!(back_row(Some(Row::Port)), None, "only a row that opens a page");
+    let dashboard = include_str!("../runtime/dashboard.rs");
+    let b = &dashboard[dashboard.find("// B: one screen back").unwrap()..];
+    let b = &b[..b.find("} else if").unwrap()];
+    assert!(b.contains("nav.row=nav.page.menu().and_then(|_| model::back_row(nav.opener.take()));"), "{b}");
+    assert!(dashboard.contains("if editor::request(action) { nav.opener = Some(row); nav.page = Page::of(next);"));
+}
+
+/// Picture 4: the picker shows up to eight entries, the cursor always among them, and its frame
+/// ends under the last one shown.
+#[test]
+fn the_picker_shows_up_to_eight_and_scrolls() {
+    assert_eq!(pick_window(3, 0), (0, 3));
+    assert_eq!(pick_window(3, 2), (0, 3));
+    assert_eq!(pick_window(8, 7), (0, 8));
+    for cursor in 0..9 {
+        let (first, shown) = pick_window(9, cursor);
+        assert_eq!(shown, PICK_VISIBLE);
+        assert!((first..first + shown).contains(&cursor) && first + shown <= 9, "cursor {cursor}");
+    }
+    let dashboard = include_str!("../runtime/dashboard.rs");
+    let picker = &dashboard[dashboard.find("unsafe fn draw_picker(").unwrap()..];
+    let picker = &picker[..picker.find("\n}\n").unwrap()];
+    assert!(picker.contains("let (first, shown) = model::pick_window(rows.len(), cursor);"));
+    assert!(picker.contains("let bottom = pick_y(shown.max(1)) - ROW_HEIGHT / 2.0 - 6.0;"));
+    assert!(picker.contains("rows.get(first + i - 1)"));
+}
+
+/// Picture 2: the closed button shows only the button: no row, label or dot of the page behind it.
+#[test]
+fn the_closed_button_draws_no_rows() {
+    let dashboard = include_str!("../runtime/dashboard.rs");
+    let draw = &dashboard[dashboard.find("unsafe fn draw(root").unwrap()..dashboard.find("unsafe fn draw_rows(").unwrap()];
+    let closed = &draw[draw.find("if !form {\n").expect("the closed branch")..];
+    let closed = &closed[..closed.find("return true;").unwrap()];
+    assert!(closed.contains("NAMES[1..].iter().chain(LABELS[1..].iter()).chain([PANEL_DOT].iter())") && closed.contains("show(pane,false)"));
+    assert!(draw.find("if !form {\n").unwrap() < draw.find("draw_rows(root, nav, &labels, signing)").unwrap());
 }
 /// Design 3, "Online Settings / Signed in", and Private revealing the room code.
 #[test]
@@ -358,9 +435,9 @@ fn the_title_stays_and_every_status_text_fits_its_box() {
 /// a service without a sign-in has neither. A name is wiped on sign-out.
 #[test]
 fn status_dots_are_green_red_gray_with_words() {
-    assert_eq!((Status::SignedIn.rgb(), Status::SignedIn.words()), ([40, 200, 70], "Signed in"));
-    assert_eq!((Status::SignedOut.rgb(), Status::SignedOut.words()), ([230, 50, 50], "Signed out"));
-    for gray in [Status::Checking, Status::Unknown] { assert_eq!(gray.rgb(), [150, 150, 150]); assert!(!gray.words().is_empty()); }
+    assert_eq!(Status::SignedIn.words(), "Signed in");
+    assert_eq!(Status::SignedOut.words(), "Signed out");
+    for gray in [Status::Checking, Status::Unknown] { assert_eq!(gray.rgb(false), Status::Unknown.rgb(false)); assert!(!gray.words().is_empty()); }
     assert_eq!(Status::NoSignIn.words(), "");
     // The dot and the mark are the font's U+25CF and U+221A (in all four sets of font 0).
     assert_eq!((DOT, MARK), ("\u{25CF}", "\u{221A}"));
@@ -445,4 +522,32 @@ fn an_unnamed_private_choice_is_never_shown_as_nintendo() {
     assert_eq!(dot(Row::SelectedService, &v), None);
     assert!((0..3).all(|i| !marked(Row::Entry(i), &v)));
     assert_eq!(start(Page::Picker, &v), 0);
+}
+
+/// Boot ssc032-int-sf1, picture 5: signed out is a clear red, signed in green, unknown gray, each
+/// readable on the dark row and on the cyan focus bar (WCAG contrast at least 3:1 on screen), and
+/// the colours the UI is given are the linear form of those on screen (the old red showed salmon).
+#[test]
+fn status_dots_are_clear_and_readable_on_both_backgrounds() {
+    fn channel(c: u8) -> f64 { let x = f64::from(c) / 255.0; if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) } }
+    fn luminance([r, g, b]: [u8; 3]) -> f64 { 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b) }
+    fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 { let (x, y) = (luminance(a), luminance(b)); (x.max(y) + 0.05) / (x.min(y) + 0.05) }
+    // The row (linear 3,3,3) and the focus bar as they measure on screen.
+    let (row, bar) = ([34, 34, 34], [0, 222, 255]);
+    for status in [Status::SignedIn, Status::SignedOut, Status::Checking, Status::Unknown] {
+        assert!(contrast(status.rgb(false), row) >= 3.0, "{status:?} on the row");
+        assert!(contrast(status.rgb(true), bar) >= 3.0, "{status:?} on the focus bar");
+        for focused in [false, true] {
+            let expected = status.rgb(focused).map(|c| ((f64::from(c) / 255.0).powf(2.2) * 255.0 + 0.5) as u8);
+            assert_eq!(status.linear(focused), expected, "{status:?} focused={focused}");
+        }
+    }
+    for focused in [false, true] {
+        let [r, g, b] = Status::SignedOut.rgb(focused);
+        assert!(r >= 150 && g <= 50 && b <= 50, "a clear red, not salmon");
+        let [r, g, b] = Status::SignedIn.rgb(focused);
+        assert!(g > 2 * r && g > 2 * b, "green");
+        let [r, g, b] = Status::Unknown.rgb(focused);
+        assert!(r == g && g == b, "gray");
+    }
 }
