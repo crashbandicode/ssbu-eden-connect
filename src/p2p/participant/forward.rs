@@ -100,7 +100,7 @@ impl Forward {
         let Some(consent) = self.consent else { return false };
         let Some(at) = self.room_grants.iter().position(|held| {
             held.is_none_or(|nonce| self.relay.room_grant_members(nonce).is_none())
-        }) else { return false };
+        }).or_else(|| self.room_drain.iter().position(Option::is_some)) else { return false };
         let Some(nonce) = self.relay.install_room_grant(control, consent, frame) else { return false };
         (self.room_grants[at], self.room_drain[at]) = (Some(nonce), None);
         true

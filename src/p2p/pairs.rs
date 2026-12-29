@@ -3152,7 +3152,7 @@ impl Pairs {
                     for link in &mut self.links {
                         if room_routing {
                             if let Some(chair) = link.session.open_chair_grant(&mut self.control, party.consent(), frame) {
-                                link.chair_stream = Some(chair);
+                                (link.chair_stream, link.chair_drain) = (Some(chair), None);
                                 granted = true;
                                 break;
                             }

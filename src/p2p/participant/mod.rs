@@ -301,8 +301,11 @@ impl Participant {
     /// A healthy return (EDMI 21) told this member: the route it names, as an endpoint, and the
     /// scope it names, as a carrier, drain. The endpoint route's slot, if it held one.
     pub(crate) fn begin_return_drain(&mut self, notice: relay::ReturnNotice) -> Option<usize> {
-        if let Some(forward) = self.forward.as_deref_mut() { forward.begin_return_drain(notice); }
-        current_slots().find(|&slot| self.carriers[slot].as_deref_mut().is_some_and(|carrier| carrier.begin_return_drain(notice)))
+        // Counted like a release told: the route returned, it was not lost.
+        let carried = self.forward.as_deref_mut().is_some_and(|forward| forward.begin_return_drain(notice));
+        let slot = current_slots().find(|&slot| self.carriers[slot].as_deref_mut().is_some_and(|carrier| carrier.begin_return_drain(notice)));
+        self.released = self.released.saturating_add(u32::from(carried) + u32::from(slot.is_some()));
+        slot
     }
 
     /// A current route carries gameplay once it proves both ways; never one that drains.
