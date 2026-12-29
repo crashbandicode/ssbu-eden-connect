@@ -44,10 +44,21 @@ pub(super) fn needs_take_up() -> bool {
 pub(super) fn read_stored() -> ServiceId {
     let enabled = EnabledServices::load(super::switch::SERVICE_LIST.as_ref());
     SELECTION.publish_offered(enabled);
-    let stored = read_file().map_or(rules::Stored::NONE, |bytes| rules::parse(&bytes, enabled, rules::by_token));
+    let (stored, kept) = match read_file() {
+        File::Missing => (rules::Stored::NONE, false),
+        // A file that is there but could not be read is not a damaged one: Nintendo for this
+        // start, and nothing is written over it.
+        File::Unreadable => (rules::Stored::NONE, true),
+        File::Read(bytes) => rules::parse_kept(&bytes, enabled, rules::by_token),
+    };
+    if kept { SELECTION.keep_file(); }
     SELECTION.restore_nintendo(stored.nintendo);
     stored.service
 }
+
+/// `install`: the stored private choice is not taken at this start (the hooks are not ready,
+/// Ruling 1321-3). The file stays as it is until the player chooses in the picker.
+pub(super) fn keep_file() { SELECTION.keep_file(); }
 
 /// `install`, after the fence is up: the stored private choice, taken up at the first Main.
 pub(super) fn adopt(stored: ServiceId) { SELECTION.adopt(stored); }
@@ -110,13 +121,28 @@ fn write(bytes: &[u8]) -> std::io::Result<()> {
     sync_directory(root)
 }
 
+/// What `read_file` found.
+enum File {
+    /// Neither the live file nor a previous one exists.
+    Missing,
+    /// A file exists (or that could not be asked) and its bytes could not be read.
+    Unreadable,
+    Read(Vec<u8>),
+}
+
 /// The live file, else the previous one a write had moved aside.
-fn read_file() -> Option<Vec<u8>> {
+fn read_file() -> File {
     let live = std::path::Path::new(rules::FILE);
-    let previous = live.parent()?.join(PREVIOUS);
+    let Some(root) = live.parent() else { return File::Missing };
+    let previous = root.join(PREVIOUS);
     // The Switch reports a missing read-only open as `Other`: absence is asked first.
-    let path = if live.try_exists().ok()? { live.to_path_buf() } else if previous.try_exists().ok()? { previous } else { return None };
+    let path = match (live.try_exists(), previous.try_exists()) {
+        (Ok(true), _) => live.to_path_buf(),
+        (Ok(false), Ok(true)) => previous,
+        (Ok(false), Ok(false)) => return File::Missing,
+        _ => return File::Unreadable,
+    };
     let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(rules::MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    let read = std::fs::File::open(path).and_then(|file| file.take(rules::MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes));
+    if read.is_ok() { File::Read(bytes) } else { File::Unreadable }
 }

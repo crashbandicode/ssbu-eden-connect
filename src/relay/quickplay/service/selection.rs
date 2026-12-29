@@ -82,9 +82,19 @@ impl Stored {
 }
 
 /// The file's text. `by_token` names a row by its stable token (built-in or file row).
+#[cfg(test)]
 pub(crate) fn parse(bytes: &[u8], enabled: EnabledServices, by_token: impl Fn(&str) -> Option<ServiceId>) -> Stored {
-    if bytes.len() > MAX_FILE_BYTES { return Stored::NONE; }
-    let Ok(text) = std::str::from_utf8(bytes) else { return Stored::NONE };
+    parse_kept(bytes, enabled, by_token).0
+}
+
+/// `parse`, and whether the file names a service this start does not take: a well-formed file
+/// whose token is not a row the console offers now (a removed file row, a list without it).
+/// Such a file is the player's choice and is left as it is until the player chooses again
+/// (`Selection::keep_file`); a damaged file is not kept.
+pub(crate) fn parse_kept(bytes: &[u8], enabled: EnabledServices, by_token: impl Fn(&str) -> Option<ServiceId>) -> (Stored, bool) {
+    const DAMAGED: (Stored, bool) = (Stored::NONE, false);
+    if bytes.len() > MAX_FILE_BYTES { return DAMAGED; }
+    let Ok(text) = std::str::from_utf8(bytes) else { return DAMAGED };
     let (mut service, mut nintendo) = (None, None);
     for line in text.split_terminator('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -92,16 +102,15 @@ pub(crate) fn parse(bytes: &[u8], enabled: EnabledServices, by_token: impl Fn(&s
             Some(("service", token)) if service.is_none() => service = Some(token),
             Some(("nintendo", "in")) if nintendo.is_none() => nintendo = Some(Status::SignedIn),
             Some(("nintendo", "out")) if nintendo.is_none() => nintendo = Some(Status::SignedOut),
-            _ => return Stored::NONE,
+            _ => return DAMAGED,
         }
     }
-    let Some(token) = service else { return Stored::NONE };
+    let Some(token) = service else { return DAMAGED };
     let offered = Offered::of(enabled);
-    Stored {
-        // A row the console no longer offers (a removed file row, a list without it): Nintendo.
-        service: by_token(token).filter(|id| offered.contains(*id)).unwrap_or(ServiceId::Nintendo),
-        nintendo: nintendo.unwrap_or(Status::Unknown),
-    }
+    // A row the console no longer offers (a removed file row, a list without it): Nintendo.
+    let taken = by_token(token).filter(|id| offered.contains(*id));
+    let stored = Stored { service: taken.unwrap_or(ServiceId::Nintendo), nintendo: nintendo.unwrap_or(Status::Unknown) };
+    (stored, taken.is_none() && !token.is_empty())
 }
 
 /// The file's text for a choice. Nintendo's status is kept as in/out only; unknown is left out.
@@ -142,6 +151,10 @@ pub(crate) struct Selection {
     dirty: AtomicBool,
     /// A switch toward the choice is due (start, a parked re-arm, a sign-in).
     take_up: AtomicBool,
+    /// The file holds a choice this start did not take (the hooks were not ready, R1321-3; the
+    /// row is not offered; the file could not be read): nothing is written over it until the
+    /// player chooses.
+    kept: AtomicBool,
 }
 
 impl Selection {
@@ -153,8 +166,12 @@ impl Selection {
         let status = [AtomicU8::new(U), AtomicU8::new(U), AtomicU8::new(U), AtomicU8::new(C), AtomicU8::new(C),
                       AtomicU8::new(U), AtomicU8::new(U), AtomicU8::new(U), AtomicU8::new(U)];
         Self { choice: AtomicU8::new(ServiceId::Nintendo as u8), offered: AtomicU16::new(0), status,
-               dirty: AtomicBool::new(false), take_up: AtomicBool::new(false) }
+               dirty: AtomicBool::new(false), take_up: AtomicBool::new(false), kept: AtomicBool::new(false) }
     }
+
+    /// The file's choice was not taken at this start: it stays untouched (Ruling 1321-3) until
+    /// the player chooses in the picker. Nintendo's status alone never writes over it.
+    pub(crate) fn keep_file(&self) { self.kept.store(true, Release); }
 
     pub(crate) fn selected(&self) -> ServiceId {
         SERVICES.get(usize::from(self.choice.load(Acquire))).map_or(ServiceId::Nintendo, |row| row.id)
@@ -173,7 +190,10 @@ impl Selection {
         if !self.offered().contains(id) { return None; }
         let previous = self.selected();
         self.choice.store(id as u8, Release);
-        if previous != id { self.dirty.store(true, Release); }
+        // A kept file gives way to the player's own choice, also when that is the row already
+        // in effect (Nintendo, on a start that did not take the file's choice).
+        let kept = self.kept.swap(false, AcqRel);
+        if previous != id || kept { self.dirty.store(true, Release); }
         Some(previous)
     }
 
@@ -217,8 +237,8 @@ impl Selection {
         self.status[ServiceId::Nintendo as usize].store(status as u8, Release);
     }
 
-    /// True once per change: the worker writes the file now.
-    pub(crate) fn take_dirty(&self) -> bool { self.dirty.swap(false, AcqRel) }
+    /// True once per change: the worker writes the file now. Never while the file is kept.
+    pub(crate) fn take_dirty(&self) -> bool { !self.kept.load(Acquire) && self.dirty.swap(false, AcqRel) }
 
     pub(crate) fn request_take_up(&self) { self.take_up.store(true, Release); }
 
@@ -346,6 +366,63 @@ mod tests {
         let nintendo = Selection::new();
         nintendo.adopt(Nintendo);
         assert!(!nintendo.take_up_due());
+    }
+
+    /// Ruling 1321-3: a start that cannot close Nintendo takes no private choice, and the file
+    /// stays untouched. Nintendo Online on that start changes Nintendo's status; that alone
+    /// must not write `service=nintendo` over the player's stored choice. The same holds for a
+    /// file whose row is not offered now and for one that could not be read.
+    #[test]
+    fn a_choice_the_start_did_not_take_is_not_written_over() {
+        let selection = Selection::new();
+        selection.publish_offered(EnabledServices::default());
+        selection.restore_nintendo(Status::Unknown);
+        selection.keep_file();
+        assert!(selection.nintendo_selected(), "no private choice is claimed");
+        // Nintendo Online works on this start: signed in, later signed out.
+        selection.set_status(Nintendo, Status::SignedIn);
+        assert!(!selection.take_dirty(), "the worker writes nothing");
+        selection.set_status(Nintendo, Status::SignedOut);
+        assert!(!selection.take_dirty());
+        // A switch that reads the list changes nothing either.
+        assert_eq!(selection.target(EnabledServices::default()), Nintendo);
+        assert!(!selection.take_dirty());
+        // The player chooses, here the row already in effect: that is written, with the status.
+        assert_eq!(selection.choose(Nintendo), Some(Nintendo));
+        assert!(selection.take_dirty() && !selection.take_dirty());
+        assert_eq!(selection.status(Nintendo), Status::SignedOut);
+        // From then on a status change is written as on any start.
+        selection.set_status(Nintendo, Status::SignedIn);
+        assert!(selection.take_dirty());
+        // Without a kept file, choosing the row already chosen writes nothing.
+        assert_eq!(selection.choose(Nintendo), Some(Nintendo));
+        assert!(!selection.take_dirty());
+
+        // Which files are kept: well-formed, naming a service this start does not take.
+        let set = EnabledServices::default();
+        for (text, kept) in [
+            ("service=cc\n", true),                         // a file row that is gone
+            ("service=opensmash-mock\nnintendo=in\n", true), // a row the list does not enable
+            ("service=pando\n", false),                     // taken
+            ("service=nintendo\nnintendo=out\n", false),    // Nintendo itself
+            ("", false), ("service=", false), ("service=pando\nextra=1", false), ("pando", false), // damaged
+        ] {
+            let bytes = text.as_bytes();
+            let (stored, was_kept) = parse_kept(bytes, set, file_rows);
+            assert_eq!(was_kept, kept, "{text:?}");
+            assert_eq!(stored, parse(bytes, set, file_rows));
+            if kept { assert_eq!(stored.service, Nintendo, "not taken: Nintendo for this start"); }
+        }
+        // The runtime keeps the file in all three cases, and `install` where the hooks are missing.
+        let runtime = include_str!("../../../runtime/quickplay/selection.rs");
+        assert!(runtime.contains("File::Unreadable => (rules::Stored::NONE, true),"));
+        assert!(runtime.contains("File::Read(bytes) => rules::parse_kept(&bytes, enabled, rules::by_token),"));
+        assert!(runtime.contains("if kept { SELECTION.keep_file(); }"));
+        let entry = include_str!("../../../runtime/quickplay.rs");
+        let install = &entry[entry.find("pub(super) fn install(").unwrap()..entry.find("\nfn warm_preinstalled(").unwrap()];
+        let unfenced = &install[install.find("if fenceable {").unwrap()..];
+        let unfenced = &unfenced[unfenced.find("} else {").unwrap()..];
+        assert!(unfenced.contains("selection::keep_file();") && !unfenced.contains("selection::adopt("));
     }
 
     #[test]

@@ -365,6 +365,8 @@ pub(super) fn install(boot: Boot) {
         } else {
             // restriction: INTERNAL-ONLINE
             switch::note("Private Online unavailable");
+            // The file stays as it is (R1321-3): Nintendo's status does not write over it.
+            selection::keep_file();
             super::event("stored service not taken up: hooks unavailable");
         }
     }
