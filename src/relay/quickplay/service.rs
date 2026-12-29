@@ -487,17 +487,17 @@ impl EnabledServices {
         }
     }
 
+    // Public like `load`: the set is the crate's public type and these are its readers in every
+    // build (the host lib build has no picker; the L3 cycle that read it there is gone).
+
     /// The row is offered (Rulings 1319, 1321: the picker lists exactly these rows).
-    #[cfg(any(test, target_os = "switch"))]
-    pub(crate) fn includes(self, id: ServiceId) -> bool { self.0 & (1 << id as u8) != 0 }
+    pub fn includes(self, id: ServiceId) -> bool { self.0 & (1 << id as u8) != 0 }
 
     /// The mask, kept in one atomic for the picker.
-    #[cfg(any(test, target_os = "switch"))]
-    pub(crate) fn mask(self) -> u16 { self.0 }
+    pub fn mask(self) -> u16 { self.0 }
 
     /// A mask published earlier by `mask`. Nintendo is always in it.
-    #[cfg(any(test, target_os = "switch"))]
-    pub(crate) fn from_mask(mask: u16) -> Self { Self(mask | 1 << ServiceId::Nintendo as u8) }
+    pub fn from_mask(mask: u16) -> Self { Self(mask | 1 << ServiceId::Nintendo as u8) }
 }
 
 #[cfg(test)]
