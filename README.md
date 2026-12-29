@@ -97,7 +97,7 @@ PC: **Emulation → Configure... → Network → Enable Airplane Mode**. Android
 3. The phone then opens an address that starts with `http://127.0.0.1`. It does not load. That is expected: copy the whole address.
 4. Go back to the first page, paste it and tap **Send to Switch**. SSC shows **Pando: Signed in** and keeps it until you choose **Sign out**.
 
-In Eden it works the same way. The phone must reach the computer: leave any Eden multiplayer room first, and let Eden through the computer's firewall.
+In Eden it works the same way. The phone must reach the computer: leave any Eden multiplayer room first, and let Eden through the computer's firewall. If Eden runs on your phone, do these steps on a second phone or tablet.
 
 Until you are signed in, **L3** shows **No Pando account** and moves on.
 
