@@ -21,7 +21,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - The title screen shows SSC's version as a line under ARCropolis's.
 - If the game froze for a few seconds with the Rooms List open, the search could stop at **A communication error has occurred.** The search now goes on.
 - The Nintendo row no longer shows **Online state unclear** all the time only because Pando could not be looked up. It shows it when a press of **Online** was turned away, and SSC keeps checking at the main menu.
-- After an Eden host hands the room over, an SSC player's messages reach the new host again. <!-- DRAFT N9 (Ruling 1091 C): confirm with TIP 3. -->
+- After an Eden host hands the room over, an SSC player's messages reach the new host again.
 - Keeps the 0.2.8 fix for a missed network close that could keep Online unavailable.
 
 ## v0.2.8

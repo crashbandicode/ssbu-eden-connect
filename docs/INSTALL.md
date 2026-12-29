@@ -1,0 +1,51 @@
+# Install, upgrade, remove
+
+[Back to the main page](../README.md)
+
+You need Super Smash Bros. Ultimate **13.0.5** on a modded Nintendo Switch or in the Eden emulator, plus these.
+
+| You need | Original | Our fork (optional) |
+| --- | --- | --- |
+| Skyline, which lets the game load plugins | [Skyline](https://github.com/skyline-dev/skyline/releases/latest) | [Skyline fork](https://github.com/crashbandicode/skyline): protects the log when several parts write at once |
+| ARCropolis (the menu needs it) | [ARCropolis](https://github.com/Raytwo/ARCropolis/releases/latest) | [4.1.4-patched.7](https://github.com/crashbandicode/ARCropolis/releases/tag/v4.1.4-patched.7): new installs start with update checks off |
+
+On a Switch, tested with firmware [23.6.0](https://en-americas-support.nintendo.com/app/answers/detail/a_id/22525) and Atmosphère [1.12.3](https://github.com/Atmosphere-NX/Atmosphere/releases/latest).
+
+## Install
+
+| Step | What to do |
+| --- | --- |
+| 1 | Close Smash. |
+| 2 | Download `libsmash_switch_connect.nro` from the [0.3.1 release page](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.1). |
+| 3 | Copy it to the folder below. |
+| 4 | Start Smash. The title screen shows `Smash Switch Connect Ver. <version>` under the game's and ARCropolis's versions. |
+
+```text
+atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libsmash_switch_connect.nro
+```
+
+## Upgrade
+
+| Coming from | What to do |
+| --- | --- |
+| An older Smash Switch Connect | Close Smash and replace the file. If an old copy of the plugin is still there, the old one stays active: delete it and restart. |
+| Eden Connect | Close Smash, delete `libssbu_eden_connect.nro`, then install `libsmash_switch_connect.nro`. Your last join address, join port and host port carry over. |
+
+Keep your original settings folder in case you want to go back.
+
+## Remove
+
+Close Smash and delete the file.
+
+## Eden: turn off Airplane Mode
+
+It is on by default. While it is on, Pando and OpenSmash Online cannot connect.
+
+| Eden on | Where |
+| --- | --- |
+| PC | **Emulation → Configure... → Network → Enable Airplane Mode** |
+| Android | **Settings → Advanced settings → Applets → Airplane Mode** |
+
+## Build it yourself
+
+Developers: `cargo test`, `cargo clippy --all-targets -- -D warnings`, then `cargo skyline build --release`.

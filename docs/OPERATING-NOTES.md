@@ -1,6 +1,6 @@
 # Automation and technical limits
 
-For the player controls and connection videos, see the [connection guide](../README.md#connect).
+For the player controls and connection videos, see [Rooms](ROOMS.md).
 
 <details>
 <summary>Automation entry</summary>
