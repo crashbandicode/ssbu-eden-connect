@@ -1386,7 +1386,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
             // Never borrow an admission or return pass. A full outbound batch
             // leaves the next gameplay packet ahead of any recovery probe.
-            let mut spare_sends = true;
+            let (mut spare_sends, mut flush) = (true, false);
             recovery_turn = by_code && !returning && matches!(prev, State::Joined(_)) && matches!(c, Session::Guest(..));
             if crate::closing::normal_service(failure,CONTROL_FAILED.load(Relaxed)) && matches!(c.state(), State::Joined(_)) && in_network()
             {
@@ -1408,7 +1408,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         break;
                     }
                 }
-                if failure.is_none() && counts[0] != before { c.flush(); }
+                flush = failure.is_none() && counts[0] != before;
                 recovery_turn &= !full_batch;
                 spare_sends = !full_batch;
                 // The batch bound left frames queued: the next pass comes after the floor.
@@ -1416,8 +1416,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
             if let (Session::Host(server, _), Some(search)) = (&mut *c, attempt.as_deref_mut()) {
                 let spare = spare_sends && failure.is_none() && normal_io() && local_scene::MODE.permits(Some(server.socket_mut().1));
-                server.chair_turn(spare, search);
+                flush |= server.chair_turn(spare, search);
             }
+            if flush { c.flush(); }
             let (peak,reliable_declined)=c.backlog();
             if (full && Instant::now()>=report_at) || failure.is_some(){
                 report_at=Instant::now()+Duration::from_secs(10);

@@ -1207,20 +1207,22 @@ impl<S: Socket> Server<S> {
     /// datagram; it cannot consume reliable space or displace a newer own send.
     #[inline(never)]
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-    pub(crate) fn chair_turn(&mut self, spare: bool, seats: &mut dyn Seats<S::Address>) {
+    pub(crate) fn chair_turn(&mut self, spare: bool, seats: &mut dyn Seats<S::Address>) -> bool {
         if !spare || self.retiring {
             self.chair.clear();
-            return;
+            return false;
         }
         let Self { chair, host, budget, identities, .. } = self;
+        let mut queued = false;
         for (dest, message) in chair.drain(..) {
             if !budget.half_holds(1, message.len()) { break; }
             let Some(to) = identities.iter().find_map(|(peer, member)| (*member == dest).then_some(*peer)) else { continue; };
             let Some((from, frame)) = message[1..].split_first_chunk::<MEMBER_ID>() else { continue; };
-            seats.forward_chair(from, &dest, frame, &mut || {
+            queued |= seats.forward_chair(from, &dest, frame, &mut || {
                 budget.packet(&message).is_some_and(|packet| host.peer_mut(to).send(0, &packet).is_ok())
             });
         }
+        queued
     }
 
     pub fn member_addresses(&self) -> impl Iterator<Item=S::Address> + '_ {
