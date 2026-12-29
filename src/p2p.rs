@@ -14,6 +14,9 @@ pub(crate) mod local_pair;
 /// 0.3.2 admission: a joining guest's room connection through a carrying member.
 #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
 pub(crate) mod tunnel;
+/// 0.3.2 admission, creator side: the room connections of guests that joined through a carrier.
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub(crate) mod carried;
 #[cfg(test)]
 mod joiners;
 pub(crate) mod pairs;
