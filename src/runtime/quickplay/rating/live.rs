@@ -129,8 +129,8 @@ const HISTORY_SIZE: usize = 0x1378 - HISTORY_AT;
 /// It is ONE word for all of the owner's jobs (some 29 stores in .16fe000-.170d000) and no starter
 /// reads it first. It covers a late history callback only while no second owner job runs beside
 /// the history job: another job's callback clears the word too. The history jobs are not the
-/// job class `check_rating_jobs` looks for (+0x509e018 is set at .1704230 and .17046b4 only).
-/// Not closed here; see docs/DECISIONS.md.
+/// job class `check_rating_jobs` first looked for (+0x509e018 is set at .1704230 and .17046b4 only).
+/// So `check_rating_jobs` also finds this owner's history jobs themselves in the job lists.
 unsafe fn owner_idle(owner: usize) -> io::Result<()> {
     if owner == 0 {
         return Err(io::ErrorKind::InvalidData.into());
@@ -236,8 +236,10 @@ unsafe fn check_rating_jobs(base: usize, scheduler: usize, owner: usize) -> io::
             return Err(io::ErrorKind::InvalidData.into());
         }
         let class = unsafe { load(node, 0x10) };
-        let _ = owner;
-        if class == base + 0x509e018 {
+        if class == base + 0x509e018
+            || (class == base + DATASTORE_JOB
+                && unsafe { history_callback(base, owner, load(node, QUEUED_CALLBACK_AT)) })
+        {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         remaining -= 1;
@@ -248,7 +250,7 @@ unsafe fn check_rating_jobs(base: usize, scheduler: usize, owner: usize) -> io::
         // Where a running slot keeps the job's callback is not established, so any running
         // DataStore job holds the switch until it has finished. That only waits longer.
         if unsafe { (slot as *const u8).read_volatile() } != 0
-            && unsafe { load(slot, 8) } == base + 0x509e018
+            && matches!(unsafe { load(slot, 8) }, c if c == base + 0x509e018 || c == base + DATASTORE_JOB)
         {
             return Err(io::ErrorKind::WouldBlock.into());
         }
