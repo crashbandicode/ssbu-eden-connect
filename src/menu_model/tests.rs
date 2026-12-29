@@ -398,10 +398,17 @@ fn the_picker_waits_for_its_view_and_keeps_an_untaken_pick() {
     let input = &frame[frame.find("fn picker_input(").unwrap()..];
     let input = &input[..input.find("\n}\n").unwrap()];
     let chosen = &input[input.find("if let model::Act::Choose(i)").unwrap()..];
-    assert!(chosen.contains("if super::menu_view::choose(usize::from(i)) { PICK.store(0, Ordering::Release); return true; }"));
+    assert!(chosen.contains("if super::menu_view::choose(usize::from(i)) || !super::menu_view::pick_waits() { PICK.store(0, Ordering::Release); return true; }"));
     assert!(chosen.contains("PICK_PENDING.store(i + 1, Ordering::Relaxed);"), "an untaken pick is kept");
     let pending = &input[input.find("let pending = PICK_PENDING.load(").unwrap()..input.find("let count = ").unwrap()];
-    assert!(pending.contains("super::menu_view::choose(usize::from(pending - 1))") && pending.contains("return false;"));
+    assert!(pending.contains("super::menu_view::choose(usize::from(pending - 1)) || !super::menu_view::pick_waits()") && pending.contains("return false;"));
+    // A pick stays pending only while waiting can help: a switch or a teardown runs. One that
+    // cannot be taken at all (hooks not ready, an interrupted start) closes the picker.
+    let entry = include_str!("../runtime/quickplay.rs");
+    let waits = &entry[entry.find("pub(super) fn pick_waits()").unwrap()..];
+    assert!(waits[..waits.find("\n}\n").unwrap()].contains("!interrupted_boot() && (switch::running() || TEARDOWN.busy() || save_view::busy())"));
+    let switch = include_str!("../runtime/quickplay/switch.rs");
+    assert!(switch.contains("pub(in crate::runtime) fn running() -> bool { ui_state().is_none_or(|s| !s.idle()) }"));
     // The cursor shown is the same rule.
     let draw = &frame[frame.find("unsafe fn draw_picker(").unwrap()..];
     assert!(draw[..draw.find("\n}\n").unwrap()].contains("let cursor = picker_cursor(view);"));

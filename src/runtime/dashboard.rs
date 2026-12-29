@@ -74,10 +74,13 @@ fn picker_input(edge: u64) -> bool {
     };
     if edge & B != 0 { PICK_PENDING.store(0, Ordering::Relaxed); PICK.store(0, Ordering::Release); return true; }
     // Ruling 1330 B: a pick the switch could not take yet is not lost; it is tried again on every
-    // frame and the picker stays open until it is taken (or B gives it up).
+    // frame and the picker stays open until it is taken (or B gives it up). A pick that waiting
+    // cannot help (no switch or teardown runs) ends here: the picker closes with the cause shown.
     let pending = PICK_PENDING.load(Ordering::Relaxed);
     if pending != 0 {
-        if super::menu_view::choose(usize::from(pending - 1)) { PICK_PENDING.store(0, Ordering::Relaxed); PICK.store(0, Ordering::Release); return true; }
+        if super::menu_view::choose(usize::from(pending - 1)) || !super::menu_view::pick_waits() {
+            PICK_PENDING.store(0, Ordering::Relaxed); PICK.store(0, Ordering::Release); return true;
+        }
         return false;
     }
     let count = view.entries().len();
@@ -89,7 +92,7 @@ fn picker_input(edge: u64) -> bool {
     if edge & A != 0 && count > 0 {
         if let model::Act::Choose(i) = model::press(model::Page::Picker, Row::Entry(next as u8), model::Key::A, &view) {
             // ssc-service-select's lock-free call: the choice is at once the selected one.
-            if super::menu_view::choose(usize::from(i)) { PICK.store(0, Ordering::Release); return true; }
+            if super::menu_view::choose(usize::from(i)) || !super::menu_view::pick_waits() { PICK.store(0, Ordering::Release); return true; }
             PICK_PENDING.store(i + 1, Ordering::Relaxed);
         }
     }

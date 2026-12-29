@@ -431,9 +431,20 @@ pub(super) fn rejected(generation: u32) {
 
 pub(super) fn revoke() {
     if NATIVE.load(Ordering::Acquire) == 0 {
-        SELECTED.store(0, Ordering::Release);
+        let armed = SELECTED.swap(0, Ordering::AcqRel) != 0;
         READY.store(0, Ordering::Release);
+        // Ruling 1330 A: a disarmed service stays chosen and the next settled Main takes it up
+        // again (`switch::auto_request`), not only an Online press. Only when something was
+        // armed: a revoke that clears nothing asks for nothing. One atomic store; hooks call this.
+        if armed && !selection::nintendo_selected() { selection::SELECTION.request_take_up(); }
     }
+}
+
+/// Ruling 1330 B: a pick the switch did not take may be taken on a later frame: a switch or a
+/// teardown is running. Anything else (hooks not ready, an interrupted start) will not change by
+/// waiting, and the picker closes. try_lock and atomics only.
+pub(super) fn pick_waits() -> bool {
+    !interrupted_boot() && (switch::running() || TEARDOWN.busy() || save_view::busy())
 }
 
 fn storage_permits(key: u64) -> bool {

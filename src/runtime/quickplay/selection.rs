@@ -97,7 +97,9 @@ pub(in crate::runtime) fn signed_out(id: ServiceId) { SELECTION.set_status(id, S
 #[inline(never)]
 pub(super) fn worker_turn() -> Option<&'static str> {
     if !SELECTION.take_dirty() { return None; }
-    let chosen = SELECTION.selected();
+    // One read of the choice. An unnamed private choice (a pick was just put back, Ruling 1330 C)
+    // has no token: nothing is written, so its file never comes to read `nintendo`.
+    let chosen = SELECTION.named()?;
     let text = rules::render(chosen.token(), SELECTION.status(ServiceId::Nintendo));
     // A failed write is not retried by itself (no repeated lines): the next change writes again.
     if write(text.as_bytes()).is_err() { return Some("service choice not saved"); }

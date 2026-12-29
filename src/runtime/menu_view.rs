@@ -72,6 +72,9 @@ pub(super) fn choose(index: usize) -> bool {
     selection::offered().as_slice().get(index).is_some_and(|id| selection::select(*id))
 }
 
+/// A pick that was not taken may be taken on a later frame (a switch or a teardown runs).
+pub(super) fn pick_waits() -> bool { super::quickplay::pick_waits() }
+
 /// A short stamp of what the picker shows, so the editor republishes when it changes.
 pub(super) fn stamp() -> u64 {
     let offered = selection::offered();

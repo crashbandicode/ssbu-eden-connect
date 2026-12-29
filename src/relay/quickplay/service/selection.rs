@@ -226,8 +226,23 @@ impl Selection {
     pub(crate) fn restore(&self, previous: ServiceId, chosen: ServiceId) {
         let unnamed = self.unnamed_before.load(Acquire);
         let back = if unnamed { UNNAMED } else { previous as u8 };
+        // The file is kept before the unnamed choice is back: the worker never finds it both
+        // unnamed and writable (it would write Nintendo's token for it).
+        if unnamed { self.kept.store(true, Release); }
         if self.choice.compare_exchange(chosen as u8, back, AcqRel, Acquire).is_ok() {
-            if unnamed { self.kept.store(true, Release); } else { self.dirty.store(true, Release); }
+            if !unnamed { self.dirty.store(true, Release); }
+        } else if unnamed {
+            // A later choice stands: its file is written as usual.
+            self.kept.store(false, Release);
+        }
+    }
+
+    /// The choice as the file names it, in one read: None while an unnamed private choice is
+    /// held. The worker writes only this, never `selected()`'s Nintendo for an unnamed choice.
+    pub(crate) fn named(&self) -> Option<ServiceId> {
+        match self.choice.load(Acquire) {
+            UNNAMED => None,
+            row => Some(SERVICES.get(usize::from(row)).map_or(ServiceId::Nintendo, |entry| entry.id)),
         }
     }
 
@@ -392,6 +407,57 @@ mod tests {
         // The player's own pick of Nintendo is the only way to Nintendo.
         assert_eq!(selection.choose(Nintendo), Some(Nintendo));
         assert!(selection.nintendo_selected() && !selection.unnamed() && selection.take_dirty());
+    }
+
+    /// Ruling 1330 C: the file of an unnamed private choice never comes to read `nintendo`.
+    /// `selected()` reads Nintendo for an unnamed choice, so the worker writes `named()` (one read
+    /// of the choice, None while unnamed), and a pick that is put back keeps the file before the
+    /// unnamed choice returns: at no moment is the choice unnamed with a writable file.
+    #[test]
+    fn the_worker_never_writes_nintendo_for_an_unnamed_choice() {
+        let selection = Selection::new();
+        selection.publish_offered(EnabledServices::default());
+        assert_eq!(selection.named(), Some(Nintendo));
+        selection.hold_unnamed();
+        assert_eq!((selection.named(), selection.selected()), (None, Nintendo));
+        // A pick the worker has not written yet (still dirty) is put back.
+        let previous = selection.choose(Pando).unwrap();
+        assert_eq!(selection.named(), Some(Pando));
+        selection.restore(previous, Pando);
+        assert!(selection.unnamed() && selection.named().is_none());
+        assert!(!selection.take_dirty(), "kept: nothing to write");
+        // A later pick stands against an older restore, and its file is written.
+        let previous = selection.choose(Pando).unwrap();
+        selection.choose(OpenSmash);
+        selection.restore(previous, Pando);
+        assert_eq!(selection.named(), Some(OpenSmash));
+        assert!(selection.take_dirty());
+
+        let source = include_str!("selection.rs");
+        let restore = &source[source.find("pub(crate) fn restore(").unwrap()..];
+        let restore = &restore[..restore.find("\n    }\n").unwrap()];
+        assert!(restore.find("if unnamed { self.kept.store(true, Release); }").expect("kept first")
+                < restore.find("self.choice.compare_exchange(").unwrap());
+        let runtime = include_str!("../../../runtime/quickplay/selection.rs");
+        let turn = &runtime[runtime.find("pub(super) fn worker_turn()").unwrap()..];
+        let turn = &turn[..turn.find("\n}\n").unwrap()];
+        assert!(turn.contains("let chosen = SELECTION.named()?;") && !turn.contains("SELECTION.selected()"));
+    }
+
+    /// Ruling 1330 A: a service disarmed at Main (B, a room, a change to its own account) stays
+    /// chosen and is taken up again at the next settled Main: `revoke` asks for the take-up, and
+    /// only when it cleared an armed selection while a private service is chosen.
+    #[test]
+    fn a_disarmed_service_is_taken_up_again_at_the_next_settled_main() {
+        let entry = include_str!("../../../runtime/quickplay.rs");
+        let revoke = &entry[entry.find("pub(super) fn revoke()").unwrap()..];
+        let revoke = &revoke[..revoke.find("\n}\n").unwrap()];
+        assert!(revoke.contains("let armed = SELECTED.swap(0, Ordering::AcqRel) != 0;"));
+        assert!(revoke.contains("if armed && !selection::nintendo_selected() { selection::SELECTION.request_take_up(); }"));
+        assert!(!revoke.contains("PRIVATE_BOOT"), "the fence is not touched by a disarm");
+        let switch = include_str!("../../../runtime/quickplay/switch.rs");
+        let auto = &switch[switch.find("pub(in crate::runtime) fn auto_request()").unwrap()..];
+        assert!(auto[..auto.find("\n}\n").unwrap()].contains("if !SELECTION.take_up_due() { return false; }"));
     }
 
     /// Ruling 1330 C, in the Switch-only sources: at start only "hooks not ready" reads Nintendo;

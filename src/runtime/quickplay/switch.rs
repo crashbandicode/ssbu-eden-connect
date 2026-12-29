@@ -130,6 +130,9 @@ pub(in crate::runtime) fn banner() -> Option<BannerMode> {
 /// the player's choice. Lua/UI pass or a game hook; try_lock only, never waits.
 pub(in crate::runtime) fn request() -> bool { start() }
 
+/// A switch is queued, working or opening (or the state is busy this instant). try_lock only.
+pub(in crate::runtime) fn running() -> bool { ui_state().is_none_or(|s| !s.idle()) }
+
 /// UI pass at Main: the take-up of the choice, when one is due (the stored choice at start, a
 /// private route parked for a re-arm, a sign-in of the chosen service). A request that cannot
 /// be posted now stays due. try_lock only; never waits.
