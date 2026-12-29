@@ -32,6 +32,8 @@ pub(super) fn nintendo_selected() -> bool { SELECTION.nintendo_selected() }
 /// The chosen service is not in charge: the route names another row, or the chosen private
 /// route holds no admitted visit.
 pub(super) fn needs_take_up() -> bool {
+    // An unnamed private choice has no row to take up: it waits for the player's pick.
+    if SELECTION.unnamed() { return false; }
     let chosen = SELECTION.selected();
     match super::destination() {
         Some(route) if route == chosen => chosen != ServiceId::Nintendo && !super::native_ready(),
@@ -40,8 +42,10 @@ pub(super) fn needs_take_up() -> bool {
 }
 
 /// `install`, plugin thread, before the game's own code: the stored choice and Nintendo's status.
-/// A missing or damaged file, or a row the console no longer offers: Nintendo.
-pub(super) fn read_stored() -> ServiceId {
+/// A missing or damaged file: Nintendo. A row the list does not offer now: that row (its switch
+/// holds it). `true` beside it: the file names a private choice that is no row this start, or
+/// could not be read; it is kept and, with the fence, held unnamed (Ruling 1330 C).
+pub(super) fn read_stored() -> (ServiceId, bool) {
     let enabled = EnabledServices::load(super::switch::SERVICE_LIST.as_ref());
     SELECTION.publish_offered(enabled);
     let (stored, kept) = match read_file() {
@@ -53,8 +57,14 @@ pub(super) fn read_stored() -> ServiceId {
     };
     if kept { SELECTION.keep_file(); }
     SELECTION.restore_nintendo(stored.nintendo);
-    stored.service
+    (stored.service, kept)
 }
+
+/// `install`, after the fence is up: a stored private choice that is no row this start (R1330 C).
+pub(super) fn hold_unnamed() { SELECTION.hold_unnamed(); }
+
+/// An unnamed private choice is held: `selected` reads Nintendo for it, but it is not.
+pub(in crate::runtime) fn unnamed() -> bool { SELECTION.unnamed() }
 
 /// `install`: the stored private choice is not taken at this start (the hooks are not ready,
 /// Ruling 1321-3). The file stays as it is until the player chooses in the picker.
