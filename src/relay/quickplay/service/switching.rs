@@ -1049,7 +1049,7 @@ mod tests {
         assert!(s.refuse(id, &clock), "Pando signed out: refused");
         assert!(matches!(clock.banner(11), Some(BannerMode::Refused)));
         assert!(s.settle(&clock), "Nintendo picked, already in charge");
-        assert_eq!(clock.banner(12), None, "no latched text");
+        assert!(clock.banner(12).is_none(), "no latched text");
         assert!(s.idle());
         // Pando picked again after its failed pick: a new request starts (it tries again).
         let again = s.start(3, 13, &clock).expect("a new request");

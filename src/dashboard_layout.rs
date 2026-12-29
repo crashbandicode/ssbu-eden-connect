@@ -28,6 +28,7 @@ const ROW_NAMES: [&[u8]; 10] = [b"eden_btn", b"eden_title", b"eden_field_1", b"e
 const BACKGROUND:usize = 2892;
 const BACKGROUND_SIZE:usize = 136;
 /// The message box: 256 UTF-16 units, so the approved volunteering text fits whole.
+#[cfg(any(test, target_os = "switch"))]
 pub(crate) const MESSAGE_UNITS: usize = 256;
 /// The message box is one 96-unit text pane per line, the reserve every other panel text pane
 /// has. A single pane with a 256-unit reserve (a5e5efd) was never drawn on the boot of

@@ -17,7 +17,6 @@ pub(crate) const NAME_CHARS: usize = 17;
 /// Bytes kept of an account name: RAM only, never logged or published.
 pub(crate) const NAME_BYTES: usize = 72;
 /// A row's text fits the panes' reserved 96 UTF-16 units.
-#[cfg(test)]
 pub(crate) const TEXT_UNITS: usize = 96;
 /// The message box under the rows has its own capacity: the approved volunteering text fits whole.
 pub(crate) const MESSAGE_UNITS: usize = crate::dashboard_layout::MESSAGE_UNITS;
