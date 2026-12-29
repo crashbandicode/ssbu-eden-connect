@@ -6,9 +6,9 @@ Play Super Smash Bros. Ultimate over the internet with friends: one player creat
 
 Watch: a Switch, two computers and a phone join one room by code, then fight.
 
-**[Download Smash Switch Connect 0.3.1](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.1)**
+**[Download Smash Switch Connect 0.3.2](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.2)**
 
-New in 0.3.1: an old room code is replaced while you wait, Pando sign-in needs only a phone, and matches can get a better connection through another player in your room.
+New in 0.3.2: join a room through a player when you cannot reach its creator, a simpler menu, and a list to pick your online service.
 
 ## What you need
 
@@ -23,8 +23,8 @@ New in 0.3.1: an old room code is replaced while you wait, Pando sign-in needs o
 
 1. Close Smash.
 2. Copy `libsmash_switch_connect.nro` to this folder on your SD card: `atmosphere/contents/01006A800016E000/romfs/skyline/plugins/`
-3. In Eden only: turn **Airplane Mode** off. It is on by default. [Where to find it](docs/INSTALL.md#eden-turn-off-airplane-mode).
-4. Start Smash. The title screen shows `Smash Switch Connect Ver. 0.3.1`.
+3. In Eden only: **Airplane Mode** must be off. Eden 0.3.1 and newer start with it off. [Where to find it](docs/INSTALL.md#eden-airplane-mode).
+4. Start Smash. The title screen shows `Smash Switch Connect Ver. 0.3.2`.
 
 Upgrading, or coming from Eden Connect? [Read this first](docs/INSTALL.md).
 
@@ -34,23 +34,25 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 
 | I want to | What to press | Watch |
 | --- | --- | --- |
-| **Make a room for friends** | Menu → **Room by code** → **Create room**. Read out the code. [More](docs/ROOMS.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/e6074c55a1860ed4ae9282e02f5836b51c97e5c2" autoplay muted loop playsinline controls></video><br>[Create a room](docs/media/v026-code-host.mp4)<br>Watch: the code appears. |
-| **Join a friend's room** | Menu → **Room by code** → **Room code**, type it, then **Join**. [More](docs/ROOMS.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/90a7a4dfcfe4c9a4c1c447c26c6cb024c55c1d1e" autoplay muted loop playsinline controls></video><br>[Join by code](docs/media/v026-code-join.mp4)<br>Watch: the code is typed in. |
+| **Make a room for friends** | **Connect by: Room Code** → **Create Room**. Read out the code. [More](docs/ROOMS.md) | *Clip follows* |
+| **Join a friend's room** | **Connect by: Room Code** → **Join Room**, then type the code. [More](docs/ROOMS.md) | *Clip follows* |
 | **Wait for late friends** | Stay in the waiting room. The new code is shown there. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/83d3d4d6d838316e3f93683ee2718bbb48635190" autoplay muted loop playsinline controls></video><br>[New code](docs/media/ssc-031-new-code.mp4)<br>Watch: the timer ends and a new code appears. |
-| **Change online service** | Highlight **Online** and press **L3** (click the left stick). GameCube controller: hold **X + Y**. [More](docs/ONLINE-SERVICES.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c13f407c7947f1b735225c9744b0c6b859e90812" autoplay muted loop playsinline controls></video><br>[Online button](docs/media/v021-online-count.mp4)<br>Watch: the name and player count on **Online**. |
+| **Change online service** | Highlight **Online**, press **L3** (GameCube controller: hold **X + Y**) and pick from the list. [More](docs/ONLINE-SERVICES.md) | *Clip follows* |
 | **Find a random opponent** | Pick a service, then play **Quickplay** as usual. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/de042d786757c56cedd09fbcfd6f1332bb5dca4c" autoplay muted loop playsinline controls></video><br>[Quickplay](docs/media/v021-quickplay.mp4)<br>Watch: search, match, results. |
 | **Join a public arena** | Pick a service, then open **Battle Arenas** as usual. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/935c3169a08235e66bbbda34c4007393c2e2f704" autoplay muted loop playsinline controls></video><br>[Battle Arenas](docs/media/v021-arena.mp4)<br>Watch: join an arena and fight. |
-| **Join by address instead** | Menu → **Join Eden room**, **Host Eden room** or **OpenSmash**. [More](docs/ROOMS.md#rooms-by-address) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/fa481ad6cdb8a1895226b2e9b05679aceca6dfba" autoplay muted loop playsinline controls></video><br>[Address rooms](docs/media/v020-profiles.mp4)<br>Watch: the join and host screens. |
+| **Join by address instead** | **Connect by: IP Address** → choose **Room Type** → **Create Room** or **Join Room**. [More](docs/ROOMS.md#rooms-by-address) | *Clip follows* |
 
 A room made by this plugin holds four players. You can also join a room made in Eden, which holds up to eight.
 
 Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down.
 
+Cannot reach the room's creator? A player already in the room can let you in through their connection. [How it works](docs/ROOMS.md#if-you-cannot-reach-the-creator)
+
 Each community online service keeps its own save. Your Nintendo save is not written.
 
 ## Signing in
 
-Pando and OpenSmash need an account. You sign in once, using your phone.
+Pando and OpenSmash need an account. Sign in from **Online Settings** with your phone. You stay signed in after a restart.
 **[How to sign in, step by step](docs/SIGN-IN.md)**
 
 ## Common problems
@@ -64,8 +66,10 @@ Pando and OpenSmash need an account. You sign in once, using your phone.
 | **Update required** | Everyone needs the newest version. |
 | **Room full** | Every place in the room is taken. |
 | **Room closed** | The creator left. Make a new room. |
+| **Connection lost** | Join again. |
 | **This room can't take new players anymore.** | Make a new room to add people. |
-| **No Pando account** or **No OpenSmash account** | [Sign in](docs/SIGN-IN.md) first. |
+| **No Pando account** or **No OpenSmash account** | [Sign in](docs/SIGN-IN.md), or pick another service. |
+| **The console's date is wrong. Set it in System Settings, then try again.** | Do that. |
 | **Mods don't match** | OpenSmash only pairs players who use the same mods. |
 | Pando or OpenSmash will not connect in Eden | Turn **Airplane Mode** off. |
 

@@ -2,6 +2,17 @@
 
 Earlier versions are described on their [release pages](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases).
 
+## v0.3.2
+
+- If you cannot reach a room's creator, a player already in the room passes your request on and carries your connection. The creator still decides who gets in. The new player, the creator and the player in between need 0.3.2.
+- New setting **Volunteering**, off by default. Volunteering lets you carry another room’s connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it.
+- New menu: **Connect by** Room Code or IP Address, and **Online Settings**. Rooms by address hold eight. The Email and Password fields are gone.
+- **L3** on **Online** (GameCube: hold **X + Y**) opens a list of services instead of switching one step at a time.
+- Your chosen service is remembered after a restart and never changes to Nintendo by itself.
+- Sign-in moved to **Online Settings**; the QR code shows on the main menu.
+- You stay signed in after a restart, in Eden too.
+- A wrong console date is now named in the sign-in message.
+
 ## v0.3.1
 
 - The room code now renews by itself while you wait in the lobby, and the new code is shown there.

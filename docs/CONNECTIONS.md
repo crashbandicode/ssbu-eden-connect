@@ -12,7 +12,7 @@ With a room code, one player creates a room, the others type the code, and nobod
 | Different homes, ordinary routers | Usually | Use a room code. |
 | One player uses a VPN | It did in the tests below | Use a room code. |
 | One player is on mobile data | It did in the tests below, with one carrier | Use a room code. |
-| Two strict routers ("symmetric" on one side, "symmetric" or "port-restricted" on the other) | No | Use [a room by address](ROOMS.md#rooms-by-address) with a forwarded port. |
+| Two strict routers ("symmetric" on one side, "symmetric" or "port-restricted" on the other) | Not directly. It works if a player in the room or a volunteer can reach both. | Ask a friend who can reach the creator to join first, or use [a room by address](ROOMS.md#rooms-by-address) with a forwarded port. |
 | You want to host by address and your provider shares one address between customers (carrier-grade NAT) | Friends may not be able to reach you | Use a room code, or let a friend host. |
 
 You do not need to know your router type. Try a room code first.
@@ -24,6 +24,7 @@ You do not need to know your router type. Try a room code first.
 - Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down. You cannot read or change what you carry.
 - Two players in the same house can connect directly, even when the room's creator is somewhere else.
 - When a direct path fails, gameplay can go through another member of the same room. The room creator can still carry traffic between guests who cannot connect directly.
+- A new player who cannot reach the creator can [join through a player](ROOMS.md#if-you-cannot-reach-the-creator) who is already in.
 
 ## Topologies covered
 
@@ -81,7 +82,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 
 **Not covered, or not measured**
 
-- Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT. Join/Host with a forwarded port is the way around.
+- Without a player or volunteer in between, joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
 - Port-restricted NAT on both sides was not measured.
 - The v0.2.6 table above has no 0.3.0 runs; those are in their own table.
 - The phone carrier's NAT type was not measured.

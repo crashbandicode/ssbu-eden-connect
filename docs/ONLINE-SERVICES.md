@@ -4,20 +4,36 @@ The game's **Online** button normally goes to Nintendo. This plugin can point it
 
 [Back to the main page](../README.md) · [Signing in](SIGN-IN.md)
 
-**In Eden, turn Airplane Mode off first.** While it is on, Pando and OpenSmash Online cannot connect. [Where to find it](INSTALL.md#eden-turn-off-airplane-mode)
+**In Eden, Airplane Mode must be off.** Eden 0.3.1 and newer start with it off. [Where to find it](INSTALL.md#eden-airplane-mode)
 
-## Change service
+## Pick a service
 
-| Your controller | What to do at the main menu |
+At the main menu highlight **Online** and press **L3** (click the left stick). On a GameCube controller, hold **X and Y**, nothing else, for half a second. A list opens: **A** picks, **B** cancels.
+
+*Clip follows: the service list.*
+
+| Good to know | Detail |
 | --- | --- |
-| Most controllers | Highlight **Online** and press **L3** (click the left stick). |
-| GameCube controller (no L3) | Highlight **Online** and hold **X and Y**, nothing else, for half a second. |
+| What is in the list | OpenSmash, Pando, services you added by file, and Nintendo last. |
+| The dot and words | Green **Signed in**, red **Signed out**, gray **Checking** or **Unknown**. Nintendo shows what SSC last saw. |
+| A signed-out service | You can pick it, then sign in. |
+| After a restart | Your choice is remembered. It never changes to Nintendo by itself: if the service cannot open, **Online** says why. |
 
-The order is Nintendo, Pando, OpenSmash Online. The same X + Y hold works on every controller. A GameCube pad reaches the game as L → L, R → R, Z → ZR and C-stick → right stick; it has no ZL. The hold can be [turned off](SETTINGS.md).
+The GameCube hold can be [turned off](SETTINGS.md). A GameCube pad reaches the game as L → L, R → R, Z → ZR and C-stick → right stick; it has no ZL.
 
-<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c13f407c7947f1b735225c9744b0c6b859e90812" autoplay muted loop playsinline controls></video><br>[Online button](media/v021-online-count.mp4)
+## Online Settings
 
-Watch: the name and player count on **Online** (from a Switch).
+Open the plugin's menu (**ZR**, highlight **Local Wireless**, **Left**, **A**) and choose **Online Settings**.
+
+| Row | What it does |
+| --- | --- |
+| **Selected Service** | The service **Online** uses. **A** opens the same list as **L3**. |
+| **Service** | Whose settings you are looking at. It does not change the selected service. |
+| **Sign In** / **Sign Out** | [Signing in](SIGN-IN.md). |
+| **Account** | Your account name, when known. |
+| **Region**, **Room**, **Room Code**, **Browse Rooms** | OpenSmash only, when signed in. |
+
+*Clip follows: Online Settings.*
 
 ## What the button shows
 
@@ -42,18 +58,20 @@ Quickplay then uses that service and its own save.
 
 ## OpenSmash extras
 
+In **Online Settings** with **Service: OpenSmash**.
+
 | What | How |
 | --- | --- |
-| Play only friends (private code) | While the service is Nintendo, open the plugin menu, choose **OpenSmash → Quickplay settings**, select the service, set **Solo: Private code**, choose **Enter private code**, then **Save Solo settings**. Players with the same code are matched with each other. |
+| Choose a region | **Region**: Auto, Europe, NA East or South America. |
+| Play only friends | Set **Room** to **Private** and enter the same **Room Code** as your friends. Players with that code are matched with each other. |
+| See rooms | **Browse Rooms** opens the public list, or your private lobby. |
 | Mods | OpenSmash pairs only players whose mod lists match. Otherwise the button shows **Mods don't match**. |
 
 ## Pando
 
-Pando has Quickplay and Battle Arenas: list, join, join by Arena ID and create. [Sign in](SIGN-IN.md#sign-in-to-pando) first; until you do, **L3** shows **No Pando account** and moves on.
+Pando has Quickplay and Battle Arenas: list, join, join by Arena ID and create. [Sign in](SIGN-IN.md#sign-in) first; until you do, **Online** shows **No Pando account**.
 
-<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/233a4945645fca07b4b7c7f62a6783fa084bcd9f" autoplay muted loop playsinline controls></video><br>[Pando](media/v030-pando-online.mp4)
-
-Watch: switching to Pando and its player counts on **Online**.
+*Clip follows: Pando on the Online button.*
 
 | Good to know | Detail |
 | --- | --- |

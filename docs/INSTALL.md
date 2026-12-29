@@ -16,7 +16,7 @@ On a Switch, tested with firmware [23.6.0](https://en-americas-support.nintendo.
 | Step | What to do |
 | --- | --- |
 | 1 | Close Smash. |
-| 2 | Download `libsmash_switch_connect.nro` from the [0.3.1 release page](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.1). |
+| 2 | Download `libsmash_switch_connect.nro` from the [0.3.2 release page](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.2). |
 | 3 | Copy it to the folder below. |
 | 4 | Start Smash. The title screen shows `Smash Switch Connect Ver. <version>` under the game's and ARCropolis's versions. |
 
@@ -30,6 +30,7 @@ atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libsmash_switch_conne
 | --- | --- |
 | An older Smash Switch Connect | Close Smash and replace the file. If an old copy of the plugin is still there, the old one stays active: delete it and restart. |
 | Eden Connect | Close Smash, delete `libssbu_eden_connect.nro`, then install `libsmash_switch_connect.nro`. Your last join address, join port and host port carry over. |
+| Smash Switch Connect 0.3.1 or 0.3.0 | Replace the file. The menu is new: see [Rooms](ROOMS.md) and [Signing in](SIGN-IN.md). |
 
 Keep your original settings folder in case you want to go back.
 
@@ -37,9 +38,9 @@ Keep your original settings folder in case you want to go back.
 
 Close Smash and delete the file.
 
-## Eden: turn off Airplane Mode
+## Eden: Airplane Mode
 
-It is on by default. While it is on, Pando and OpenSmash Online cannot connect.
+Eden 0.3.1 and newer start with it off; older Eden builds start with it on. While it is on, Pando and OpenSmash Online cannot connect. If you turned it on, turn it off.
 
 | Eden on | Where |
 | --- | --- |

@@ -1,6 +1,6 @@
 # Rooms
 
-A room is where you meet before a match. The easy way is a **room code**: nothing to set up on your router. You can also join **by address**.
+A room is where you meet before a match. The easy way is a **room code**: nothing to set up on your router. You can also join **by address**. **Connect by** at the top of the menu switches between the two.
 
 [Back to the main page](../README.md)
 
@@ -10,8 +10,8 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 
 | Step | What to do | Watch |
 | --- | --- | --- |
-| **Create** | Choose **Room by code → Create room**. Read out the code. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/e6074c55a1860ed4ae9282e02f5836b51c97e5c2" autoplay muted loop playsinline controls></video><br>[Create a room](media/v026-code-host.mp4)<br>Watch: the code appears. |
-| **Join** | Choose **Room by code**, type the code under **Room code**, then **Join**. Then ask to enter the host's room in the Rooms List. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/90a7a4dfcfe4c9a4c1c447c26c6cb024c55c1d1e" autoplay muted loop playsinline controls></video><br>[Join by code](media/v026-code-join.mp4)<br>Watch: the code is typed in. |
+| **Create** | **Connect by: Room Code** → **Create Room**. Read out the code. | *Clip follows* |
+| **Join** | **Join Room**, type the code. Then ask to enter the host's room in the Rooms List. | *Clip follows* |
 | **Play** | When everyone is in, the host chooses **Create a Room** in Smash. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/abfff07f7f2f1d0f6886d537ae513ca33ff83cfd" autoplay muted loop playsinline controls></video><br>[A match](media/ssc-030-local-battle.mp4)<br>Watch: a match in a room. |
 
 ## The code
@@ -27,6 +27,26 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/83d3d4d6d838316e3f93683ee2718bbb48635190" autoplay muted loop playsinline controls></video><br>[New code](media/ssc-031-new-code.mp4)
 
 Watch: the timer ends and a new code appears.
+
+## If you cannot reach the creator
+
+A player already in the room passes your request on and carries your connection. You do nothing extra: type the code as usual. The creator still decides who gets in.
+
+| Good to know | Detail |
+| --- | --- |
+| Versions | The new player, the creator and the player in between all need 0.3.2. |
+| That player leaves | You see **Connection lost**. Join again. |
+| After an Eden creator hands the room over | Joining through a player is off until the room is made again. |
+
+*Clip follows*
+
+## Volunteering
+
+**Volunteering: Off** is a row under **Connect by: Room Code**. It is off unless you turn it on.
+
+Volunteering lets you carry another room’s connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it.
+
+It works only while you are on SSC’s room screens, and takes on nothing new during your own match.
 
 ## While you wait
 
@@ -57,9 +77,9 @@ Watch: eight join a room made in Eden, then a match starts.
 
 | You have | The room is | You see |
 | --- | --- | --- |
-| SSC 0.3.1 or 0.3.0 | SSC 0.3.1, 0.3.0 or the released Eden build with rooms by code | You can play together. |
-| SSC 0.3.1 or 0.3.0 | Older | Usually **Update required**. |
-| SSC 0.2.8 | 0.3.1 or 0.3.0 | **Could not connect. Check code, version and network.** |
+| SSC 0.3.2, 0.3.1 or 0.3.0 | SSC or the Eden fork, 0.3.0 or newer | You can join directly and play together. |
+| SSC 0.3.x | Older | Usually **Update required**. |
+| SSC 0.2.8 | 0.3.x | **Could not connect. Check code, version and network.** |
 | Eden 2026.12.26 | Newer | Eden says the other player's Eden uses an incompatible direct-connection version. |
 
 SSC 0.2.x and Eden 2026.12.26 use an older protocol.
@@ -80,6 +100,7 @@ Watch: the ping above each side (simulated network).
 | An Eden creator hands the room over instead | A pause of about a second. An SSC player can become the new host. |
 | During a hand-over | Lobbies and a match in progress are not carried over. A room is handed over only once. |
 | A hand-over fails | **This room can't take new players anymore.** Create a new room to add people. |
+| The player who carries you leaves | **Connection lost**. Join again. |
 | The host leaves a local room | Communication error 2618-0006. **OK** returns to the main menu. |
 
 ## Messages when joining
@@ -89,21 +110,26 @@ Watch: the ping above each side (simulated network).
 | **Enter the 8-character room code** | The entry is not a code. Nothing is sent. |
 | **Room not found. Check code and version.** | No room under that code. Ask for the current one, and check that both have the latest version. |
 | **Could not connect. Check code, version and network.** | No host answered. Check the code first; if it is right, the two internet connections pass nothing to each other. |
-| **No direct path to a player** | The host answered but the connection could not be completed. Try a room by address with a forwarded port. |
+| **No direct path to a player** | The connection could not be completed. Ask a friend who can reach the creator to join first, or use a room by address with a forwarded port. |
 | **Room full** | All places are taken. |
 | **Update required** | Both need the same version. |
 
 ## Rooms by address
 
-Use these if a code does not work, or to play with a PC that runs OpenSmash. They need no account. In the menu, choose one of these.
+Use these if a code does not work, or to play with a PC that runs OpenSmash. They need no account. Set **Connect by: IP Address**, pick a **Room Type**, then **Create Room** or **Join Room**.
 
-| Choice | What to do | Watch |
+| Room Type | For | Port | Password |
+| --- | --- | --- | --- |
+| **Eden** | Current Eden. [Step by step](EDEN-ROOMS.md) | 24872 | Yes |
+| **OpenSmash** | A PC running OpenSmash, as a private host | 39420 | No |
+| **OpenSmash (Yuzu Room)** | The v0.5.9 Eden-compatible room client of OpenSmash | 24872 | Yes |
+
+| Step | What to do | Watch |
 | --- | --- | --- |
-| **Join Eden room** / **Host Eden room** | Set **Players** to **Eden** for current Eden, or **OpenSmash** for the v0.5.9 Eden-compatible room client. Everyone uses the same setting. [Step-by-step with clips](EDEN-ROOMS.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/fa481ad6cdb8a1895226b2e9b05679aceca6dfba" autoplay muted loop playsinline controls></video><br>[Join and host](media/v020-profiles.mp4)<br>Watch: the **Players** setting. |
-| **OpenSmash → Join private host** | On the PC choose **Host**, then create a Local Wireless room. On the plugin enter the PC's IPv4 and port (default **39420**). Ask to join in Smash. The PC host approves. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/20e6b9445e4fd02acd777842f6c7059ffedd0ed5" autoplay muted loop playsinline controls></video><br>[Join a PC](media/v020-private-join.mp4)<br>Watch: the request to the PC.<br><details><summary>Result on the PC</summary><img src="media/opensmash-pc-host-result.jpg" alt="Mario first, Meta Knight second"></details> |
-| **OpenSmash → Host for OpenSmash** | Choose a port and create a Local Wireless room. On the PC choose **Join**, enter your address and port, then ask to join in Smash. Approve the challenger. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/20bda896522eb1afe3609760528ee64f91ce75ce" autoplay muted loop playsinline controls></video><br>[Host for a PC](media/v020-private-host.mp4)<br>Watch: the challenger is approved.<br><details><summary>Result on the PC</summary><img src="media/opensmash-pc-guest-result.jpg" alt="Simon first, Link second"></details> |
+| **Create** | Check **Port** and **Password**, choose **Create**. Share the address after **Tell guests** (on your home network, **Your IP**), the port and the password. Then choose **Create a Room** in Smash and approve the challenger. | *Clip follows* |
+| **Join** | Enter **Host IP**, **Port** and **Password**, choose **Join**, then ask to join in Smash. The host approves. | *Clip follows* |
 
-*The clips in this table are from Eden (`17dd7147`, December 14, 2026). The Create and Join clips at the top are from the v0.2.6 release file, December 23, 2026; the codes on them belong to closed rooms. PC result pictures are from OpenSmash v0.5.9.*
+Rooms by address made on the console hold eight.
 
 ### Playing by address
 
@@ -122,12 +148,12 @@ Use these if a code does not work, or to play with a PC that runs OpenSmash. The
 
 | Topic | What to know |
 | --- | --- |
-| Eden-compatible room on OpenSmash for Windows | **Settings → Advanced → YUZU ROOM**, enter the server, port, nickname and optional password, select **Eden / compatible**, then **Connect & play**. Set **Players** to **OpenSmash** on the plugin. |
+| Eden-compatible room on OpenSmash for Windows | **Settings → Advanced → YUZU ROOM**, enter the server, port, nickname and optional password, select **Eden / compatible**, then **Connect & play**. On the plugin use **Room Type: OpenSmash (Yuzu Room)**. |
 | Keyboard limits | Eden-room passwords up to 32 characters. Host address: digits and periods, up to 15. Port: digits, up to 5. |
 | PC room name (namespace) | Use the default, `smash`. |
 | Places in a private host | Eight, including the host. |
 
-**Unsupported in v0.3.1**
+**Unsupported**
 
 - Battle Arenas on OpenSmash: joining through the arena list is validated on the mock and on official OpenSmash, with a match to Results. Joining by Arena ID is not validated there.
 - Idle seats: the game disconnects a seat that sends no input for inactivity. CPU Pilot v0.2.8 can drive a PC (OpenSmash) seat as well as the Switch.
