@@ -43,6 +43,11 @@ pub(super) const fn stream_wire_cost(inner: usize) -> usize {
     inner + HEADER + TAG + 28
 }
 
+/// A queued frame's charge to the queued allowance, IP and UDP included.
+const fn queued_wire_cost(inner: usize) -> usize {
+    inner + HEADER + TAG + 28
+}
+
 mod assignment;
 pub(super) mod feedback;
 mod routing;
@@ -449,6 +454,11 @@ impl Forwarding {
         }).count() < MAX_DIRECTION - reserved
     }
 
+    /// What the frames already queued will spend from the queued allowance.
+    pub(super) fn waiting(&self) -> usize {
+        self.queue.iter().map(|item| queued_wire_cost(item.header.size)).sum()
+    }
+
     fn next(&self, scope: Scope, direction: Option<u8>) -> Option<usize> {
         self.queue.iter().enumerate().filter(|(_, item)| {
             item.scope == scope.nonce && direction.is_none_or(|side| side == item.header.direction)
@@ -538,7 +548,7 @@ impl RelayCarrier {
         let size = queued.header.size;
         let frame_len = size + HEADER + TAG;
         let mut budget = queue.bytes.clone();
-        if frame_len > out.len() || !budget.spend(now_ms, frame_len + 28, FORWARD_LIMIT) {
+        if frame_len > out.len() || !budget.spend(now_ms, queued_wire_cost(size), FORWARD_LIMIT) {
             return None;
         }
         let sequence = self.tx[side].checked_add(1)?;
@@ -1614,9 +1624,10 @@ impl RelayForwarder {
     fn install_room_carrier(&mut self, carrier: Box<RelayCarrier>) -> Option<[u8; 16]> {
         let scope = carrier.scope;
         let admission = self.admission.as_deref().filter(|active| active.occupied());
-        // The tunnel occupies one existing place. Its own guest may need the
-        // remaining place for gameplay when this is also the only proved relay.
-        // Both paths are charged to the same physical stream byte windows.
+        // While the tunnel is held, only its own guest's pairs may be granted.
+        // The tunnel takes none of the room-route places, so that guest's
+        // pathless pairs can all leave it. Every path is charged to the same
+        // physical stream byte windows.
         if admission.is_some_and(|active| {
             active.tunneled_member().is_none_or(|member| !scope.endpoints.contains(&member))
         }) {
@@ -1634,7 +1645,6 @@ impl RelayForwarder {
         // carrier limit forces a replacement, retire the earliest drain.
         let full = self.room_routes.iter().flatten().count()
             + usize::from(self.current.is_some())
-            + usize::from(admission.is_some())
             >= self.room_routes.len();
         let index = self.room_routes.iter().position(|slot| {
             slot.as_ref().is_some_and(|route| route.drain.is_some() && route.scope.endpoints == scope.endpoints)

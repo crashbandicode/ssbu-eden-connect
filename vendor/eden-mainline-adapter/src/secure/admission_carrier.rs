@@ -640,12 +640,52 @@ impl Carrier {
         now: u64,
         (source, input): (SocketAddrV4, &[u8]),
         output: &mut [u8],
-        windows: &mut [Bytes; 2],
+        allowances: (&mut [Bytes; 2], Option<(&mut Bytes, usize)>),
         send_udp: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> Option<usize> {
         self.live(now).then_some(())?;
         let (_, tunnel) = self.visit.as_mut()?.tunnel.as_mut()?;
-        tunnel.forward(now, (source, input), output, windows, send_udp)
+        tunnel.forward_with(now, (source, input), output, allowances, send_udp)
+    }
+}
+
+#[cfg(test)]
+impl Carrier {
+    /// Fixture only: the visit after the creator granted its route, for the
+    /// forwarder's place tests. The carried-join fixtures prove the handshake.
+    pub(super) fn granted_for_fixture(
+        &mut self,
+        now: u64,
+        attach: [u8; 16],
+        guest: SocketAddrV4,
+        scope: Scope,
+        keys: [&[u8; 32]; 2],
+    ) -> bool {
+        let until = now + JOIN_WINDOW_MS;
+        let Some(mut tunnel) =
+            Tunnel::new(scope, [guest, self.creator], keys, (now, until), self.owner.clone())
+        else {
+            return false;
+        };
+        if !tunnel.attached(now) {
+            return false;
+        }
+        let hello = Context::fresh(1, [9; 16]);
+        self.visit = Some(Box::new(Visit {
+            nomination: 1,
+            route: [7; 16],
+            guest,
+            until,
+            hello,
+            context: hello,
+            cookie: [0; 8],
+            step: Step::Confirm,
+            last_guest: hello.packet(Message::Hello, &[1; 16]),
+            guest_sends: 1,
+            creator_sends: [0; 4],
+            tunnel: Some((attach, tunnel)),
+        }));
+        true
     }
 }
 
