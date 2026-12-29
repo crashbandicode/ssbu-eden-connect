@@ -419,7 +419,7 @@ fn a_switch_under_open_settings_keeps_the_page() {
     assert!(renew.contains("self.open_settings(false);"));
     let frame = include_str!("../runtime/dashboard.rs");
     let back = &frame[frame.find("} else if nav.page.menu().is_some() && edge&B!=0 {").unwrap()..];
-    assert!(back[..back.find("} else if").unwrap()].contains("editor::leave_page();"));
+    assert!(back[..1 + back[1..].find("} else if").unwrap()].contains("editor::leave_page();"));
     // Re-reading keeps the service shown; only opening defaults to the selected one.
     let open = &editor[editor.find("fn open_settings(&mut self, opening: bool)").unwrap()..];
     assert!(open[..open.find("\n    }\n").unwrap()].contains("_ if !opening => (),"));
