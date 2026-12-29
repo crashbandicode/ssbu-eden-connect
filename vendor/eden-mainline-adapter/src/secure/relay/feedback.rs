@@ -1725,6 +1725,82 @@ mod tests {
     }
 
     #[test]
+    fn entry_qualification_without_carrier_churn() {
+        use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
+        // When the chair is a carrier it competes with a guest. In the
+        // other layout it is an endpoint. All costs come from fresh reports.
+        for [endpoint, first] in [[CHAIR, B], [B, CHAIR]] {
+            let endpoint_index = usize::from(endpoint[0] - CHAIR[0]);
+            let first_index = usize::from(first[0] - CHAIR[0]);
+            for (sums, spare, (grant_round, carrier), check_lost) in [
+                ([(58, 61), (62, 58), (58, 59), (58, 59)], [2048; 4], (3, first), false),
+                ([(58, 61), (62, 57), (62, 57), (62, 57)], [2048; 4], (3, first), false),
+                ([(58, 61), (62, 56), (63, 56), (63, 56)], [2048; 4], (4, C), false),
+                ([(58, 61), (58, 61), (58, 61), (58, 61)], [2048, 0, 0, 0], (4, C), false),
+                ([(58, 61), (145, 144), (145, 144), (145, 144)], [2048; 4], (4, C), false),
+                ([(58, 61), (62, 58), (60, 59), (60, 59)], [2048; 4], (3, first), true),
+            ] {
+                let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+                for control in &mut controls {
+                    control.hub.set_creator_links_for_fixture();
+                    control.guest.set_creator_links_for_fixture();
+                }
+                let mut endpoints = [endpoint, A];
+                endpoints.sort_unstable();
+                let evidence = RelayRouteEvidence {
+                    roster_generation: 4, capable: 0b1111, ..Default::default()
+                };
+                for (index, (via_first, via_c)) in sums.into_iter().enumerate() {
+                    let round = index + 1;
+                    let now = round as u64 * MIN_INTERVAL_MS;
+                    let mut rtts = [
+                        [0, 185, 29, 30],
+                        [185, 0, via_first - 29, via_c - 30],
+                        [29, via_first - 29, 0, 0],
+                        [30, via_c - 30, 0, 0],
+                    ];
+                    rtts.swap(0, endpoint_index);
+                    for row in &mut rtts {
+                        row.swap(0, endpoint_index);
+                    }
+                    let samples = rtts.map(|rtts| {
+                        let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                        for (sample, rtt) in legs.iter_mut().zip(rtts) {
+                            sample.srtt_ms = rtt;
+                        }
+                        legs
+                    });
+                    let mut capacity = [2048; 4];
+                    capacity[first_index] = spare[index];
+                    assert!(pool.observe_local_route_report(samples[0], capacity[0], 0, now, now));
+                    assert!(pool.observe_creator_pair_report(samples[0], 0, now, now));
+                    for (member, control) in controls.iter_mut().enumerate() {
+                        let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+                        assert!(control.guest.seal_route_report_v2(
+                            pool.consent(), samples[member + 1], capacity[member + 1], 0, now, now, &mut wire,
+                        ).is_some());
+                        assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+                    }
+                    let decision = pool.relay_route_step(&evidence, now);
+                    if round == grant_round {
+                        let decision = decision.expect("three qualifying reports grant the selected carrier");
+                        assert_eq!((decision.action, decision.endpoints, decision.relay),
+                            (ROUTE_REQUEST_DETOUR, endpoints, carrier));
+                        let mut current = evidence;
+                        if check_lost {
+                            current.capable &= !(1 << (carrier[0] - CHAIR[0]));
+                        }
+                        let slot = pool.allocate_room_route(&current, decision, now, &mut entropy);
+                        assert_eq!(slot.is_none(), check_lost);
+                        break;
+                    }
+                    assert_eq!(decision, None, "no grant before round {grant_round} (round {round})");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn creator_pool_consent_opens_the_same_proved_stream_as_guest_consent() {
         use crate::secure::{pair_session::{PairPacket, PairSession}, pairs::Transport, relay::MAX_FRAME};
         use std::net::{Ipv4Addr, SocketAddrV4};

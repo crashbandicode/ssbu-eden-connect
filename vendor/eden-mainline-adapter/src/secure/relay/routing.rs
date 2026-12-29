@@ -141,6 +141,11 @@ struct Qualification {
 }
 
 impl Qualification {
+    fn pending(&self, now: u64) -> Option<MemberId> {
+        self.choice.filter(|_| self.reports[..self.qualifying_reports].iter()
+            .any(|stamp| (now.saturating_sub(QUALIFY_WINDOW_MS)..=now).contains(stamp)))
+    }
+
     /// `starts_detour`: the choice begins another detour. Only that waits
     /// for the latency interval; the way back to direct never does.
     fn sample(&mut self, next: LatencySample, stamp: u64, now: u64, starts_detour: bool) -> bool {
@@ -241,6 +246,19 @@ struct RankedDetour {
     jitter_measured: bool,
     spare: u16,
     stamp: u64,
+}
+
+impl RankedDetour {
+    fn useful_for(&self, direct: Cost, direct_loss: bool) -> bool {
+        let (direct_ms, detour_ms) = direct.against(self);
+        direct_loss || useful_detour(direct_ms, detour_ms)
+    }
+
+    fn within_hysteresis_of(&self, best: &Self) -> bool {
+        let cost = Cost { total: self.sum, transit: self.transit, jitter_measured: self.jitter_measured };
+        let (retained, alternative) = cost.against(best);
+        retained <= alternative.saturating_add(DIRECT_RETURN_MS)
+    }
 }
 
 impl AllocationPool {
@@ -383,18 +401,35 @@ impl AllocationPool {
         } else {
             (endpoints[1] == creator).then_some(left)
         };
-        let next_route = self.free_room_slot().filter(|_| active_slot.is_none() && !on_relay
-            && creator_guest.is_none_or(|guest| {
-                direct || on_hub && self.carried_creator_members & (1 << guest) != 0
-            }))
-            .and_then(|_| self.choose_detour(evidence, left, right, now, on_hub));
+        let can_allocate = self.free_room_slot().is_some() && active_slot.is_none() && !on_relay;
+        let next_route = (can_allocate && creator_guest.is_none_or(|guest| {
+            direct || on_hub && self.carried_creator_members & (1 << guest) != 0
+        })).then(|| self.choose_detour(evidence, left, right, now, on_hub)).flatten();
         if let Some(best) = next_route.filter(|_| on_hub) {
             // Connectivity fallback is independent of the latency switch interval.
             return Some(RelayRouteDecision {
                 action: ROUTE_REQUEST_DETOUR, endpoints, relay: best.relay, serial: 0,
             });
         }
-        let mut unknown = sample.is_none() && !on_hub;
+        let pending = self.routing.as_ref()
+            .filter(|_| !on_relay && !on_hub)
+            .and_then(|state| state.pairs[pair].pending(now));
+        let mut pending_unavailable = false;
+        let retained = pending.and_then(|id| {
+            if let Some(best) = next_route.filter(|best| best.relay == id) {
+                return Some(best);
+            }
+            let index = self.roster.members().binary_search(&id).ok()?;
+            let eligible = can_allocate && self.detour_eligible(evidence, [left, right], index, now, false);
+            if !eligible || self.detour_high_loss(left, right, index, now) {
+                pending_unavailable = true;
+                return None;
+            }
+            let route = self.detour_cost(left, right, index, now)?;
+            pending_unavailable = route.spare == 0;
+            (!pending_unavailable).then_some(route)
+        });
+        let mut unknown = sample.is_none() && !on_hub && !pending_unavailable;
         let mut healthy_return = false;
         let proposed = sample.and_then(|(direct_cost, direct_stamp)| {
             if let Some((id, serial)) = active.filter(|_| on_relay) {
@@ -420,16 +455,20 @@ impl AllocationPool {
                 };
                 Some((RelayRouteDecision { action: ROUTE_RETURN_DIRECT, endpoints, relay: id, serial }, stamp))
             } else {
-                // No carrier that can be costed in this slot is no measurement:
-                // it neither counts nor starts the run again.
-                let Some(best) = next_route else {
-                    unknown = true;
+                let best = next_route.filter(|route| route.useful_for(direct_cost, direct_loss));
+                // Revalidate the pending carrier with its own measurements.
+                // Small changes in ranking do not invalidate its observations.
+                let retained = retained.filter(|route| route.useful_for(direct_cost, direct_loss)
+                    && best.is_none_or(|best| route.within_hysteresis_of(&best)));
+                let Some(route) = retained.or(best) else {
+                    // Missing measurements are neutral. A definite loss of
+                    // eligibility or gain clears the pending qualification.
+                    unknown = next_route.is_none() && !pending_unavailable;
                     return None;
                 };
-                let (direct_ms, detour_ms) = direct_cost.against(&best);
-                (direct_loss || useful_detour(direct_ms, detour_ms)).then_some((RelayRouteDecision {
-                    action: ROUTE_REQUEST_DETOUR, endpoints, relay: best.relay, serial: 0,
-                }, direct_stamp.min(best.stamp)))
+                Some((RelayRouteDecision {
+                    action: ROUTE_REQUEST_DETOUR, endpoints, relay: route.relay, serial: 0,
+                }, direct_stamp.min(route.stamp)))
             }
         });
         let (choice, stamp) = proposed.map_or((None, now), |(choice, stamp)| (Some(choice), stamp));
@@ -559,20 +598,27 @@ impl AllocationPool {
         })
     }
 
+    fn detour_eligible(
+        &self, evidence: &RelayRouteEvidence, [left, right]: [usize; 2],
+        relay: usize, now: u64, on_hub: bool,
+    ) -> bool {
+        let id = self.roster.members()[relay];
+        let pair = pair_index(left, right);
+        relay != left && relay != right && evidence.includes(relay)
+            && !self.routing.as_ref().is_some_and(|state| state.pairs[pair].barred(relay, now))
+            && !evidence.hub_fallback(left, relay) && !evidence.hub_fallback(right, relay)
+            && (!on_hub || (id != self.roster.coordinator()
+                && evidence.direct(left, relay) && evidence.direct(right, relay)))
+            && self.allocations.iter().chain(&self.standby).flatten()
+                .filter(|allocation| allocation.scope.relay == id).count() < ROUTES_PER_RELAY
+    }
+
     fn choose_detour(
         &self, evidence: &RelayRouteEvidence, left: usize, right: usize, now: u64, on_hub: bool,
     ) -> Option<RankedDetour> {
         use std::cmp::Reverse;
-        let pair = pair_index(left, right);
-        self.roster.members().iter().enumerate().filter_map(|(relay, id)| {
-            if relay == left || relay == right || !evidence.includes(relay)
-                || self.routing.as_ref().is_some_and(|state| state.pairs[pair].barred(relay, now))
-                || on_hub && *id == self.roster.coordinator()
-                || evidence.hub_fallback(left, relay) || evidence.hub_fallback(right, relay)
-                || on_hub && (!evidence.direct(left, relay) || !evidence.direct(right, relay))
-                || self.allocations.iter().chain(&self.standby).flatten()
-                    .filter(|allocation| allocation.scope.relay == *id).count() >= ROUTES_PER_RELAY
-            {
+        (0..self.roster.members().len()).filter_map(|relay| {
+            if !self.detour_eligible(evidence, [left, right], relay, now, on_hub) {
                 return None;
             }
             let choice = self.detour_cost(left, right, relay, now)?;
