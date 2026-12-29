@@ -5,7 +5,8 @@ const FASTEST_GAIN_MS: u32 = 15;
 const GAIN_PERCENT: u32 = 20;
 const FORWARDING_COST_MS: u32 = 4;
 const DIRECT_RETURN_MS: u32 = 5;
-const QUALIFY_REPORTS: u8 = 3;
+const QUALIFY_REPORTS: usize = 3;
+const QUALIFY_WINDOW_MS: u64 = QUALIFY_REPORTS as u64 * MIN_INTERVAL_MS;
 const LATENCY_SWITCH_MS: u64 = 30_000;
 const RELAY_BAR_MS: u64 = crate::secure::timing::STEADY_WINDOW_MS;
 pub const ROUTE_REQUEST_DETOUR: u32 = 1;
@@ -77,11 +78,18 @@ fn direct_is_comparable(direct: u32, legs: u32) -> bool {
     direct <= legs.saturating_add(FORWARDING_COST_MS).saturating_add(DIRECT_RETURN_MS)
 }
 
+#[derive(Clone, Copy)]
+enum LatencySample {
+    Unknown,
+    NotBetter,
+    Better(MemberId),
+}
+
 #[derive(Clone, Copy, Default)]
 struct Qualification {
     choice: Option<MemberId>,
-    latest_report: u64,
-    qualifying_reports: u8,
+    reports: [u64; QUALIFY_REPORTS],
+    qualifying_reports: usize,
     last_switch: Option<u64>,
     /// Roster index plus one of the member carrying this pair's detour; zero for none.
     carrier: u8,
@@ -95,22 +103,41 @@ struct Qualification {
 impl Qualification {
     /// `starts_detour`: the choice begins another detour. Only that waits
     /// for the latency interval; the way back to direct never does.
-    fn sample(&mut self, next: Option<MemberId>, latest_report: u64, now: u64, starts_detour: bool) -> bool {
-        let Some(next) = next else {
-            self.choice = None;
-            self.qualifying_reports = 0;
-            return false;
+    fn sample(&mut self, next: LatencySample, stamp: u64, now: u64, starts_detour: bool) -> bool {
+        // Retain only observations in the existing three-interval window.
+        let reports = &self.reports[..self.qualifying_reports];
+        let expired = reports.partition_point(|&report| report < now.saturating_sub(QUALIFY_WINDOW_MS));
+        let latest = reports.partition_point(|&report| report <= now);
+        if expired != 0 {
+            self.reports.copy_within(expired..latest, 0);
+        }
+        self.qualifying_reports = latest - expired;
+
+        let next = match next {
+            LatencySample::Unknown => return false,
+            LatencySample::NotBetter => {
+                self.choice = None;
+                self.qualifying_reports = 0;
+                return false;
+            }
+            LatencySample::Better(next) => next,
         };
+        if now.checked_sub(stamp).is_none_or(|age| age > QUALIFY_WINDOW_MS) {
+            return false;
+        }
         if self.choice != Some(next) {
             self.choice = Some(next);
-            self.latest_report = latest_report;
-            self.qualifying_reports = 1;
-        } else if latest_report >= self.latest_report.saturating_add(MIN_INTERVAL_MS) {
-            // The stamp is the oldest of several members' rows, which refresh at
-            // different moments. One report slot counts once, however many of
-            // those rows were replaced inside it.
-            self.latest_report = latest_report;
-            self.qualifying_reports = (self.qualifying_reports + 1).min(QUALIFY_REPORTS);
+            self.qualifying_reports = 0;
+        }
+        if self.qualifying_reports == 0 || stamp >= self.reports[self.qualifying_reports - 1].saturating_add(MIN_INTERVAL_MS) {
+            // The stamp is the oldest of several rows. Changes to two rows
+            // inside the same report slot count as one observation.
+            if self.qualifying_reports == QUALIFY_REPORTS {
+                self.reports.rotate_left(1);
+                self.qualifying_reports -= 1;
+            }
+            self.reports[self.qualifying_reports] = stamp;
+            self.qualifying_reports += 1;
         }
         self.qualifying_reports == QUALIFY_REPORTS
             && (!starts_detour
@@ -289,29 +316,37 @@ impl AllocationPool {
                 action: ROUTE_REQUEST_DETOUR, endpoints, relay: best.relay, serial: 0,
             });
         }
+        let mut unknown = sample.is_none() && !on_hub;
         let mut healthy_return = false;
         let proposed = sample.and_then(|(direct_cost, direct_stamp)| {
             if let Some((id, serial)) = active.filter(|_| on_relay) {
                 let index = self.roster.members().binary_search(&id).ok()?;
                 let relay_loss = self.detour_loss_stamp(left, right, index, now);
-                let faster = self.detour_cost(left, right, index, now).and_then(|relay| {
-                    direct_is_comparable(direct_cost, relay.sum).then_some(relay.stamp)
-                });
                 (!direct_loss).then_some(())?;
+                let relay_cost = self.detour_cost(left, right, index, now);
                 // Each reason is qualified by the rows that give it. A loss
                 // counts again only when a row reporting it has advanced, so
                 // one loss report beside fresh direct reports is one sample.
                 let stamp = match relay_loss {
                     Some(loss_stamp) => direct_stamp.min(loss_stamp),
                     None => {
-                        let stamp = direct_stamp.min(faster?);
+                        unknown = relay_cost.is_none();
+                        let relay_cost = relay_cost?;
+                        let stamp = direct_stamp.min(
+                            direct_is_comparable(direct_cost, relay_cost.sum).then_some(relay_cost.stamp)?,
+                        );
                         healthy_return = true;
                         stamp
                     }
                 };
                 Some((RelayRouteDecision { action: ROUTE_RETURN_DIRECT, endpoints, relay: id, serial }, stamp))
             } else {
-                let best = next_route?;
+                // No carrier that can be costed in this slot is no measurement:
+                // it neither counts nor starts the run again.
+                let Some(best) = next_route else {
+                    unknown = true;
+                    return None;
+                };
                 (direct_loss || useful_detour(direct_cost, best.sum)).then_some((RelayRouteDecision {
                     action: ROUTE_REQUEST_DETOUR, endpoints, relay: best.relay, serial: 0,
                 }, direct_stamp.min(best.stamp)))
@@ -319,11 +354,12 @@ impl AllocationPool {
         });
         let (choice, stamp) = proposed.map_or((None, now), |(choice, stamp)| (Some(choice), stamp));
         let state = self.routing.get_or_insert_with(|| Box::new(RoutePolicy::default()));
-        let next = choice.map(|decision| if decision.action == ROUTE_RETURN_DIRECT {
-            [0; 16] // No member has the zero identity.
-        } else {
-            decision.relay
-        });
+        let next = match choice {
+            Some(decision) if decision.action == ROUTE_RETURN_DIRECT => LatencySample::Better([0; 16]),
+            Some(decision) => LatencySample::Better(decision.relay),
+            None if unknown => LatencySample::Unknown,
+            None => LatencySample::NotBetter,
+        };
         let starts_detour = choice.is_some_and(|decision| decision.action == ROUTE_REQUEST_DETOUR);
         let pair_state = &mut state.pairs[pair];
         let decided = pair_state.sample(next, stamp, now, starts_detour).then_some(choice).flatten();
@@ -361,9 +397,8 @@ impl AllocationPool {
     }
 
     pub(super) fn mutually_reported(&self, left: usize, right: usize, now: u64) -> bool {
-        let window = u64::from(QUALIFY_REPORTS) * MIN_INTERVAL_MS;
-        self.endpoint_row(left, now, window).is_some_and(|(_, row)| row.legs[right].srtt_ms != 0)
-            && self.endpoint_row(right, now, window).is_some_and(|(_, row)| row.legs[left].srtt_ms != 0)
+        self.endpoint_row(left, now, QUALIFY_WINDOW_MS).is_some_and(|(_, row)| row.legs[right].srtt_ms != 0)
+            && self.endpoint_row(right, now, QUALIFY_WINDOW_MS).is_some_and(|(_, row)| row.legs[left].srtt_ms != 0)
     }
 
     fn endpoint_row(&self, index: usize, now: u64, window: u64) -> Option<(u64, super::feedback::RouteReportV2)> {
@@ -471,7 +506,7 @@ mod tests {
         assert!(!useful_detour(30, 20));
         assert!(useful_detour(90, 26));
         assert!(direct_is_comparable(34, 26));
-        let relay = Some([3; 16]);
+        let relay = LatencySample::Better([3; 16]);
         let mut policy = Qualification::default();
         assert!(!policy.sample(relay, 0, 0, true));
         assert!(!policy.sample(relay, 0, 2_000, true));
@@ -481,12 +516,15 @@ mod tests {
         assert!(!policy.sample(relay, 6_000, 6_000, true));
         assert!(!policy.sample(relay, 8_000, 8_000, true));
         assert!(!policy.sample(relay, 10_000, 10_000, true));
-        assert!(policy.sample(relay, 10_000, 34_000, true));
+        assert!(!policy.sample(relay, 10_000, 34_000, true));
+        assert!(!policy.sample(relay, 30_000, 34_000, true));
+        assert!(!policy.sample(relay, 32_000, 34_000, true));
+        assert!(policy.sample(relay, 34_000, 34_000, true));
     }
 
     #[test]
     fn the_way_back_needs_three_reports_and_never_waits_for_the_latency_interval() {
-        let direct = Some([0; 16]);
+        let direct = LatencySample::Better([0; 16]);
         let mut policy = Qualification::default();
         policy.switched(10_000);
         assert!(!policy.sample(direct, 12_000, 12_000, false));
@@ -517,8 +555,26 @@ mod tests {
     }
 
     #[test]
+    fn unknown_is_neutral_but_expired_or_measured_worse_reports_do_not_count() {
+        let relay = LatencySample::Better([3; 16]);
+        let mut policy = Qualification::default();
+        assert!(!policy.sample(relay, 2_000, 2_000, true));
+        assert!(!policy.sample(relay, 4_000, 4_000, true));
+        assert!(!policy.sample(LatencySample::Unknown, 6_000, 6_000, true));
+        assert!(policy.sample(relay, 8_000, 8_000, true));
+        assert!(!policy.sample(LatencySample::Unknown, 9_000, 9_000, true));
+        assert!(policy.sample(relay, 10_000, 10_000, true));
+
+        assert!(!policy.sample(LatencySample::NotBetter, 12_000, 12_000, true));
+        assert!(!policy.sample(relay, 14_000, 14_000, true));
+        assert!(!policy.sample(relay, 16_000, 16_000, true));
+        assert!(policy.sample(relay, 18_000, 18_000, true));
+        assert!(!policy.sample(relay, 16_000, 16_000, true), "a future report cannot qualify");
+    }
+
+    #[test]
     fn staggered_rows_inside_one_report_slot_count_as_one_report() {
-        let relay = Some([3; 16]);
+        let relay = LatencySample::Better([3; 16]);
         let mut policy = Qualification::default();
         // Three members' rows 700 ms apart: the oldest stamp moves three times in 2 s.
         assert!(!policy.sample(relay, 0, 1_400, true));

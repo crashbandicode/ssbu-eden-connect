@@ -757,7 +757,7 @@ impl RelayForwarder {
 mod tests {
     use super::*;
     use crate::secure::{control::Grant, member_control::{ActiveMembers, Roster}, pairs::PairIdentity, seats::SeatId};
-    use std::{io, sync::{Arc, Mutex}};
+    use std::{io, net::{Ipv4Addr, SocketAddrV4}, sync::{Arc, Mutex}};
 
     const ROOM: [u8; 16] = [8; 16];
     const CHAIR: MemberId = [1; 16];
@@ -1170,6 +1170,206 @@ mod tests {
         run
     }
 
+    struct QuietLobbyLeg {
+        ends: [crate::secure::pair_session::PairSession; 2],
+        addresses: [SocketAddrV4; 2],
+        _live: Arc<()>,
+    }
+
+    impl QuietLobbyLeg {
+        fn new(member: MemberId) -> Self {
+            use crate::secure::{pair_session::{PairPacket, PairSession}, pairs::Transport};
+
+            let live = Arc::new(());
+            let identity = PairIdentity {
+                room: ROOM, pair: member, coordinator_generation: 1,
+                roster_generation: 4, members: [member, C],
+            };
+            let mut ends = identity.members.map(|own| {
+                let mut session = PairSession::new(
+                    identity, own, &[7; 32], own, 1_000, 1_000, Arc::downgrade(&live),
+                ).unwrap();
+                session.enable_route_sampling();
+                session
+            });
+            let addresses = [41, 42].map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+            let [left, right] = &mut ends;
+            let probe = left.probe(1).unwrap();
+            let answer = right.receive_probe(addresses[0], &probe, 2).unwrap().reply.unwrap();
+            let confirm = left.receive_probe(addresses[1], &answer, 3).unwrap().reply.unwrap();
+            let done = right.receive_probe(addresses[0], &confirm, 4).unwrap().reply.unwrap();
+            left.receive_probe(addresses[1], &done, 5).unwrap();
+            let (mut wire, mut plain) = ([0; 128], [0; 128]);
+            let cutover = |sender: &mut PairSession, receiver: &mut PairSession, wire: &mut [u8], plain: &mut [u8]| {
+                let n = sender.offer_direct(wire).unwrap();
+                let Some(PairPacket::AcceptedOffer(offer)) = receiver.open(Transport::Hub, &wire[..n], plain)
+                    else { panic!("lobby cutover offer declined") };
+                let n = receiver.acknowledge_direct(offer, wire).unwrap();
+                assert_eq!(sender.open(Transport::Hub, &wire[..n], plain), Some(PairPacket::DirectActive));
+            };
+            cutover(left, right, &mut wire, &mut plain);
+            cutover(right, left, &mut wire, &mut plain);
+            Self { ends, addresses, _live: live }
+        }
+
+        /// Two one-way flights at 7 ms per leg. The only sends here are
+        /// what the real pair emits from the caller's feedback turn.
+        fn feedback(&mut self, mut at: u64) {
+            use crate::secure::{pair_session::{ACK_BYTES, PairPacket, STREAM_OVERHEAD}, pairs::Transport};
+
+            for _ in 0..2 {
+                let mut frames = [[0; STREAM_OVERHEAD]; 2];
+                let sends: [bool; 2] = std::array::from_fn(|i| {
+                    let Some((dst, size)) = self.ends[i].stream_ack(&mut frames[i], at) else { return false };
+                    assert_eq!((dst, size), (self.addresses[i ^ 1], STREAM_OVERHEAD));
+                    assert!(self.ends[i].note_route_stream_dispatch(&frames[i], at));
+                    true
+                });
+                at += 7;
+                for (i, sent) in sends.into_iter().enumerate() {
+                    if sent {
+                        assert_eq!(self.ends[i ^ 1].open_at(Transport::Direct(self.addresses[i]), &frames[i], &mut [0; ACK_BYTES], at),
+                            Some(PairPacket::Stream(0)));
+                    }
+                }
+            }
+        }
+    }
+
+    type LobbyReportTrace = Vec<(u64, u16, u16)>;
+    /// The native lobby sends fewer STREAM copies than reliable one-to-one
+    /// frames. The delivery lane and its ACKs do not refresh the STREAM report.
+    fn lobby_detour(omit_one_leg: bool, idle_carrier: bool) -> (Option<u64>, LobbyReportTrace) {
+        use crate::secure::pair_delivery::Delivery;
+        use super::super::{route_sample::StreamCarrier, RelayRouteEvidence, ROUTE_REQUEST_DETOUR, TICK_MS};
+
+        const ONE_WAY_MS: u64 = 45;
+        // Four copies in two seconds, with nonuniform gaps up to one second.
+        const STREAM_AT: [u64; 4] = [11, 213, 559, 1559];
+        // Thirteen reliable one-to-one sends in five seconds.
+        const DATA_AT: [u64; 13] = [67, 308, 490, 710, 922, 1175, 1518, 2041, 2501, 2780, 3470, 3770, 4470];
+
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let mut idle = idle_carrier.then(|| [A, B].map(QuietLobbyLeg::new));
+        let capable = if idle_carrier { 0b1111 } else { 0b111 };
+        let evidence = RelayRouteEvidence { roster_generation: 4, capable, ..Default::default() };
+        let mut ends: [StreamEnd; 2] = std::array::from_fn(|_| {
+            let mut state = crate::secure::pair_stream::StreamState::default();
+            state.enable_route_sampling();
+            StreamEnd { state, relay: Default::default(), last_direct: None }
+        });
+        let mut data = [Delivery::new(), Delivery::new()];
+        let mut reliable = Vec::<(u64, usize, u64, bool)>::new();
+        let mut flights: Vec<Flight> = Vec::new();
+        let mut report_trace = Vec::new();
+
+        for now in 0..=10_000 {
+            reliable.retain(|&(at, to, sequence, ack)| {
+                if at != now { return true; }
+                if ack {
+                    assert!(data[to].acknowledge(sequence));
+                } else {
+                    assert!(data[to].receive(sequence, true));
+                }
+                false
+            });
+            let (due, rest): (Vec<_>, Vec<_>) = flights.drain(..).partition(|flight| flight.at == now);
+            flights = rest;
+            for flight in due {
+                let end = &mut ends[flight.to];
+                assert!(end.state.accepts(flight.sequence));
+                end.state.commit_receive(flight.sequence, StreamCarrier::Direct, Some(now));
+                end.state.direct.received(flight.sequence, flight.ackable, flight.ack, Some(now));
+            }
+            for (side, (end, lane)) in ends.iter_mut().zip(&mut data).enumerate() {
+                let phase = now.saturating_sub(side as u64 * 43);
+                if now >= side as u64 * 43 && DATA_AT.contains(&(phase % 5_000)) {
+                    let sequence = lane.sent_through() + 1;
+                    let frame = lane.reserve_direct(1).unwrap();
+                    lane.sent(sequence, Some(frame));
+                    reliable.push((now + ONE_WAY_MS, side ^ 1, sequence, false));
+                }
+                if let Some(ack) = lane.pending_ack() {
+                    lane.ack_emitted();
+                    reliable.push((now + ONE_WAY_MS, side ^ 1, ack, true));
+                }
+                if now >= side as u64 * 43 && STREAM_AT.contains(&(phase % 2_000)) {
+                    stream_send(end, &mut flights, side ^ 1, (true, false, true), (now, ONE_WAY_MS));
+                } else if end.state.direct.ack_due()
+                    && end.last_direct.is_none_or(|last| now - last >= TICK_MS)
+                {
+                    stream_send(end, &mut flights, side ^ 1, (false, false, true), (now, ONE_WAY_MS));
+                }
+            }
+            if now != 0 && now.is_multiple_of(MIN_INTERVAL_MS) {
+                let mut chair = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                // In the idle carrier arm the game's creator is not a
+                // useful shortcut. Only C's two quiet legs can cut 90 ms.
+                let chair_rtt = if idle_carrier { 80 } else { 14 };
+                chair[1].srtt_ms = chair_rtt;
+                chair[2].srtt_ms = chair_rtt;
+                assert!(pool.observe_local_route_report(chair, 2_048, 0, now, now));
+                if let Some(idle) = &mut idle {
+                    for leg in idle.iter_mut() { leg.feedback(now - 100); }
+                }
+                for (side, (control, end)) in controls.iter_mut().zip(&ends).enumerate() {
+                    let sample = end.state.sample(now).expect("lobby copies have current stream ACKs");
+                    assert!(sample.leg.cost(sample.mean_ack_delay_ms).is_some(), "known ACK delay at {now}");
+                    let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                    // A partial report from B has an unknown A-B leg for one
+                    // interval. All lobby traffic continues in this arm too.
+                    if !(omit_one_leg && side == 1 && now == 6_000) {
+                        legs[2 - side] = sample.leg;
+                    }
+                    if let Some(leg) = idle.as_ref().and_then(|idle| idle[side].ends[0].relay_stream_sample(now)) {
+                        legs[3] = leg.leg;
+                    }
+                    report_trace.push((now, legs[2 - side].srtt_ms, sample.mean_ack_delay_ms));
+                    let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+                    assert!(control.guest.seal_route_report_v2(
+                        pool.consent(), legs, 2_048, sample.mean_ack_delay_ms,
+                        sample.sampled_at_ms, now, &mut wire,
+                    ).is_some());
+                    assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+                }
+                if let Some(idle) = &idle {
+                    let samples = idle.each_ref().map(|leg| leg.ends[1].relay_stream_sample(now));
+                    if let [Some(a), Some(b)] = samples {
+                        let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                        legs[1] = a.leg;
+                        legs[2] = b.leg;
+                        let control = &mut controls[2];
+                        let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+                        assert!(control.guest.seal_route_report_v2(
+                            pool.consent(), legs, 2_048, 0, a.sampled_at_ms.max(b.sampled_at_ms), now, &mut wire,
+                        ).is_some());
+                        assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+                    }
+                }
+            }
+            if let Some(detour) = pool.relay_route_step(&evidence, now) {
+                let carrier = if idle_carrier { C } else { CHAIR };
+                assert_eq!((detour.action, detour.endpoints, detour.relay), (ROUTE_REQUEST_DETOUR, ENDPOINTS, carrier));
+                assert!(data.iter().all(|lane| !lane.full()));
+                return (Some(now), report_trace);
+            }
+        }
+        (None, report_trace)
+    }
+
+    #[test]
+    fn a_lobby_detours_with_one_unknown_report() {
+        let steady = lobby_detour(false, false);
+        assert_eq!(steady.0, Some(6_000), "{:?}", steady.1);
+        let missing = lobby_detour(true, false);
+        assert_eq!(missing.0, Some(8_000), "{:?}", missing.1);
+    }
+
+    #[test]
+    fn a_lobby_can_detour_through_an_idle_member() {
+        let run = lobby_detour(true, true);
+        assert_eq!(run.0, Some(8_000), "{:?}", run.1);
+    }
     /// The detour starts in the first seconds; the direct path changes here.
     const HEAL_AT: u64 = 16_000;
 
@@ -1220,6 +1420,37 @@ mod tests {
         assert_eq!(leg.cost(10), Some(1));
         assert_eq!(leg.cost(4), Some(6));
         assert_eq!(leg.cost(MAX_ACK_DELAY_MS + 1), None, "an implausible delay is still no cost");
+    }
+
+    #[test]
+    fn a_report_slot_without_a_carrier_leg_neither_counts_nor_restarts_the_run() {
+        use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let evidence = RelayRouteEvidence {
+            roster_generation: 4, capable: 0b1111, ..RelayRouteEvidence::default()
+        };
+        // By roster index (chair 0, A 1, B 2, C 3): A-B is slow, both reach C fast.
+        let path = [[0, 0, 0, 0], [0, 0, 90, 10], [0, 90, 0, 12], [0, 10, 12, 0]];
+        let mut decided = Vec::new();
+        for slot in 1..=4u64 {
+            let now = slot * MIN_INTERVAL_MS;
+            for (index, control) in controls.iter_mut().enumerate() {
+                let own = index + 1;
+                let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                for (other, &rtt) in path[own].iter().enumerate() {
+                    // In the second slot A has no sample of its leg to C.
+                    if rtt != 0 && (slot, own, other) != (2, 1, 3) { legs[other].srtt_ms = rtt; }
+                }
+                let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+                assert_eq!(control.guest.seal_route_report_v2(
+                    pool.consent(), legs, 2_048, 0, now, now, &mut wire,
+                ), Some(wire.len()));
+                assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+            }
+            decided.push(pool.relay_route_step(&evidence, now).map(|decision| (decision.action, decision.relay)));
+        }
+        // Three reports with the carrier measured, the unmeasured slot between them.
+        assert_eq!(decided, [None, None, None, Some((ROUTE_REQUEST_DETOUR, C))]);
     }
 
     #[test]
@@ -1399,6 +1630,8 @@ mod tests {
 
         let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
         let [guest, carrier, ..] = controls.as_mut_slice() else { unreachable!() };
+        guest.hub.set_creator_links_for_fixture();
+        guest.guest.set_creator_links_for_fixture();
         let roster = pool.roster;
         let live = Arc::new(());
         let make_pair = |members: [MemberId; 2], nonce| {

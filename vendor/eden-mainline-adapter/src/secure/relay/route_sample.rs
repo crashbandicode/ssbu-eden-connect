@@ -170,9 +170,8 @@ impl RouteSamples {
         true
     }
 
-    /// A probe's sample is live for one report interval, and a report without
-    /// the leg starts the chair's count again. The probe therefore goes one
-    /// ACK wait early: the next sample is there before the last one ends.
+    /// A sample is live for one report interval. Send a probe one ACK wait
+    /// early to leave time for the next sample before the last one expires.
     pub fn probe_due(&self, now: u64) -> bool {
         self.last_dispatched_at.is_none_or(|last| {
             now.checked_sub(last).is_some_and(|elapsed| elapsed >= MIN_INTERVAL_MS - ACK_WAIT_MS)

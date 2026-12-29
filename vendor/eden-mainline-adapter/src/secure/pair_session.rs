@@ -870,12 +870,12 @@ impl PairSession {
             StreamSend::PendingAck
         } else if self.stream_in_hold(now_ms) {
             StreamSend::Probe
-        } else if self.pending_term.is_none() && self.stream.state.room_detour
+        } else if self.pending_term.is_none()
             && self.stream_route_live() && self.transport.both_direct()
             && self.stream.state.direct.sampled_probe_due(now_ms)
         {
-            // While a room grant carries data, keep refreshing the proved
-            // direct path with the existing bounded probe and ACK frames.
+            // Only negotiated sampling has a probe slot. A quiet proved leg
+            // supplies timing even without gameplay or an active room grant.
             StreamSend::Probe
         } else if self.stream.state.direct.ack_due() {
             StreamSend::Ack
@@ -1735,6 +1735,120 @@ mod tests {
         assert!(a.next_relay().is_none());
     }
 
+    #[test]
+    fn unanswered_idle_probes_do_not_hold_or_end_a_direct_route() {
+        use crate::secure::relay::feedback::MIN_INTERVAL_MS;
+
+        let (mut a, _b, _live, [_, right]) = direct_pair();
+        a.enable_route_sampling();
+        let mut wire = [0; STREAM_OVERHEAD];
+        let start = 10;
+        let interval = MIN_INTERVAL_MS - crate::secure::timing::ACK_WAIT_MS;
+        for now in start..start + 4 * interval {
+            let frame = a.stream_ack(&mut wire, now);
+            if (now - start).is_multiple_of(interval) {
+                assert_eq!(frame, Some((right, STREAM_OVERHEAD)), "probe at {now}");
+                assert_eq!(wire[7], STREAM_PROBE);
+                assert!(a.note_route_stream_dispatch(&wire, now));
+            } else {
+                assert!(frame.is_none(), "unanswered probe sent again at {now}");
+            }
+            assert!(!a.stream_stalled(now));
+            assert_eq!(a.stream_holds(), 0);
+            assert!(a.relay_stream_sample(now).is_none());
+        }
+    }
+
+    #[test]
+    fn idle_timing_requires_a_proved_and_committed_direct_route_with_sampling() {
+        let (mut a, mut b, _live) = pair();
+        a.enable_route_sampling();
+        let mut wire = [0; 128];
+        assert!(a.stream_ack(&mut wire, 0).is_none(), "hub has no timing probe");
+        let [left, right] = [7, 8].map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let hello = a.probe(1).unwrap();
+        let answer = b.receive_probe(left, &hello, 2).unwrap().reply.unwrap();
+        let confirm = a.receive_probe(right, &answer, 3).unwrap().reply.unwrap();
+        let confirmed = b.receive_probe(left, &confirm, 4).unwrap().reply.unwrap();
+        assert_eq!(a.receive_probe(right, &confirmed, 5).unwrap().established, Some(right));
+        assert!(a.stream_ack(&mut wire, 6).is_none(), "proof alone has no timing probe");
+        let mut plain = [0; 128];
+        install_direct_for_rtt(&mut a, &mut b, &mut wire, &mut plain);
+        install_direct_for_rtt(&mut b, &mut a, &mut wire, &mut plain);
+        assert!(b.stream_ack(&mut wire, 7).is_none(), "old peer has no timing probe");
+        assert_eq!(a.stream_ack(&mut wire, 7), Some((right, STREAM_OVERHEAD)));
+        a.end_direct();
+        assert!(a.stream_ack(&mut wire, 10_000).is_none(), "ended leg has no timing probe");
+    }
+
+    #[test]
+    fn idle_probe_uses_one_empty_ack_and_gameplay_takes_over_timing() {
+        use crate::secure::relay::feedback::MIN_INTERVAL_MS;
+
+        let (mut a, mut b, _live, [left, right]) = direct_pair();
+        a.enable_route_sampling();
+        b.enable_route_sampling();
+        let mut wire = [0; 128];
+        let mut plain = [0; 128];
+        // B already sends gameplay and therefore only answers A's probe.
+        let (_, len) = b.seal_stream(b"game", &mut wire, 10).unwrap();
+        assert!(b.note_route_stream_dispatch(&wire[..len], 10));
+        assert_eq!(a.open_at(Transport::Direct(right), &wire[..len], &mut plain, 17), Some(PairPacket::Stream(4)));
+        assert_eq!(a.stream_ack(&mut wire, 18), Some((right, STREAM_OVERHEAD)));
+        assert_eq!(wire[7], STREAM_PROBE);
+        assert!(a.note_route_stream_dispatch(&wire[..STREAM_OVERHEAD], 18));
+        assert_eq!(b.open_at(Transport::Direct(left), &wire[..STREAM_OVERHEAD], &mut plain, 25), Some(PairPacket::Stream(0)));
+        assert_eq!(b.stream_ack(&mut wire, 25), Some((left, STREAM_OVERHEAD)));
+        assert_eq!(wire[7], 0);
+        assert!(b.note_route_stream_dispatch(&wire[..STREAM_OVERHEAD], 25));
+        assert!(b.stream_ack(&mut wire, 26).is_none());
+        assert_eq!(a.open_at(Transport::Direct(right), &wire[..STREAM_OVERHEAD], &mut plain, 32), Some(PairPacket::Stream(0)));
+        assert_eq!(a.relay_stream_sample(32).unwrap().leg.srtt_ms, 14);
+
+        // No pacing debt from the probe blocks real data. Continuous copies
+        // and their covering feedback supply timing, with no new probes.
+        let mut copy_at = 33;
+        while copy_at < 3 * MIN_INTERVAL_MS {
+            let (target, len) = a.seal_stream(b"game", &mut wire, copy_at).unwrap();
+            assert_eq!((target, len, wire[7]), (right, STREAM_OVERHEAD + 4, 0));
+            assert!(a.note_route_stream_dispatch(&wire[..len], copy_at));
+            assert_eq!(b.open_at(Transport::Direct(left), &wire[..len], &mut plain, copy_at + 7), Some(PairPacket::Stream(4)));
+            let (target, len) = b.seal_stream(b"game", &mut wire, copy_at + 7).unwrap();
+            assert_eq!((target, len, wire[7]), (left, STREAM_OVERHEAD + 4, 0));
+            assert!(b.note_route_stream_dispatch(&wire[..len], copy_at + 7));
+            assert_eq!(a.open_at(Transport::Direct(right), &wire[..len], &mut plain, copy_at + 14), Some(PairPacket::Stream(4)));
+            assert!(a.stream_ack(&mut wire, copy_at + 15).is_none());
+            assert!(b.stream_ack(&mut wire, copy_at + 15).is_none());
+            copy_at += 4 * TICK_MS;
+        }
+        assert!(a.relay_stream_sample(copy_at).is_some());
+        assert_eq!(a.stream_holds(), 0);
+    }
+    #[test]
+    fn a_peer_without_room_routing_answers_the_idle_probe_and_never_starts_one() {
+        use crate::secure::relay::feedback::MIN_INTERVAL_MS;
+
+        let (mut a, mut old, _live, [left, right]) = direct_pair();
+        a.enable_route_sampling();
+        let start = 10;
+        let mut wire = [0; STREAM_OVERHEAD];
+        let mut plain = [0; ACK_BYTES];
+        assert_eq!(a.stream_ack(&mut wire, start), Some((right, STREAM_OVERHEAD)));
+        assert_eq!(wire[7], STREAM_PROBE);
+        assert!(a.note_route_stream_dispatch(&wire, start));
+        assert_eq!(old.open_at(Transport::Direct(left), &wire, &mut plain, start + 7), Some(PairPacket::Stream(0)));
+        assert_eq!(old.stream_ack(&mut wire, start + 7), Some((left, STREAM_OVERHEAD)));
+        assert_eq!(wire[7], 0);
+        assert_eq!(a.open_at(Transport::Direct(right), &wire, &mut plain, start + 14), Some(PairPacket::Stream(0)));
+        assert_eq!(a.relay_stream_sample(start + 14).unwrap().leg.srtt_ms, 14);
+        for now in start + 8..start + 2 * MIN_INTERVAL_MS {
+            assert!(old.stream_ack(&mut wire, now).is_none(), "old peer sent another frame at {now}");
+            assert!(!old.stream_stalled(now));
+            assert!(!a.stream_stalled(now));
+        }
+        assert_eq!((a.stream_holds(), old.stream_holds()), (0, 0));
+        assert!(old.transport.both_direct() && a.transport.both_direct());
+    }
     #[test]
     fn a_probe_on_a_timed_lane_is_answered_inside_the_feedback_spacing() {
         let (mut a, mut b, _live, [left, right]) = direct_pair();
