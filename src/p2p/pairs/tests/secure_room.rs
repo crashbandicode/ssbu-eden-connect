@@ -46,7 +46,7 @@ impl DatagramSocket for GuestSocket {
     fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> { Ok(None) }
 }
 
-const UTC: u64 = 24 * 3600 + 900;
+pub(super) const UTC: u64 = 24 * 3600 + 900;
 
 /// The real host of a `Room::secure` and its creator's voter.
 pub(super) struct Secure {
@@ -83,6 +83,16 @@ impl Room {
     }
 
     pub(super) fn secure_with_routing(guests: u8, apart: &[(usize, usize)], routing: u8) -> Self {
+        Self::secure_with_links(guests, apart, routing, 0)
+    }
+
+    /// Ruling 1250 Goal A: as `secure_with_routing`; the host and the guests in `creator` also
+    /// enable creator links (bit 3), and every guest knows where its room connection reaches the host.
+    pub(super) fn secure_with_creator_links(guests: u8, routing: u8, creator: u8) -> Self {
+        Self::secure_with_links(guests, &[], routing, creator)
+    }
+
+    fn secure_with_links(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8) -> Self {
         let sent: Sent = Arc::default();
         let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
         let referral = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003);
@@ -93,6 +103,7 @@ impl Room {
         let invite = Workspace::allocate().unwrap().derive(&code, 24).unwrap();
         let mut worker = SecureRendezvous::new_host_with_policy(dht, (4, Default::default()), code, None, UTC, 0, &mut crypto).unwrap();
         if routing != 0 { assert!(worker.enable_room_routing()); }
+        if creator != 0 { assert!(worker.enable_creator_links(true)); }
         let scope = worker.certification_genesis_room().unwrap();
         let mut chair = Voter::new(scope, [1; 16], &mut crypto).unwrap();
         let genesis = AuthorityRoster::new(scope, 1, &[chair.identity()]).unwrap();
@@ -141,6 +152,7 @@ impl Room {
                 let mut guest = SecureRendezvous::new(dht, Side::Guest, RoomCode::parse([b'2'; 8]).unwrap(), None, UTC, now, &mut crypto).unwrap();
                 guest.require_grant();
                 assert!(guest.enable_room_routing());
+                if creator & (1 << (number - 1)) != 0 { assert!(guest.enable_creator_links(true)); }
                 let mut complete = None;
                 for _ in 0..100 {
                     guest.tick(UTC, now, &mut crypto).unwrap();
@@ -202,7 +214,9 @@ impl Room {
             let address = Ipv4Addr::new(10, 0, 0, 1 + number);
             let id = room.hub.seated(seat.get(), socket, address, worker.take_seat_control(seat, now).unwrap()).unwrap();
             room.seats.push(seat.get());
-            room.members.push(Member { id, socket, room: address, pairs: Pairs::new(admitted.take_member_control().unwrap()), got: Vec::new() });
+            let mut pairs = Pairs::new(admitted.take_member_control().unwrap());
+            pairs.set_host(room.host_socket);
+            room.members.push(Member { id, socket, room: address, pairs, got: Vec::new() });
             room.announce();
         }
         assert_eq!(room.hub.enrolled(), usize::from(guests));

@@ -56,7 +56,10 @@ pub(crate) mod standby;
 mod private;
 /// R828 ACK-path trace: counters and lines only, read by no decision.
 mod ack_trace;
+/// Ruling 1250 Goal A: the creator's own pair links.
+mod own;
 use ack_trace::{bump, AckTrace, StreamTrace};
+use own::Own;
 use private::Private;
 use retain::{Keep, Leg, Owner, Stage, BOUNDED};
 pub(crate) use retain::Carrier;
@@ -475,11 +478,13 @@ pub(crate) struct Hub {
     /// The coordinator's part in participant relaying (DESIGN F): the allocation pool and
     /// consent snapshot from step S3. None until then; the coordinator itself never relays.
     participant: Option<Box<Participant>>,
+    /// Ruling 1250 Goal A: the creator's own links to the members that agreed creator links.
+    own: Option<Box<Own>>,
 }
 
 impl Hub {
     pub(crate) fn new() -> Self {
-        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, declined: None, majority_lost: 0, proof: None, taken: None, activated: false, departed: Vec::new(), participant: None }
+        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, declined: None, majority_lost: 0, proof: None, taken: None, activated: false, departed: Vec::new(), participant: None, own: None }
     }
 
     /// Why the last hand-over that the members were ready for began nothing, and how many
@@ -2195,6 +2200,7 @@ impl Link {
         }
         true
     }
+
     /// Test seats only: this link's direct path is the one the seat drops.
     #[cfg(feature = "test-block-direct")]
     fn blocked(&self, peer: Option<Ipv4Addr>) -> bool { peer.is_some() && self.address == peer }
@@ -2532,6 +2538,9 @@ pub(crate) struct Pairs {
     /// Ruling 1002 C6: the copies to the creator and to members without a link, and the
     /// broadcasts sent once through the hub.
     stream: StreamTrace,
+    /// Ruling 1250 Goal A: the room connection's remote address, the only candidate of this
+    /// guest's link to the creator. None: such a link stays on the hub path.
+    host: Option<SocketAddrV4>,
     /// Test seats only (feature `test-block-direct`, Ruling 799): the room address of the
     /// member whose direct path this guest drops.
     #[cfg(feature = "test-block-direct")]
@@ -2898,8 +2907,12 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), #[cfg(feature = "test-block-direct")] blocked: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), host: None, #[cfg(feature = "test-block-direct")] blocked: None }
     }
+
+    /// Ruling 1250 Goal A: where this guest's room connection reaches the creator.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn set_host(&mut self, host: SocketAddrV4) { self.host = Some(host); }
 
     /// Test seats only (feature `test-block-direct`): drop the direct path to the member at
     /// room address `peer`, chosen when the seat's links start.
@@ -4875,7 +4888,12 @@ mod tests {
         late: Vec<(u64, usize, SocketAddrV4, Vec<u8>)>,
         /// The lag's own pseudo-random state.
         dice: u32,
+        /// Ruling 1250 Goal A: where the guests' room connections reach the host's socket.
+        host_socket: SocketAddrV4,
     }
+
+    /// The host as the sender of what `carry` carries (its own links' frames and datagrams).
+    const CREATOR: usize = usize::MAX;
 
     /// Entropy for a test's recovery probes: never the same bytes twice in a thread.
     fn noise(bytes: &mut [u8]) -> bool {
@@ -4910,6 +4928,7 @@ mod tests {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
                 topology: None, recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(), lag: 0, jitter: 0, loss: 0, late: Vec::new(), dice: 0x2545_f491,
+                host_socket: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 200), 4_000),
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == capacity));
@@ -4975,7 +4994,7 @@ mod tests {
 
         fn announce(&mut self) -> Announced {
             let (mut seed, mut messages, mut mute, mut retired) = (self.seed, Vec::new(), self.mute, Vec::new());
-            let done = self.hub.announce(&crate::reliable::Budget::default(), Some(self.generation), HOST, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |to, message| {
+            let mut send = |to: &Id, message: Option<&[u8]>| {
                 let taken = match &mut mute {
                     Some((member, left)) if *member == *to => {
                         let taken = *left > 0;
@@ -4988,7 +5007,10 @@ mod tests {
                     Some(message) if taken => { messages.push((*to, message.to_vec())); true }
                     _ => { retired.push(*to); false }
                 }
-            });
+            };
+            let done = self.hub.announce(&crate::reliable::Budget::default(), Some(self.generation), HOST, &mut |bytes| { fill(&mut seed, bytes); true }, &mut send);
+            // Ruling 1250 Goal A: the creator's own introductions follow on the same pass.
+            self.hub.own_introductions(self.now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut send);
             (self.seed, self.mute) = (seed, mute);
             self.retired.extend(retired);
             for (to, message) in messages {
@@ -5016,18 +5038,56 @@ mod tests {
         }
 
         /// Carries what `from` sent: frames for the host to forward, and direct datagrams.
+        /// The identity and socket of `from` (a member's index, or `CREATOR`).
+        fn origin(&self, from: usize) -> (Id, SocketAddrV4) {
+            if from == CREATOR { (self.hub.creator.unwrap_or_default(), self.host_socket) } else { (self.members[from].id, self.members[from].socket) }
+        }
+
+        /// A direct datagram from `socket` lands on `to`'s socket and is read on its pass:
+        /// the receiver and what it sent in answer.
+        fn arrive(&mut self, socket: SocketAddrV4, to: SocketAddrV4, frame: &[u8]) -> Option<(usize, Vec<Wire>)> {
+            let (now, mut replies) = (self.now, Vec::new());
+            if to == self.host_socket {
+                let inbox = self.hub.own_inbox()?;
+                self.direct += 1;
+                assert!(inbox.offer(socket, frame));
+                while let Some(got) = self.hub.own_direct(now, &mut noise, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec) {
+                    self.host_got.push(got);
+                }
+                return Some((CREATOR, replies));
+            }
+            let index = self.members.iter().position(|member| member.socket == to)?;
+            self.direct += 1;
+            let member = &mut self.members[index];
+            assert!(member.pairs.inbox().offer(socket, frame));
+            while let Some(got) = member.pairs.direct(now, &mut noise, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec) {
+                member.got.push(got);
+            }
+            Some((index, replies))
+        }
+
         fn carry(&mut self, from: usize, sent: Vec<Wire>) -> Vec<(usize, Vec<Wire>)> {
-            let (id, socket) = (self.members[from].id, self.members[from].socket);
+            let (id, socket) = self.origin(from);
             let mut next = Vec::new();
             for sent in sent {
                 let mut replies = Vec::new();
                 match sent {
                     Wire::Host(frame) => { self.hub.heard(&id, &frame); }
                     Wire::Room(packet) => self.routed(from, packet),
+                    // A member's pair frame for the creator itself: its own end opens it.
+                    Wire::Hub(to, frame) if from != CREATOR && self.hub.creator == Some(to) => {
+                        self.forwarded += 1;
+                        let now = self.now;
+                        let got = self.hub.own_relayed(&id, &frame, now, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec);
+                        self.host_got.extend(got);
+                        next.push((CREATOR, replies));
+                    }
                     Wire::Hub(to, frame) => {
                         self.forwarded += 1;
                         let Some(index) = self.members.iter().position(|member| member.id == to) else { continue };
-                        if matches!(wire_view::classify(&frame), Some(wire_view::FrameView::Pair(view)) if view.kind == wire_view::PairKind::Stream) {
+                        if from == CREATOR {
+                            // The creator's own frame: nothing for the server to observe.
+                        } else if matches!(wire_view::classify(&frame), Some(wire_view::FrameView::Pair(view)) if view.kind == wire_view::PairKind::Stream) {
                             if !self.hub.forward_chair(&id, &to, &frame, &mut || true) { continue; }
                         } else {
                             self.hub.carried(&id, &to, &frame);
@@ -5041,7 +5101,8 @@ mod tests {
                     Wire::Direct(to, frame) => {
                         // The core's check datagram: its probe length and reachability magic.
                         if frame.len() == PROBE_LEN && frame.starts_with(b"EDMP\x03") { self.checks += 1; }
-                        let Some(index) = self.members.iter().position(|member| member.socket == to).filter(|_| self.reach && !self.apart.contains(&(socket, to))) else { continue };
+                        let known = to == self.host_socket || self.members.iter().any(|member| member.socket == to);
+                        if !known || !self.reach || self.apart.contains(&(socket, to)) { continue; }
                         if let Some(skip) = self.skip {
                             self.skip = skip.checked_sub(1);
                             if skip == 0 { continue; }
@@ -5057,13 +5118,7 @@ mod tests {
                             self.late.push((at, from, to, frame));
                             continue;
                         }
-                        self.direct += 1;
-                        let (now, member) = (self.now, &mut self.members[index]);
-                        assert!(member.pairs.inbox().offer(socket, &frame));
-                        while let Some(got) = member.pairs.direct(now, &mut noise, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec) {
-                            member.got.push(got);
-                        }
-                        next.push((index, replies));
+                        next.extend(self.arrive(socket, to, &frame));
                     }
                 }
             }
@@ -5119,16 +5174,22 @@ mod tests {
             let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late).into_iter().partition(|(at, ..)| *at <= now);
             self.late = rest;
             for (_, from, to, frame) in due {
-                let socket = self.members[from].socket;
-                let Some(index) = self.members.iter().position(|member| member.socket == to) else { continue };
-                self.direct += 1;
-                let (mut replies, member) = (Vec::new(), &mut self.members[index]);
-                assert!(member.pairs.inbox().offer(socket, &frame));
-                while let Some(got) = member.pairs.direct(now, &mut noise, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec) {
-                    member.got.push(got);
-                }
+                let (_, socket) = self.origin(from);
+                let Some((index, replies)) = self.arrive(socket, to, &frame) else { continue };
                 self.deliver(index, replies);
             }
+        }
+
+        /// The host's own worker turn for its creator links (Ruling 1250 Goal A). Whether it
+        /// had nothing to send; a hub without creator links has no turn.
+        fn host_turn(&mut self) -> bool {
+            if self.hub.own.is_none() { return true; }
+            let (now, mut sent) = (self.now, Vec::new());
+            self.hub.own_tick(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            self.hub.own_recover(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            let quiet = sent.is_empty();
+            self.deliver(CREATOR, sent);
+            quiet
         }
 
         /// Every member's worker pass at this moment. Whether none had anything to send.
@@ -5136,6 +5197,7 @@ mod tests {
             self.land();
             let mut quiet = true;
             for index in 0..self.members.len() { quiet &= self.turn(index); }
+            quiet &= self.host_turn();
             quiet
         }
 
@@ -5202,7 +5264,7 @@ mod tests {
         fn routed(&mut self, from: usize, packet: Vec<u8>) {
             let route = RoomAddressing::endpoints(&packet).unwrap();
             if route.broadcast {
-                self.host_got.push(packet.clone());
+                if from != CREATOR { self.host_got.push(packet.clone()); }
                 for (at, member) in self.members.iter_mut().enumerate() {
                     if at != from { member.got.push(packet.clone()); }
                 }
@@ -5231,6 +5293,47 @@ mod tests {
             self.deliver(from, sent);
             if routed.is_none() { self.routed(from, wire.to_vec()); }
             routed
+        }
+
+        /// A room packet `from` → `to` (room addresses), flagged as a broadcast when asked.
+        fn encoded(from: Ipv4Addr, to: Ipv4Addr, broadcast: bool, payload: &[u8]) -> Vec<u8> {
+            let route = Route { from: SocketAddrV4::new(from, 30_000), to: SocketAddrV4::new(to, 30_000), broadcast };
+            let mut wire = [0; 2048];
+            let n = route.encode(payload, &mut wire).unwrap();
+            wire[..n].to_vec()
+        }
+
+        /// A room packet from the host's own game to the member at `to`.
+        fn host_packet(&self, to: usize, payload: &[u8]) -> Vec<u8> { Self::encoded(HOST, self.members[to].room, false, payload) }
+
+        /// A room packet from the member at `from` to the host's own game.
+        fn packet_to_host(&self, from: usize, payload: &[u8]) -> Vec<u8> { self.addressed(from, HOST, payload) }
+
+        /// The host's own game broadcast.
+        fn host_broadcast(&self, payload: &[u8]) -> Vec<u8> { Self::encoded(HOST, Ipv4Addr::BROADCAST, true, payload) }
+
+        /// The host's game sends `wire` as the worker does: through the creator's own links,
+        /// else as it is through the room server. What the links said.
+        fn host_send(&mut self, wire: &[u8]) -> Option<bool> {
+            let (now, mut sent) = (self.now, Vec::new());
+            let routed = self.hub.own_route(wire, now, &|_, _| true, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            self.deliver(CREATOR, sent);
+            if routed.is_none() { self.routed(CREATOR, wire.to_vec()); }
+            routed
+        }
+
+        /// The host's game broadcast, as `host_send`.
+        fn host_stream(&mut self, wire: &[u8]) -> Option<bool> { self.host_send(wire) }
+
+        /// The host's room code is renewed (an hour later on the adapter's clock), as on a
+        /// long-lived room. Whether the adapter took the turn.
+        fn renew_code(&mut self) -> bool {
+            let mut seed = self.seed;
+            let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
+            let now = self.now;
+            let renewed = self.secure.as_deref_mut().is_some_and(|secure| secure.worker.tick(secure_room::UTC + 3_600, now, &mut crypto).is_ok());
+            self.seed = seed;
+            renewed
         }
     }
 
@@ -6505,6 +6608,9 @@ mod tests {
 
     /// Ruling 1250 Goal B: a healthy return drains the copies already on their way.
     mod return_drain;
+
+    /// Ruling 1250 Goal A: the creator's own pair links.
+    mod creator_links;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

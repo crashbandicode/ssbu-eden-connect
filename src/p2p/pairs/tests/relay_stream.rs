@@ -152,10 +152,15 @@ pub(super) fn route_sample(room: &mut Room, as_guest: usize, to: usize, rtt: u16
 
 pub(super) fn route_samples(room: &mut Room, as_guest: usize, samples: &[(usize, u16, u16)]) {
     let targets: Vec<_> = samples.iter().map(|&(to, rtt, loss)| (room.members[to].id, rtt, loss)).collect();
+    route_samples_ids(room, as_guest, &targets);
+}
+
+/// As `route_samples`, by member identity (the creator has no member index).
+pub(super) fn route_samples_ids(room: &mut Room, as_guest: usize, targets: &[(Id, u16, u16)]) {
     let member = &mut room.members[as_guest];
     let roster = member.pairs.roster.unwrap();
     let mut legs = [RelayLegSample::default(); 8];
-    for (target, rtt, loss) in targets {
+    for &(target, rtt, loss) in targets {
         legs[roster.members().binary_search(&target).unwrap()] = RelayLegSample {
             srtt_ms: rtt, rttvar_ms: 0, loss_basis_points: loss,
         };
