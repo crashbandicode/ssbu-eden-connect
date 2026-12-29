@@ -3981,6 +3981,19 @@ impl Pairs {
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
         let draining = self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&self.links[index].member));
+        // A direct pair with an automatic room detour uses the same stream route for
+        // either game packet class. Any frames already on the reliable lane finish there.
+        let link = &self.links[index];
+        if link.direct && !link.ended && !draining && self.control.room_routing()
+            && !self.handing_over() && !self.leaving
+        {
+            if let Some(roster) = self.copies(wire.len()) {
+                let Self { links, frame, participant, control, .. } = self;
+                if Self::via_room_stream((links, index), participant.as_deref_mut(), (&roster, control), wire, now, &mut frame[..], send) {
+                    return Some(true);
+                }
+            }
+        }
         let Self { links, frame, .. } = self;
         let link = &mut links[index];
         if link.on_host() && link.session.next_relay().is_some() && !link.flush(send) {
@@ -4089,22 +4102,9 @@ impl Pairs {
                 bump(&mut stream.counts.hub);
                 continue;
             };
-            if room_routing && !fenced {
-                let link = &mut links[index];
-                let carried = link.chair_stream.as_deref_mut()
-                    .filter(|chair| !chair.stalled(now))
-                    .and_then(|chair| chair.seal(&mut link.session, control, copy, now, &mut frame[..]));
-                if let Some(n) = carried {
-                    bump(&mut link.stream.counts.sent);
-                    bump(&mut link.stream.counts.via_sent);
-                    send(Path::Hub(member), &frame[..n]);
-                    continue;
-                }
-                if party.as_deref_mut().is_some_and(|party| {
-                    party.carrying(member).and_then(|slot| party.carrier(slot)).is_some_and(|c| c.room_route())
-                        && Self::via_stream(party, &roster, links, member, copy, now, send)
-                }) { continue; }
-            }
+            if room_routing && !fenced
+                && Self::via_room_stream((links, index), party.as_deref_mut(), (&roster, control), copy, now, &mut frame[..], send)
+            { continue; }
             let link = &mut links[index];
             if link.direct && !link.ended {
                 if let Some((to, n)) = link.session.seal_stream(copy, &mut frame[..], now) {
@@ -4124,6 +4124,35 @@ impl Pairs {
             bump(&mut links[index].stream.counts.hub);
         }
         Some(true)
+    }
+
+    /// The automatic room route already chosen for a pair. A successful seal owns this
+    /// datagram, including when sending it loses the copy. A failed seal leaves the
+    /// caller's fallback available.
+    fn via_room_stream(
+        (links, index): (&mut [Link], usize),
+        party: Option<&mut Participant>,
+        (roster, control): (&Roster, &MemberControl),
+        copy: &[u8],
+        now: u64,
+        frame: &mut [u8],
+        send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool,
+    ) -> bool {
+        let link = &mut links[index];
+        let member = link.member;
+        let carried = link.chair_stream.as_deref_mut()
+            .filter(|chair| !chair.stalled(now))
+            .and_then(|chair| chair.seal(&mut link.session, control, copy, now, frame));
+        if let Some(n) = carried {
+            bump(&mut link.stream.counts.sent);
+            bump(&mut link.stream.counts.via_sent);
+            send(Path::Hub(&member), &frame[..n]);
+            return true;
+        }
+        party.is_some_and(|party| {
+            party.carrying(&member).and_then(|slot| party.carrier(slot)).is_some_and(|carrier| carrier.room_route())
+                && Self::via_stream(party, roster, links, &member, copy, now, send)
+        })
     }
 
     /// Ruling 1006 A2 / C1: a gameplay copy for `member` through the pair's existing
