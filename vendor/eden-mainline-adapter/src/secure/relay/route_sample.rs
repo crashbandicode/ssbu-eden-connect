@@ -93,10 +93,15 @@ struct Sent {
 
 /// Track only the bounded set of exact sends that may still be sampled.
 /// Neither retransmission nor an ACK for an unrecorded send supplies RTT.
+///
+/// The set holds the oldest timed sends that are not acknowledged yet. A
+/// stream is not bounded by the delivery window: at game rate a round trip
+/// longer than this many frames has more sends in flight than places here,
+/// and the ACK always names one of the older ones. A send that finds no
+/// free place is simply not timed; a place frees when an ACK reaches it.
 #[derive(Default)]
 pub(in crate::secure) struct RouteSamples {
     sent: [Option<Sent>; DIRECT_WINDOW],
-    next: usize,
     last_sent: u64,
     last_dispatched_at: Option<u64>,
     last_ack: u64,
@@ -180,8 +185,12 @@ impl RouteSamples {
         }
         self.last_sent = sequence;
         self.last_dispatched_at = Some(at);
-        self.sent[self.next] = Some(Sent { sequence, at });
-        self.next = (self.next + 1) % self.sent.len();
+        // Never replace a send that still waits for its ACK: with more frames
+        // in flight than places, replacing the oldest drops exactly the send
+        // the next ACK names, and such a leg would never give a sample.
+        if let Some(free) = self.sent.iter_mut().find(|entry| entry.is_none()) {
+            *free = Some(Sent { sequence, at });
+        }
     }
 
     pub fn acknowledged(&mut self, sequence: u64, at: u64) {
@@ -299,6 +308,63 @@ mod tests {
         replay.commit(101);
         sample.observe(&replay, StreamCarrier::Direct, 102, MIN_INTERVAL_MS);
         assert_eq!(sample.direct_per_mille(MIN_INTERVAL_MS), None);
+    }
+
+    const FRAME_MS: u64 = 16;
+
+    /// A steady game stream from `from` until `until`: one frame per 16 ms, and
+    /// the frame sent `round_trip` earlier acknowledged at the same moment when
+    /// `acked` names it. `slot` sees the sampler at every report slot.
+    fn steady(
+        samples: &mut RouteSamples, (from, until): (u64, u64), round_trip: u64,
+        acked: impl Fn(u64) -> bool, mut slot: impl FnMut(&RouteSamples, u64),
+    ) {
+        let behind = round_trip / FRAME_MS;
+        for now in (from..until).step_by(FRAME_MS as usize) {
+            let sequence = now / FRAME_MS + 1;
+            if sequence > behind && acked(sequence - behind) {
+                samples.acknowledged(sequence - behind, now);
+            }
+            samples.dispatched(sequence, now);
+            if now != 0 && now.is_multiple_of(MIN_INTERVAL_MS) {
+                slot(samples, now);
+            }
+        }
+    }
+
+    #[test]
+    fn a_round_trip_of_more_frames_than_timed_places_is_sampled_in_every_report_slot() {
+        // Ten frames are in flight at 160 ms. Every ACK arrives; one in seven
+        // is lost; the peer acknowledges only every third frame.
+        let patterns: [fn(u64) -> bool; 3] = [
+            |_| true,
+            |sequence| !sequence.is_multiple_of(7),
+            |sequence| sequence.is_multiple_of(3),
+        ];
+        for acked in patterns {
+            let mut samples = RouteSamples::default();
+            let mut slots = 0;
+            steady(&mut samples, (0, 20_000), 160, acked, |samples, now| {
+                let report = samples.live_report(now, None).expect("a fresh sample in every report slot");
+                assert_eq!(report.leg.srtt_ms, 160);
+                assert!(now - report.sampled_at_ms < MIN_INTERVAL_MS);
+                slots += 1;
+            });
+            assert_eq!(slots, 9);
+        }
+    }
+
+    #[test]
+    fn a_leg_that_stops_acknowledging_stops_giving_live_samples() {
+        let mut samples = RouteSamples::default();
+        steady(&mut samples, (0, 5_008), 160, |_| true, |_, _| {});
+        assert!(samples.live_report(5_000, None).is_some());
+        // The stream goes on, and nothing comes back.
+        let mut live = Vec::new();
+        steady(&mut samples, (5_008, 20_000), 160, |_| false, |samples, now| {
+            if samples.live_report(now, None).is_some() { live.push(now); }
+        });
+        assert_eq!(live, [6_000], "the last sample is live for one report interval only");
     }
 
     #[test]

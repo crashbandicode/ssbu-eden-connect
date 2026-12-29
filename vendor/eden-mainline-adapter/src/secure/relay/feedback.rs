@@ -798,6 +798,55 @@ mod tests {
     }
 
     #[test]
+    fn a_steady_game_stream_reports_in_every_slot_and_its_slow_pair_gets_a_detour_after_three() {
+        use super::super::{route_sample::RouteSamples, RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
+        const FRAME_MS: u64 = 16;
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let evidence = RelayRouteEvidence {
+            roster_generation: 4, capable: 0b1111, ..RelayRouteEvidence::default()
+        };
+        // By roster index (chair 0, A 1, B 2, C 3): ten frames are in flight
+        // between A and B, one on every other leg.
+        let round_trip = |own: usize, other: usize| if own + other == 3 && own != 0 && other != 0 { 160 } else { FRAME_MS };
+        let mut samplers: Vec<Vec<RouteSamples>> = (0..3)
+            .map(|_| (0..4).map(|_| RouteSamples::default()).collect()).collect();
+        let (mut sealed, mut decisions) = ([0; 3], Vec::new());
+        for step in 0..=375u64 {
+            let (now, sequence) = (step * FRAME_MS, step + 1);
+            for (index, legs) in samplers.iter_mut().enumerate() {
+                let own = index + 1;
+                for (other, sampler) in legs.iter_mut().enumerate() {
+                    if other == 0 || other == own { continue; }
+                    let behind = round_trip(own, other) / FRAME_MS;
+                    if sequence > behind { sampler.acknowledged(sequence - behind, now); }
+                    sampler.dispatched(sequence, now);
+                }
+            }
+            if now == 0 || !now.is_multiple_of(MIN_INTERVAL_MS) { continue; }
+            for (index, control) in controls.iter_mut().enumerate() {
+                let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                let mut sampled_at = 0;
+                for (other, sampler) in samplers[index].iter().enumerate() {
+                    if let Some(sample) = sampler.live_report(now, Some(0)) {
+                        legs[other] = sample.leg;
+                        sampled_at = sampled_at.max(sample.sampled_at_ms);
+                    }
+                }
+                let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+                if control.guest.seal_route_report_v2(pool.consent(), legs, 2_048, 0, sampled_at, now, &mut wire).is_some() {
+                    sealed[index] += 1;
+                    pool.accept_route_report_v2(&mut control.hub, &wire, now);
+                }
+            }
+            decisions.push(pool.relay_route_step(&evidence, now));
+        }
+        assert_eq!(sealed, [3; 3], "one report per member in each of the three slots");
+        assert_eq!(decisions[..2], [None, None]);
+        let decision = decisions[2].unwrap();
+        assert_eq!((decision.action, decision.endpoints, decision.relay), (ROUTE_REQUEST_DETOUR, ENDPOINTS, C));
+    }
+
+    #[test]
     fn a_released_room_route_that_never_carried_is_not_granted_again_within_the_bar() {
         use super::super::RelayRouteEvidence;
         let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
