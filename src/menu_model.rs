@@ -6,6 +6,8 @@ use crate::form_input::Action;
 
 /// The most rows under a page's title: Settings, OpenSmash signed in with a private room.
 pub(crate) const MAX_ROWS: usize = 8;
+// The panel's archive has a pane for the title and each of them, and the picker one per service.
+const _: () = assert!(crate::dashboard_layout::PANEL_ROWS == MAX_ROWS && crate::dashboard_layout::PICK_ENTRIES == MAX_ENTRIES);
 /// The most services the picker lists: OpenSmash, Pando, four file rows, the companion, the
 /// mock and Nintendo (`selection::Offered`).
 pub(crate) const MAX_ENTRIES: usize = 9;
@@ -15,9 +17,10 @@ pub(crate) const NAME_CHARS: usize = 17;
 /// Bytes kept of an account name: RAM only, never logged or published.
 pub(crate) const NAME_BYTES: usize = 72;
 /// A row's text fits the panes' reserved 96 UTF-16 units.
+#[cfg(test)]
 pub(crate) const TEXT_UNITS: usize = 96;
 /// The message box under the rows has its own capacity: the approved volunteering text fits whole.
-pub(crate) const MESSAGE_UNITS: usize = 256;
+pub(crate) const MESSAGE_UNITS: usize = crate::dashboard_layout::MESSAGE_UNITS;
 /// Sign in via Email waits for the operator (coordinator, 13:3xZ): without a real email sign-in
 /// the branch would lead to the QR panel anyway. Its rows stay in the model, switched off.
 pub(crate) const EMAIL_SIGN_IN: bool = false;
@@ -86,9 +89,6 @@ impl Service {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SignInVia { #[default] Qr, Email }
 
-impl SignInVia {
-    pub(crate) const fn other(self) -> Self { match self { Self::Qr => Self::Email, Self::Email => Self::Qr } }
-}
 
 /// A service's account state, shown as a coloured dot with its words.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,7 +143,6 @@ impl Name {
         name
     }
     pub(crate) fn as_str(&self) -> &str { core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("") }
-    pub(crate) fn is_empty(&self) -> bool { self.len == 0 }
     pub(crate) fn clear(&mut self) { self.bytes.fill(0); self.len = 0; }
 }
 
@@ -216,6 +215,7 @@ impl Row {
             _ => None,
         }
     }
+    #[cfg(test)]
     pub(crate) fn names() -> impl Iterator<Item = &'static str> { NAMED.iter().map(|(_, n)| *n).chain(ENTRY_NAMES) }
 }
 
@@ -233,7 +233,6 @@ impl Rows {
     pub(crate) fn as_slice(&self) -> &[Row] { &self.rows[..self.len] }
     pub(crate) fn get(&self, index: usize) -> Option<Row> { self.as_slice().get(index).copied() }
     pub(crate) fn len(&self) -> usize { self.len }
-    pub(crate) fn is_empty(&self) -> bool { self.len == 0 }
 }
 
 /// The rows of `page` for this view.

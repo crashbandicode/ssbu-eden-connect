@@ -21,11 +21,15 @@ const SMALL_SIZE: usize = 168 + 16;
 /// The button, the title and the eight rows of the longest page (Online Settings, signed in,
 /// private room: Ruling 1319).
 const LABEL_NAMES: [&[u8]; 10] = [b"eden_label0", b"eden_label1", b"eden_label2", b"eden_label3", b"eden_label4", b"eden_label5", b"eden_label6", b"eden_label7", b"eden_label8", b"eden_label9"];
+/// Rows under the title (the button and the title are the first two panes).
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const PANEL_ROWS: usize = ROW_NAMES.len() - 2;
 const ROW_NAMES: [&[u8]; 10] = [b"eden_btn", b"eden_title", b"eden_field_1", b"eden_field_2", b"eden_field_3", b"eden_field_4", b"eden_field_5", b"eden_field_6", b"eden_field_7", b"eden_field_8"];
 const BACKGROUND:usize = 2892;
 const BACKGROUND_SIZE:usize = 136;
 /// The message box: 256 UTF-16 units, so the approved volunteering text fits whole.
-const FORM_STATUS_SIZE:usize=168 + 2 * crate::menu_model::MESSAGE_UNITS;
+pub(crate) const MESSAGE_UNITS: usize = 256;
+const FORM_STATUS_SIZE:usize=168 + 2 * MESSAGE_UNITS;
 const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
 
@@ -45,6 +49,7 @@ pub(crate) const ROW_FONT: (f32, f32) = (26.0, 30.0);
 pub(crate) const STATUS_Y: f32 = -377.0;
 pub(crate) const STATUS_SIZE: (f32, f32) = (580.0, 88.0);
 pub(crate) const STATUS_FONT: (f32, f32) = (17.0, 24.0);
+#[cfg(any(test, target_os = "switch"))]
 /// The message box of a page with `rows` rows under its title: all the height between its last
 /// row and the help bar (top, bottom). The longest page leaves the status line's own box.
 pub(crate) fn message_box(rows: usize) -> (f32, f32) {
@@ -52,8 +57,10 @@ pub(crate) fn message_box(rows: usize) -> (f32, f32) {
 }
 
 /// The help bar's top and the side menu's left edge.
+#[cfg(any(test, target_os = "switch"))]
 pub(crate) const HELP_BAR_TOP: f32 = -425.0;
-pub(crate) const SIDE_MENU_LEFT: f32 = -167.0;
+#[cfg(test)]
+const SIDE_MENU_LEFT: f32 = -167.0;
 /// The Selected Service row's dot, at the left end of the first row under the title.
 const PANEL_DOT: (f32, f32) = (ROW_X - ROW_WIDTH / 2.0 + 30.0, TITLE_Y - ROW_STEP);
 
@@ -228,9 +235,6 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     put32(buffer, 8, CAPACITY);
     Some(CAPACITY)
 }
-
-/// The picker's pane names, for the frame hook: rows, texts, marks, dots.
-pub(crate) const PICK_NAMES: (&[&[u8]], &[&[u8]], &[&[u8]], &[&[u8]]) = (&PICK_ROW_NAMES, &PICK_LABEL_NAMES, &PICK_MARK_NAMES, &PICK_DOT_NAMES);
 // local_top.bflyt, from the stock room-list SARC. Give its RootPane an
 // independent textbox. The Deluxe-native device counter remains in its own tree.
 pub const LOCAL_HASH:u64=0x2db57f2c97;
@@ -526,6 +530,7 @@ mod qr_tests {
         const { assert!(crate::signin_page::LINE_BYTES <= 96) };
         assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
         const { assert!((FORM_STATUS_SIZE - 168) / 2 == crate::menu_model::MESSAGE_UNITS) };
+        const { assert!((LABEL_SIZE - 168) / 2 == crate::menu_model::TEXT_UNITS) };
     }
 
     /// Every page's title and eight rows, the status line and the picker stay above the game's

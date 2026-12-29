@@ -353,3 +353,18 @@ fn the_title_stays_and_every_status_text_fits_its_box() {
         assert!(wrapped.encode_utf16().count() <= TEXT_UNITS);
     }
 }
+
+/// Addition 1: green signed in, red signed out, gray checking or unknown, always with words;
+/// a service without a sign-in has neither. A name is wiped on sign-out.
+#[test]
+fn status_dots_are_green_red_gray_with_words() {
+    assert_eq!((Status::SignedIn.rgb(), Status::SignedIn.words()), ([40, 200, 70], "Signed in"));
+    assert_eq!((Status::SignedOut.rgb(), Status::SignedOut.words()), ([230, 50, 50], "Signed out"));
+    for gray in [Status::Checking, Status::Unknown] { assert_eq!(gray.rgb(), [150, 150, 150]); assert!(!gray.words().is_empty()); }
+    assert_eq!(Status::NoSignIn.words(), "");
+    // The dot and the mark are the font's U+25CF and U+221A (in all four sets of font 0).
+    assert_eq!((DOT, MARK), ("\u{25CF}", "\u{221A}"));
+    let mut name = Name::new("Player");
+    name.clear();
+    assert_eq!(name.as_str(), "");
+}

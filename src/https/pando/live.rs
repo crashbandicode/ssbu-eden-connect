@@ -54,6 +54,7 @@ impl PartialEq for Fresh {
     fn eq(&self, other: &Self) -> bool {
         self.account == other.account && self.country == other.country && self.lifetime == other.lifetime
             && self.requested_at == other.requested_at && self.envelope.bytes() == other.envelope.bytes()
+            && self.username.as_ref().map(Scratch::bytes) == other.username.as_ref().map(Scratch::bytes)
     }
 }
 impl Eq for Fresh {}
@@ -85,7 +86,6 @@ pub(crate) fn refresh(
         let me = send(&request(super::me_request(session))?);
         let (account, country) = step(me_answer(&me))?;
         let username = me_username(&me);
-        drop(me);
         // No country, no visit: a default would publish a region the account never had.
         let country = country.ok_or(Outcome::Failed)?;
         if let Some(class) = step(online_status_answer(&send(&request(super::online_status_request(session))?)))? {
