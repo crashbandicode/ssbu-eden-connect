@@ -102,9 +102,11 @@ fn an_optional_control_without_room_costs_no_seat_and_no_sequence() {
     // The control's order is whole: the next roster B is told (D leaves) opens at B.
     let gone = room.members[D].id;
     let seat = room.hub.seats.iter().find(|seat| seat.member == gone).unwrap().seat;
+    let worker = &mut room.secure.as_deref_mut().unwrap().worker;
+    assert!(worker.release(SeatId::from_raw(seat).unwrap()));
+    room.generation = worker.roster_generation().unwrap();
     room.hub.released(seat);
     room.members.remove(D);
-    room.generation += 1;
     room.announce();
     assert_eq!(room.members[B].pairs.roster.map(|roster| roster.generation()), Some(room.generation));
     assert!(room.retired.is_empty() && room.ended.is_empty());
