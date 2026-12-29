@@ -454,6 +454,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     if ptr(selector,0)!=Some(base+0x523d7f8) || *((ctx+0x1f3) as *const u8)!=1 {
         clear_main_row();
         nav.visible=false;
+        // Ruling 1322: the panel is no longer active, so a sign-in page open on it is gone.
+        super::https_probe::MENU.gone();
         crate::form_state::FORM.nav(Page::Native,0,false);
         if nav.controller==ctx {
             if let Some(p)=root(ctx,selector) {
@@ -592,6 +594,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         if editor::take_native_entry() {move_native_cursor(selector,3);((selector+0x280) as *mut u16).write(0);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.page=Page::Departing;decided.write(3);stock=true;}
     }
     MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
+    // Ruling 1322: a sign-in page ends when the panel shows another page, not by elapsed time.
+    if nav.page!=Page::Account { super::https_probe::MENU.gone(); }
     if nav.page==Page::Departing || stock && (decided.read()>=0 || edge&(B|(1<<9))!=0 || *((selector+0x280) as *const u8)!=0) {
         nav.visible=false;
         hide_controls(root);

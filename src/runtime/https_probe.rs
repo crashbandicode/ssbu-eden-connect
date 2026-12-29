@@ -20,7 +20,7 @@ pub(in crate::runtime) static MENU: crate::signin_page::MenuSignIn = crate::sign
 
 /// The main-menu sign-in's visit while it is live.
 pub(in crate::runtime) fn menu_visit() -> Option<Visit> {
-    MENU.visit(super::dashboard::tick(), super::local_scene::main_menu())
+    MENU.visit(super::local_scene::main_menu())
 }
 
 /// The live visit of `visit`'s kind: a main-menu sign-in's own, or the one current visit.
