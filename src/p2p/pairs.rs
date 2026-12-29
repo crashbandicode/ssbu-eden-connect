@@ -100,10 +100,12 @@ const _: () = assert!(DIRECT_WINDOW == 8 && HAND_OVER_MS == 20_000);
 /// The pair datagrams one worker pass keeps for the links: the socket's read budget.
 const HELD: usize = 32;
 /// The largest control frame: a roster.
-const CONTROL_FRAME: usize = 8 + MEMBER_ID + 8 * MEMBER_ID + CONTROL_OVERHEAD;
+const ROSTER_FRAME: usize = 8 + MEMBER_ID + 8 * MEMBER_ID + CONTROL_OVERHEAD;
 /// 0.3.2 admission (R1259 F): the largest control the creator seals for a carrying member, an
 /// admission flight (EDMI 23), on the wire. Replaced by the core's own maximum with its ABI.
 pub(crate) const ADMISSION_FRAME_MAX: usize = 196;
+/// The largest control the creator seals for one member: a roster, or an admission flight.
+const CONTROL_FRAME: usize = if ADMISSION_FRAME_MAX > ROSTER_FRAME { ADMISSION_FRAME_MAX } else { ROSTER_FRAME };
 /// The largest pair frame.
 pub(crate) const PAIR_FRAME: usize = PAIR_OVERHEAD + PAIR_PAYLOAD_MAX;
 /// The first byte of a room packet, the only thing a pair frame carries.
@@ -664,7 +666,7 @@ impl Hub {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn seated_tunneled(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>, hint: Option<SocketAddrV4>) -> Option<Id> {
         let member = self.seated_with_report(seat, address, room, control, None)?;
-        let _ = hint;
+        if let Some(held) = self.seats.last_mut() { (held.direct, held.hint) = (false, hint); }
         Some(member)
     }
 
@@ -1546,8 +1548,13 @@ impl Hub {
     /// control's order stays whole and the member keeps its seat. Whether it was sent.
     #[cfg_attr(not(test), allow(dead_code))]
     fn tell_if_room(seat: &mut Seat, budget: &crate::reliable::Budget, len: usize, message: &mut [u8; 1 + CONTROL_FRAME], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool, seal: impl FnOnce(&mut MemberControl, &mut [u8]) -> Option<usize>) -> bool {
-        let _ = (budget, len);
-        Self::tell(seat, message, send, seal)
+        if !budget.fits(1 + len) { return false; }
+        // A control the core declines to seal is no refusal: nothing was spent.
+        let Some(n) = seal(&mut seat.control, &mut message[1..]) else { return false };
+        let told = send(&seat.member, Some(&message[..1 + n]));
+        // Sealed and still not queued (an ENet failure): its order has a gap, today's rule.
+        seat.retired |= !told;
+        told
     }
 
     fn tell(seat: &mut Seat, message: &mut [u8; 1 + CONTROL_FRAME], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool, seal: impl FnOnce(&mut MemberControl, &mut [u8]) -> Option<usize>) -> bool {
@@ -1578,7 +1585,8 @@ impl Hub {
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn round_trips(&mut self, sample: &mut dyn FnMut(SocketAddrV4, bool) -> RelayLegSample) {
         for seat in &mut self.seats {
-            let sample = sample(seat.address, seat.control.room_routing());
+            // 0.3.2 (R1260 A): a room connection through a carrier is no direct leg to measure.
+            let sample = if seat.direct { sample(seat.address, seat.control.room_routing()) } else { RelayLegSample::default() };
             (seat.rtt_ms, seat.rtt_variance_ms, seat.loss_basis_points) =
                 (sample.srtt_ms, sample.rttvar_ms, sample.loss_basis_points);
         }
@@ -1638,7 +1646,9 @@ impl Hub {
                     if !both { break; }
                     let mut candidates = [None; PAIR_CANDIDATES_MAX];
                     let (ours, theirs) = (&self.seats[to], &self.seats[other]);
-                    candidates[0] = Some(theirs.address);
+                    // 0.3.2 (R1259 B, R1260 A4): a member that joined through a carrier is offered
+                    // by its observed hint; its transport address is the carrier's.
+                    candidates[0] = if theirs.direct { Some(theirs.address) } else { theirs.hint };
                     candidates[1] = ours.local.zip(theirs.local).and_then(|(mine, peer)| {
                         eden_mainline_adapter::secure::local_pair::candidate(ours.address, theirs.address, mine, peer)
                     });
@@ -2594,6 +2604,9 @@ pub(crate) struct Pairs {
     /// Ruling 1250 Goal A: the room connection's remote address, the only candidate of this
     /// guest's link to the creator. None: such a link stays on the hub path.
     host: Option<SocketAddrV4>,
+    /// 0.3.2 admission (R1260 A): this guest's room connection runs through a carrying member.
+    /// Its creator link then has no direct leg at all; `host` is never set (it would be the carrier).
+    tunneled: bool,
     /// Test seats only (feature `test-block-direct`, Ruling 799): the room address of the
     /// member whose direct path this guest drops.
     #[cfg(feature = "test-block-direct")]
@@ -2960,7 +2973,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), host: None, #[cfg(feature = "test-block-direct")] blocked: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), host: None, tunneled: false, #[cfg(feature = "test-block-direct")] blocked: None }
     }
 
     /// Ruling 1250 Goal A: where this guest's room connection reaches the creator.
@@ -2969,7 +2982,7 @@ impl Pairs {
 
     /// 0.3.2 admission (R1260 A): this guest's room connection runs through a carrying member.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn set_tunneled(&mut self) {}
+    pub(crate) fn set_tunneled(&mut self) { self.tunneled = true; }
 
     /// Test seats only (feature `test-block-direct`): drop the direct path to the member at
     /// room address `peer`, chosen when the seat's links start.
@@ -3269,7 +3282,7 @@ impl Pairs {
         // Ruling 1250 Goal A: an introduction naming the creator carries no candidates; the
         // link's only one is where the room connection reaches the creator, no local hint.
         let room_only = self.roster.is_some_and(|roster| roster.coordinator() == member);
-        if room_only { candidates = [None; PAIR_CANDIDATES_MAX]; candidates[0] = self.host; }
+        if room_only { candidates = [None; PAIR_CANDIDATES_MAX]; candidates[0] = self.host.filter(|_| !self.tunneled); }
         let local = self.local.filter(|_| !room_only).zip(candidates[1].take().filter(|candidate| Some(*candidate) != candidates[0]))
             .map(|(interface, endpoint)| super::local_pair::Hint::new(interface, endpoint));
         // The host introduces a pair once and the other guest has its end by now.
@@ -3278,7 +3291,10 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link::new(member, address, session, candidates, local, now, proof_until, room_only));
+            let mut link = Link::new(member, address, session, candidates, local, now, proof_until, room_only);
+            // No direct leg (R1260 A): the pair starts blocked, on the room connection.
+            link.ended = room_only && self.tunneled;
+            self.links.push(link);
         }
         self.watch();
         Ok(())
