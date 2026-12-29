@@ -162,7 +162,7 @@ fn renew(bound: BoundService, key: u64) {
             let fresh = FACTS.get().is_none();
             let &(facts, found) = FACTS.get_or_init(super::platform_facts::read_place);
             // Ruling 1307 B1: with nsd up, the account stores learn this verdict too.
-            crate::https::store::set_host(super::platform_facts::store_host(facts));
+            super::platform_facts::publish(super::platform_facts::store_host(facts));
             let forced = read_override(std::path::Path::new(super::super::P2P_ROOT));
             (key, Job::Place(forced.unwrap_or(found), forced.is_some(), fresh.then_some(facts)))
         });
