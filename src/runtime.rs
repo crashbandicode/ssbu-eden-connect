@@ -562,6 +562,8 @@ fn admitted_line(at: u64, members: u32) {
 fn follow_seats(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>) {
     let gate = &mut server.socket_mut().4;
     if let Some(hub) = search.hub() { *gate = hub; }
+    // Ruling 1250 Goal A: the creator's own links' queue, once they exist.
+    if let p2p::Gate::Hub { own, .. } = gate { if own.is_none() { *own = search.own_inbox(); } }
     gate.pause(search.paused());
     // Releasing a seat removes its address from held immediately. Still let
     // its existing ENet peer deliver a vote, without consuming a new seat.
@@ -759,6 +761,9 @@ fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>)
         search.ask(&mut |member, message| server.send_member(member, message));
     }
     search.transfer(server);
+    // Ruling 1250 Goal A: the creator's own links, after the hand-over's step (a hand-over
+    // takes them back to the room connection first).
+    search.own_turn(server);
 }
 
 /// A creator's room by code after the creator left Local Wireless while its hand-over runs.
@@ -992,7 +997,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
                 None => match Client::by_code_with_report(Udp(socket, visit, None, None, p2p::Gate::host(peer), crate::p2p::gate::Budget::handed_off()), peer, nick, Box::new(move |challenge, join| seat.attach_proof(challenge, join)), report) {
                     Ok(mut guest) => {
                         guest.profile = Profile::Eden;
-                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local)); }
+                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer)); }
                         *session = Some(Session::Guest(guest, peer));
                     }
                     Err(reason) => {
@@ -1354,6 +1359,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         let mut none = ();
                         let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match attempt.as_deref_mut() { Some(search) => search, None => &mut none };
                         let served = server.tick(normal_io, receive, game::lost, seats);
+                        // Ruling 1250 Goal A: what the server's hooks made for the creator's links.
+                        if let Some(search) = attempt.as_deref_mut() { search.own_flush(server); }
                         if let Some(search) = attempt.as_deref_mut().filter(|_| full) { room_turn(search, server); }
                         served
                     }
@@ -1398,7 +1405,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     taken += 1;
                     let Some(n) = next else {losses[3]+=1;continue};
                     if let Session::Private(p) = c { encoded[2] = p.room.version(); }
-                    let queued = c.send_room(&encoded[..n]);
+                    // Ruling 1250 Goal A: the creator's own links first, in this same batch.
+                    let own = match (&mut *c, attempt.as_deref_mut()) {
+                        (Session::Host(server, _), Some(search)) => search.own_route(server, &encoded[..n]),
+                        _ => None,
+                    };
+                    let queued = match own { Some(queued) => queued, None => c.send_room(&encoded[..n]) };
                     if queued { counts[0] = counts[0].saturating_add(1); }
                     MARKS.mark(epoch.into(), if queued { Verb::ProxyQueued } else { Verb::ProxyQueueFailed });
                     if !queued {

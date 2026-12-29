@@ -61,7 +61,9 @@ pub(super) enum Gate {
     /// queue, except while admission is paused: then it is dropped unread.
     /// `relay`: the room's participant queue for relay envelopes (EDMR) from admitted
     /// members (the staying chair, step S8b); None until then, and they are dropped.
-    Hub { members: Box<Admitted>, ingress: IngressQueue, paused: bool, voters: Vec<(SocketAddrV4, std::time::Instant)>, relay: Option<Inbox> },
+    /// `own`: Ruling 1250 Goal A, the creator's own links' queue for the pair datagrams of
+    /// admitted members; None until the creator has a link.
+    Hub { members: Box<Admitted>, ingress: IngressQueue, paused: bool, voters: Vec<(SocketAddrV4, std::time::Instant)>, relay: Option<Inbox>, own: Option<Inbox> },
     /// The host of a room by code that left Local Wireless while it hands the room over,
     /// since `began`: only the members it had, each from and to its own address, and only
     /// while the hand-over's time lasts. No discovery: nobody is admitted.
@@ -157,6 +159,9 @@ impl Gate {
         let queue = match self {
             Self::Members(_, Some(inbox), _) => return inbox.offer(from, datagram),
             Self::Open | Self::Rendezvous | Self::Standby(_) => return false,
+            // Ruling 1250 Goal A: an admitted member's pair datagram for the creator's own links.
+            // The staying chair's relay queue keeps the envelopes while it has one.
+            Self::Hub { members, relay, own: Some(own), .. } if members.passes(from) && !(relay.is_some() && crate::p2p::participant::envelope(datagram)) && own.offer(from, datagram) => return true,
             // Every other datagram costs this one prefix compare, before any member lookup.
             _ if !crate::p2p::participant::envelope(datagram) => return false,
             Self::Hub { members, relay, .. } => relay.as_ref().filter(|_| members.passes(from)),
@@ -235,8 +240,10 @@ fn block_direct(mut pairs: Pairs) -> Pairs {
 }
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
-pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>) -> Box<dyn crate::client::Links> {
+pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4) -> Box<dyn crate::client::Links> {
     let mut pairs = Pairs::new(control);
+    // Ruling 1250 Goal A: a link to the creator uses this room connection's address only.
+    pairs.set_host(host);
     pairs.set_local_interface(local);
     // Offer to forward within this room, including when its coordinator speaks the older protocol.
     pairs.relay_consent(true);
@@ -776,6 +783,20 @@ struct Parting {
     elapsed: u64,
 }
 
+/// Ruling 1250 Goal A: where a frame of the creator's own links goes.
+enum OwnTo { Member([u8; MEMBER_ID]), Datagram(SocketAddrV4), Room }
+
+impl OwnTo {
+    fn of(path: LinkPath<'_>) -> Option<Self> {
+        match path {
+            LinkPath::Hub(member) => Some(Self::Member(*member)),
+            LinkPath::Direct(to) | LinkPath::Via(to) => Some(Self::Datagram(to)),
+            LinkPath::Room => Some(Self::Room),
+            LinkPath::Host => None,
+        }
+    }
+}
+
 pub(super) struct Attempt {
     parting: Option<Box<Parting>>,
     eligible_since: Option<u64>,
@@ -841,6 +862,9 @@ pub(super) struct Attempt {
     began: u64,
     /// The creator left its native room and its leaving waits on the hand-over.
     exit: bool,
+    /// Ruling 1250 Goal A: frames of the creator's own links that a room server hook made,
+    /// sent by the room server right after its turn on the same pass.
+    own_out: Vec<(OwnTo, Box<[u8]>)>,
     /// The coordinator's permit to admit, from the frame hook's positive observations.
     permit: crate::p2p::admission::Permit<super::dashboard::Scene>,
     /// What the adapter was last told of that permit (its own starting value is true).
@@ -893,7 +917,7 @@ impl Attempt {
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
-            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false,
+            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(),
             permit: Default::default(), eligible: true, hosted: false,
         }))
     }
@@ -949,7 +973,7 @@ impl Attempt {
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
-            own, capacity, showing, began: 0, exit: false,
+            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(),
             permit, eligible, hosted: true,
         }))
     }
@@ -1004,7 +1028,7 @@ impl Attempt {
         if self.gated || self.parting.is_some() { return None; }
         let ingress = self.ingress.clone()?;
         self.gated = true;
-        Some(Gate::Hub { members: Box::default(), ingress, paused: false, voters: Vec::new(), relay: None })
+        Some(Gate::Hub { members: Box::default(), ingress, paused: false, voters: Vec::new(), relay: None, own: None })
     }
 
     /// The addresses of the guests that hold a seat.
@@ -1032,6 +1056,46 @@ impl Attempt {
     /// Ruling 1007 4: the room transport's round trip to each seated member, for the relay pass.
     pub(super) fn round_trips(&mut self, rtt: &mut dyn FnMut(SocketAddrV4, bool) -> eden_mainline_adapter::secure::relay::RelayLegSample) { self.hub.round_trips(rtt); }
 
+    /// Ruling 1250 Goal A: the queue the room socket's gate fills for the creator's links.
+    pub(super) fn own_inbox(&self) -> Option<Inbox> { self.hub.own_inbox() }
+
+    /// One frame of the creator's own links, sent at once: a pair message to a member on the
+    /// room connection, a datagram on the room socket, or a room packet the server routes.
+    fn own_send(server: &mut crate::server::Server<super::Udp>, socket: &BoundUdp, visit: NonZeroU64, creator: &[u8; MEMBER_ID], to: OwnTo, frame: &[u8]) -> bool {
+        match to {
+            OwnTo::Member(member) => server.send_pair(creator, &member, frame),
+            OwnTo::Datagram(at) => normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(at, frame).is_ok_and(|n| n == frame.len()),
+            OwnTo::Room => server.send_room(frame),
+        }
+    }
+
+    /// The creator's game sends `wire`, in the send batch itself: through the creator's own
+    /// links, or None for the room server as today. No extra worker turn.
+    pub(super) fn own_route(&mut self, server: &mut crate::server::Server<super::Udp>, wire: &[u8]) -> Option<bool> {
+        let creator = self.hub.creator_id()?;
+        let (socket, visit, budget) = (self.socket.clone(), self.visit, server.budget.clone());
+        self.hub.own_route(wire, now_ms(), &|count, len| budget.half_holds(count, len), &mut |path, frame| {
+            OwnTo::of(path).is_some_and(|to| Self::own_send(server, &socket, visit, &creator, to, frame))
+        })
+    }
+
+    /// After the room server's turn, on every pass: what its hooks made for the creator's links.
+    pub(super) fn own_flush(&mut self, server: &mut crate::server::Server<super::Udp>) {
+        if self.own_out.is_empty() { return; }
+        let Some(creator) = self.hub.creator_id() else { self.own_out.clear(); return };
+        let socket = self.socket.clone();
+        for (to, frame) in self.own_out.drain(..) { Self::own_send(server, &socket, self.visit, &creator, to, &frame); }
+    }
+
+    /// The creator links' turn and recovery, after the room's own turn.
+    pub(super) fn own_turn(&mut self, server: &mut crate::server::Server<super::Udp>) {
+        let Some(creator) = self.hub.creator_id() else { return };
+        let (socket, visit, now) = (self.socket.clone(), self.visit, now_ms());
+        let mut send = |path: LinkPath<'_>, frame: &[u8]| OwnTo::of(path).is_some_and(|to| Self::own_send(server, &socket, visit, &creator, to, frame));
+        self.hub.own_tick(now, &mut |bytes| entropy(bytes).is_ok(), &mut send);
+        self.hub.own_recover(now, &mut |bytes| entropy(bytes).is_ok(), &mut send);
+    }
+
     pub(super) fn announce(&mut self, budget: &crate::reliable::Budget, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
         // A room that was handed over to this host: a member that stayed and did not come
         // back within its twenty seconds has no seat any more.
@@ -1043,6 +1107,8 @@ impl Attempt {
         if gone != 0 { event(&format!("p2p succession released={gone}")); }
         let generation = self.room.as_ref().and_then(|room| room.roster_generation());
         let done = self.hub.announce(budget, generation, self.own, &mut |bytes| entropy(bytes).is_ok(), send);
+        // Ruling 1250 Goal A: after the guests' introductions, the creator's own.
+        self.hub.own_introductions(now, self.own, &mut |bytes| entropy(bytes).is_ok(), send);
         if done != Announced::default() {
             event(&format!("p2p roster members={} introduced={} unsent={}", done.rosters, done.introductions, done.failed));
         }
@@ -1269,6 +1335,9 @@ impl Attempt {
         };
         let mut room = room.map_err(|error| end_of(&error))?;
         room.enable_room_routing();
+        // Ruling 1250 Goal A: offered with room routing, by a new room only (a room taken
+        // over by a successor keeps today's paths).
+        room.enable_creator_links(true);
         // A creator outside the LAN can still broker a pair's two reports.
         if LOCAL_ENDPOINT_REPORTS && (self.host || (self.lan.is_some() && report_interface(&self.socket).is_some())) {
             room.enable_local_endpoint_reports();
@@ -1784,6 +1853,26 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
 
     fn carried(&mut self, from: &[u8; MEMBER_ID], to: &[u8; MEMBER_ID], frame: &[u8]) {
         self.hub.carried(from, to, frame);
+    }
+
+    fn own_pair(&mut self, from: &[u8; MEMBER_ID], to: &[u8; MEMBER_ID], frame: &[u8], out: &mut [u8]) -> Option<Option<usize>> {
+        if self.hub.creator_id() != Some(*to) { return None; }
+        let Self { hub, own_out, .. } = self;
+        let got = hub.own_relayed(from, frame, now_ms(), &mut |path, frame| {
+            own_out.extend(OwnTo::of(path).map(|to| (to, frame.into())));
+            true
+        });
+        Some(got.and_then(|got| { out.get_mut(..got.len())?.copy_from_slice(got); Some(got.len()) }))
+    }
+
+    fn own_receive(&mut self, out: &mut [u8]) -> Option<usize> {
+        let Self { hub, own_out, .. } = self;
+        let got = hub.own_direct(now_ms(), &mut |bytes| entropy(bytes).is_ok(), &mut |path, frame| {
+            own_out.extend(OwnTo::of(path).map(|to| (to, frame.into())));
+            true
+        })?;
+        out.get_mut(..got.len())?.copy_from_slice(got);
+        Some(got.len())
     }
 
     fn departure_vote(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) {

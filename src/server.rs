@@ -162,6 +162,13 @@ pub trait Seats<A> {
 
     /// Observe a pair frame that the host forwarded without opening it.
     fn carried(&mut self, _from: &[u8; MEMBER_ID], _to: &[u8; MEMBER_ID], _frame: &[u8]) {}
+    /// Ruling 1250 Goal A: a pair frame member `from` sent the creator itself (`to`): the
+    /// length of the room packet it carried for the creator's game, in `out`. None when `to` is
+    /// not the creator: the frame is then no pair message this host carries.
+    fn own_pair(&mut self, _from: &[u8; MEMBER_ID], _to: &[u8; MEMBER_ID], _frame: &[u8], _out: &mut [u8]) -> Option<Option<usize>> { None }
+    /// Ruling 1250 Goal A: the creator links' datagrams the room socket read on this pass: the
+    /// next room packet for the creator's game, in `out`.
+    fn own_receive(&mut self, _out: &mut [u8]) -> Option<usize> { None }
     /// Only the old control can vote. Never fall back to current-member handling.
     fn departure_vote(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
     /// Drop the old control even when certification has settled or is paused.
@@ -972,6 +979,24 @@ impl<S: Socket> Server<S> {
         }
         sent
     }
+    /// Ruling 1250 Goal A: a pair frame from the creator (`from`) to member `to` on the reliable
+    /// room channel, as the host forwards one member's frame to another. A frame that cannot
+    /// be queued sends that member away, as for a forwarded frame: it can join again.
+    pub fn send_pair(&mut self, from: &[u8; MEMBER_ID], to: &[u8; MEMBER_ID], frame: &[u8]) -> bool {
+        let Some(peer) = self.identities.iter().find(|(_, member)| member == to).map(|(peer, _)| *peer) else { return false };
+        if self.retiring || frame.is_empty() || frame.len() > PAIR_FRAME_MAX { return false; }
+        let mut message = Vec::with_capacity(1 + MEMBER_ID + frame.len());
+        message.push(PAIR_MESSAGE);
+        message.extend_from_slice(from);
+        message.extend_from_slice(frame);
+        let sent = self.budget.packet(&message).is_some_and(|packet| self.host.peer_mut(peer).send(0, &packet).is_ok());
+        if !sent {
+            self.delivery.failures += 1;
+            self.host.peer_mut(peer).disconnect_later(0);
+        }
+        sent
+    }
+
     fn note(&mut self, note: RouteNote) {
         if self.delivery.noted < NOTES {
             self.delivery.noted += 1;
@@ -1189,6 +1214,8 @@ impl<S: Socket> Server<S> {
                                     seats.carried(from, dest, frame);
                                 }
                             }
+                            // Ruling 1250 Goal A: a frame for the creator's own end of a pair.
+                            None if self.own_pair(id, body, receive, seats) => (),
                             None => { self.delivery.rejected += 1; self.turned(Turned::Pair); }
                         },
                         5 | 6 if self.route(Some(id), packet.data()) == Some(true) => {
@@ -1207,7 +1234,45 @@ impl<S: Socket> Server<S> {
                 }
             }
         }
+        self.own_receive(receive, seats);
         Ok(())
+    }
+
+    /// Ruling 1250 Goal A: a pair frame member `source` sent the creator itself. Whether it
+    /// was one; its room packet goes to the creator's game as any packet for the host.
+    #[inline(never)]
+    fn own_pair(&mut self, source: PeerID, body: &[u8], receive: &mut Receive<'_>, seats: &mut dyn Seats<S::Address>) -> bool {
+        let Some((to, frame)) = body.split_first_chunk::<MEMBER_ID>() else { return false };
+        let Some(from) = self.identities.iter().find(|(peer, _)| *peer == source).map(|(_, member)| *member) else { return false };
+        if frame.is_empty() || frame.len() > PAIR_FRAME_MAX { return false; }
+        let mut packet = [0; PAIR_FRAME_MAX];
+        match seats.own_pair(&from, to, frame, &mut packet) {
+            None => false,
+            Some(None) => true,
+            Some(Some(n)) => {
+                self.own_packet(&packet[..n], receive);
+                true
+            }
+        }
+    }
+
+    /// Ruling 1250 Goal A: the room packets the creator's own links read on the room socket.
+    #[inline(never)]
+    fn own_receive(&mut self, receive: &mut Receive<'_>, seats: &mut dyn Seats<S::Address>) {
+        let mut packet = [0; PAIR_FRAME_MAX];
+        while let Some(n) = seats.own_receive(&mut packet) { self.own_packet(&packet[..n], receive); }
+    }
+
+    /// A room packet a creator link opened for the creator's game, handed on as one that came
+    /// on the room connection; the game's answer goes out as any.
+    #[inline(never)]
+    fn own_packet(&mut self, wire: &[u8], receive: &mut Receive<'_>) {
+        let mut out = [0; 15 + 0x480];
+        if let Some(w) = receive(wire, &mut out).and_then(|n| out.get(..n)) {
+            let _queued = self.send_room(w);
+            #[cfg(target_os = "switch")]
+            if _queued { crate::runtime::room_queued(w); }
+        }
     }
     /// Run after the host's own send batch. A withheld copy is a dropped game
     /// datagram; it cannot consume reliable space or displace a newer own send.
