@@ -77,7 +77,9 @@ impl DhtGate {
 
     /// Whether the worker's socket reads from this queue.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
-    pub(crate) fn kept(&self) -> bool { self.0.try_lock().is_ok_and(|held| held.kept) }
+    /// A lock that cannot be read must not send the worker's socket back to the room socket:
+    /// as `keep` and `set`, this takes the lock, poisoned or not.
+    pub(crate) fn kept(&self) -> bool { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kept }
 
     /// Whether the gate is open to unknown DHT nodes now.
     pub(crate) fn is_open(&self) -> bool { self.0.try_lock().is_ok_and(|held| held.open) }
@@ -216,5 +218,25 @@ mod tests {
         assert!(dropped.turn(|worker| worker.published = true, 1, 16));
         drop(dropped);
         assert!(!gate.is_open());
+    }
+}
+
+#[cfg(test)]
+mod poisoned {
+    use super::DhtGate;
+
+    /// R1270 A: once kept, the worker's socket never reads the room socket again, whatever
+    /// became of the lock.
+    #[test]
+    fn a_kept_worker_reads_only_its_queue_over_a_poisoned_lock_too() {
+        let gate = DhtGate::default();
+        gate.keep();
+        let held = gate.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.0.lock().unwrap();
+            panic!("poison the gate's lock");
+        }).join();
+        assert!(gate.0.is_poisoned() && gate.kept());
+        assert!(gate.take(&mut [0; 64]).is_none());
     }
 }
