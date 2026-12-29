@@ -19,7 +19,7 @@ const RELEASE_BURST: usize = 6;
 // Each path's RTT sum represents a round trip over two legs. A one-frame
 // one-way allowance is 33 ms on the round-trip totals.
 const EXTRA_RELAY_RTT_MS: u32 = 33;
-const ROUTE_ROW_LIFETIME_MS: u64 = 2 * MIN_INTERVAL_MS;
+pub(super) const ROUTE_ROW_LIFETIME_MS: u64 = 2 * MIN_INTERVAL_MS;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -299,6 +299,10 @@ impl ReturnNotice {
 
     pub fn deadline_ms(self) -> u64 { self.until }
 
+    /// From the receiver's clock sample to the deadline. A clock that steps
+    /// back leaves it, so a step cannot stretch the drain.
+    pub(in crate::secure) fn open(self) -> std::ops::Range<u64> { self.received..self.until }
+
     pub(in crate::secure) fn matches(self, scope: Scope) -> bool {
         scope.room_routing() && self.key.matches(scope)
     }
@@ -312,6 +316,7 @@ pub struct ReleaseReceipt {
     roster: u64,
     participants: [MemberId; 3],
     notified: u8,
+    own_return: Option<ReturnNotice>,
 }
 
 impl ReleaseReceipt {
@@ -321,7 +326,7 @@ impl ReleaseReceipt {
             .map_or(0, |index| 1 << index);
         Self {
             kind: RELAY_RELEASE_KIND, key: ReleaseKey::from_scope(scope), room: pool.room, term: pool.term, roster: pool.roster.generation(),
-            participants, notified,
+            participants, notified, own_return: None,
         }
     }
 
@@ -352,12 +357,18 @@ pub struct FeedbackStats {
 struct Source {
     report: Option<(u64, RouteReport)>,
     pending_report: Option<RouteReport>,
-    report_v2: Option<(u64, RouteReportV2)>,
-    pending_report_v2: Option<RouteReportV2>,
+    routes: RouteRows,
+    creator_links: bool,
     releases: ReleaseWindow,
 }
 
-impl Source {
+#[derive(Default)]
+struct RouteRows {
+    report_v2: Option<(u64, RouteReportV2)>,
+    pending_report_v2: Option<RouteReportV2>,
+}
+
+impl RouteRows {
     fn promote_report_v2(&mut self, now: u64) {
         let Some((last, _)) = self.report_v2 else { return; };
         let due = last.saturating_add(MIN_INTERVAL_MS);
@@ -371,6 +382,18 @@ impl Source {
         let due = stamp.saturating_add(MIN_INTERVAL_MS);
         Some(self.pending_report_v2.filter(|_| now >= due).map_or((stamp, row), |row| (due, row)))
     }
+    fn store(&mut self, row: RouteReportV2, now: u64) -> bool {
+        self.promote_report_v2(now);
+        if self.report_v2.is_some_and(|(last, _)| now < last.saturating_add(MIN_INTERVAL_MS)) {
+            self.pending_report_v2 = Some(row);
+            return false;
+        }
+        self.report_v2 = Some((now, row));
+        true
+    }
+}
+
+impl Source {
     fn promote_report(&mut self, now: u64) {
         let Some((last, _)) = self.report else { return };
         let due = last.saturating_add(MIN_INTERVAL_MS);
@@ -384,6 +407,7 @@ impl Source {
 #[derive(Default)]
 pub(super) struct Feedback {
     sources: [Source; MAX_ROOM_MEMBERS],
+    creator_pairs: RouteRows,
     stats: FeedbackStats,
 }
 
@@ -449,7 +473,11 @@ impl AllocationPool {
         {
             return false;
         }
-        self.store_route_row(index, row, now)
+        let feedback = self.feedback.get_or_insert_with(Feedback::boxed);
+        feedback.sources[index].creator_links = control.creator_links();
+        let stored = feedback.sources[index].routes.store(row, now);
+        if !stored { feedback.stats.report_throttled = feedback.stats.report_throttled.saturating_add(1); }
+        stored
     }
 
     /// Record the coordinator's existing admitted-transport measurements.
@@ -458,33 +486,51 @@ impl AllocationPool {
         &mut self, legs: [RelayLegSample; MAX_ROOM_MEMBERS], spare: u16,
         mean_ack_delay_ms: u16, sampled_at_ms: u64, now: u64,
     ) -> bool {
+        self.observe_local_row(legs, (spare, mean_ack_delay_ms), (sampled_at_ms, now), false)
+    }
+
+    /// Use the creator's PAIR samples only for its own endpoint links.
+    /// Its standalone room transport keeps the separate carrier-cost row.
+    pub fn observe_creator_pair_report(
+        &mut self, legs: [RelayLegSample; MAX_ROOM_MEMBERS],
+        mean_ack_delay_ms: u16, sampled_at_ms: u64, now: u64,
+    ) -> bool {
+        self.observe_local_row(legs, (0, mean_ack_delay_ms), (sampled_at_ms, now), true)
+    }
+
+    fn observe_local_row(
+        &mut self, legs: [RelayLegSample; MAX_ROOM_MEMBERS], (spare, mean_ack_delay_ms): (u16, u16),
+        (sampled_at_ms, now): (u64, u64), pairs: bool,
+    ) -> bool {
         let members = self.roster.members();
         let Ok(index) = members.binary_search(&self.roster.coordinator()) else { return false; };
-        if !now.checked_sub(sampled_at_ms).is_some_and(|age| age <= MIN_INTERVAL_MS) {
+        if now.checked_sub(sampled_at_ms).is_none_or(|age| age > MIN_INTERVAL_MS) {
             return false;
         }
         let row = RouteReportV2 {
             term: self.term, roster: self.roster.generation(), revision: self.consent.revision,
             spare, legs, mean_ack_delay_ms,
         };
-        row.valid_legs(index, members.len()) && self.store_route_row(index, row, now)
+        if !row.valid_legs(index, members.len()) { return false; }
+        let state = self.feedback.get_or_insert_with(Feedback::boxed);
+        let rows = if pairs { &mut state.creator_pairs } else { &mut state.sources[index].routes };
+        let stored = rows.store(row, now);
+        if !stored { state.stats.report_throttled = state.stats.report_throttled.saturating_add(1); }
+        stored
     }
 
-    fn store_route_row(&mut self, index: usize, row: RouteReportV2, now: u64) -> bool {
-        let state = self.feedback.get_or_insert_with(Feedback::boxed);
-        let source = &mut state.sources[index];
-        source.promote_report_v2(now);
-        if source.report_v2.is_some_and(|(last, _)| now < last.saturating_add(MIN_INTERVAL_MS)) {
-            source.pending_report_v2 = Some(row);
-            state.stats.report_throttled = state.stats.report_throttled.saturating_add(1);
-            return false;
-        }
-        source.report_v2 = Some((now, row));
-        true
+    pub(super) fn creator_pair_capable(&self, guest: usize) -> bool {
+        self.feedback.as_ref().and_then(|state| state.sources.get(guest))
+            .is_some_and(|source| source.creator_links)
+    }
+
+    pub(super) fn creator_pair_row(&self, now: u64, window: u64) -> Option<(u64, RouteReportV2)> {
+        let (stamp, row) = self.feedback.as_ref()?.creator_pairs.effective_report_v2(now)?;
+        (row.revision == self.consent.revision && now.checked_sub(stamp)? <= window).then_some((stamp, row))
     }
 
     pub(super) fn current_route_row(&self, index: usize, now: u64) -> Option<(u64, RouteReportV2)> {
-        let (stamp, row) = self.feedback.as_ref()?.sources.get(index)?.effective_report_v2(now)?;
+        let (stamp, row) = self.feedback.as_ref()?.sources.get(index)?.routes.effective_report_v2(now)?;
         (row.revision == self.consent.revision).then_some((stamp, row))
     }
 
@@ -597,7 +643,21 @@ impl AllocationPool {
         let scope = allocation.scope;
         let mut receipt = ReleaseReceipt::new(self, scope, None);
         receipt.kind = RELAY_RETURN_KIND;
+        if scope.endpoints.contains(&self.roster.coordinator()) {
+            receipt.own_return = ReturnNotice::new(receipt.key, term, roster_generation, now);
+        }
         Some(receipt)
+    }
+
+    /// Release the coordinator's own participant route without a member
+    /// control message to itself. If its carrier failed, bar it for this pair.
+    pub fn release_own(&mut self, serial: u64, failed: bool, now: u64) -> Option<ReleaseReceipt> {
+        let chair = self.roster.coordinator();
+        let scope = self.take_allocation(|scope| {
+            scope.serial == serial && scope.room_routing() && scope.endpoints.contains(&chair)
+        })?;
+        if failed { self.bar_released_route(scope, now); }
+        Some(ReleaseReceipt::new(self, scope, Some(chair)))
     }
 
     pub fn accept_release(&mut self, control: &mut MemberControl, frame: &[u8], now: u64) -> Option<ReleaseReceipt> {
@@ -644,8 +704,14 @@ impl EndpointPath {
         if self.return_drain.is_some() || !notice.matches(self.carrier.scope) {
             return false;
         }
-        self.return_drain = Some((notice.until, self.observed_consent));
+        self.return_drain = Some((notice.open(), self.observed_consent));
         true
+    }
+
+    pub fn begin_own_return_drain(&mut self, receipt: &ReleaseReceipt) -> Option<u64> {
+        let notice = receipt.own_return?;
+        self.former_allocation.as_ref()?;
+        self.begin_return_drain(notice).then_some(notice.until)
     }
 
     /// On match, the caller withdraws this path and rewinds its pair delivery.
@@ -1250,6 +1316,84 @@ mod tests {
     }
 
     #[test]
+    fn creator_pair_selects_another_proved_member_and_returns() {
+        use super::super::RelayRouteEvidence;
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        use crate::secure::pair_session::PairSession;
+        for control in &mut controls {
+            // Turn on the bit in the admitted fixture controls on both ends.
+            control.hub.set_creator_links_for_fixture();
+            control.guest.set_creator_links_for_fixture();
+        }
+        let mut evidence = RelayRouteEvidence {
+            roster_generation: 4, capable: 0b1111, ..Default::default()
+        };
+        let pair = [CHAIR, A];
+        let identity = PairIdentity {
+            room: ROOM, pair: [6; 16], coordinator_generation: 1,
+            roster_generation: pool.roster.generation(), members: pair,
+        };
+        let live = Arc::new(());
+        let mut creator_pair = PairSession::new(identity, CHAIR, &[4; 32], [7; 16], 20_000, 10_000,
+            Arc::downgrade(&live)).unwrap();
+        let (mut serial, mut own_path) = (0, None);
+        for round in 1..=6 {
+            let now = round * MIN_INTERVAL_MS;
+            let mut local = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+            let target = if round <= 3 { 140 } else { 12 };
+            local[1].srtt_ms = target;
+            local[2].srtt_ms = 18;
+            let mut transport = local;
+            // Reliable-transport RTT exists even when the creator never
+            // proved the PAIR. It must not count as proof or endpoint cost.
+            transport[1].srtt_ms = 800;
+            assert!(pool.observe_local_route_report(transport, 2048, 0, now, now));
+            for (control, legs) in controls.iter_mut().zip([[target, 0, 18, 0], [18, 18, 0, 0], [0; 4]]) {
+                let mut samples = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                for (sample, srtt_ms) in samples.iter_mut().zip(legs) { sample.srtt_ms = srtt_ms; }
+                let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+                assert!(control.guest.seal_route_report_v2(
+                    pool.consent(), samples, 2048, 0, now, now, &mut wire,
+                ).is_some());
+                assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+            }
+            if round == 1 {
+                assert!(!pool.mutually_reported(0, 1, now),
+                    "chair room RTT cannot prove the creator's PAIR leg");
+            }
+            assert!(pool.observe_creator_pair_report(local, 0, now, now));
+            assert!(pool.mutually_reported(0, 1, now));
+            let decision = pool.relay_route_step(&evidence, now);
+            if round == 3 {
+                let decision = decision.expect("the chair's slower pair gets a detour");
+                assert_eq!((decision.action, decision.endpoints, decision.relay),
+                    (super::super::ROUTE_REQUEST_DETOUR, pair, B));
+                let slot = pool.allocate_room_route(&evidence, decision, now, &mut entropy).unwrap();
+                serial = pool.allocation_serial(slot).unwrap();
+                evidence.forwarding[0] = 1 << 1;
+                evidence.forwarding[1] = 1 << 0;
+                let path = pool.own_endpoint_path(slot, &mut creator_pair, now, &mut entropy).unwrap();
+                assert!(pool.own_endpoint_path(slot, &mut creator_pair, now, &mut entropy).is_none(),
+                    "the chair cannot reset the sending sequence of an issued path");
+                own_path = Some(path);
+            } else if round == 6 {
+                let decision = decision.expect("the recovered chair pair returns");
+                assert_eq!((decision.action, decision.endpoints, decision.serial),
+                    (super::super::ROUTE_RETURN_DIRECT, pair, serial));
+                let returned = pool.return_room_route(ROOM, 1, 4, serial, now).unwrap();
+                let path = own_path.as_mut().unwrap();
+                assert_eq!(path.begin_own_return_drain(&returned), Some(now + super::super::RETURN_DRAIN_MS));
+                assert!(path.begin_own_return_drain(&returned).is_none());
+                assert!(pool.release_own(serial, true, now + 1).is_some(),
+                    "a subsequent confirmed loss ends the exact drain immediately");
+                assert!(pool.release_own(serial, true, now + 1).is_none());
+            } else {
+                assert!(decision.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn chair_detour_ranks_existing_room_links_without_new_proofs() {
         use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
         for (chair_loss, both_legs, expected) in [
@@ -1504,6 +1648,41 @@ mod tests {
         let key = c.guest.open_relay_release_notice(&notice).unwrap();
         assert!(forwarder.apply_release(key));
         assert!(forwarder.room_grant_members(nonce).is_none());
+    }
+
+    #[test]
+    fn a_returned_guest_carrier_never_keeps_the_next_grant_out() {
+        let (mut pool, mut controls, _active) = fixture_with_routing(8, true);
+        let [a, b, c, ..] = controls.as_mut_slice() else { panic!("fixture seats") };
+        let mut forwarder = RelayForwarder::new(C);
+        let mut wire = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
+        let slot = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).unwrap();
+        let serial = pool.allocation_serial(slot).unwrap();
+        pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
+        let nonce = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire).unwrap();
+        let now = qualify_healthy_return(&mut pool, [a, b], Some(c));
+        let mut receipt = pool.return_room_route(ROOM, 1, pool.roster.generation(), serial, now).unwrap();
+        let mut notice = [0; RELAY_RELEASE_BYTES];
+        receipt.seal_notice(&mut c.hub, &mut notice).unwrap();
+        // The notice reaches the carrier late, so its drain outlasts the coordinator's.
+        let returned = c.guest.open_relay_return_notice(&notice, now + 100).unwrap();
+        assert!(forwarder.begin_return_drain(returned));
+        // The coordinator's drain is over, and nobody told the carrier to drop its own.
+        assert_eq!(pool.relay_route_step(&Default::default(), now + super::super::RETURN_DRAIN_MS), None);
+        let again = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).expect("the pair's place is free again");
+        pool.seal_grant(again, &mut c.hub, &mut wire).unwrap();
+        let next = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire)
+            .expect("the next grant for the pair installs");
+        assert_eq!(forwarder.room_grant_members(next), Some(ENDPOINTS));
+        assert!(forwarder.room_grant_members(nonce).is_none(), "the returned route is gone");
+    }
+
+    #[test]
+    fn a_return_drain_is_not_stretched_by_a_clock_that_steps_back() {
+        let drain = super::super::ReturnDrain::new(1_500, 1_000, None, &Default::default());
+        assert!(drain.live(1_000, 0) && drain.live(1_499, 0));
+        assert!(!drain.live(1_500, 0));
+        assert!(!drain.live(999, 0), "before its own start the drain is over, not longer");
     }
 
     #[test]

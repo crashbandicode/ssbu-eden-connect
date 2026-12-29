@@ -196,7 +196,7 @@ impl AllocationPool {
         for (left, &a) in members.members().iter().enumerate() {
             for (right, &b) in members.members().iter().enumerate().skip(left + 1) {
                 if !evidence.includes(left) || !evidence.includes(right)
-                    || [a, b].contains(&members.coordinator())
+                    || !self.pair_endpoints_eligible([left, right])
                 {
                     continue;
                 }
@@ -219,18 +219,29 @@ impl AllocationPool {
         if !self.relay_route_evidence_valid(evidence)
             || decision.action != ROUTE_REQUEST_DETOUR || decision.serial != 0
             || decision.endpoints[0] >= decision.endpoints[1]
-            || decision.endpoints.contains(&roster.coordinator())
         {
             return None;
         }
         let left = roster.members().binary_search(&decision.endpoints[0]).ok()?;
         let right = roster.members().binary_search(&decision.endpoints[1]).ok()?;
-        if !evidence.includes(left) || !evidence.includes(right)
+        if !evidence.includes(left) || !evidence.includes(right) || !self.pair_endpoints_eligible([left, right])
             || self.evaluate_pair(evidence, [left, right], decision.endpoints, now)? != decision
         {
             return None;
         }
         self.allocate_room_scope(decision.endpoints, decision.relay, entropy)
+    }
+
+    fn pair_endpoints_eligible(&self, [left, right]: [usize; 2]) -> bool {
+        let members = self.roster.members();
+        let chair = self.roster.coordinator();
+        if members[left] == chair {
+            self.creator_pair_capable(right)
+        } else if members[right] == chair {
+            self.creator_pair_capable(left)
+        } else {
+            true
+        }
     }
 
     fn evaluate_pair(
@@ -268,7 +279,9 @@ impl AllocationPool {
         let sample = direct.then(|| self.direct_cost(left, right, now)).flatten();
         let direct_loss = self.leg_high_loss(left, right, now);
 
-        let next_route = self.free_room_slot().filter(|_| active_slot.is_none() && !on_relay)
+        let creator_pair = endpoints.contains(&self.roster.coordinator());
+        let next_route = self.free_room_slot().filter(|_| active_slot.is_none() && !on_relay
+            && (!creator_pair || direct))
             .and_then(|_| self.choose_detour(evidence, left, right, now, on_hub));
         if let Some(best) = next_route.filter(|_| on_hub) {
             // Connectivity fallback is independent of the latency switch interval.
@@ -347,15 +360,23 @@ impl AllocationPool {
         state.pairs[pair_index(left, right)].barred_until[relay] = now.saturating_add(RELAY_BAR_MS);
     }
 
-    fn mutually_reported(&self, left: usize, right: usize, now: u64) -> bool {
+    pub(super) fn mutually_reported(&self, left: usize, right: usize, now: u64) -> bool {
         let window = u64::from(QUALIFY_REPORTS) * MIN_INTERVAL_MS;
-        self.route_row_within(left, now, window).is_some_and(|(_, row)| row.legs[right].srtt_ms != 0)
-            && self.route_row_within(right, now, window).is_some_and(|(_, row)| row.legs[left].srtt_ms != 0)
+        self.endpoint_row(left, now, window).is_some_and(|(_, row)| row.legs[right].srtt_ms != 0)
+            && self.endpoint_row(right, now, window).is_some_and(|(_, row)| row.legs[left].srtt_ms != 0)
+    }
+
+    fn endpoint_row(&self, index: usize, now: u64, window: u64) -> Option<(u64, super::feedback::RouteReportV2)> {
+        if self.roster.members()[index] == self.roster.coordinator() {
+            self.creator_pair_row(now, window)
+        } else {
+            self.route_row_within(index, now, window)
+        }
     }
 
     fn direct_cost(&self, left: usize, right: usize, now: u64) -> Option<(u32, u64)> {
-        let (left_stamp, left_row) = self.sampled_route_row(left, now)?;
-        let (right_stamp, right_row) = self.sampled_route_row(right, now)?;
+        let (left_stamp, left_row) = self.endpoint_row(left, now, super::feedback::ROUTE_ROW_LIFETIME_MS)?;
+        let (right_stamp, right_row) = self.endpoint_row(right, now, super::feedback::ROUTE_ROW_LIFETIME_MS)?;
         let a = left_row.legs[right].cost(right_row.mean_ack_delay_ms)?;
         let b = right_row.legs[left].cost(left_row.mean_ack_delay_ms)?;
         Some((a.max(b), left_stamp.min(right_stamp)))
@@ -369,7 +390,7 @@ impl AllocationPool {
     fn leg_loss_stamp(&self, left: usize, right: usize, now: u64) -> Option<u64> {
         // Receiver row, indexed by the remote sender. Unknown is neutral.
         let reported = |receiver: usize, sender: usize| {
-            self.sampled_route_row(receiver, now)
+            self.endpoint_row(receiver, now, super::feedback::ROUTE_ROW_LIFETIME_MS)
                 .and_then(|(stamp, row)| row.legs[sender].high_loss().then_some(stamp))
         };
         reported(left, right).max(reported(right, left))

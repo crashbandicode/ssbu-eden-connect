@@ -344,6 +344,8 @@ pub(super) struct Bytes {
 const RETURN_DRAIN_MS: u64 = ACK_WAIT_MS * super::timing::ACK_STRIKES as u64;
 
 struct ReturnDrain {
+    /// The clock sample that began the drain: a clock that steps back ends it.
+    from: u64,
     until: u64,
     revision: Option<u64>,
     remaining: [u16; 2],
@@ -359,11 +361,11 @@ impl ReturnDrain {
                 0
             }
         });
-        Self { until, revision, remaining }
+        Self { from: now, until, revision, remaining }
     }
 
     fn live(&self, now: u64, revision: u64) -> bool {
-        now < self.until && self.revision.is_none_or(|current| current == revision)
+        (self.from..self.until).contains(&now) && self.revision.is_none_or(|current| current == revision)
     }
 }
 
@@ -1026,6 +1028,33 @@ impl AllocationPool {
         Some(self.standby.get(usize::from(slot))?.as_ref()?.scope.serial)
     }
 
+    /// Open the coordinator's end from material it already owns. Once
+    /// issued, this grant may never recreate the same sending sequence.
+    #[inline(never)]
+    pub fn own_endpoint_path(
+        &mut self, slot: u8, pair: &mut PairSession, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<EndpointPath> {
+        let chair = self.roster.coordinator();
+        let allocation = self.allocations.get_mut(usize::from(slot))?.as_deref_mut()?;
+        let scope = allocation.scope;
+        if !scope.room_routing() || !scope.endpoints.contains(&chair) || allocation.chair_life.is_some()
+            || !scope.matches(&self.roster, self.consent)
+        {
+            return None;
+        }
+        let mut payload = Zeroizing::new([0; GRANT_PAYLOAD]);
+        scope.material(chair, allocation.secret.as_ref()?, &mut payload)?;
+        let Installed::Endpoint(carrier) = Installed::decode_for(
+            &self.roster, self.consent, (self.room, self.term, chair), &payload, None, true,
+        )? else { return None };
+        let mut path = pair.open_own_room_grant(chair, carrier, now, entropy)?;
+        let live = std::sync::Arc::new(());
+        path.former_allocation = Some(std::sync::Arc::downgrade(&live));
+        allocation.chair_life = Some(live);
+        path.observed_consent = Some(self.consent.revision);
+        Some(path)
+    }
+
     /// Drop an allocation locally. Use release_with_notice for grants
     /// already distributed to admitted members.
     pub fn release(&mut self, serial: u64) -> bool {
@@ -1086,7 +1115,9 @@ impl AllocationPool {
         let grant = control.grant();
         if grant.room != self.room || grant.coordinator_generation != self.term
             || control.relay_roster()? != self.roster
-            || (item.scope.room_routing() && !control.room_routing())
+            || (item.scope.room_routing() && (!control.room_routing()
+                || item.scope.endpoints.contains(&self.roster.coordinator())
+                    && item.scope.endpoints.contains(&grant.member) && !control.creator_links()))
         {
             return None;
         }
@@ -1105,7 +1136,7 @@ pub struct EndpointPath {
     carrier: Box<EndpointCarrier>,
     proof: Box<RouteProof<[u8; 16]>>,
     until: u64,
-    return_drain: Option<(u64, Option<u64>)>,
+    return_drain: Option<(std::ops::Range<u64>, Option<u64>)>,
     observed_consent: Option<u64>,
     pub(super) lifetime: std::sync::Arc<()>,
     promoted: Option<u64>,
@@ -1564,12 +1595,22 @@ impl RelayForwarder {
 
     fn install_room_carrier(&mut self, carrier: Box<RelayCarrier>) -> Option<[u8; 16]> {
         let scope = carrier.scope;
-        if !scope.room_routing() || scope.relay != self.local || scope.stamp() <= self.last_grant
-            || self.room_routes.iter().flatten().chain(self.current.iter()).any(|item| {
-                item.scope.endpoints == scope.endpoints
-            })
-            || self.room_routes.iter().flatten().count() + usize::from(self.current.is_some()) >= 2
-        {
+        if !scope.room_routing() || scope.relay != self.local || scope.stamp() <= self.last_grant {
+            return None;
+        }
+        // A returned route only finishes its flight. The coordinator's next
+        // grant for its pair or its place ends it: it never keeps a grant out.
+        let full = self.room_routes.iter().flatten().count() + usize::from(self.current.is_some()) >= 2;
+        for slot in &mut self.room_routes {
+            if slot.as_ref().is_some_and(|route| {
+                route.drain.is_some() && (full || route.scope.endpoints == scope.endpoints)
+            }) {
+                if let Some(route) = slot.take() { route.purge(&mut self.forwarding); }
+            }
+        }
+        if self.room_routes.iter().flatten().chain(self.current.iter()).any(|item| {
+            item.scope.endpoints == scope.endpoints
+        }) || self.room_routes.iter().flatten().count() + usize::from(self.current.is_some()) >= 2 {
             return None;
         }
         let slot = self.room_routes.iter_mut().find(|slot| slot.is_none())?;
@@ -1997,8 +2038,8 @@ impl EndpointPath {
         (source, wire, now): (SocketAddrV4, &[u8], u64), (inner, out): (&mut [u8], &mut [u8]),
     ) -> Option<usize> {
         if leg.endpoint != source || !self.can_stream(pair, state, leg)
-            || self.return_drain.is_some_and(|(until, revision)| {
-                now >= until || revision.is_some_and(|revision| revision != state.1.revision)
+            || self.return_drain.as_ref().is_some_and(|(open, revision)| {
+                !open.contains(&now) || revision.is_some_and(|revision| revision != state.1.revision)
             })
         {
             return None;

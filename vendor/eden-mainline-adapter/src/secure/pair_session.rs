@@ -1369,7 +1369,7 @@ pub struct ChairStream {
     budget: super::relay::Bytes,
     last_sent: Option<u64>,
     last_probe: Option<u64>,
-    return_until: Option<u64>,
+    return_until: Option<std::ops::Range<u64>>,
 }
 
 impl ChairStream {
@@ -1428,7 +1428,7 @@ impl ChairStream {
         &mut self, pair: &mut PairSession, control: &MemberControl,
         frame: &[u8], now: u64, out: &mut [u8],
     ) -> Option<usize> {
-        if self.return_until.is_some_and(|until| now >= until)
+        if self.return_until.as_ref().is_some_and(|open| !open.contains(&now))
             || !self.live(pair, control) || !pair.relay_stream_header(frame)
         {
             return None;
@@ -1445,7 +1445,7 @@ impl ChairStream {
         if self.return_until.is_some() || !notice.matches(self.scope) {
             return false;
         }
-        self.return_until = Some(notice.deadline_ms());
+        self.return_until = Some(notice.open());
         true
     }
 
@@ -1508,6 +1508,22 @@ impl PairSession {
         self.open_relay_allocation(control, consent, frame, Some(standby), now, entropy)
     }
 
+    pub(super) fn open_own_room_grant(
+        &mut self, chair: [u8; 16], carrier: Box<super::relay::EndpointCarrier>,
+        now: u64, entropy: &mut impl Entropy,
+    ) -> Option<super::relay::EndpointPath> {
+        if self.peer.strong_count() == 0 || self.identity.members[usize::from(self.side)] != chair
+            || self.handover_pending()
+        {
+            return None;
+        }
+        let path = super::relay::EndpointPath::start(carrier, self.identity(), &self.migration, now, entropy)?;
+        let stamp = path.stamp();
+        if stamp.0 != self.traffic_term || stamp <= self.relay_grant { return None; }
+        self.relay_grant = stamp;
+        Some(path)
+    }
+
     fn open_relay_allocation(
         &mut self, control: &mut MemberControl, consent: super::relay::Consent,
         frame: &[u8], standby: Option<&super::relay::Standby>, now: u64, entropy: &mut impl Entropy,
@@ -1523,8 +1539,12 @@ impl PairSession {
         let installed = if let Some(standby) = standby {
             standby.open(control, consent, &payload)?
         } else {
+            let roster = control.relay_roster()?;
+            if self.identity.members.contains(&roster.coordinator()) && !control.creator_links() {
+                return None;
+            }
             super::relay::Installed::decode_for(
-                &control.relay_roster()?, consent,
+                &roster, consent,
                 (grant.room, grant.coordinator_generation, grant.member),
                 &payload, None, control.room_routing(),
             )?

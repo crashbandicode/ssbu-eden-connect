@@ -431,7 +431,8 @@ impl Guest {
             let key = confirm(output, frame.body, keys, self.context);
             if let Some(control) = &mut self.control {
                 control.verified = Some(Authenticated::new(peer, key?, self.context.local_endpoint_report())
-                    .with_room_routing(self.context.room_routing()));
+                    .with_room_routing(self.context.room_routing())
+                    .with_creator_links(self.context.creator_links()));
                 if let Some((from, bytes)) = control.early.take() {
                     self.receive_control(from, &bytes, now_ms);
                 }

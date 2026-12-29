@@ -254,6 +254,8 @@ impl MemberControl {
 
     /// A fresh gameplay measurement (or a withdrawal) may consume one
     /// existing report slot. An idle caller has nothing new to report.
+    // Keep the existing caller signature for the sealed report.
+    #[allow(clippy::too_many_arguments)]
     pub fn seal_route_report_v2(
         &mut self, consent: Consent, legs: [RelayLegSample; MAX_ROOM_MEMBERS],
         spare: u16, mean_ack_delay_ms: u16, sampled_at: u64, now: u64, out: &mut [u8],
@@ -423,6 +425,8 @@ pub struct MemberControl {
     authority: Option<(SeatId, Weak<Mutex<ActiveMembers>>)>,
     local_endpoint_report: bool,
     room_routing: bool,
+    creator_links: bool,
+    creator_pair_issued: bool,
     tx: u64,
     rx: u64,
     send: Zeroizing<[u8; 32]>,
@@ -480,6 +484,8 @@ impl MemberControl {
             authority: None,
             local_endpoint_report: false,
             room_routing: false,
+            creator_links: false,
+            creator_pair_issued: false,
             tx: 0,
             rx: 0,
             send,
@@ -1196,7 +1202,7 @@ impl MemberControl {
     /// The roster update and introduction travel on the same reliable,
     /// ordered room channel. The receiver rejects any earlier generation.
     pub fn seal_introduction(&mut self, intro: &Introduction, output: &mut [u8]) -> Option<usize> {
-        if self.side != MemberSide::Coordinator || !intro.matches(self.grant, self.roster?) {
+        if self.side != MemberSide::Coordinator || !intro.matches(self.grant, self.roster?, false) {
             return None;
         }
         let index = self.introduction_slot(intro)?;
@@ -1212,6 +1218,36 @@ impl MemberControl {
         Some(len)
     }
 
+    /// Install the creator's end of the same PAIR introduction. The
+    /// per-admission peer token cannot be recreated on a roster revision.
+    #[inline(never)]
+    pub fn seal_own_introduction(
+        &mut self, intro: &Introduction, now_ms: u64, challenge: [u8; 16], output: &mut [u8],
+    ) -> Option<(usize, PairSession)> {
+        if self.creator_pair_issued || !self.creator_links() {
+            return None;
+        }
+        let channel = self.relay_feedback_scope(MemberSide::Coordinator)?;
+        if !intro.matches(self.grant, channel.roster, true)
+            || intro.other(channel.member) != Some(channel.roster.coordinator())
+        {
+            return None;
+        }
+        let index = self.introduction_slot(intro)?;
+        let pos = self.peers.iter().position(Option::is_none)?;
+        let live = Arc::new(());
+        let mut pair = PairSession::new(
+            intro.identity, channel.roster.coordinator(), &intro.secret, challenge,
+            now_ms.checked_add(u64::from(intro.lifetime_ms))?, intro.lifetime_ms, Arc::downgrade(&live),
+        )?;
+        pair.enable_route_sampling();
+        let length = self.seal(INTRO_KIND, &intro.encode()[..], output)?;
+        self.peers[pos] = Some((channel.member, live));
+        self.introduced[index] = channel.roster.coordinator();
+        self.creator_pair_issued = true;
+        Some((length, pair))
+    }
+
     pub fn open_introduction(&mut self, frame: &[u8], now_ms: u64) -> Option<ReceivedIntroduction> {
         if self.side != MemberSide::Member || frame.len() != INTRO_BYTES + CONTROL_OVERHEAD {
             return None;
@@ -1219,7 +1255,11 @@ impl MemberControl {
         let mut payload = Zeroizing::new([0; INTRO_BYTES]);
         let sequence = self.open(frame, INTRO_KIND, &mut payload[..])?;
         let intro = Introduction::decode(&payload)?;
-        if !intro.matches(self.grant, self.roster?) {
+        let roster = self.roster?;
+        let creator_pair = intro.identity.members.contains(&roster.coordinator());
+        if !intro.matches(self.grant, roster, self.creator_links())
+            || (creator_pair && self.creator_pair_issued)
+        {
             return None;
         }
         let index = self.introduction_slot(&intro)?;
@@ -1232,6 +1272,7 @@ impl MemberControl {
         let (_, live) = self.peers[pos].get_or_insert_with(|| (other, Arc::new(())));
         let peer = Arc::downgrade(live);
         self.introduced[index] = other;
+        self.creator_pair_issued |= creator_pair;
         self.rx = sequence;
         Some(ReceivedIntroduction {
             generation,
@@ -1339,6 +1380,20 @@ impl MemberControl {
 
     pub fn room_routing(&self) -> bool {
         self.room_routing
+    }
+
+    pub(super) fn with_creator_links(mut self, enabled: bool) -> Self {
+        self.creator_links = enabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_creator_links_for_fixture(&mut self) {
+        self.creator_links = true;
+    }
+
+    pub fn creator_links(&self) -> bool {
+        self.room_routing && self.creator_links
     }
 
     pub(super) fn with_local_endpoint_report(mut self, enabled: bool) -> Self {
@@ -1604,16 +1659,14 @@ impl Introduction {
         Some(self.identity.members[index ^ 1])
     }
 
-    fn matches(&self, grant: Grant, roster: Roster) -> bool {
+    fn matches(&self, grant: Grant, roster: Roster, creator_links: bool) -> bool {
         self.identity.room == grant.room
             && self.identity.coordinator_generation == grant.coordinator_generation
             && self.identity.roster_generation == roster.generation
-            && self
-                .identity
-                .members
-                .into_iter()
-                .all(|member| member != roster.coordinator && roster.contains(member))
+            && self.identity.members.into_iter().all(|member| roster.contains(member))
             && self.identity.members.contains(&grant.member)
+            && (!self.identity.members.contains(&roster.coordinator)
+                || creator_links && self.candidates.iter().all(Option::is_none))
     }
 
     fn encode(&self) -> Zeroizing<[u8; INTRO_BYTES]> {
@@ -3102,6 +3155,73 @@ mod tests {
         drop(controls);
         assert!(early.successor_route().is_none());
         assert!(late.successor_route().is_none());
+    }
+
+    #[test]
+    fn creator_pair_is_introduced_only_on_a_capable_member_control() {
+        let intro = Introduction::new(
+            PairIdentity {
+                room: [1; 16], pair: [2; 16], coordinator_generation: 1, roster_generation: 4,
+                members: [[2; 16], [4; 16]],
+            },
+            Zeroizing::new([7; 32]), 3_000, [None; 4],
+        ).unwrap();
+        let mut hub = MemberControl::new(grant(4), &[6; 32], MemberSide::Coordinator)
+            .with_room_routing(true).with_creator_links(true);
+        let active = bind(&mut hub, &[3, 4]);
+        let member = || MemberControl::new(grant(4), &[6; 32], MemberSide::Member);
+        let mut old = member();
+        let mut capable = member().with_room_routing(true).with_creator_links(true);
+        let mut members = [[0; 16]; 8];
+        members[..3].copy_from_slice(&[[2; 16], [3; 16], [4; 16]]);
+        let roster = Roster::new(4, [2; 16], members).unwrap();
+        let mut wire = [0; 512];
+        let length = hub.seal_roster(roster, &mut wire).unwrap();
+        assert_eq!(old.open_roster(&wire[..length]), Some(roster));
+        assert_eq!(capable.open_roster(&wire[..length]), Some(roster));
+
+        let length = hub.seal(INTRO_KIND, &intro.encode()[..], &mut wire).unwrap();
+        assert!(old.open_introduction(&wire[..length], 100).is_none());
+        let consent = super::super::relay::Consent::new(&roster, [1; 16], 1, 1, 0).unwrap();
+        let length = hub.seal_relay_consent(consent, &mut wire).unwrap();
+        assert!(old.open_relay_consent(&wire[..length]).is_some(),
+            "an older member still advances normally after ignoring the frame");
+        assert!(hub.seal_introduction(&intro, &mut wire).is_none());
+        assert!(hub.seal_own_introduction(&intro, 100, [0; 16], &mut wire).is_none());
+        let (length, mut creator) = hub.seal_own_introduction(&intro, 100, [8; 16], &mut wire).unwrap();
+        let received = capable.open_introduction(&wire[..length], 100)
+            .expect("the opted-in seat accepts the chair's introduction");
+        assert_eq!(received.candidates(), &[None; 4]);
+        let mut peer = received.into_session(100, [9; 16]).unwrap();
+        assert!(hub.seal_own_introduction(&intro, 101, [8; 16], &mut wire).is_none());
+        let creator_room_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_001);
+        let guest_room_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_002);
+        let probe = creator.probe(100).expect("first probe has no extra timer");
+        let answer = peer.receive_probe(creator_room_address, &probe, 101).unwrap().reply.unwrap();
+        let confirm = creator.receive_probe(guest_room_address, &answer, 102).unwrap().reply.unwrap();
+        let done = peer.receive_probe(creator_room_address, &confirm, 103).unwrap().reply.unwrap();
+        creator.receive_probe(guest_room_address, &done, 104).unwrap();
+        use crate::secure::{pair_session::PairPacket, pairs::Transport};
+        let mut cutover = |sender: &mut PairSession, receiver: &mut PairSession| {
+            let n = sender.offer_direct(&mut wire).unwrap();
+            let mut plaintext = [0; 64];
+            let Some(PairPacket::AcceptedOffer(offer)) = receiver.open(Transport::Hub, &wire[..n], &mut plaintext)
+                else { panic!("creator pair uses the normal cutover"); };
+            let n = receiver.acknowledge_direct(offer, &mut wire).unwrap();
+            assert_eq!(sender.open(Transport::Hub, &wire[..n], &mut plaintext), Some(PairPacket::DirectActive));
+        };
+        cutover(&mut creator, &mut peer);
+        cutover(&mut peer, &mut creator);
+        let (target, length) = creator.seal_stream(b"first direct packet", &mut wire, 104).unwrap();
+        assert_eq!(target, guest_room_address);
+        let mut plaintext = [0; 64];
+        assert_eq!(peer.open_at(Transport::Direct(creator_room_address), &wire[..length], &mut plaintext, 105),
+            Some(PairPacket::Stream(19)));
+        assert_eq!(&plaintext[..19], b"first direct packet");
+        assert!(peer.open_at(Transport::Direct(creator_room_address), &wire[..length], &mut plaintext, 106).is_none());
+        drop(hub);
+        assert!(creator.seal_stream(b"retired seat", &mut wire, 107).is_none());
+        drop(active);
     }
 
     #[test]

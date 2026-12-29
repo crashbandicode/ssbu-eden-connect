@@ -26,6 +26,21 @@ pub unsafe extern "C" fn eden_room_m3b_relay_control_capable(control: *const Mem
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_creator_links_capable(control: *const MemberControl) -> u32 {
+    u32::from(unsafe { control.as_ref() }.is_some_and(MemberControl::creator_links))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_observe_creator_pairs(
+    pool: *mut AllocationPool, legs: *const [RelayLegSample; MAX_ROOM_MEMBERS],
+    mean_delay: u16, sampled_at: u64, now: u64,
+) -> u32 {
+    let (Some(pool), Some(legs)) = (unsafe { pool.as_mut() }, unsafe { legs.as_ref() })
+        else { return INVALID; };
+    result(pool.observe_creator_pair_report(*legs, mean_delay, sampled_at, now))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_route_step(
     pool: *mut AllocationPool, evidence: *const RelayRouteEvidence, now: u64, out: *mut RelayRouteDecision,
 ) -> u32 {
@@ -432,6 +447,32 @@ pub unsafe extern "C" fn eden_room_m3b_relay_return_room_route(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_release_own(
+    pool: *mut AllocationPool, serial: u64, failed: u32, now: u64, out: *mut *mut ReleaseReceipt,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(ptr::null_mut()) };
+    let Some(pool) = (unsafe { pool.as_mut() }) else { return INVALID; };
+    if failed > 1 { return INVALID; }
+    let Some(receipt) = pool.release_own(serial, failed != 0, now) else { return NO_RESULT; };
+    unsafe { out.write(Box::into_raw(Box::new(receipt))) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_return_own(
+    receipt: *const ReleaseReceipt, path: *mut EndpointPath, drain_until: *mut u64,
+) -> u32 {
+    if drain_until.is_null() { return INVALID; }
+    unsafe { drain_until.write(0) };
+    let (Some(receipt), Some(path)) = (unsafe { receipt.as_ref() }, unsafe { path.as_mut() })
+        else { return INVALID; };
+    let Some(until) = path.begin_own_return_drain(receipt) else { return NO_RESULT; };
+    unsafe { drain_until.write(until) };
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_return_notice_open(
     control: *mut MemberControl, frame: *const [u8; RELAY_RELEASE_BYTES], now: u64,
     paths: *const *mut EndpointPath, path_count: usize,
@@ -574,6 +615,17 @@ pub unsafe extern "C" fn eden_room_m3b_relay_path_new(
         pair.open_relay_grant(control, *consent, frame, now, &mut entropy)
     };
     path.map_or(ptr::null_mut(), |value| Box::into_raw(Box::new(value)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_path_own(
+    pool: *mut AllocationPool, slot: u8, pair: *mut PairSession, now: u64,
+    entropy: Option<RandomFill>, context: *mut c_void,
+) -> *mut EndpointPath {
+    let (Some(pool), Some(pair), Some(entropy)) = (unsafe { pool.as_mut() }, unsafe { pair.as_mut() }, entropy)
+        else { return ptr::null_mut(); };
+    pool.own_endpoint_path(slot, pair, now, &mut random(entropy, context))
+        .map_or(ptr::null_mut(), |path| Box::into_raw(Box::new(path)))
 }
 
 #[unsafe(no_mangle)]

@@ -829,8 +829,8 @@ impl Room {
                         // already paced out of this burst reduce its remainder.
                         let slots = REPLICAS - fast.paced_acks.len();
                         let other = ready_responders(&target.candidates, None, now)
-                            .filter(|candidate| !(prioritize_acks && candidate.open_ack(now))
-                                && !fast.paced_acks.contains(&candidate.id));
+                            .filter(|candidate| !(prioritize_acks && candidate.open_ack(now)
+                                || fast.paced_acks.contains(&candidate.id)));
                         let ack_slots = slots - usize::from(other.clone().next().is_some());
                         acknowledged.clone().take(ack_slots).chain(other)
                             .chain(acknowledged.skip(ack_slots)).take(slots)

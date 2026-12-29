@@ -304,6 +304,30 @@ pub unsafe extern "C" fn eden_room_m2_seal_intro(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_seal_own_intro(
+    control: *mut MemberControl, intro: *const IntroInfo, secret: *const [u8; 32],
+    now: u64, challenge: *const [u8; 16], out: *mut u8, capacity: usize, pair_out: *mut *mut PairSession,
+) -> usize {
+    if pair_out.is_null() { return 0; }
+    unsafe { pair_out.write(ptr::null_mut()) };
+    if out.is_null() || !(1..=512).contains(&capacity) { return 0; }
+    let (Some(control), Some(info), Some(secret), Some(challenge)) =
+        (unsafe { control.as_mut() }, unsafe { intro.as_ref() }, unsafe { secret.as_ref() },
+            unsafe { challenge.as_ref() })
+    else { return 0; };
+    if info.candidates.iter().any(|&candidate| {
+        std::net::SocketAddrV4::from(candidate) != std::net::SocketAddrV4::from(Endpoint::default())
+    }) { return 0; }
+    let Some(intro) = Introduction::new(info.identity(), Zeroizing::new(*secret), info.lifetime_ms, [None; 4])
+        else { return 0; };
+    let Some((size, pair)) = control.seal_own_introduction(
+        &intro, now, *challenge, unsafe { slice::from_raw_parts_mut(out, capacity) },
+    ) else { return 0; };
+    unsafe { pair_out.write(Box::into_raw(Box::new(pair))) };
+    size
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m2_open_intro(
     pointer: *mut MemberControl,
     input: *const u8,

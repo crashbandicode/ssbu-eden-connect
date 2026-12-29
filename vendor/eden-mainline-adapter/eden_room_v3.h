@@ -307,6 +307,12 @@ uint32_t eden_room_m2_open_addresses(eden_room_m2_control*, const uint8_t*, size
     eden_room_m2_roster_addresses*);
 size_t eden_room_m2_seal_intro(eden_room_m2_control*, const eden_room_m2_intro_info*,
     const uint8_t secret[32], uint8_t*, size_t);
+/* Creates the creator's single pair for this admission. All candidate slots
+ * must be zero; each caller probes only the established room address.
+ * pair_out is cleared on failure. Release the pair with eden_room_m2_pair_stop. */
+size_t eden_room_m2_seal_own_intro(eden_room_m2_control*, const eden_room_m2_intro_info*,
+    const uint8_t secret[32], uint64_t now_ms, const uint8_t challenge[16], uint8_t* out,
+    size_t capacity, eden_room_m2_pair** pair_out);
 uint32_t eden_room_m2_open_intro(eden_room_m2_control*, const uint8_t*, size_t, uint64_t now_ms,
     const uint8_t challenge[16], eden_room_m2_intro_info*, eden_room_m2_pair**);
 void eden_room_m2_pair_stop(eden_room_m2_pair*);
@@ -755,6 +761,9 @@ typedef struct eden_room_m3b_route_decision {
 } eden_room_m3b_route_decision;
 
 uint32_t eden_room_enable_room_routing(eden_room_v3_handle*);
+/* Enable before ticking. Bit 3 is effective only with room routing (bit 2). */
+uint32_t eden_room_enable_creator_links(eden_room_v3_handle*, uint32_t on);
+uint32_t eden_room_m3b_creator_links_capable(const eden_room_m2_control*);
 uint32_t eden_room_m3b_relay_control_capable(const eden_room_m2_control*);
 /* proved, stranded and forwarding are mutual graph masks in authenticated
    roster order. A decision does not change any grant or carrier. */
@@ -796,6 +805,11 @@ uint32_t eden_room_m3b_relay_report_v2_seal(eden_room_m2_control*, const eden_ro
 uint32_t eden_room_m3b_relay_observe_local(eden_room_m3b_relay_pool*,
     const eden_room_m3b_relay_leg_sample legs[8], uint16_t spare_bytes_per_second,
     uint16_t mean_ack_delay_ms, uint64_t sampled_at_ms, uint64_t now_ms);
+/* Supply PAIR samples for the creator as an endpoint. Continue supplying
+ * admitted-transport RTTs separately through relay_observe_local. */
+uint32_t eden_room_m3b_relay_observe_creator_pairs(eden_room_m3b_relay_pool*,
+    const eden_room_m3b_relay_leg_sample legs[8], uint16_t mean_ack_delay_ms,
+    uint64_t sampled_at_ms, uint64_t now_ms);
 uint32_t eden_room_m3b_relay_report_v2_accept(eden_room_m3b_relay_pool*, eden_room_m2_control*,
     const uint8_t* frame, size_t length, uint64_t now_ms);
 uint32_t eden_room_m3b_relay_path_release_seal(const eden_room_m3b_relay_path*, eden_room_m2_control*,
@@ -818,6 +832,13 @@ uint32_t eden_room_m3b_relay_release_with_notice(eden_room_m3b_relay_pool*, cons
 uint32_t eden_room_m3b_relay_return_room_route(eden_room_m3b_relay_pool*, const uint8_t room[16],
     uint64_t term, uint64_t roster_generation, uint64_t serial, uint64_t now,
     eden_room_m3b_relay_release_receipt** out);
+/* End the creator's own route and notify the other participants. A failed
+ * carrier is barred for this pair. On a healthy return use return_room_route
+ * instead, then apply that receipt to the local endpoint with return_own. */
+uint32_t eden_room_m3b_relay_release_own(eden_room_m3b_relay_pool*, uint64_t serial,
+    uint32_t failed, uint64_t now_ms, eden_room_m3b_relay_release_receipt** out);
+uint32_t eden_room_m3b_relay_return_own(const eden_room_m3b_relay_release_receipt*,
+    eden_room_m3b_relay_path*, uint64_t* drain_until_ms);
 uint32_t eden_room_m3b_relay_release_notice_seal(eden_room_m3b_relay_release_receipt*, eden_room_m2_control*,
     uint8_t out[EDEN_ROOM_M3B_RELAY_RELEASE]);
 /* Pass up to six live endpoint paths (current and standby) and an optional
@@ -846,6 +867,9 @@ uint32_t eden_room_m3b_relay_grant(const eden_room_m3b_relay_pool*, eden_room_m2
 eden_room_m3b_relay_path* eden_room_m3b_relay_path_new(eden_room_m2_pair*, eden_room_m2_control*,
     const eden_room_m3b_relay_consent*, const uint8_t grant[304], const eden_room_m3b_relay_standby*,
     uint64_t now, eden_room_v3_entropy, void* entropy_context);
+/* The creator opens its own end of its allocation exactly once. */
+eden_room_m3b_relay_path* eden_room_m3b_relay_path_own(eden_room_m3b_relay_pool*, uint8_t slot,
+    eden_room_m2_pair*, uint64_t now_ms, eden_room_v3_entropy, void* entropy_context);
 void eden_room_m3b_relay_path_stop(eden_room_m3b_relay_path*);
 /* Copy the installed EDMR nonce as a routing hint, available before proof.
  * A valid 16-byte output is zeroed on failure. The receiver still verifies the frame. */

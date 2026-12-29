@@ -74,6 +74,7 @@ pub struct Authenticated {
     member_control_taken: bool,
     local_endpoint_report: bool,
     room_routing: bool,
+    creator_links: bool,
     pending_control: Option<Box<MemberControl>>,
 }
 
@@ -83,11 +84,17 @@ impl Authenticated {
             peer, key, grant: None, member_control_taken: false, local_endpoint_report,
             pending_control: None,
             room_routing: false,
+            creator_links: false,
         }
     }
 
     pub(super) fn with_room_routing(mut self, enabled: bool) -> Self {
         self.room_routing = enabled;
+        self
+    }
+
+    pub(super) fn with_creator_links(mut self, enabled: bool) -> Self {
+        self.creator_links = enabled;
         self
     }
 
@@ -106,7 +113,8 @@ impl Authenticated {
         let grant = *self.grant()?;
         let control = self.pending_control.get_or_insert_with(|| Box::new(
             MemberControl::new(grant, &self.key, MemberSide::Member)
-                .with_local_endpoint_report(true).with_room_routing(self.room_routing),
+                .with_local_endpoint_report(true).with_room_routing(self.room_routing)
+                .with_creator_links(self.creator_links),
         ));
         control.seal_local_endpoint(endpoint)
     }
@@ -129,7 +137,8 @@ impl Authenticated {
             return None;
         }
         Some(self.pending_control.take().unwrap_or_else(|| Box::new(
-            MemberControl::new(grant, &self.key, MemberSide::Member).with_room_routing(self.room_routing),
+            MemberControl::new(grant, &self.key, MemberSide::Member).with_room_routing(self.room_routing)
+                .with_creator_links(self.creator_links),
         )))
     }
 
@@ -188,6 +197,7 @@ pub struct Host {
     room_full: Option<RoomFullCounts>,
     local_endpoint_reports: bool,
     room_routing: bool,
+    creator_links: bool,
 }
 
 impl Host {
@@ -243,6 +253,7 @@ impl Host {
             room_full: None,
             local_endpoint_reports: false,
             room_routing: false,
+            creator_links: false,
         })
     }
 
@@ -431,6 +442,9 @@ impl Host {
                 context.host_offer = CAPABILITIES | (u32::from(capacity) << 16);
                 if capacity != 0 && self.room_routing {
                     context.host_offer |= context.guest_offer & super::wire::ROOM_ROUTING;
+                    if self.creator_links && context.host_offer & super::wire::ROOM_ROUTING != 0 {
+                        context.host_offer |= context.guest_offer & super::wire::CREATOR_LINKS;
+                    }
                 }
                 if capacity != 0 && self.local_endpoint_reports {
                     context.host_offer |= context.guest_offer & super::wire::LOCAL_ENDPOINT_REPORT;
@@ -643,7 +657,8 @@ impl Host {
                 member_control = Some(Box::new(
                     MemberControl::new(grant, &key, MemberSide::Coordinator)
                         .with_local_endpoint_report(id.context.local_endpoint_report())
-                        .with_room_routing(id.context.room_routing()),
+                        .with_room_routing(id.context.room_routing())
+                        .with_creator_links(id.context.creator_links()),
                 ));
             }
             decision = Some(wire);
@@ -729,6 +744,10 @@ impl Host {
 
     pub(super) fn enable_room_routing(&mut self) {
         self.room_routing = true;
+    }
+
+    pub(super) fn enable_creator_links(&mut self, enabled: bool) {
+        self.creator_links = enabled;
     }
 
     pub(super) fn enable_local_endpoint_reports(&mut self) {

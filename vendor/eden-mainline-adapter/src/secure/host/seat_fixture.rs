@@ -217,6 +217,59 @@ fn a_surviving_sibling_cannot_use_another_groups_reservation() {
 }
 
 
+/// The whole join against a persistent host of four seats: Hello, Challenge,
+/// both shares, the confirmation, the seat grant and the attach. Room routing
+/// is agreed only when the host enabled it and the guest offered it, and then
+/// both ends' controls say so; otherwise neither does.
+#[test]
+fn room_routing_is_agreed_through_the_join_only_when_host_and_guest_both_offer_it() {
+    use super::super::wire::ROOM_ROUTING;
+
+    let code = RoomCode::parse([b'1'; 8]).unwrap();
+    let keys = Workspace::allocate().unwrap().derive(&code, 10).unwrap();
+    let source = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 10_001);
+    let attach_challenge = [5; 16];
+    let join = b"room application fields";
+    for (host_enabled, guest_enabled) in [(true, true), (false, true), (true, false), (false, false)] {
+        let agreed = host_enabled && guest_enabled;
+        let mut seed = 0u8;
+        let mut entropy = |bytes: &mut [u8]| {
+            seed = seed.wrapping_add(1);
+            bytes.fill(seed);
+            Ok(())
+        };
+        let mut host = Host::with_capacity(0, &mut entropy, 4).unwrap();
+        if host_enabled {
+            host.enable_room_routing();
+        }
+        let mut guest = Guest::for_attempt(
+            INCUMBENT, &keys, CURRENT, 0, [3; 8], &mut entropy, u32::from(guest_enabled) * ROOM_ROUTING,
+        ).unwrap();
+        let hello = outbound(&mut guest, 0);
+        assert_eq!(Frame::parse(&hello).unwrap().context.guest_offer & ROOM_ROUTING != 0, guest_enabled);
+        let challenge = host.receive(source, &hello, &keys, 0, &mut entropy).unwrap().unwrap();
+        // The host's offer carries the bit only as the answer to a guest that asked.
+        assert_eq!(Frame::parse(&challenge).unwrap().context.host_offer & ROOM_ROUTING != 0, agreed);
+        guest.receive(INCUMBENT, &challenge, &keys, 0, &mut entropy).unwrap();
+        let share = outbound(&mut guest, 0);
+        let reply = host.receive(source, &share, &keys, 0, &mut entropy).unwrap().unwrap();
+        guest.receive(INCUMBENT, &reply, &keys, 0, &mut entropy).unwrap();
+        let confirm = outbound(&mut guest, 0);
+        let reply = host.receive(source, &confirm, &keys, 0, &mut entropy).unwrap().unwrap();
+        guest.receive(INCUMBENT, &reply, &keys, 0, &mut entropy).unwrap();
+        let grant = host.control_reply(source, &reply).unwrap();
+        guest.receive(INCUMBENT, grant, &keys, 0, &mut entropy).unwrap();
+        let mut admitted = guest.take_admitted().unwrap();
+        let (seat, _) = host.take_confirmed_seat(source, &reply).unwrap();
+        let proof = admitted.attach_proof(&attach_challenge, join).unwrap();
+        assert!(host.verify_attach(seat, source, 0, &attach_challenge, join, &proof));
+        assert!(host.commit_seat(seat, 0));
+        let coordinator = host.take_seat_control(seat, 0).unwrap();
+        let member = admitted.take_member_control().unwrap();
+        assert_eq!((coordinator.room_routing(), member.room_routing()), (agreed, agreed));
+    }
+}
+
 #[test]
 fn sh1_local_report_is_required_only_when_negotiated_and_bound_to_the_attach() {
     let code = RoomCode::parse([b'1'; 8]).unwrap();

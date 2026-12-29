@@ -408,6 +408,7 @@ pub struct SecureRendezvous {
     grant_required: bool,
     local_endpoint_reports: bool,
     room_routing: bool,
+    creator_links: bool,
     discovered: bool,
     monotonic: u64,
     incompatible_frames: u32,
@@ -794,6 +795,7 @@ impl SecureRendezvous {
             grant_required: false,
             local_endpoint_reports: false,
             room_routing: false,
+            creator_links: false,
             discovered: false,
             monotonic: now_ms,
             incompatible_frames: 0,
@@ -1763,10 +1765,20 @@ impl SecureRendezvous {
         true
     }
 
+    /// Offer creator-pair support only when in-room routing is also enabled.
+    /// Both options are frozen after the first worker tick.
+    pub fn enable_creator_links(&mut self, enabled: bool) -> bool {
+        if self.ticked { return false; }
+        self.creator_links = enabled;
+        if let Some(host) = &mut self.host { host.enable_creator_links(enabled); }
+        true
+    }
+
     fn optional_offer(&self) -> u32 {
-        use super::wire::{LOCAL_ENDPOINT_REPORT, ROOM_ROUTING};
+        use super::wire::{CREATOR_LINKS, LOCAL_ENDPOINT_REPORT, ROOM_ROUTING};
         (u32::from(self.local_endpoint_reports) * LOCAL_ENDPOINT_REPORT)
             | (u32::from(self.room_routing) * ROOM_ROUTING)
+            | (u32::from(self.room_routing && self.creator_links) * CREATOR_LINKS)
     }
 
     /// Enable the optional attached-member report before the first tick.
