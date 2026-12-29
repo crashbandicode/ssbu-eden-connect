@@ -341,6 +341,11 @@ impl Socket for Udp {
     type Error = io::Error;
     fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
         if matches!(self.4, p2p::Gate::Retiring { .. }) { return self.send_retiring(to, bytes); }
+        // 0.3.2 admission: a creator's carried seat is reached by its local address, through the
+        // room worker's queue to its carrier; nothing is written to that address.
+        if let Some(carried) = self.4.carried().filter(|carried| carried.seat_of(to).is_some()) {
+            return Ok(if carried.send_from_enet(to, bytes) { bytes.len() } else { 0 });
+        }
         // 0.3.2 admission: the room connection through a carrier is sealed for the tunnel.
         if let Some(tunnel) = self.6.as_deref_mut() {
             if !(normal_io() && local_scene::MODE.permits(Some(self.1))) { return Err(io::ErrorKind::NotConnected.into()); }
@@ -372,6 +377,10 @@ impl Socket for Udp {
                 if let Some(closing) = &mut self.2 { closing.observe_ack(from, &wire[..n]); }
             }
             return Ok(None);
+        }
+        // 0.3.2 admission: what the room worker opened for a carried seat, before the socket.
+        if let Some((at, n)) = self.4.carried().and_then(|carried| carried.take_for_enet(&mut buf[..])) {
+            return Ok(Some((at, PacketReceived::Complete(n))));
         }
         let mut budget = std::mem::take(&mut self.5);
         let read = crate::p2p::gate::drain(&mut budget, || self.receive_one(&mut *buf));
@@ -781,6 +790,8 @@ fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>)
     // Ruling 1250 Goal A: the creator's own links, after the hand-over's step (a hand-over
     // takes them back to the room connection first).
     search.own_turn(server);
+    // 0.3.2 admission: nominations, carried flights' service, carried seats.
+    search.admission_turn(server);
 }
 
 /// A creator's room by code after the creator left Local Wireless while its hand-over runs.

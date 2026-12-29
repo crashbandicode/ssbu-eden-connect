@@ -1545,6 +1545,21 @@ impl Hub {
     /// One sealed message for one member. A member the host cannot seal for, or whose
     /// queue does not take the message, is sent away: `send` with no message does that.
     /// Its seat's release then gives the others a corrected roster.
+    /// 0.3.2 admission: every current, directly joined seat whose control agreed member admission
+    /// (bit 4), with its seat, identity and control, for the creator's nomination and service.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn admission_carriers(&mut self) -> impl Iterator<Item = (u64, Id, &mut MemberControl)> {
+        self.seats.iter_mut()
+            .filter(|seat| !seat.retired && !seat.away && seat.direct && seat.control.member_admission())
+            .map(|seat| (seat.seat, seat.member, &mut *seat.control))
+    }
+
+    /// 0.3.2 admission: the seat and control of `member` when it may carry joins.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn admission_carrier(&mut self, member: &Id) -> Option<(u64, &mut MemberControl)> {
+        self.admission_carriers().find(|(_, id, _)| id == member).map(|(seat, _, control)| (seat, control))
+    }
+
     /// 0.3.2 admission (R1259 E): an optional control for a member, sealed only when the room
     /// connection's reliable queue has room for it. One that does not fit is not sealed, so the
     /// control's order stays whole and the member keeps its seat. Whether it was sent.

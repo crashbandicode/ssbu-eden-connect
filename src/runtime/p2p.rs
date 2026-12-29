@@ -63,7 +63,7 @@ pub(super) enum Gate {
     /// members (the staying chair, step S8b); None until then, and they are dropped.
     /// `own`: Ruling 1250 Goal A, the creator's own links' queue for the pair datagrams of
     /// admitted members; None until the creator has a link.
-    Hub { members: Box<Admitted>, ingress: IngressQueue, paused: bool, voters: Vec<(SocketAddrV4, std::time::Instant)>, relay: Option<Inbox>, own: Option<Inbox> },
+    Hub { members: Box<Admitted>, ingress: IngressQueue, paused: bool, voters: Vec<(SocketAddrV4, std::time::Instant)>, relay: Option<Inbox>, own: Option<Inbox>, carried: Option<crate::p2p::carried::Carried> },
     /// The host of a room by code that left Local Wireless while it hands the room over,
     /// since `began`: only the members it had, each from and to its own address, and only
     /// while the hand-over's time lasts. No discovery: nobody is admitted.
@@ -77,6 +77,11 @@ impl Gate {
         let mut admitted = Admitted::default();
         admitted.admit(peer);
         Self::Members(admitted, None, None)
+    }
+
+    /// 0.3.2 admission: the carried seats' queue of a hosted room by code.
+    pub(super) fn carried(&self) -> Option<&crate::p2p::carried::Carried> {
+        match self { Self::Hub { carried, .. } => carried.as_ref(), _ => None }
     }
 
     /// The peers that proved the code.
@@ -161,6 +166,8 @@ impl Gate {
             Self::Open | Self::Rendezvous | Self::Standby(_) => return false,
             // Ruling 1250 Goal A: an admitted member's pair datagram for the creator's own links.
             // The staying chair's relay queue keeps the envelopes while it has one.
+            // 0.3.2 admission: a carrying member's tunnel datagram, for the room worker's pass.
+            Self::Hub { members, carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && members.passes(from) => { carried.offer(from, datagram); return true; }
             // One prefix compare first: an ordinary game datagram costs no member lookup.
             Self::Hub { members, relay, own: Some(own), .. } if crate::p2p::pairs::pair_prefix(datagram) && members.passes(from) && !(relay.is_some() && crate::p2p::participant::envelope(datagram)) && own.offer(from, datagram) => return true,
             // Every other datagram costs this one prefix compare, before any member lookup.
@@ -881,6 +888,10 @@ pub(super) struct Attempt {
     /// Ruling 1250 Goal A: frames of the creator's own links that a room server hook made,
     /// sent by the room server right after its turn on the same pass.
     own_out: Vec<(OwnTo, Box<[u8]>)>,
+    /// 0.3.2 admission: the room connections of guests that joined through a carrying member,
+    /// shared with the room socket's gate, and the observed address each carrier reported.
+    carried: crate::p2p::carried::Carried,
+    carried_hints: Vec<(u64, Option<SocketAddrV4>)>,
     /// The coordinator's permit to admit, from the frame hook's positive observations.
     permit: crate::p2p::admission::Permit<super::dashboard::Scene>,
     /// What the adapter was last told of that permit (its own starting value is true).
@@ -933,7 +944,7 @@ impl Attempt {
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
-            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(),
+            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(),
             permit: Default::default(), eligible: true, hosted: false,
         }))
     }
@@ -989,7 +1000,7 @@ impl Attempt {
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
-            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(),
+            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(),
             permit, eligible, hosted: true,
         }))
     }
@@ -1044,7 +1055,7 @@ impl Attempt {
         if self.gated || self.parting.is_some() { return None; }
         let ingress = self.ingress.clone()?;
         self.gated = true;
-        Some(Gate::Hub { members: Box::default(), ingress, paused: false, voters: Vec::new(), relay: None, own: None })
+        Some(Gate::Hub { members: Box::default(), ingress, paused: false, voters: Vec::new(), relay: None, own: None, carried: Some(self.carried.clone()) })
     }
 
     /// The addresses of the guests that hold a seat.
@@ -1074,6 +1085,43 @@ impl Attempt {
 
     /// Ruling 1250 Goal A: the queue the room socket's gate fills for the creator's links.
     pub(super) fn own_inbox(&self) -> Option<Inbox> { self.hub.own_inbox() }
+
+    /// 0.3.2 admission: the carried seats' queue the room socket's gate and ENet share.
+    pub(super) fn carried(&self) -> crate::p2p::carried::Carried { self.carried.clone() }
+
+    /// 0.3.2 admission, the creator's turn: a nomination for each carrier when one is due (its
+    /// whole ordered enqueue reserved first), each carrier's revocations and closes, the carried
+    /// joins the core committed to a seat, and the carried seats' datagrams both ways.
+    pub(super) fn admission_turn(&mut self, server: &mut crate::server::Server<super::Udp>) {
+        let now = now_ms();
+        let Some(utc) = self.utc.at(now) else { return };
+        let Self { room, hub, carried, carried_hints, held, socket, visit, .. } = self;
+        let Some(room) = room.as_deref_mut() else { return };
+        let budget = server.budget.clone();
+        let mut message = [0u8; 1 + eden_mainline_adapter::secure::ADMISSION_CONTROL_MAX];
+        message[0] = crate::model::CONTROL_MESSAGE;
+        for (seat, member, control) in hub.admission_carriers() {
+            let Some(id) = SeatId::from_raw(seat) else { continue };
+            if budget.fits(message.len()) {
+                if let Some(n) = room.admission_nominate(id, control, (utc, now), &mut message[1..]) {
+                    server.send_member(&member, Some(&message[..1 + n]));
+                }
+            }
+            room.admission_service((id, control), now, |wire| {
+                let mut sealed = Vec::with_capacity(1 + wire.len());
+                sealed.push(crate::model::CONTROL_MESSAGE);
+                sealed.extend_from_slice(wire);
+                budget.fits(sealed.len()) && server.send_member(&member, Some(&sealed))
+            });
+        }
+        while let Some(attachment) = room.next_carried_attachment(now) {
+            let (Some(local), Some(slot)) = (carried.add(attachment.seat.get()), held.iter().position(Option::is_none)) else { continue };
+            held[slot] = Some((attachment.seat, local));
+            carried_hints.push((attachment.seat.get(), attachment.observed));
+        }
+        let (socket, visit) = (socket.clone(), *visit);
+        carried.pump(room, now, &mut |to, wire| normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, wire).is_ok_and(|n| n == wire.len()));
+    }
 
     /// One frame of the creator's own links, sent at once: a pair message to a member on the
     /// room connection, a datagram on the room socket, or a room packet the server routes.
@@ -1811,6 +1859,11 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         }
         // A new member: the permit is checked again at this dispatch.
         if !self.may_admit() { return None; }
+        // 0.3.2 admission: a seat that joined through a carrier proves its Join on its route.
+        if self.carried_hints.iter().any(|(held, _)| *held == seat) {
+            let (seat, room) = (SeatId::from_raw(seat)?, self.room.as_mut()?);
+            return (report.is_empty() && room.verify_carried_attach(seat, now_ms(), (challenge, join, proof))).then_some(None);
+        }
         let (seat, room) = (SeatId::from_raw(seat)?, self.room.as_mut()?);
         if report.is_empty() {
             return room.verify_attach(seat, *address, now_ms(), challenge, join, proof).then_some(None);
@@ -1830,7 +1883,10 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         }
         // The final attach of a new member: the permit is checked again at this commit.
         if !self.may_admit() { return false; }
+        let carried = self.carried_hints.iter().any(|(held, _)| *held == seat);
         let attached = match (SeatId::from_raw(seat), self.room.as_mut()) {
+            // 0.3.2 admission: a carried seat is committed by the creator's admission.
+            (Some(seat), Some(room)) if carried => room.commit_carried(seat, now_ms()),
             (Some(seat), Some(room)) => room.attached(seat, now_ms()),
             _ => false,
         };
@@ -1853,9 +1909,25 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         let member = SeatId::from_raw(seat).and_then(|id| {
             let address = self.held.iter().flatten().find(|(held, _)| *held == id)?.1;
             let control = self.room.as_mut()?.take_seat_control(id, now_ms())?;
+            // 0.3.2 admission: its transport address is local; the carrier's report is a hint only.
+            if let Some(&(_, hint)) = self.carried_hints.iter().find(|(held, _)| *held == seat) {
+                return self.hub.seated_tunneled(seat, address, room.into(), control, hint);
+            }
             self.hub.seated_with_report(seat, address, room.into(), control, report)
         });
         member.map_or(crate::server::Sealed::Lost, crate::server::Sealed::Member)
+    }
+
+    fn admission_heard(&mut self, member: &[u8; MEMBER_ID], frame: &[u8], reply: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        if !frame.starts_with(&crate::p2p::participant::member_header(eden_mainline_adapter::secure::wire_view::MemberKind::AdmissionFlight)) { return false; }
+        let now = now_ms();
+        let (Some(utc), Some(room)) = (self.utc.at(now), self.room.as_deref_mut()) else { return true };
+        let Some((seat, control)) = self.hub.admission_carrier(member) else { return true };
+        let Some(seat) = SeatId::from_raw(seat) else { return true };
+        let mut fill = entropy;
+        // A refused reply ends that carried visit in the core; the member keeps its seat.
+        let _ = room.admission_control((seat, control), frame, (utc, now), &mut fill, |wire| reply(wire));
+        true
     }
 
     fn heard(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) {
@@ -1916,6 +1988,9 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
 
     fn release(&mut self, seat: u64) {
         self.hub.released(seat);
+        // 0.3.2 admission: a carried seat's local address is free again.
+        self.carried.remove(seat);
+        self.carried_hints.retain(|(held, _)| *held != seat);
         let Some(seat) = SeatId::from_raw(seat) else { return };
         if let Some(room) = self.room.as_mut() { room.release(seat); }
         for slot in &mut self.held {

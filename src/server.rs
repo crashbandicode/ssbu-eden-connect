@@ -156,6 +156,10 @@ pub trait Seats<A> {
     }
     /// A frame that the member with this identity sent the host on its sealed channel.
     fn heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
+    /// 0.3.2 admission: a flight a carrying member sent on its sealed channel, answered at once
+    /// through `reply`, which queues one sealed control for that member only when the room
+    /// connection has room for it and never sends the member away. Whether it was one.
+    fn admission_heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8], _reply: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }
     /// Authorize a sealed gameplay copy under the pair's current chair grant.
     #[cfg(target_os = "switch")]
     fn forward_chair(&mut self, _from: &[u8; MEMBER_ID], _to: &[u8; MEMBER_ID], _frame: &[u8], _submit: &mut dyn FnMut() -> bool) -> bool { false }
@@ -695,6 +699,16 @@ impl<S: Socket> Server<S> {
     /// member of a room that was handed over, and only the admission can tell.
     fn sealed(&mut self, id: PeerID, from: Option<&S::Address>, body: &[u8], seats: &mut dyn Seats<S::Address>) {
         if let Some(&(_, member)) = self.identities.iter().find(|(peer, _)| *peer == id) {
+            // 0.3.2 admission: a carried flight is answered in this same pass, in control order.
+            // A reply the queue has no room for is not queued, and the member stays (R1259 E).
+            let Self { host, budget, .. } = self;
+            let mut reply = |wire: &[u8]| {
+                let mut message = Vec::with_capacity(1 + wire.len());
+                message.push(CONTROL_MESSAGE);
+                message.extend_from_slice(wire);
+                budget.fits(message.len()) && budget.packet(&message).is_some_and(|packet| host.peer_mut(id).send(channel_of(&message), &packet).is_ok())
+            };
+            if seats.admission_heard(&member, body, &mut reply) { return; }
             return seats.heard(&member, body);
         }
         // A member that left and owes its vote: that vote only, and nothing else of it.
