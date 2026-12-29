@@ -147,13 +147,19 @@ fn the_round_trip_bound_reports_each_new_pair_of_sums_once() {
 /// Inject measured costs into the genuine admitted controls. The room's topology and
 /// grant/stream/release paths are real; network timing is supplied rather than slept.
 fn route_sample(room: &mut Room, as_guest: usize, to: usize, rtt: u16, loss: u16) {
-    let target = room.members[to].id;
+    route_samples(room, as_guest, &[(to, rtt, loss)]);
+}
+
+fn route_samples(room: &mut Room, as_guest: usize, samples: &[(usize, u16, u16)]) {
+    let targets: Vec<_> = samples.iter().map(|&(to, rtt, loss)| (room.members[to].id, rtt, loss)).collect();
     let member = &mut room.members[as_guest];
     let roster = member.pairs.roster.unwrap();
     let mut legs = [RelayLegSample::default(); 8];
-    legs[roster.members().binary_search(&target).unwrap()] = RelayLegSample {
-        srtt_ms: rtt, rttvar_ms: 0, loss_basis_points: loss,
-    };
+    for (target, rtt, loss) in targets {
+        legs[roster.members().binary_search(&target).unwrap()] = RelayLegSample {
+            srtt_ms: rtt, rttvar_ms: 0, loss_basis_points: loss,
+        };
+    }
     let consent = member.pairs.participant.as_ref().unwrap().consent();
     let mut frame = [0; CONTROL_FRAME];
     let n = member.pairs.control.seal_route_report_v2(consent, legs, u16::MAX, 0, room.now, room.now, &mut frame).unwrap();
@@ -220,4 +226,39 @@ fn room_routes_choose_the_chair_only_after_three_reports_and_return_to_direct_on
     room.stream(B, &frame);
     assert_eq!(arrived(&room, D, &frame), 1);
     assert_eq!(counts(&room, B, D).via_sent, 1);
+}
+
+#[test]
+fn expired_room_relay_stops_while_its_release_waits_behind_older_control() {
+    let mut room = Room::secure_with_routing(3, &[], (1 << B) | (1 << C) | (1 << D));
+    room.settle();
+    let start = room.now + 10_000;
+    for round in 0..3 {
+        room.now = start + 2_000 * round;
+        let now = room.now;
+        super::release::coordinator_mut(&mut room).at(now);
+        route_samples(&mut room, B, &[(D, 100, 0), (C, 10, 0)]);
+        route_samples(&mut room, D, &[(B, 100, 0), (C, 10, 0)]);
+        route_samples(&mut room, C, &[(B, 10, 0), (D, 10, 0)]);
+        assert_eq!(room.announce().grants, if round == 2 { 3 } else { 0 });
+    }
+
+    let pairs = &mut room.members[B].pairs;
+    let party = pairs.participant.as_deref_mut().unwrap();
+    let slot = participant::current_slots().find(|&slot| {
+        party.carrier(slot).is_some_and(|carrier| carrier.room_route())
+    }).unwrap();
+    let now = room.now + 10_001;
+    assert!(party.carrier(slot).unwrap().room_route_failed(now));
+    pairs.outbox.push_back(Box::from(&b"older control"[..]));
+    pairs.tick(now, &mut |_, _| false);
+    assert!(pairs.participant.as_deref_mut().unwrap().withdrawn(slot).is_some());
+    let is_release = |frame: &[u8]| frame.starts_with(participant::RELEASE);
+    let mut releases = 0;
+    let mut send = |_: Path<'_>, frame: &[u8]| { releases += usize::from(is_release(frame)); true };
+    pairs.participate(now, &mut send);
+    pairs.outbox.pop_front().unwrap();
+    pairs.participate(now, &mut send);
+    pairs.participate(now, &mut send);
+    assert_eq!(releases, 1);
 }

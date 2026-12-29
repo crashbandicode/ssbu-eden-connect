@@ -5,6 +5,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 ## v0.3.1
 
 - The room code now renews by itself while you wait in the lobby, and the new code is shown there.
+- Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down.
 
 ## v0.3.0
 

@@ -3981,6 +3981,9 @@ impl Pairs {
         let draining = self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&self.links[index].member));
         let Self { links, frame, .. } = self;
         let link = &mut links[index];
+        if link.on_host() && link.session.next_relay().is_some() && !link.flush(send) {
+            return Some(false);
+        }
         if wire.len() > PAIR_PAYLOAD_MAX {
             if link.session.awaiting_delivery() && !link.fall_back(&mut frame[..], send) { return Some(false); }
             return None;
@@ -4129,6 +4132,7 @@ impl Pairs {
     fn via_stream(party: &mut Participant, roster: &Roster, links: &mut [Link], member: &Id, copy: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         let consent = party.consent();
         let Some(carrier) = party.carrying(member).and_then(|slot| party.carrier(slot)) else { return false };
+        if carrier.room_route_failed(now) { return false; }
         let Some((far, relay)) = carrier.route().filter(|(far, _)| far == member) else { return false };
         let Some((pair, leg)) = ends(links, &far, &relay) else { return false };
         let Some((to, wire)) = carrier.seal_stream((&mut pair.session, &mut leg.session), (roster, consent), copy, now) else { return false };
@@ -4161,7 +4165,13 @@ impl Pairs {
     fn via(party: Option<&mut Participant>, roster: Option<&Roster>, links: &mut [Link], index: usize, wire: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<bool> {
         let (party, roster) = (party?, roster?);
         let slot = party.carrying(&links[index].member)?;
-        let (far, relay) = party.carrier(slot)?.route()?;
+        let carrier = party.carrier(slot)?;
+        if carrier.room_route_failed(now) {
+            let pair = &mut links[index];
+            relay_lost(party, slot, Some(pair), send);
+            return if pair.session.next_relay().is_none() { None } else { Some(false) };
+        }
+        let (far, relay) = carrier.route()?;
         let Some((pair, leg)) = ends(links, &far, &relay) else {
             relay_lost(party, slot, links.get_mut(index), send);
             return None;
@@ -4181,6 +4191,19 @@ impl Pairs {
     /// goes back to the host.
     pub(crate) fn tick(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         self.flush_control(true, send);
+        // Stop carrying before this pass's feedback; the exact release can wait on control order.
+        if let Some(party) = self.participant.as_deref_mut() {
+            let before = party.nonces();
+            for slot in participant::current_slots() {
+                let far = party.carrier(slot).filter(|carrier| carrier.room_route_failed(now))
+                    .and_then(|carrier| carrier.route()).map(|(far, _)| far);
+                if let Some(far) = far {
+                    let pair = self.links.iter_mut().find(|link| link.member == far);
+                    relay_lost(party, slot, pair, send);
+                }
+            }
+            if party.nonces() != before { self.watch(); }
+        }
         let quiet = self.recovery_held(now);
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
@@ -4433,7 +4456,7 @@ impl Pairs {
         // The same leg check as the route's own turn.
         let leg = links.iter_mut().find(|link| link.member == relay).is_some_and(|leg| leg.session.relay_leg().is_some());
         let Some(carrier) = party.carrier(slot) else { return false };
-        if leg && !carrier.room_route_failed(now) && (!direct || carrier.room_route()) {
+        if leg && (!direct || carrier.room_route()) {
             return false;
         }
         let Some(n) = carrier.seal_release(control, now, scratch) else { return false };

@@ -1,6 +1,6 @@
 # Smash Switch Connect
 
-**v0.3.1.** The room code now renews by itself while you wait in the lobby, and the new code is shown there.
+**v0.3.1.** The room code now renews by itself while you wait in the lobby, and the new code is shown there. Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down.
 
 - **Room by code.** One player creates a room and reads out an eight-character code, the others type it; no address, port or forwarding. A room made here holds four players. You can also join an Eden room, which holds up to eight. See [Room by code](#room-by-code).
 - **Online services.** Press **L3** with **Online** highlighted (GameCube controller: hold **X + Y**) to move between Nintendo, [Pando](#pando) and OpenSmash Online. Each private service keeps its own save; your Nintendo save is not written.
