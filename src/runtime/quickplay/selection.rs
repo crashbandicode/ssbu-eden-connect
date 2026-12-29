@@ -16,8 +16,12 @@ pub(super) static SELECTION: rules::Selection = rules::Selection::new();
 #[allow(dead_code)] // The picker (lane ssc-menu-v2) calls it.
 pub(in crate::runtime) fn offered() -> Offered { SELECTION.offered() }
 
-/// 2. The SELECTED service (what Online should use), not the one in charge.
-pub(in crate::runtime) fn selected() -> ServiceId { SELECTION.selected() }
+/// 2. The SELECTED service (what Online should use), not the one in charge. `None` while a stored
+///    private choice that is no row this start is held (Ruling 1330 C): no row is checked in the
+///    picker, Nintendo is closed, and Online shows "Private Online unavailable". Any pick ends it.
+pub(in crate::runtime) fn selected() -> Option<ServiceId> {
+    if SELECTION.unnamed() { None } else { Some(SELECTION.selected()) }
+}
 
 /// 3. A row's sign-in status for the picker.
 #[allow(dead_code)] // The picker (lane ssc-menu-v2) calls it.
@@ -62,9 +66,6 @@ pub(super) fn read_stored() -> (ServiceId, bool) {
 
 /// `install`, after the fence is up: a stored private choice that is no row this start (R1330 C).
 pub(super) fn hold_unnamed() { SELECTION.hold_unnamed(); }
-
-/// An unnamed private choice is held: `selected` reads Nintendo for it, but it is not.
-pub(in crate::runtime) fn unnamed() -> bool { SELECTION.unnamed() }
 
 /// `install`: the stored private choice is not taken at this start (the hooks are not ready,
 /// Ruling 1321-3). The file stays as it is until the player chooses in the picker.

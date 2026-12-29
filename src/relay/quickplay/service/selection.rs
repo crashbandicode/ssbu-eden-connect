@@ -409,7 +409,9 @@ mod tests {
         let runtime = include_str!("../../../runtime/quickplay/selection.rs");
         assert!(runtime.contains("File::Unreadable => (rules::Stored::NONE, true),"), "an unreadable file is held, not Nintendo");
         let mode = include_str!("../../../runtime/mode_provider.rs");
-        assert!(mode.contains("selection::unnamed()"), "the Bridge does not report an unnamed choice as nintendo");
+        assert!(mode.contains("selection::selected().map_or(\"none\", ServiceId::token)"), "the Bridge does not report an unnamed choice as nintendo");
+        let calls = include_str!("../../../runtime/quickplay/selection.rs");
+        assert!(calls.contains("if SELECTION.unnamed() { None } else { Some(SELECTION.selected()) }"), "the picker sees no row selected");
     }
 
     #[test]
@@ -633,7 +635,7 @@ mod tests {
         // An Online press: only the chosen service opens; one not in charge is taken up again.
         let decision = between(entry, "fn allow_online_decision(", "fn take_native_for(");
         assert!(decision.contains("if !open && selection::needs_take_up() { let _ = switch::request(); }"));
-        assert!(decision.contains("Some(route) => route == selection::selected() && owns_input"));
+        assert!(decision.contains("Some(route) => selection::selected() == Some(route) && owns_input"));
         // The banner names the cause, never Nintendo's check, while a private service is chosen.
         let banner = between(entry, "fn banner_mode()", "fn allow_online_decision(");
         assert!(banner.find("!selection::nintendo_selected()").unwrap() < banner.find("Cause::nintendo_check_banner(").unwrap());
