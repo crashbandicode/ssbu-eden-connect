@@ -598,7 +598,6 @@ struct CarrierRenewal {
 
 struct LeaseProof {
     round: u64,
-    received: u64,
     deadline: u64,
     wire: [u8; RENEW_WIRE],
     copies: u8,
@@ -700,16 +699,15 @@ impl Carrier {
             }
             proof.copies += 1;
         } else {
-            // A rejected early copy must remain answerable at the next tick.
-            if slot
-                .as_ref()
-                .is_some_and(|proof| now.saturating_sub(proof.received) < LEASE_OPPORTUNITY_MS)
-            {
-                return None;
-            }
+            // R38: one exchange per opportunity, measured on the end's own
+            // authenticated round, not on when its copy reached this carrier:
+            // a first copy lost (or delayed) once must not move every later
+            // exchange's acceptance past the end's next opportunity.
             let round = hops[side].open_renewal(self.scope, RENEW_PROOF, input)?;
-            if slot.as_ref().is_some_and(|proof| round <= proof.round) {
-                return None;
+            if slot.as_ref().is_some_and(|proof| round < proof.round.saturating_add(LEASE_OPPORTUNITY_MS))
+                || round > now.saturating_sub(renewal.attached_at).saturating_add(renewal.attach_slack)
+            {
+                return None; // not this end's next opportunity, or a round its own attach cannot have reached yet
             }
             // A proof lost before its first receipt can still arrive late.
             // Compare its authenticated offset with our own elapsed time,
@@ -725,7 +723,6 @@ impl Carrier {
             }
             *slot = Some(LeaseProof {
                 round,
-                received: now,
                 deadline,
                 wire: input.try_into().ok()?,
                 copies: 1,
@@ -1568,6 +1565,112 @@ mod tests {
         assert!(guest.live(BEGIN + 300_000));
         assert!(creator.live(BEGIN + 300_000));
         assert!(carrier.volunteer_deadline(BEGIN + 300_000).is_some());
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum LeaseCase { OnTime, CreatorFirstLate, GuestFirstLate, LostAck }
+
+    /// R38 (Ruling 1358, rig rc-v4): an outside route over more than four lease periods (9 opportunities, 252 s,
+    /// synthetic time). Both ends renew at every opportunity, copies arrive with 40-60 ms of varying delay, and the
+    /// route's transport seals and opens throughout. Variants: the creator's first renewal arrives only on its
+    /// second copy; the same for the guest; one ack lost. Whatever the volunteer declines is classed by the guard.
+    fn outside_route_over_four_leases(case: LeaseCase) {
+        let (_life, mut guest, mut carrier, mut creator) = outside([8; 20], 2);
+        let mut windows = [Bytes::default(), Bytes::default()];
+        let (mut output, mut input, mut wire) = ([0; WIRE_MAX], [0; WIRE_MAX], [0; WIRE_MAX]);
+        let mut scratch = [0; WIRE_MAX];
+        let mut plain = [0; WIRE_MAX];
+        assert!(guest.attached(BEGIN) && creator.attached(BEGIN) && carrier.attached(BEGIN));
+        let (mut early, mut late_deadline, mut other) = (0, 0, 0);
+        let mut taken_at: [Option<u64>; 2] = [None; 2]; // when the carrier last stored each side's new proof
+        for opportunity in 1..=9_u64 {
+            let start = BEGIN + opportunity * LEASE_OPPORTUNITY_MS;
+            // Transport both ways in this opportunity: the route carries, and each end opens what the other sealed.
+            let (_, n) = guest.seal(start, b"guest data", &mut input)
+                .unwrap_or_else(|| panic!("{case:?}: guest seals at opportunity {opportunity}; declined renewal copies: early {early}, deadline {late_deadline}, other {other}"));
+            let forwarded = carrier.forward(start, (GUEST, &input[..n]), &mut output, &mut windows, |_, _| true).unwrap();
+            assert_eq!(creator.open(start, MEMBER, &output[..forwarded], &mut scratch, &mut plain), Some(10),
+                "{case:?}: creator opens at {opportunity}");
+            let (_, n) = creator.seal(start, b"creator data", &mut input)
+                .unwrap_or_else(|| panic!("{case:?}: creator seals at opportunity {opportunity}; early {early} late {late_deadline} other {other}"));
+            let forwarded = carrier.forward(start, (CREATOR, &input[..n]), &mut output, &mut windows, |_, _| true).unwrap();
+            assert_eq!(guest.open(start, MEMBER, &output[..forwarded], &mut scratch, &mut plain), Some(12));
+            let mut acked = [false; 2];
+            for copy in 0..RENEW_COPIES as u64 {
+                let sent = start + 100 + copy * RENEW_TIMEOUT_MS;
+                let delay = if (opportunity + copy) % 2 == 0 { 60 } else { 40 };
+                for side in 0..2 {
+                    if acked[side] {
+                        continue;
+                    }
+                    let endpoint = if side == 0 { &mut guest } else { &mut creator };
+                    let Some((to, len)) = endpoint.seal_renewal(sent, copy == 0, &mut wire) else { continue };
+                    assert_eq!((to, len), (MEMBER, RENEW_WIRE));
+                    let lost = opportunity == 1 && copy == 0
+                        && (case == LeaseCase::CreatorFirstLate && side == 1
+                            || case == LeaseCase::GuestFirstLate && side == 0);
+                    if lost {
+                        continue;
+                    }
+                    let at = sent + delay;
+                    let before = carrier.renewal.as_ref().unwrap().proofs[side].as_ref().map(|proof| proof.round);
+                    let mut acks = Vec::new();
+                    let taken = carrier.renew(at, ([GUEST, CREATOR][side], &wire[..len]), &mut output, &mut windows,
+                        |target, bytes| { acks.push((usize::from(target == CREATOR), bytes.to_vec())); true });
+                    let after = carrier.renewal.as_ref().unwrap().proofs[side].as_ref().map(|proof| proof.round);
+                    if before != after {
+                        taken_at[side] = Some(at);
+                    }
+                    if taken.is_none() && before == after {
+                        match before {
+                            Some(_) if taken_at[side].is_some_and(|taken: u64| at.saturating_sub(taken) < LEASE_OPPORTUNITY_MS) => early += 1,
+                            Some(_) => late_deadline += 1,
+                            None => other += 1,
+                        }
+                    }
+                    for (slot, ack) in acks {
+                        let lost_ack = case == LeaseCase::LostAck && opportunity == 2 && slot == 1 && copy == 0;
+                        if lost_ack {
+                            continue;
+                        }
+                        let end = if slot == 0 { &mut guest } else { &mut creator };
+                        if end.open_renewal_ack(at + delay, MEMBER, &ack) {
+                            acked[slot] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let end = BEGIN + 9 * LEASE_OPPORTUNITY_MS + 30_000;
+        assert!(guest.live(end) && creator.live(end),
+            "{case:?}: both ends still hold the route; declined copies: early {early}, deadline {late_deadline}, other {other}");
+        assert!(creator.seal(end, b"still", &mut input).is_some());
+    }
+
+    #[test]
+    fn an_outside_route_renews_over_four_leases() {
+        for case in [LeaseCase::OnTime, LeaseCase::CreatorFirstLate, LeaseCase::GuestFirstLate, LeaseCase::LostAck] {
+            outside_route_over_four_leases(case);
+        }
+    }
+
+    /// R38 point 3: the member way. A carried seat's tunnel through a room member has no lease of its own (its
+    /// attach takes the deadline away); over the same 252 s it seals and opens without any renewal.
+    #[test]
+    fn a_member_route_needs_no_renewal_over_four_lease_periods() {
+        let (_life, mut guest, mut carrier, mut creator) = route(9);
+        let mut windows = [Bytes::default(), Bytes::default()];
+        let (mut output, mut input) = ([0; WIRE_MAX], [0; WIRE_MAX]);
+        let (mut scratch, mut plain) = ([0; WIRE_MAX], [0; WIRE_MAX]);
+        assert!(guest.attached(BEGIN) && creator.attached(BEGIN) && carrier.attached(BEGIN));
+        for opportunity in 1..=9_u64 {
+            let now = BEGIN + opportunity * LEASE_OPPORTUNITY_MS;
+            let (_, n) = creator.seal(now, b"room", &mut input).expect("the member way seals");
+            let forwarded = carrier.forward(now, (CREATOR, &input[..n]), &mut output, &mut windows, |_, _| true)
+                .expect("the member forwards");
+            assert_eq!(guest.open(now, MEMBER, &output[..forwarded], &mut scratch, &mut plain), Some(4));
+            assert!(guest.seal_renewal(now, true, &mut input).is_none(), "no lease on the member way");
+        }
     }
 
     #[test]

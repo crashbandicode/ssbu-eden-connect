@@ -752,7 +752,7 @@ fn a_newcomer_with_five_nominated_members_joins_through_the_fifth() {
         );
     };
     answer(&mut guest, NEXT_JOIN);
-    assert_eq!(guest.admission_hints.len(), 4, "the first four distinct values, the fifth left out");
+    assert_eq!(guest.admission_hints.len(), 5, "every named member is kept (R37); the visit holds four at a time");
     for now in (NEXT_JOIN + 10..NEXT_JOIN + JOIN_WINDOW_MS).step_by(10) {
         if (now - NEXT_JOIN).is_multiple_of(500) {
             answer(&mut guest, now);
@@ -769,6 +769,38 @@ fn a_newcomer_with_five_nominated_members_joins_through_the_fifth() {
         }
     }
     panic!("the fifth nominated member never carried the join");
+}
+
+/// R37 (Ruling 1358, rig rc-m8): one answer names six members, only the sixth reachable, and the lookup does not
+/// answer again. Every named member gets its try inside the one Join window, four held at a time: each one that had
+/// its try makes room for the next named one at once. The newcomer joins through the sixth.
+#[test]
+fn a_newcomer_with_six_members_in_one_answer_joins_through_the_sixth() {
+    let mut fixture = CarriedFixture::new();
+    let blocked: Vec<std::net::UdpSocket> = (0..5)
+        .map(|_| std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    let mut values: Vec<SocketAddrV4> = blocked
+        .iter()
+        .map(|socket| match socket.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            std::net::SocketAddr::V6(_) => unreachable!(),
+        })
+        .collect();
+    values.push(fixture.member.bound());
+    let mut guest = worker_with_code(Side::Guest, NEXT_JOIN, 0x57, true, [b'1'; 8]);
+    turn(&mut guest, NEXT_JOIN, 0x57);
+    guest.offer_values(
+        RendezvousEvent {
+            target: Some(guest.current.member_admission_id().into()),
+            generation: guest.generation,
+            values,
+            ..RendezvousEvent::default()
+        },
+        NEXT_JOIN,
+    );
+    assert_eq!(guest.admission_hints.len(), 6, "every named member is kept");
+    fixture.finish(&mut guest, NEXT_JOIN + 10, 0x57);
 }
 
 /// a11f on a555387: four members held, the reachable one first; its Hello goes out, and a fifth value replaces it
