@@ -287,7 +287,7 @@ fn online_decision(owns_input: bool) -> bool {
         }
         // Only the chosen service opens: a private service left in charge by another choice
         // does not (R1321-1).
-        Some(route) => route == selection::selected() && owns_input && take_native_for(NativeProfile::OpenSmash),
+        Some(route) => selection::selected() == Some(route) && owns_input && take_native_for(NativeProfile::OpenSmash),
         None => false,
     }
 }
