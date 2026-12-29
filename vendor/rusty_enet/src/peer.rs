@@ -66,6 +66,14 @@ impl<S: Socket> Peer<S> {
         unsafe { enet_peer_ping(self.0) }
     }
 
+    /// SSC patch: send every reliable command still waiting for its acknowledgement again at
+    /// the next service, with a fresh timeout and without counting a loss. For a path that was
+    /// silent and has just come back: the doubled retransmission timeout would otherwise hold
+    /// the first copy back for seconds.
+    pub fn resend_now(&mut self) {
+        unsafe { crate::enet_peer_resend_now(self.0) }
+    }
+
     /// Queues a packet to be sent to this peer on the specified channel.
     ///
     /// # Errors

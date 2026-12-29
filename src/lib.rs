@@ -31,6 +31,7 @@ pub mod incoming;
 pub mod socket_book;
 pub mod action_queue;
 #[cfg(test)] mod contention_tests;
+#[cfg(test)] mod enet_resend_tests;
 
 pub mod dashboard_layout;
 #[cfg(any(target_os = "switch", test))]

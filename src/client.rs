@@ -680,6 +680,14 @@ impl<S: Socket> Client<S> {
     pub fn service_disconnect(&mut self) { let _ = self.host.service(); }
     pub fn flush_room(&mut self) { self.host.flush(); }
     pub fn leave(&mut self) { for p in self.host.peers_mut() {p.disconnect_now(0);} self.host.flush(); }
+    /// FFI-CHANGES-paths row 8: the room connection's path is back after a silence. Its
+    /// reliable commands go out at the next service with a fresh timeout, not at their doubled
+    /// retransmission timeout. BATCH 2: called when the core raises `take_path_restored` for
+    /// the creator's seat; that call is not in the pinned core yet.
+    #[allow(dead_code)]
+    pub fn resend_now(&mut self) {
+        for peer in self.host.peers_mut().filter(|peer| peer.connected()) { peer.resend_now(); }
+    }
 }
 #[cfg(test)] mod tests {
     use super::*;

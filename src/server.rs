@@ -1337,6 +1337,9 @@ impl<S: Socket> Server<S> {
     }
     pub fn socket_mut(&mut self) -> &mut S { &mut self.host.socket_mut().inner }
     pub fn service_disconnect(&mut self) { let _ = self.host.service(); }
+    // BATCH 2 (FFI-CHANGES-paths row 8): when the core raises `take_path_restored` for a seat,
+    // the creator calls `resend_now()` on that member's ENet peer (`members[..].peer`), as
+    // `Client::resend_now` does for the guest. Waits for the seat-keyed API of row 2.
     pub fn close(&mut self) {
         let pkt = rusty_enet::Packet::reliable(&[12u8][..]);
         for id in self.members.iter().filter_map(|m| m.peer) {
