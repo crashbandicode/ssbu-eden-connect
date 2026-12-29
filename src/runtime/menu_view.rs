@@ -54,15 +54,17 @@ pub(super) fn entries(v: &mut View) {
     }
     v.entry_count = n as u8;
     // Ruling 1330 C: an unnamed private choice marks no row (`selected` reads Nintendo for it).
-    v.unnamed = selection::unnamed();
-    v.selected = offered.position(selection::selected()).filter(|i| *i < n && !v.unnamed).map(|i| i as u8);
+    let selected = selection::selected();
+    v.unnamed = selected.is_none();
+    v.selected = selected.and_then(|id| offered.position(id)).filter(|i| *i < n).map(|i| i as u8);
 }
 
 /// Whether `id`'s account is signed in, from service-select's status (no store read).
 pub(super) fn signed_in(id: ServiceId) -> bool { selection::status(id) == selection::Status::SignedIn }
 
-/// The selected service (the settings selector opens on it).
-pub(super) fn selected() -> ServiceId { selection::selected() }
+/// The selected service (the settings selector opens on it); None while an unnamed private choice
+/// is held (Ruling 1330 C).
+pub(super) fn selected() -> Option<ServiceId> { selection::selected() }
 
 /// A press of A on the picker's `index`-th entry: true when the choice was taken. Lock-free: the
 /// frame or input hook calls it.
@@ -73,5 +75,5 @@ pub(super) fn choose(index: usize) -> bool {
 /// A short stamp of what the picker shows, so the editor republishes when it changes.
 pub(super) fn stamp() -> u64 {
     let offered = selection::offered();
-    offered.as_slice().iter().fold(selection::selected() as u64 | u64::from(selection::unnamed()) << 8, |acc, id| acc.wrapping_mul(31).wrapping_add(((*id as u64) << 4) | status(*id) as u64))
+    offered.as_slice().iter().fold(selection::selected().map_or(u64::MAX, |id| id as u64), |acc, id| acc.wrapping_mul(31).wrapping_add(((*id as u64) << 4) | status(*id) as u64))
 }

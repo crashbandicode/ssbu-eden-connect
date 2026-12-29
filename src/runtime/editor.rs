@@ -538,8 +538,8 @@ impl Editor {
         self.code = None;
         match super::menu_view::selected() {
             _ if !opening => (),
-            ServiceId::OpenSmash => self.menu.service = Service::OpenSmash,
-            ServiceId::Pando => self.menu.service = Service::Pando,
+            Some(ServiceId::OpenSmash) => self.menu.service = Service::OpenSmash,
+            Some(ServiceId::Pando) => self.menu.service = Service::Pando,
             _ => (),
         }
         super::https_probe::set_pando_page(self.menu.service == Service::Pando);
@@ -767,7 +767,7 @@ impl Editor {
         self.load_settings();
         use crate::menu_model::{ConnectBy, Service, SignInVia};
         let shows_selected = matches!((self.menu.service, super::menu_view::selected()),
-            (Service::OpenSmash, crate::relay::quickplay::service::ServiceId::OpenSmash) | (Service::Pando, crate::relay::quickplay::service::ServiceId::Pando));
+            (Service::OpenSmash, Some(crate::relay::quickplay::service::ServiceId::OpenSmash)) | (Service::Pando, Some(crate::relay::quickplay::service::ServiceId::Pando)));
         if crate::form_input::disarms(action, self.form == Form::Settings && shows_selected) {
             // Ruling 1330 A: a room, or a change to the armed service's own account, region or room,
             // disarms it first as B does; the choice and its fence stay, the next settled Main takes it up.
