@@ -413,7 +413,7 @@ fn a_carried_joiner_plays_30_seconds_with_two_members_and_the_creator() {
 /// at 12 s, so control goes down to B while the tunnel is loaded. Required: B keeps its seat;
 /// nothing waits in the tunnel at the end; control crosses on the pass it was sent; the direct
 /// pair is whole; every room packet that did not arrive was dropped by its sending end, none is
-/// late; and B–D takes its member route through C no later than in the same room without the
+/// late; and B–D takes its member route through C (room-route step) no later than one pass after the same room without the
 /// tunnel (when its 10 s introduction ends unproved: fallback, one-to-one data, collection and
 /// grant in one pass, as Eden's guest pair at +14.6 s; HANDOFF-core-032-slots).
 #[test]
@@ -431,7 +431,10 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     // dropped is one that did not arrive.
     assert!(tunnel.dropped[0] as usize <= counts[1] + counts[2] && tunnel.dropped[1] as usize <= counts[4] + counts[5], "{report}");
     let (_, _, untunneled) = carried_room_load(false, &mut |_, _| ());
-    assert!(granted.is_some() && granted <= untunneled, "B-D's member route through C came later than without the tunnel ({untunneled:?}): {report}");
+    // Ruling 1342 1: B-D's route now comes from the room-route step only (before, the consent pass
+    // took it at 12.3 s). That step reads the members' reports, and a report from B crosses the
+    // tunnel on the pass it was sent or the next one (the control bound above): one pass of 50 ms.
+    assert!(granted.is_some() && untunneled.is_some_and(|at| granted <= Some(at + 50)), "B-D's member route through C came later than one pass after the untunneled room's ({untunneled:?}): {report}");
 }
 
 /// Every broadcast sent, with its sender.
