@@ -1170,7 +1170,10 @@ impl Attempt {
             });
         }
         while let Some(attachment) = room.next_carried_attachment(now) {
-            let (Some(local), Some(slot)) = (carried.add(attachment.seat.get()), held.iter().position(Option::is_none)) else { continue };
+            // The held place first: a carried address taken for a seat that then finds no
+            // place would stay taken.
+            let Some(slot) = held.iter().position(Option::is_none) else { continue };
+            let Some(local) = carried.add(attachment.seat.get()) else { continue };
             held[slot] = Some((attachment.seat, local));
             carried_hints.push((attachment.seat.get(), attachment.observed));
         }
@@ -2052,6 +2055,10 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         // The adapter frees the seat itself; its vote is kept apart from every seat.
         let room = self.room.as_mut()?;
         let (seat, lingers) = self.hub.depart(member, now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 })?;
+        // 0.3.2 admission: nothing is released for this connection again (server `depart`), so
+        // a carried seat's local address and hint go here, as in `release`.
+        self.carried.remove(seat);
+        self.carried_hints.retain(|(held, _)| *held != seat);
         for slot in &mut self.held {
             if slot.is_some_and(|(held, _)| held.get() == seat) { *slot = None; }
         }
