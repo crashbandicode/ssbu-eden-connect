@@ -55,6 +55,8 @@ pub(super) const TUNNELED_HINT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1
 pub(super) struct Secure {
     pub(super) worker: Box<SecureRendezvous>,
     pub(super) chair: Voter,
+    /// Taken before the worker was made: real time since then bounds the worker's own clock.
+    pub(super) started: std::time::Instant,
 }
 
 /// A frozen, prepared hand-over of the room to B, the creator leaving.
@@ -76,6 +78,28 @@ impl Attempt {
 }
 
 impl Room {
+    /// The one clock of a test that asks the creator's worker for a nomination: `at_least`,
+    /// never before `self.now`, and never before the real time since the worker was made. It
+    /// becomes the room's clock too, so members and worker share it.
+    ///
+    /// Why: the worker's own clock is the later of the time it is given and the real time since
+    /// it was made (core driver.rs:1967, clock.rs `observe`), and it stamps the code's display
+    /// deadline with that clock (driver.rs:2437, :2488); the invite lasts until that deadline
+    /// plus the grace (driver.rs:224-226). A nomination carries `until - now` for the `now` it
+    /// is asked at, and the core seals none above DISPLAY_MS + GRACE_MS (admission_wire.rs:85,
+    /// `Nomination::valid`). The room's own clock (`self.now`) is synthetic: when building the
+    /// room took longer in real time than it says (a loaded host), a nomination asked at
+    /// `self.now` exceeded the bound and none was sealed (XPS, 16 runs at once: 396 of 400
+    /// failed, `now` 1,004 ms against 6,000 to 6,900 ms real). Real time since `started` bounds
+    /// the worker's clock from above. The product gives the worker `now_ms()`, read after its
+    /// tick, from the same system tick its clock follows.
+    pub(super) fn worker_now(&mut self, at_least: u64) -> u64 {
+        let started = self.secure.as_deref().expect("a room with a real creator worker").started;
+        let real = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.now = self.now.max(at_least).max(real);
+        self.now
+    }
+
     /// Three guests admitted, attached and certified by a real SecureRendezvous host.
     fn secure() -> Self { Self::secure_apart(3, &[]) }
 
@@ -109,6 +133,7 @@ impl Room {
     }
 
     fn secure_with_links(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8, tunneled: u8, admission: u8) -> Self {
+        let started = std::time::Instant::now();
         let sent: Sent = Arc::default();
         let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
         let referral = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003);
@@ -280,7 +305,7 @@ impl Room {
             if worker.current_certification().is_some_and(|live| live.voters().count() == usize::from(guests) + 1) { break; }
         }
         assert_eq!(worker.current_certification().map(|live| live.voters().count()), Some(usize::from(guests) + 1));
-        room.secure = Some(Box::new(Secure { worker, chair }));
+        room.secure = Some(Box::new(Secure { worker, chair, started }));
         room
     }
 }
@@ -327,7 +352,7 @@ fn prepared_room() -> (Room, Attempt) {
 
 fn prepare_room(room: &mut Room, roster: Roster, graph: Reachability) -> Attempt {
     let now = room.now;
-    let Secure { worker, chair } = room.secure.as_deref_mut().unwrap();
+    let Secure { worker, chair, .. } = room.secure.as_deref_mut().unwrap();
     let live = copy_of(worker.current_certification().unwrap()).unwrap();
     let creator = chair.identity().member;
     let survivors = crate::p2p::authority::without(&live, &creator).unwrap();
@@ -383,7 +408,7 @@ pub(super) fn install_followers(room: &mut Room, host: usize) {
 
     let mut plain = vec![0; AUTHORITY_FRAME];
     let mut wire = vec![0; AUTHORITY_FRAME];
-    let Secure { worker, chair } = room.secure.as_deref_mut().unwrap();
+    let Secure { worker, chair, .. } = room.secure.as_deref_mut().unwrap();
     let mut installed = worker.planned_survivors(&plan, chair, room.now).unwrap();
     for _ in 0..12 {
         room.standby_pass(None);
@@ -397,7 +422,7 @@ pub(super) fn install_followers(room: &mut Room, host: usize) {
         assert!(frames.iter().any(|frame| matches!(frame, Wire::Host(frame)
             if control.accept_installed_survivor(frame, &mut installed, &mut plain))));
     }
-    let Secure { worker, chair } = room.secure.as_deref_mut().unwrap();
+    let Secure { worker, chair, .. } = room.secure.as_deref_mut().unwrap();
     let retirement = Retirement::from_bytes(*worker.retire_planned_ready(&plan, chair, room.now, &installed).unwrap().as_bytes());
     let n = Message::encode(PLANNED_RETIRE, retirement.as_bytes(), &mut plain).unwrap();
     for &at in &everyone {

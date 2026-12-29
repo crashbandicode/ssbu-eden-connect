@@ -535,10 +535,12 @@ impl Editor {
         super::https_probe::set_pando_page(self.menu.service == Service::Pando);
         self.initialize_account();
         let service = if super::quickplay::fixture_override() { crate::relay::quickplay::service::ServiceId::Internal } else { ServiceId::OpenSmash };
-        let message = match solo::Draft::open(service) {
+        // As the Solo page before: a file row in charge keeps no OpenSmash room settings.
+        let message = if super::quickplay::file_row_selected() { self.lobby_editor = None; "Private save not set up for this service" }
+            else { match solo::Draft::open(service) {
             Ok((draft, status)) => { self.lobby_editor = Some(draft); status }
             Err(_) => { self.lobby_editor = None; "Quickplay selection closed" }
-        };
+        } };
         self.refreshed = Some(std::time::Instant::now());
         self.publish(message);
     }

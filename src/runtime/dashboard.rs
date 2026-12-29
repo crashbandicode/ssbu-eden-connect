@@ -568,6 +568,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     if ptr(selector,0)!=Some(base+0x523d7f8) || *((ctx+0x1f3) as *const u8)!=1 {
         clear_main_row();
         nav.visible=false;
+        // Ruling 1322: the panel is no longer active, so a sign-in page open on it is gone.
+        super::https_probe::MENU.gone();
         if PICK.load(Ordering::Acquire) != PICK_TILES { crate::form_state::FORM.nav(Page::Native,None,false); }
         if nav.controller==ctx {
             if let Some(p)=root(ctx,selector) {
@@ -615,10 +617,11 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         // The native decision was already submitted; wait for the observed scene entry.
     } else if nav.page==Page::Settings && super::https_probe::MENU.is_open() {
         // Ruling 1307 B2: while a sign-in is open on this page, B closes it and the page stays;
-        // no other press is taken. Atomics only: the account helper sees its visit end.
+        // no other press is taken. Atomics only: the account helper sees its visit end. The
+        // shared sign-in serial stays (Ruling 1322): other account jobs are not ended with it.
         stock=false;
         decided.write(-1);
-        if edge&B!=0 && super::https_probe::MENU.cancel() { super::https_probe::cancel_and_is_busy(); }
+        if edge&B!=0 { super::https_probe::MENU.cancel(); }
     } else if nav.page==Page::Picker {
         // The picker over Online Settings: A selects and closes, B cancels; back on Settings.
         stock=false;
@@ -670,6 +673,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     if nav.page.menu().is_some() && nav.page != Page::Picker {        if editor::take_native_entry() {move_native_cursor(selector,3);((selector+0x280) as *mut u16).write(0);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.page=Page::Departing;decided.write(3);stock=true;}
     }
     MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
+    // Ruling 1322: a sign-in page ends when the panel shows another page, not by elapsed time.
+    if nav.page!=Page::Settings { super::https_probe::MENU.gone(); }
     if nav.page==Page::Departing || stock && (decided.read()>=0 || edge&(B|(1<<9))!=0 || *((selector+0x280) as *const u8)!=0) {
         nav.visible=false;
         hide_controls(root);

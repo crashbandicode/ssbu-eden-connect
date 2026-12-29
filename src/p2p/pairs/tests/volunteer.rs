@@ -64,29 +64,37 @@ fn take(room: &mut Room, at: usize, message: &[u8]) -> bool {
 /// every capable carrier on every pass, and the core alone decides. While the core holds B's
 /// nomination it gives no second one. When the room stops admitting (a full room, a pause or
 /// the invite's end: here the pause), the core revokes it on that carrier's service; once the
-/// room admits again under the same code, the next pass nominates B again.
+/// room admits again under the same code, the next pass nominates B again. Every call gets
+/// `Room::worker_now`, so the result does not depend on how long the room took to build.
 #[test]
 fn a_member_whose_nomination_the_core_revoked_is_nominated_again_under_the_same_code() {
     let mut room = Room::secure_admission(2, (1 << B) | (1 << C), 1 << B);
     room.settle();
     room.members[B].pairs.relay_consent(true);
     let b = room.members[B].id;
-    let now = room.now;
+    // One clock for the test, the members and the worker from here on (Room::worker_now).
+    let step = |room: &mut Room, by: u64| room.worker_now(room.now + by);
+    let now = step(&mut room, 0);
     let first = admission_pass(&mut room, now);
     assert_eq!(first.len(), 1, "B is nominated");
     assert_eq!((first[0].0, first[0].1[0]), (b, crate::model::CONTROL_MESSAGE));
     assert!(take(&mut room, B, &first[0].1));
-    assert!(admission_pass(&mut room, now + 20).is_empty(), "no second nomination while the first is held");
+    let now = step(&mut room, 20);
+    assert!(admission_pass(&mut room, now).is_empty(), "no second nomination while the first is held");
     // The room stops admitting: the core revokes B's nomination on its service.
+    let now = step(&mut room, 20);
     let worker = &mut room.secure.as_deref_mut().unwrap().worker;
-    let revision = worker.pause_admission(now + 40).expect("admission pauses");
-    let revoked = admission_pass(&mut room, now + 60);
+    let revision = worker.pause_admission(now).expect("admission pauses");
+    let now = step(&mut room, 20);
+    let revoked = admission_pass(&mut room, now);
     assert_eq!(revoked.len(), 1, "the core's revocation goes to B");
     assert!(take(&mut room, B, &revoked[0].1));
     // Admitting again, same code: the next pass nominates B afresh.
+    let now = step(&mut room, 20);
     let worker = &mut room.secure.as_deref_mut().unwrap().worker;
-    assert!(worker.resume_admission(revision, eden_mainline_adapter::secure::Workspace::allocate().unwrap(), now + 80));
-    let again = admission_pass(&mut room, now + 100);
+    assert!(worker.resume_admission(revision, eden_mainline_adapter::secure::Workspace::allocate().unwrap(), now));
+    let now = step(&mut room, 20);
+    let again = admission_pass(&mut room, now);
     assert_eq!(again.len(), 1, "nominated again under the same code");
     assert_eq!(again[0].0, b);
     assert!(take(&mut room, B, &again[0].1));
