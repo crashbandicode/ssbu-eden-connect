@@ -254,6 +254,8 @@ struct GuestLinks {
     released: u32,
     /// The forwarder's stream counts last logged (Ruling 1006 B8).
     forwarded: (u64, u64, u64),
+    /// Ruling 1366 row 3b: the forwarder's copies for routes it does not hold, as last written.
+    unrouted: u64,
     /// R1265 D: the admission place's counts last logged.
     admission: crate::p2p::participant::forward::AdmissionCounts,
     /// 0.3.2 admission (R1270 A): the kept worker, idle until nominated.
@@ -288,7 +290,7 @@ pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: N
     // R1270 A3: DHT datagrams from unknown nodes reach the kept worker only through its gate.
     if let Some((_, queue)) = &kept { pairs.inbox().keep_dht(queue.clone(), mainline::is_krpc_datagram); }
     let dht = kept.map(|(worker, queue)| MemberDht::new(worker, queue));
-    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0), admission: Default::default(), dht, lost: [0; 5] })
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0), unrouted: 0, admission: Default::default(), dht, lost: [0; 5] })
 }
 
 impl GuestLinks {
@@ -341,9 +343,10 @@ impl GuestLinks {
         // Gameplay this guest carries as a volunteer: one count-only line per change; the
         // count lines of the links bound how often (Ruling 1006 B8).
         let forwarded = self.pairs.stream_forwarded();
-        if forwarded != self.forwarded && (forwarded.1 != self.forwarded.1 || forwarded.2 != self.forwarded.2 || forwarded.0 >= self.forwarded.0.saturating_add(256)) {
-            self.forwarded = forwarded;
-            event(&format!("p2p via stream forwarded={} budget_dropped={} send_dropped={}", forwarded.0, forwarded.1, forwarded.2));
+        let unrouted = self.pairs.stream_unrouted();
+        if (forwarded != self.forwarded || unrouted != self.unrouted) && (forwarded.1 != self.forwarded.1 || forwarded.2 != self.forwarded.2 || unrouted != self.unrouted || forwarded.0 >= self.forwarded.0.saturating_add(256)) {
+            (self.forwarded, self.unrouted) = (forwarded, unrouted);
+            event(&format!("p2p via stream forwarded={} budget_dropped={} send_dropped={} unrouted={unrouted}", forwarded.0, forwarded.1, forwarded.2));
         }
         // R1265 D: this member's admission place, one count-only line per change of a count;
         // bytes alone write a line at most every 256 forwarded datagrams, as above.
@@ -370,7 +373,7 @@ impl crate::client::Links for GuestLinks {
         self.pairs.outside_forward(forward)
     }
 
-    fn take_reclaim(&mut self) -> bool { self.pairs.take_reclaim() }
+    fn take_reclaim(&mut self, now: u64) -> bool { self.pairs.take_reclaim(now) }
 
     fn control(&mut self, own: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
         let Self { pairs, socket, visit, message, .. } = self;
@@ -871,7 +874,9 @@ pub(super) fn open_volunteer(visit: NonZeroU64, routing: &mut Routing) -> Option
     let mut id = [0; MEMBER_ID];
     entropy(&mut id).ok()?;
     let engine = VolunteerEngine { room, ingress, utc, out: Box::new([0; eden_mainline_adapter::secure::ADMISSION_WIRE_MAX]) };
-    Some(crate::p2p::volunteer::Live::new(engine, VolunteerNet { socket, visit }, eden_mainline_adapter::secure::relay::RelayForwarder::new(id)))
+    let mut relay = eden_mainline_adapter::secure::relay::RelayForwarder::new(id);
+    crate::p2p::peaks::forwarder(&mut relay);
+    Some(crate::p2p::volunteer::Live::new(engine, VolunteerNet { socket, visit }, relay))
 }
 
 impl crate::p2p::volunteer::Engine for VolunteerEngine {

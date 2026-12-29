@@ -147,8 +147,8 @@ fn installed_grant(stranded: bool) -> Option<bool> {
     let mut forward = Forward::new(join.carrier_control.grant().member);
     forward.room_consent(pool.consent());
     assert!(forward.install_room(&mut join.carrier_control, &frame[..n]), "the carrier installs the grant");
-    let reclaim = forward.take_reclaim();
-    assert!(!forward.take_reclaim(), "read once");
+    let reclaim = forward.take_reclaim(now);
+    assert!(!forward.take_reclaim(now), "read once");
     Some(reclaim)
 }
 
@@ -159,9 +159,9 @@ fn installed_grant(stranded: bool) -> Option<bool> {
 #[test]
 fn a_consent_grant_for_a_stranded_pair_reclaims_the_place() {
     let mut room = super::release::relay_through_c(hub_pair());
-    assert!(room.members[C].pairs.take_reclaim(), "the intermediary of the blocked pair reclaims");
-    assert!(!room.members[C].pairs.take_reclaim(), "read once");
-    assert!(!room.members[B].pairs.take_reclaim() && !room.members[D].pairs.take_reclaim());
+    let now = room.now; of the blocked pair reclaims");
+    assert!(!room.members[C].pairs.take_reclaim(now), "read once");
+    assert!(!room.members[B].pairs.take_reclaim(now) && !room.members[D].pairs.take_reclaim(now));
 }
 
 /// Ruling 1292: a room grant for a blocked pair, installed, takes the forwarding place back

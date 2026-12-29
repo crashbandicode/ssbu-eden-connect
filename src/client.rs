@@ -129,7 +129,7 @@ pub trait Links {
     #[cfg(any(test, target_os = "switch"))]
     fn outside(&mut self, _forward: &mut dyn FnMut(&mut eden_mainline_adapter::secure::relay::RelayForwarder, bool) -> bool) -> Option<bool> { None }
     /// Ruling 1292: a room grant for a blocked pair was installed since the last read.
-    fn take_reclaim(&mut self) -> bool { false }
+    fn take_reclaim(&mut self, _now: u64) -> bool { false }
     /// A guest that took its room over and has installed it: its sealed note for the
     /// creator, on the channel it still has to it. Whether the host's queue took it; once.
     fn report(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }

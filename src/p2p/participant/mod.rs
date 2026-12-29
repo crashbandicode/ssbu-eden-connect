@@ -232,6 +232,20 @@ impl Participant {
     /// The forwarder's stream counts (forwarded, over the allowance, refused by the socket).
     pub(crate) fn stream_forwarded(&self) -> (u64, u64, u64) { self.forward.as_deref().map_or((0, 0, 0), Forward::stream_stats) }
 
+    /// Ruling 1366 row 3b: stream copies the forwarder dropped because it holds no route for them.
+    pub(crate) fn stream_unrouted(&self) -> u64 { self.forward.as_deref().map_or(0, Forward::stream_unrouted) }
+
+    /// Ruling 1366 (A), rows 1 and 2: a route report's spare figure. `willing` is this member's
+    /// flag (0 = not willing, stays 0); with a forwarder the core's measured headroom replaces
+    /// it, as the FFI's seal does with a forwarder; without one the flag goes as before.
+    pub(crate) fn report_spare(&self, control: &MemberControl, willing: u16, now: u64) -> u16 {
+        match self.forward.as_deref() {
+            // Without a roster the core's own room bound (MAX_ROOM_MEMBERS, 8), as its seal.
+            Some(forward) if willing != 0 => forward.spare_units(control.relay_members().unwrap_or(8), now),
+            _ => willing,
+        }
+    }
+
     /// After `turn`, before recovery: the forwarder's queued envelopes go on. How many were sent.
     #[inline(never)]
     pub(crate) fn relay_turn(&mut self, links: &mut dyn Legs, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> usize {

@@ -129,8 +129,8 @@ fn a_blocked_room_pairs_grant_from_the_room_step_takes_cs_outside_place_back() {
         room.play_pass();
         granted |= room.coordinator().granted().any(|grant| grant.room_route() && grant.relay == Some(c)
             && grant.endpoints.contains(&b) && grant.endpoints.contains(&d));
-        assert!(!room.members[B].pairs.take_reclaim() && !room.members[D].pairs.take_reclaim(), "an end of the pair asked for a place back");
-        reclaimed |= room.members[C].pairs.take_reclaim();
+        let now = room.now; of the pair asked for a place back");
+        reclaimed |= room.members[C].pairs.take_reclaim(now);
         if reclaimed { break; }
     }
     assert!(granted, "the room step gave B-D no route through C");

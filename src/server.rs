@@ -1158,6 +1158,9 @@ impl<S: Socket> Server<S> {
                     }
                 }
                 Some(Event::Disconnect { peer, data }) => {
+                    // BATCH 2 (FFI-CHANGES-paths row 3): the core is told the transport ended
+                    // this seat (`seat_transport_ended(seat, now)`, separate from a Leave); the
+                    // seat hold then ends only after both 10 s and this.
                     let id = peer.id();
                     if let Some(ip) = self.remove_peer(id) {
                         self.delivery.left += 1;

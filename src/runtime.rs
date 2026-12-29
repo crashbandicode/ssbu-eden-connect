@@ -1140,16 +1140,17 @@ fn volunteer_turn(state: &mut VolunteerState, session: &mut Option<Session>, sea
     let visit = local_scene::MODE.visit();
     let same_visit = state.visit.is_none() || state.visit == visit;
     let mut links: Option<&mut (dyn crate::client::Links + 'static)> = match session { Some(Session::Guest(client, _)) => client.links.as_deref_mut(), _ => None };
+    let now = mode_provider::now_ms();
     let inputs = volunteer::Inputs {
         setting: volunteer::enabled(),
         eligible: crate::p2p::admission::code_screen_up::<dashboard::Scene>() && visit.is_some() && same_visit,
         own_match: dashboard::WAITING.read() == 0,
         exiting: false,
         // Ruling 1292: only an installed blocked-pair grant of this member's room.
-        reclaim: links.as_deref_mut().is_some_and(|links| links.take_reclaim()),
+        // Ruling 1366 row 3: also a join of the own room that waits beside an outside route.
+        reclaim: links.as_deref_mut().is_some_and(|links| links.take_reclaim(now)),
         refresh: false,
     };
-    let now = mode_provider::now_ms();
     let VolunteerState { worker, visit: opened_in, seeds, logged, .. } = state;
     let running = worker.turn(inputs, now, || {
         let at = visit?;
@@ -1343,6 +1344,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
         event(&line("worker", placed(WORKER)));
         if watching { event(&line("waiter", placed(WAITER))); }
     }
+    // Ruling 1366: Smash's busiest 1.071 s window, both directions, of one routed pair and of a
+    // join tunnel per other member (measured on core 207511a, a room of eight at 64/s).
+    crate::p2p::peaks::set(87_456, 26_238);
     // Before any account store is used: where SSC runs decides whether a store may use SSC's own id.
     quickplay::publish_store_host();
     let mut new_host=false;

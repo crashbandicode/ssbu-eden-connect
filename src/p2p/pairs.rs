@@ -2440,6 +2440,11 @@ impl Link {
 
     /// A link that recovers is direct again once both directions are: the member's
     /// packets may come straight and this guest's go straight.
+    // OPEN (co8 core e414884, not in this pin): the core can also finish the cutover inside
+    // `open_stream` (pair_session.rs `complete_on_peer_stream`) without an AcceptedOffer or
+    // DirectActive from `open`. Then `direct`/`inbound` stay false and `ended` stays true here,
+    // as the reader of e414884 found in Eden. When the core surfaces that completion, the stream
+    // open path sets both and calls this, as the two arms in `opened` do.
     fn recovered(&mut self) {
         if self.ended && self.direct && self.inbound {
             // The outgoing direction may have started sending before the peer's
@@ -3176,6 +3181,13 @@ impl Pairs {
         self.participant.as_deref().map_or((0, 0, 0), Participant::stream_forwarded)
     }
 
+    /// Ruling 1366 row 3b: stream copies this guest's forwarder dropped for a route it does
+    /// not hold (refused, released, never granted).
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn stream_unrouted(&self) -> u64 {
+        self.participant.as_deref().map_or(0, Participant::stream_unrouted)
+    }
+
     /// The relay envelopes this guest's inbox dropped so far.
     /// Relay envelopes dropped: by the inbox, and those a route's carrier could not open.
     pub(crate) fn relay_dropped(&self) -> u32 {
@@ -3550,8 +3562,8 @@ impl Pairs {
     /// Ruling 1292: a room grant this member installed serves a blocked pair of its room, so
     /// an outside route must give the forwarding place back. Read once.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-    pub(crate) fn take_reclaim(&mut self) -> bool {
-        self.participant.as_deref_mut().and_then(Participant::forwarder).is_some_and(|forward| forward.take_reclaim())
+    pub(crate) fn take_reclaim(&mut self, now: u64) -> bool {
+        self.participant.as_deref_mut().and_then(Participant::forwarder).is_some_and(|forward| forward.take_reclaim(now))
     }
 
     /// R1265 D: what this member's admission place carried and refused so far.
@@ -4772,12 +4784,14 @@ impl Pairs {
         // each pair, nothing measured here. Nothing in an all-Off room.
         if let Some(roster) = roster.as_ref() {
             let snapshot = party.member.consent();
+            // Ruling 1366 (A): the spare a report carries is the forwarder's measured headroom.
+            let spare = party.report_spare(control, u16::MAX, now);
             let reported = if control.room_routing() {
                 let mut legs = links.iter().map(|link| (link.member, link.session.relay_stream_sample(now)));
-                allocate::room_report(control, roster, snapshot, &mut legs, &mut party.member, fence, now, &mut frame[..])
+                allocate::room_report(control, roster, snapshot, &mut legs, &mut party.member, spare, fence, now, &mut frame[..])
             } else {
                 let mut legs = links.iter().map(|link| (link.member, link.session.relay_leg_rtt_ms()));
-                allocate::report(control, roster, snapshot, &mut legs, *relay_on, fence, now, &mut frame[..])
+                allocate::report(control, roster, snapshot, &mut legs, (*relay_on, spare), fence, now, &mut frame[..])
             };
             if let Some(n) = reported {
                 // The core marks the measurement reported at seal time. Keep

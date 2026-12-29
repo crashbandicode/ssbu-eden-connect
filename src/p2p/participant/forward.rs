@@ -71,6 +71,10 @@ impl Forward {
     #[inline(never)]
     pub(crate) fn new(local: Id) -> Box<Self> {
         let mut relay = RelayForwarder::new(local);
+        // Row 3c: a member's forwarder exists from its join (`Pairs` builds it on the first
+        // roster while the room setting is On), so its first route report carries the
+        // measured headroom; its peaks are set here, as it is made.
+        crate::p2p::peaks::forwarder(&mut relay);
         relay.set_consent(true);
         Box::new(Self { relay, consent: None, out: Box::new([0; MAX_FRAME]), room_grants: [None; 2], room_drain: [None; 2], permitted: true, admission: AdmissionCounts::default(), reclaim: false })
     }
@@ -130,7 +134,13 @@ impl Forward {
 
     /// Ruling 1292: a grant installed since the last read serves a blocked pair. Read once.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-    pub(crate) fn take_reclaim(&mut self) -> bool { std::mem::take(&mut self.reclaim) }
+    /// Read once per volunteer pass. Ruling 1366 row 3 (own room first): also while a join of
+    /// this member's own room found no room beside the route this forwarder carries, within the
+    /// last Join window; the volunteer's existing reclaim then gives that route back, as Eden's
+    /// call beside `room_reclaims`.
+    pub(crate) fn take_reclaim(&mut self, now: u64) -> bool {
+        std::mem::take(&mut self.reclaim) | self.relay.admission_reclaims_outside(now)
+    }
 
     /// A healthy return (EDMI 21) of a room grant this member carries: the core forwards what
     /// is left of that scope within its remaining credit until the deadline, and nothing new.
@@ -332,6 +342,12 @@ impl Forward {
 
     /// The core's stream forwarding counts: forwarded, dropped over the allowance, dropped by
     /// the socket.
+    /// Ruling 1366 row 3b: stream copies dropped for a route this helper does not hold.
+    pub(crate) fn stream_unrouted(&self) -> u64 { self.relay.stream_unrouted() }
+
+    /// Ruling 1366 (A): the measured headroom a route report carries, in the core's units.
+    pub(crate) fn spare_units(&self, members: usize, now: u64) -> u16 { self.relay.spare_units(members, now) }
+
     pub(crate) fn stream_stats(&self) -> (u64, u64, u64) {
         let stats = self.relay.stream_stats();
         (stats.forwarded, stats.budget_dropped, stats.send_dropped)

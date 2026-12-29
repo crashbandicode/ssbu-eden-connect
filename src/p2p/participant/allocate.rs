@@ -168,7 +168,7 @@ pub(crate) fn anyone(roster: &Roster, consent: Consent) -> bool {
 /// Return the length of one sealed report. The caller owns its reliable handoff.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn report(control: &mut MemberControl, roster: &Roster, consent: Option<Consent>, legs: &mut dyn Iterator<Item = (Id, u16)>, relay_on: bool, fence: consent::Fence, now: u64, scratch: &mut [u8]) -> Option<usize> {
+pub(crate) fn report(control: &mut MemberControl, roster: &Roster, consent: Option<Consent>, legs: &mut dyn Iterator<Item = (Id, u16)>, (relay_on, measured): (bool, u16), fence: consent::Fence, now: u64, scratch: &mut [u8]) -> Option<usize> {
     if fence.held || fence.queued { return None; }
     let consent = consent.filter(|consent| anyone(roster, *consent))?;
     let own = control.grant().member;
@@ -180,7 +180,9 @@ pub(crate) fn report(control: &mut MemberControl, roster: &Roster, consent: Opti
         if member == own { continue; }
         if let Ok(index) = roster.members().binary_search(&member) { rtt[index] = ms; }
     }
-    let spare = if relay_on { u16::MAX } else { 0 };
+    // Ruling 1366 (A): On reports the forwarder's measured headroom (`measured`, the
+    // participant's `report_spare`), Off zero.
+    let spare = if relay_on { measured } else { 0 };
     // The core declines an unchanged or early report: nothing is sealed then.
     control.seal_route_report(consent, rtt, spare, now, scratch).filter(|n| *n == ROUTE_REPORT_BYTES)
 }
@@ -247,7 +249,7 @@ const CHAIR_SPARE: u16 = 16 * 1024;
 pub(crate) fn room_report(
     control: &mut MemberControl, roster: &Roster, consent: Option<Consent>,
     pairs: &mut dyn Iterator<Item = (Id, Option<RelayStreamSample>)>,
-    member: &mut consent::Member, fence: consent::Fence, now: u64, out: &mut [u8],
+    member: &mut consent::Member, spare: u16, fence: consent::Fence, now: u64, out: &mut [u8],
 ) -> Option<usize> {
     if fence.held || fence.queued { return None; }
     let mut legs = [RelayLegSample::default(); MEMBERS];
@@ -265,7 +267,7 @@ pub(crate) fn room_report(
     let delay = ack_sum.checked_div(u32::from(count)).map_or(UNKNOWN_ACK_DELAY_MS, |ms| ms as u16);
     let present = sampled_at.is_some();
     if !present && !member.reported_legs { return None; }
-    let n = control.seal_route_report_v2(consent?, legs, u16::MAX, delay, sampled_at.unwrap_or(now), now, out)?;
+    let n = control.seal_route_report_v2(consent?, legs, spare, delay, sampled_at.unwrap_or(now), now, out)?;
     member.reported_legs = present;
     Some(n)
 }
