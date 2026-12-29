@@ -2,9 +2,11 @@
 //! are drawn on the side panel where the player pressed Sign in, and B closes it there.
 //!
 //! The account jobs check that their visit is still live at every step. A main-menu sign-in has
-//! its own visit: open while the player has not closed it and the Account page keeps being
-//! drawn at the main menu. Leaving the page, the menu or the panel ends it as leaving Local
-//! Wireless ends an account visit there. The frame hook only loads and stores atomics and reads
+//! its own visit: open until the player closes it or the page is really gone (Ruling 1322):
+//! the panel shows another page, the panel is no longer active, or the game left the main
+//! menu, as leaving Local Wireless ends an account visit there. Elapsed time alone never ends
+//! it: back from the HOME menu the same visit and the same code are still there (the
+//! sign-in's own 600 s keeps counting). The frame hook only loads and stores atomics and reads
 //! the line with `try_lock`; the account helper writes the line.
 use crate::https::Visit;
 use std::num::NonZeroU64;
@@ -12,11 +14,6 @@ use std::sync::{atomic::{AtomicU64, Ordering::{AcqRel, Acquire, Release}}, Mutex
 
 /// The scene of a main-menu sign-in's visit. Local Wireless visits count up from 1.
 pub(crate) const SCENE: NonZeroU64 = NonZeroU64::MAX;
-/// The system tick runs at 19.2 MHz.
-const TICKS_PER_SECOND: u64 = 19_200_000;
-/// How long the page may go undrawn before its sign-in counts as closed: longer than a
-/// loading hitch at the main menu, short against the sign-in's 600 s.
-pub(crate) const STALE_TICKS: u64 = 2 * TICKS_PER_SECOND;
 /// The status line's bytes, as the Local Wireless line's.
 pub(crate) const LINE_BYTES: usize = 96;
 
@@ -74,10 +71,16 @@ impl MenuSignIn {
         if is_menu(visit) { let _ = self.open.compare_exchange(visit.admission.get(), 0, AcqRel, Acquire); }
     }
 
-    /// The live visit: open, at the main menu, and drawn within `STALE_TICKS` of `now`.
-    pub(crate) fn visit(&self, now: u64, main_menu: bool) -> Option<Visit> {
+    /// The frame hook saw the page gone (another page, or the panel no longer active): close
+    /// whatever is open (one load, and one store only when one is open).
+    pub(crate) fn gone(&self) {
+        if self.open.load(Acquire) != 0 { self.open.store(0, Release); }
+    }
+
+    /// The live visit: open, at the main menu. How long ago it was last drawn does not count.
+    pub(crate) fn visit(&self, main_menu: bool) -> Option<Visit> {
         let id = self.open.load(Acquire);
-        if id == 0 || !main_menu || now.saturating_sub(self.shown.load(Acquire)) > STALE_TICKS { return None; }
+        if id == 0 || !main_menu { return None; }
         Some(Visit { scene: SCENE, admission: NonZeroU64::new(id)? })
     }
 
@@ -103,17 +106,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_menu_sign_in_lives_while_its_page_is_drawn_at_the_main_menu() {
+    fn a_menu_sign_in_lives_until_its_page_is_really_gone() {
         let page = MenuSignIn::new();
-        assert_eq!(page.visit(5, true), None);
+        assert_eq!(page.visit(true), None);
         let visit = page.open(100);
         assert!(is_menu(visit) && page.holds(visit) && page.is_open());
         assert_eq!(visit.admission.get() >> 63, 0, "never a selected service's account visit");
-        assert_eq!(page.visit(100 + STALE_TICKS, true), Some(visit));
-        assert_eq!(page.visit(101 + STALE_TICKS, true), None, "the page stopped being drawn");
-        assert_eq!(page.visit(100, false), None, "not at the main menu");
-        page.shown(200 + STALE_TICKS);
-        assert_eq!(page.visit(200 + 2 * STALE_TICKS, true), Some(visit), "drawn again");
+        assert_eq!(page.visit(true), Some(visit));
+        assert_eq!(page.visit(false), None, "not at the main menu");
+        // Ruling 1322: the HOME menu stops every frame for as long as the player stays there.
+        // No frame draws the page meanwhile, and afterwards it is the same visit with the same
+        // line (the code on screen); the last drawn tick is only what a starting job waits for.
+        page.set_line(visit, "Message\nhttp://10.0.0.2:50000/abcd");
+        let line = page.line();
+        assert_eq!(page.shown_tick(), 100, "no frame since it opened");
+        assert_eq!(page.visit(true), Some(visit), "however long ago it was drawn");
+        page.shown(100 + 3_600 * 19_200_000);
+        assert_eq!(page.visit(true), Some(visit));
+        assert_eq!(page.line(), line);
+        // The frame hook sees another page, or the panel no longer active: gone for good.
+        page.gone();
+        assert!(!page.is_open() && !page.holds(visit));
+        assert_eq!(page.visit(true), None);
+        page.gone();
+        assert_eq!(page.line(), None);
+    }
+
+    /// Ruling 1322, point 3: nothing in the page's lifetime reads a clock, and the frame hook
+    /// ends the visit where it sees the page gone.
+    #[test]
+    fn the_page_ends_where_the_frame_hook_sees_it_gone_not_by_elapsed_time() {
+        let own = include_str!("signin_page.rs");
+        let own = &own[..own.find("#[cfg(test)]").unwrap()];
+        let visit = &own[own.find("pub(crate) fn visit(").unwrap()..];
+        let visit = &visit[..visit.find("\n    }\n").unwrap()];
+        assert!(!visit.contains("now") && !visit.contains("shown"), "{visit}");
+        let probe = include_str!("runtime/https_probe.rs");
+        assert!(probe.contains("MENU.visit(super::local_scene::main_menu())"));
+        let frame = include_str!("runtime/dashboard.rs");
+        let hook = &frame[frame.find("unsafe fn eden_connect_dashboard_frame(").unwrap()..];
+        let hook = &hook[..hook.find("\n}\n").unwrap()];
+        // The dashboard is not the active one: the panel is gone.
+        let inactive = &hook[hook.find("*((ctx+0x1f3) as *const u8)!=1 {").unwrap()..];
+        let inactive = &inactive[..inactive.find("let Some(root)=root(ctx,selector)").unwrap()];
+        assert!(inactive.contains("super::https_probe::MENU.gone();"));
+        assert!(inactive.find("MENU.gone();").unwrap() < inactive.find("return original!()(ctx)").unwrap(), "before either return");
+        // Any frame that ends on another page.
+        let end = &hook[hook.find("MAIN_ROW.store(").unwrap()..];
+        assert!(end.contains("if nav.page!=Page::Account { super::https_probe::MENU.gone(); }"));
     }
 
     #[test]
@@ -122,13 +162,13 @@ mod tests {
         let first = page.open(1);
         assert!(page.cancel());
         assert!(!page.cancel(), "nothing left to close");
-        assert_eq!(page.visit(1, true), None);
+        assert_eq!(page.visit(true), None);
         page.shown(2);
         assert_eq!(page.shown_tick(), 1, "a closed sign-in is not drawn");
         let second = page.open(3);
         assert_ne!(first, second);
         page.close(first);
-        assert_eq!(page.visit(3, true), Some(second));
+        assert_eq!(page.visit(true), Some(second));
         page.close(second);
         assert!(!page.is_open());
     }
@@ -151,6 +191,24 @@ mod tests {
         assert!(page.line().unwrap().starts_with(b"Second\0"));
         assert!(page.cancel());
         assert_eq!(page.line(), None);
+    }
+
+    /// Ruling 1322, point 4: B on the page ends only the page's own sign-in job (its visit is
+    /// no longer open). The shared sign-in serial stays, so a selected service's account jobs
+    /// in flight are not ended with it.
+    #[test]
+    fn closing_the_page_leaves_the_shared_sign_in_serial() {
+        let frame = include_str!("runtime/dashboard.rs");
+        let hook = &frame[frame.find("unsafe fn eden_connect_dashboard_frame(").unwrap()..];
+        let branch = &hook[hook.find("nav.page==Page::Account && super::https_probe::MENU.is_open()").unwrap()..];
+        let branch = &branch[..branch.find("} else if").unwrap()];
+        assert!(branch.contains("if edge&B!=0 { super::https_probe::MENU.cancel(); }"));
+        assert!(!branch.contains("cancel_and_is_busy"));
+        // The job ends through its own visit: a closed page has no live visit.
+        let page = MenuSignIn::new();
+        let visit = page.open(1);
+        assert!(page.cancel());
+        assert!(!page.holds(visit));
     }
 
     #[test]

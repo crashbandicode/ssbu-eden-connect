@@ -267,8 +267,13 @@ pub(in crate::runtime) fn tcp_listener(
 
 pub(super) fn listen(addr: SocketAddrV4) -> io::Result<impl FnMut() -> io::Result<Fd>> {
     begin(fail::Step::Listen);
-    let listener = tcp_listener(addr, None).inspect_err(failed_errno)?;
-    Ok(move || listener.accept_connection())
+    // Ruling 1322: a listener the console closed while the game was suspended is opened again
+    // at the same address for the same sign-in (`lan_page::Reopening`), or the sign-in ends.
+    let mut listener = crate::https::lan_page::Reopening::new(move || {
+        let listener = tcp_listener(addr, None).inspect_err(failed_errno)?;
+        Ok(move || listener.accept_connection())
+    })?;
+    Ok(move || listener.accept())
 }
 
 fn ipv4(addr: libc::sockaddr_in, len: libc::socklen_t) -> io::Result<SocketAddrV4> {

@@ -117,6 +117,55 @@ fn retry<T>(
     }
 }
 
+/// A listener or socket that has nothing yet (the SDK's EAGAIN, or `WouldBlock`).
+fn waiting(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(11) || error.kind() == io::ErrorKind::WouldBlock
+}
+
+/// Ruling 1322: a listener the console closed while the game was suspended is opened again
+/// for the same sign-in. `open` binds the same address and port, so the page's address and the
+/// code on screen stay true; the link, its state and the PKCE verifier are the caller's and
+/// are not made again; the wrong-paste count and the sign-in's 600 s go on in `receive`.
+/// Only a listener that had worked is opened again, once per loss: one that fails straight
+/// after it was opened, or cannot be opened at that address any more, ends the sign-in with
+/// its error (the existing text). No wait and no count of tries.
+pub(crate) struct Reopening<O, A> {
+    open: O,
+    accept: Option<A>,
+    worked: bool,
+}
+
+impl<S, A: FnMut() -> io::Result<S>, O: FnMut() -> io::Result<A>> Reopening<O, A> {
+    pub(crate) fn new(mut open: O) -> io::Result<Self> {
+        let accept = Some(open()?);
+        Ok(Self { open, accept, worked: false })
+    }
+
+    /// One accept. After a reopening the answer is `WouldBlock`: the caller's loop checks the
+    /// visit and asks again.
+    pub(crate) fn accept(&mut self) -> io::Result<S> {
+        let Some(accept) = self.accept.as_mut() else { return Err(io::ErrorKind::NotConnected.into()) };
+        match accept() {
+            Ok(socket) => {
+                self.worked = true;
+                Ok(socket)
+            }
+            Err(error) if waiting(&error) => {
+                self.worked = true;
+                Err(error)
+            }
+            Err(_) if self.worked => {
+                self.worked = false;
+                // The lost listener is closed first: its port must be free for the new one.
+                self.accept = None;
+                self.accept = Some((self.open)()?);
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 struct Client<S, F> {
     socket: S,
     check: F,
