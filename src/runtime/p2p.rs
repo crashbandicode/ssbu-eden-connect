@@ -1155,7 +1155,9 @@ impl Attempt {
         let budget = server.budget.clone();
         let mut message = [0u8; 1 + eden_mainline_adapter::secure::ADMISSION_CONTROL_MAX];
         message[0] = crate::model::CONTROL_MESSAGE;
+        let mut carriers = false;
         for (seat, member, control) in hub.admission_carriers() {
+            carriers = true;
             let Some(id) = SeatId::from_raw(seat) else { continue };
             if budget.fits(message.len()) {
                 if let Some(n) = room.admission_nominate(id, control, (utc, now), &mut message[1..]) {
@@ -1169,6 +1171,10 @@ impl Attempt {
                 budget.fits(sealed.len()) && server.send_member(&member, Some(&sealed))
             });
         }
+        // Ruling 1284: a room with no carrier and no carried seat makes the calls of 0.3.1 and
+        // no others. A carried seat comes only through a carrier and has a hint entry from
+        // its attachment to its release.
+        if !carriers && carried_hints.is_empty() { return; }
         while let Some(attachment) = room.next_carried_attachment(now) {
             // The held place first: a carried address taken for a seat that then finds no
             // place would stay taken.
