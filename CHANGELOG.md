@@ -15,12 +15,14 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 
 ## v0.3.1
 
+- Fixed on December 29: if you were disconnected from a battle on one online service and then switched to another without restarting Smash, that disconnect could be recorded on the second service too. If you downloaded this version before this fix, download it again.
 - The room code now renews by itself while you wait in the lobby, and the new code is shown there.
 - Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down.
 - Pando sign-in needs only a phone: scan the QR code, sign in to Pando, and paste the address the phone ends on into the page. The PC helper is gone, and the files it left are deleted at the next Pando Sign in or Sign out.
 
 ## v0.3.0
 
+- Fixed on December 29: if you were disconnected from a battle on one online service and then switched to another without restarting Smash, that disconnect could be recorded on the second service too. If you downloaded this version before this fix, download it again.
 - Rooms made here hold four players. You can also join an Eden room of up to eight, so SSC and Eden players can play together. Everyone in a room needs 0.3.0.
 - Gameplay goes straight between two players who can connect directly.
 - Two players in the same house can connect directly, even when the room's creator is somewhere else.
