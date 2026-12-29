@@ -552,10 +552,10 @@ impl<S: Socket> Client<S> {
         // then the links' own turn. Everything this pass read is taken first, so that an
         // acknowledgement among it counts before a link's wait for one is judged.
         if let (true,State::Joined(_),Some(links),Some(peer))=(running(),self.state,self.links.as_mut(),self.host.peers_mut().next()) {
-            let (budget,mut unsent,mut end)=(&self.budget,false,None);
+            let (budget,gate,mut unsent,mut end)=(&self.budget,&mut self.game_gate,false,None);
             while end.is_none() && !unsent {
                 let Some(wire)=links.direct(&mut |message| offer(budget,peer,message,&mut unsent)) else {break};
-                match hand_on(budget,peer,wire,&running,&mut on_room) {Ok(true)=>(),Ok(false)=>break,Err(reason)=>end=Some(reason)}
+                match hand_on(budget,peer,gate,wire,&running,&mut on_room) {Ok(true)=>(),Ok(false)=>break,Err(reason)=>end=Some(reason)}
             }
             if end.is_none() && !unsent {links.service(&mut |message| offer(budget,peer,message,&mut unsent));}
             if let Some(reason)=end.or(unsent.then_some("send_failed")) {self.state=State::End(reason);}
