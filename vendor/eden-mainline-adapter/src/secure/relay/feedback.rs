@@ -118,6 +118,11 @@ impl RelayLegSample {
     /// admitted member that misreports can make up to two pairs' links
     /// slower; it can never read or redirect them.
     pub(in crate::secure) fn cost(self, receiver_delay_ms: u16) -> Option<u32> {
+        Some(self.transit(receiver_delay_ms)? + 2 * u32::from(self.rttvar_ms))
+    }
+
+    /// The cost without its jitter part.
+    pub(in crate::secure) fn transit(self, receiver_delay_ms: u16) -> Option<u32> {
         if receiver_delay_ms > MAX_ACK_DELAY_MS || self.srtt_ms == 0 {
             return None;
         }
@@ -125,8 +130,14 @@ impl RelayLegSample {
         // ACK came sooner than that mean (a probe answered at once beside
         // game legs that wait for the next frame) costs the minimum; it is
         // not a leg without a cost.
-        let transit = self.srtt_ms.saturating_sub(receiver_delay_ms).max(1);
-        Some(u32::from(transit) + 2 * u32::from(self.rttvar_ms))
+        Some(u32::from(self.srtt_ms.saturating_sub(receiver_delay_ms).max(1)))
+    }
+
+    /// A lane with one probe per report starts its estimate afresh at every
+    /// sample (route_sample.rs): its variance is zero because none was
+    /// measured, not because the path has no jitter.
+    pub(in crate::secure) fn jitter_measured(self) -> bool {
+        self.rttvar_ms != 0
     }
 }
 
@@ -1773,12 +1784,123 @@ mod tests {
         }
     }
 
+    /// One report round of a room of the creator, A and B: the creator's pair
+    /// row (its mean ACK delay, its legs to A and B), then A's and B's own
+    /// rows (the leg to the creator, the leg to the other guest).
+    type RoomRows = ((u16, [RelayLegSample; 2]), [[RelayLegSample; 2]; 2]);
+
+    const NO_LOSS_FIGURE: u16 = super::super::route_sample::UNKNOWN_LOSS;
+
+    /// The same rows in every round: `between` ms round trip on the guests'
+    /// direct leg and 15 ms on each creator leg, every lane with one probe
+    /// per report, so no row carries a variance.
+    fn probed_room(between: u16) -> RoomRows {
+        ((0, [leg(15, 0, 0); 2]), [[leg(15, 0, NO_LOSS_FIGURE), leg(between, 0, NO_LOSS_FIGURE)]; 2])
+    }
+
+    /// One round every report interval. What the creator decided in each.
+    fn chair_room_decisions(rounds: &[RoomRows]) -> Vec<Option<u32>> {
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let mut evidence = chair_carrier_evidence();
+        let mut granted = None;
+        rounds.iter().enumerate().map(|(round, &((creator_delay, creator), guests))| {
+            let now = round as u64 * MIN_INTERVAL_MS;
+            assert!(pool.observe_local_route_report(carrier_legs([leg(21, 4, 110); 2]), 2_048, 0, now, now));
+            assert!(pool.observe_creator_pair_report(carrier_legs(creator), creator_delay, now, now));
+            for (reporter, remote) in [(0, 2), (1, 1)] {
+                let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                (legs[0], legs[remote]) = (guests[reporter][0], guests[reporter][1]);
+                let mut sealed = [0; ROUTE_REPORT_V2_BYTES];
+                assert_eq!(controls[reporter].guest.seal_route_report_v2(
+                    pool.consent(), legs, 2_048, 0, now, now, &mut sealed,
+                ), Some(sealed.len()));
+                assert!(pool.accept_route_report_v2(&mut controls[reporter].hub, &sealed, now));
+            }
+            let decision = pool.relay_route_step(&evidence, now)?;
+            assert_eq!((decision.endpoints, decision.relay), (ENDPOINTS, CHAIR));
+            if decision.action == super::super::ROUTE_REQUEST_DETOUR {
+                let slot = pool.allocate_room_route(&evidence, decision, now, &mut entropy).unwrap();
+                granted = pool.allocation_serial(slot);
+                evidence.forwarding[1] = 1 << 2;
+                evidence.forwarding[2] = 1 << 1;
+            } else {
+                assert!(pool.release(granted.take().unwrap()));
+                evidence.forwarding = [0; MAX_ROOM_MEMBERS];
+            }
+            Some(decision.action)
+        }).collect()
+    }
+
+    const DETOUR: Option<u32> = Some(super::super::ROUTE_REQUEST_DETOUR);
+    const RETURN: Option<u32> = Some(super::super::ROUTE_RETURN_DIRECT);
+
+    /// Ruling 1273, the rows of the S1 return (route trace of 2026-12-29):
+    /// the guests' game streams to a creator that acknowledges at its own
+    /// pace gave their creator legs a variance of 8 to 26 ms, while the
+    /// detoured direct leg, with one probe per report, had none measured.
+    #[test]
+    fn a_chair_detour_is_not_ended_by_jitter_that_the_direct_leg_was_never_measured_for() {
+        let unmeasured = |round_trip| leg(round_trip, 0, NO_LOSS_FIGURE);
+        let traced: [RoomRows; 3] = [
+            ((28, [leg(15, 0, 0); 2]), [[leg(48, 22, 0), unmeasured(92)], [leg(39, 26, 0), unmeasured(94)]]),
+            ((17, [leg(15, 0, 0); 2]), [[leg(34, 19, 0), unmeasured(104)], [leg(35, 21, 0), unmeasured(90)]]),
+            ((13, [leg(18, 0, 0), leg(15, 0, 0)]), [[leg(28, 8, 0), unmeasured(93)], [leg(35, 21, 0), unmeasured(90)]]),
+        ];
+        let mut rounds = vec![probed_room(95); 3];
+        rounds.extend(traced);
+        rounds.extend(traced);
+        assert_eq!(chair_room_decisions(&rounds), [None, None, DETOUR, None, None, None, None, None, None]);
+
+        // The same with frames twice as long: twice the hold and its variance.
+        let slow_frames = ((40, [leg(15, 0, 0); 2]), [[leg(75, 44, 0), unmeasured(110)], [leg(70, 50, 0), unmeasured(96)]]);
+        let mut rounds = vec![probed_room(95); 3];
+        rounds.extend([slow_frames; 5]);
+        assert_eq!(chair_room_decisions(&rounds)[3..], [None; 5]);
+    }
+
+    #[test]
+    fn a_chair_detour_still_ends_when_direct_heals_or_a_leg_becomes_worse() {
+        let ends_at_the_third = |worse: RoomRows| {
+            let mut rounds = vec![probed_room(95); 3];
+            rounds.extend([worse; 3]);
+            assert_eq!(chair_room_decisions(&rounds), [None, None, DETOUR, None, None, RETURN]);
+        };
+        // The direct leg heals from 90 to 25 ms.
+        ends_at_the_third(probed_room(25));
+        // One creator leg gains real delay, seen from both of its ends.
+        ends_at_the_third((
+            (0, [leg(90, 0, 0), leg(15, 0, 0)]),
+            [[leg(90, 0, NO_LOSS_FIGURE), leg(95, 0, NO_LOSS_FIGURE)], [leg(15, 0, NO_LOSS_FIGURE), leg(95, 0, NO_LOSS_FIGURE)]],
+        ));
+        // Jitter counts where both ways were measured for it: the direct leg
+        // carries a variance too, and the legs' is far larger.
+        ends_at_the_third((
+            (0, [leg(15, 0, 0); 2]),
+            [[leg(40, 30, 0), leg(95, 3, NO_LOSS_FIGURE)], [leg(40, 30, 0), leg(95, 3, NO_LOSS_FIGURE)]],
+        ));
+    }
+
+    #[test]
+    fn a_chair_detour_is_entered_on_the_same_basis_as_it_is_left() {
+        // 45 ms each way between the guests, 7 ms on each creator leg: entered
+        // with probes only, and in a match where every lane carries a variance.
+        assert_eq!(chair_room_decisions(&[probed_room(95); 3]), [None, None, DETOUR]);
+        let playing = |between| ((5, [leg(15, 0, 0); 2]), [[leg(20, 4, 0), leg(between, 5, NO_LOSS_FIGURE)]; 2]);
+        assert_eq!(chair_room_decisions(&[playing(100); 3]), [None, None, DETOUR]);
+        // 15 ms each way between the guests: never.
+        assert_eq!(chair_room_decisions(&[probed_room(30); 5]), [None; 5]);
+        assert_eq!(chair_room_decisions(&[playing(34); 5]), [None; 5]);
+    }
+
     #[test]
     fn chair_detour_falls_back_to_enet_cost_without_a_pair_sample() {
         let absent = RelayLegSample::default();
         for (room, pair, expected) in [
             ([leg(4, 0, 300); 2], [absent; 2], true),
-            ([leg(4, 40, 0); 2], [absent; 2], false),
+            // The guests' direct leg carries no variance here (one probe per
+            // report), so the room legs' variance has nothing to be weighed
+            // against (Ruling 1273): the transit decides.
+            ([leg(4, 40, 0); 2], [absent; 2], true),
             ([leg(4, 0, 0), absent], [absent; 2], false),
             ([leg(4, 0, 0); 2], [leg(60, 0, 110), leg(60, 0, 0)], false),
         ] {
