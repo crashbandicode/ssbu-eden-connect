@@ -332,6 +332,12 @@ pub(crate) struct Routes {
     pub(crate) carried: [u8; MEMBERS],
     /// Ruling 1342 3: carried members (by roster index) whose first live leg asked a collection.
     leg_asked: u8,
+    /// Ruling 1343: route reports taken from each member (by roster index), and the grants a relay
+    /// released without carrying them: (endpoints, relay, that relay's report count then). The
+    /// same relay is not asked again for that pair until its reports change. Releases so noted.
+    reported: [u32; MEMBERS],
+    refused: [Option<([Id; 2], Id, u32)>; 3],
+    pub(crate) refusals: u32,
     pub(crate) granted: [Option<Granted>; 3],
     clock: Instant,
     #[cfg(test)]
@@ -392,7 +398,7 @@ pub(crate) struct Asking {
 impl Routes {
     pub(crate) fn new(room: [u8; 16], term: u64) -> Self {
         Self {
-            evidence: Evidence::default(), capable: 0, fallen: [0; MEMBERS], carried: [0; MEMBERS], leg_asked: 0, granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
+            evidence: Evidence::default(), capable: 0, fallen: [0; MEMBERS], carried: [0; MEMBERS], leg_asked: 0, reported: [0; MEMBERS], refused: [None; 3], refusals: 0, granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
             reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, opened: None, asking: None, collections: 0, asked: 0, reached: 0,
             released: 0, unreleased: 0, notices: [None, None, None], untold: 0, hub_rtt: [([0; 16], 0); MEMBERS], rtt_refused: 0, rtt_sums: (0, 0), rtt_shown: (0, 0), own_return: None,
         }
@@ -425,6 +431,9 @@ impl consent::Coordinator {
             _ => false,
         };
         if taken { self.routes.reports = self.routes.reports.saturating_add(1); } else { self.routes.unreported = self.routes.unreported.saturating_add(1); }
+        if taken {
+            if let Ok(at) = self.roster.members().binary_search(&control.grant().member) { self.routes.reported[at] = self.routes.reported[at].wrapping_add(1); }
+        }
         if taken && frame.len() == ROUTE_REPORT_V2_BYTES { self.leg_reported(&control.grant().member); }
         true
     }
@@ -435,6 +444,7 @@ impl consent::Coordinator {
     /// only from one of its three members; a second release of it finds nothing.
     pub(crate) fn heard_release(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         if !frame.starts_with(RELEASE) { return false; }
+        let releaser = control.grant().member;
         let now = self.routes.now();
         let before = self.routes.granted.map(|entry| entry.filter(|grant| {
             self.pool.allocation_serial(grant.slot) == Some(grant.serial)
@@ -450,13 +460,42 @@ impl consent::Coordinator {
             self.pool.allocation_serial(grant.slot) != Some(grant.serial)
         }));
         // The creator applies its own end locally (Ruling 1250 Goal A): one notice fewer.
-        let chair = removed.and_then(|at| self.routes.granted[at].take())
-            .is_some_and(|grant| recipients(&grant, self.roster.coordinator()) < 3);
+        let released = removed.and_then(|at| self.routes.granted[at].take());
+        // Ruling 1343: the grant's relay released it (it did not install it, or let it go):
+        // the pair's slot is free now, and that relay is not asked again for the pair until its
+        // reports change.
+        if let Some(grant) = released { self.refused_by(&grant, &releaser); }
+        let chair = released.is_some_and(|grant| recipients(&grant, self.roster.coordinator()) < 3);
         match self.routes.notices.iter_mut().find(|place| place.is_none()) {
             Some(place) => *place = Some((receipt, if chair { 1 } else { 2 })),
             None => self.routes.untold = self.routes.untold.saturating_add(1),
         }
         true
+    }
+
+    /// Ruling 1343: grant was released by eleaser; note it when that is the grant's relay
+    /// (or, before its grant was sealed, one of the candidates). A full list drops its oldest.
+    fn refused_by(&mut self, grant: &Granted, releaser: &Id) {
+        let relay = grant.relay.is_some_and(|relay| relay == *releaser)
+            || grant.relay.is_none() && grant.candidates.contains(&Some(*releaser));
+        let Ok(at) = self.roster.members().binary_search(releaser) else { return };
+        if !relay { return; }
+        let record = Some((grant.endpoints, *releaser, self.routes.reported[at]));
+        let routes = &mut self.routes;
+        match routes.refused.iter_mut().find(|place| place.is_none()) {
+            Some(place) => *place = record,
+            None => { routes.refused.rotate_left(1); routes.refused[2] = record; }
+        }
+        routes.refusals = routes.refusals.saturating_add(1);
+    }
+
+    /// Ruling 1343: whether elay released a grant for the pair nds and has not reported since.
+    fn refused(&self, ends: [Id; 2], relay: &Id) -> bool {
+        let Ok(at) = self.roster.members().binary_search(relay) else { return false };
+        self.routes.refused.iter().flatten().any(|(endpoints, by, reported)| {
+            by == relay && *reported == self.routes.reported[at]
+                && (*endpoints == ends || *endpoints == [ends[1], ends[0]])
+        })
     }
 
     /// Release notices still to tell: their places.
@@ -801,6 +840,7 @@ impl consent::Coordinator {
                 let mut count = 0;
                 for (c, relay) in members.iter().enumerate() {
                     if c == a || c == b || *relay == roster.coordinator() || !seated.contains(relay) || !consent.allows(&roster, *relay) || !evidence.proved(a, c) || !evidence.proved(b, c) { continue; }
+                    if self.refused([*first, *second], relay) { continue; }
                     // Ranking comes from the relay's own report in the pool, not from here.
                     options[count].relay = *relay;
                     candidates[count] = Some(*relay);
@@ -854,6 +894,17 @@ impl consent::Coordinator {
         }
         for (proved, stranded) in evidence.proved.iter_mut().zip(evidence.stranded) {
             *proved &= !stranded;
+        }
+        // Ruling 1343: a relay that released a pair's grant without carrying it is no candidate
+        // for that pair until its reports change: its legs to the pair's ends are left out of
+        // this pass's step (for this pass only; the evidence itself is unchanged).
+        for (ends, relay, _) in self.routes.refused.iter().flatten() {
+            if !self.refused(*ends, relay) { continue; }
+            let members = roster.members();
+            if let (Ok(r), Ok(a), Ok(b)) = (members.binary_search(relay), members.binary_search(&ends[0]), members.binary_search(&ends[1])) {
+                Evidence::set(&mut evidence.proved, a, r, false);
+                Evidence::set(&mut evidence.proved, b, r, false);
+            }
         }
         let Some(decision) = routes.step(&mut self.pool, &evidence, now) else { return 0; };
         if decision.action == ROUTE_RETURN_DIRECT {

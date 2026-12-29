@@ -3442,6 +3442,15 @@ impl Pairs {
                 } else if standby_grant(party, &mut self.links, &mut self.control, (self.state.as_deref(), self.succession.as_deref()), frame, now, entropy) {
                     // A standby grant (step S8a): its nonce is watched beside the current one.
                     self.watch();
+                } else if frame.len() == RELAY_GRANT_BYTES && frame.starts_with(&participant::member_header(wire_view::MemberKind::RelayGrant)) {
+                    // Ruling 1343: a grant naming this member as the relay that no path installed
+                    // (its places are taken): the existing release for it, once, so the creator
+                    // frees the pair's slot and tries the next way.
+                    let mut release = [0; RELAY_RELEASE_BYTES];
+                    if let Some(n) = party.refuse(&mut self.control, frame, now, &mut release) {
+                        party.note(participant::RouteNote::Refused("not installed"));
+                        if !send(Path::Host, &release[..n]) { self.outbox.push_back(release[..n].into()); }
+                    }
                 }
             }
             return Ok(());

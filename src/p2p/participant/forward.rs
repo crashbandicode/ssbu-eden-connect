@@ -107,6 +107,12 @@ impl Forward {
         installed
     }
 
+    /// Ruling 1343: the release for a grant naming this member as relay that it did not install.
+    pub(crate) fn refuse(&mut self, control: &mut MemberControl, frame: &[u8], now: u64, out: &mut [u8]) -> Option<usize> {
+        let consent = self.consent?;
+        self.relay.seal_refusal(control, consent, frame, now, out)
+    }
+
     /// A negotiated automatic grant does not require the volunteer setting.
     pub(crate) fn install_room(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         let Some(consent) = self.consent else { return false };
