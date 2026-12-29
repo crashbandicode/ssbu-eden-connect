@@ -180,7 +180,7 @@ mod tests {
     fn a_certificate_not_valid_yet_at_the_console_date_is_named_and_shown_for_both_services() {
         const CONSOLE: i64 = 1_784_289_600; // 2026-07-17 12:00 UTC
         const PANDO_NOT_BEFORE: i64 = 1_797_379_200; // 2026-12-16 00:00 UTC
-        assert!(CONSOLE < PANDO_NOT_BEFORE && PANDO_NOT_BEFORE < CLOCK_FLOOR_UNIX);
+        const { assert!(CONSOLE < PANDO_NOT_BEFORE && PANDO_NOT_BEFORE < CLOCK_FLOOR_UNIX) };
         let handshake = Note { step: Step::Handshake, code: Code::Sdk(0x5e7b) };
         for (service, today) in [("pando", "Pando unreachable"), ("opensmash", "Sign-in ended")] {
             let error = classify(cause(handshake, Some(CONSOLE)), io::Error::from(io::ErrorKind::NotConnected));
