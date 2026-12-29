@@ -422,10 +422,13 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     let (room, sent, granted) = carried_room_overload();
     let counts = missing(&room, &sent);
     let tunnel = room.tunnel();
-    let report = format!("missing B>C B>D B>creator C>B D>B creator>B = {counts:?}; queued up/down = {:?}; dropped up/down = {:?}; refused = {:?}; crossed = {:?}; peak = {:?}; longest control wait up/down ms = {:?}; ended = {:?}; B-D granted via C at ms = {granted:?}",
-        tunnel.queued(), tunnel.dropped, tunnel.refused, tunnel.carried, tunnel.peak, tunnel.control_wait_ms, tunnel.ended);
+    let report = format!("missing B>C B>D B>creator C>B D>B creator>B = {counts:?}; queued up/down = {:?}; dropped up/down = {:?}; refused = {:?}; crossed = {:?}; peak = {:?}; longest control wait up/down ms = {:?}; waited passes up/down = {:?}; ended = {:?}; B-D granted via C at ms = {granted:?}",
+        tunnel.queued(), tunnel.dropped, tunnel.refused, tunnel.carried, tunnel.peak, tunnel.control_wait_ms, tunnel.waited, tunnel.ended);
     assert!(tunnel.ended.is_none(), "B's seat ended: {report}");
     assert_eq!(tunnel.queued(), [0, 0], "nothing may wait in the tunnel: {report}");
+    // Ruling 1346 (core 8d4cc0a): one allowance for both directions; both ends at their game share
+    // at once leave the helper nothing to hold back.
+    assert_eq!(tunnel.waited, [0, 0], "the helper's allowance held something back: {report}");
     assert!(tunnel.control_wait_ms.iter().all(|ms| *ms <= 50), "control waited behind the game: {report}");
     assert_eq!((counts[0], counts[3]), (0, 0), "the direct pair lost copies: {report}");
     // Nothing is late (the tunnel is empty after the last second); every copy the sending ends

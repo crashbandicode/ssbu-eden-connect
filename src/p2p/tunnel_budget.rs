@@ -177,4 +177,10 @@ mod tests {
             assert_eq!(budget.counts.dropped, 0);
         }
     }
+    /// Ruling 1346 with core 8d4cc0a: the helper spends one allowance for both directions, so the
+    /// two ENet ends at their game share at once, each with its control part, fit in it.
+    #[test]
+    fn both_ends_at_their_share_fit_the_helpers_one_allowance() {
+        assert!(2 * GAME_SHARE + 2 * 8 * 1024 <= WINDOW, "two ends offer {} B against {WINDOW} B", 2 * GAME_SHARE + 2 * 8 * 1024);
+    }
 }
