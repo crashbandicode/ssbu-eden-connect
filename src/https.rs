@@ -1,6 +1,8 @@
 //! Bounded HTTP/1.1 messages for the console TLS transport.
 use std::io::{self, Read, Write};
 
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) mod failure;
 pub mod json;
 pub mod login;
 #[cfg(any(target_os = "switch", test))]

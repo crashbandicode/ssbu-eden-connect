@@ -5,6 +5,7 @@ use super::Attempt;
 use crate::relay::park_transport::{ManagedSocket, REGISTRY};
 use crate::runtime::quickplay::{BoundService, park};
 use crate::helper::Runner;
+use crate::https::failure as fail;
 use crate::relay::quickplay::pando::key_pin::{self, Seen, Step};
 use std::sync::atomic::AtomicU8;
 use std::sync::{Mutex, PoisonError};
@@ -66,6 +67,24 @@ unsafe extern "C" {
     #[link_name = "_ZN2nn3ssl10ConnectionD1Ev"]
     fn destruct_connection(c: *mut Connection);
 }
+
+// Ruling 1308 B: the step this thread's network work is in and the number its failure gave, for
+// a sign-in's events.log line. Numbers only; the helper resets it at its start (`take_note`).
+// Only the account helpers' own calls (`listen`, `resolve`, `exchange`) touch it, never the
+// shared socket functions that other threads use.
+thread_local! {
+    static NOTE: std::cell::Cell<fail::Note> = const { std::cell::Cell::new(fail::Note { step: fail::Step::None, code: fail::Code::None }) };
+}
+/// getaddrinfo's last failing code on the lookup helper; read by the waiting caller.
+static LOOKUP_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub(in crate::runtime) fn begin(step: fail::Step) { NOTE.with(|n| n.set(fail::Note { step, code: fail::Code::None })); }
+pub(in crate::runtime) fn failed(code: fail::Code) { NOTE.with(|n| n.set(fail::Note { code, ..n.get() })); }
+fn failed_errno(error: &io::Error) { if let Some(errno) = error.raw_os_error() { failed(fail::Code::Errno(errno)); } }
+/// An SDK result travels as the error's raw code (sdk).
+fn failed_sdk(error: &io::Error) { if let Some(result) = error.raw_os_error() { failed(fail::Code::Sdk(result as u32)); } }
+/// This thread's note, reset.
+pub(in crate::runtime) fn take_note() -> fail::Note { NOTE.with(|n| n.replace(fail::Note::default())) }
 
 fn sdk(result: u32) -> io::Result<()> {
     if result == 0 {
@@ -129,6 +148,7 @@ fn lookup(name: &CStr) -> io::Result<Ipv4Addr> {
         let mut res = std::ptr::null_mut();
         let code = libc::getaddrinfo(name.as_ptr().cast(), std::ptr::null(), &hints, &mut res);
         if code != 0 || res.is_null() {
+            LOOKUP_CODE.store(code, std::sync::atomic::Ordering::Relaxed);
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         let entry = &*res;
@@ -155,6 +175,7 @@ pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> 
     // getaddrinfo is synchronous, on one helper thread kept for good. An expired lookup may
     // only free its own result: its answer stays with the helper until the next call drops it.
     static DNS: Mutex<Runner<io::Result<Ipv4Addr>>> = Mutex::new(Runner::new());
+    begin(fail::Step::Lookup);
     a.check()?;
     let mut dns = DNS.lock().unwrap_or_else(PoisonError::into_inner);
     if dns.is_some() {
@@ -177,7 +198,13 @@ pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> 
     loop {
         a.check()?;
         let mut dns = DNS.lock().unwrap_or_else(PoisonError::into_inner);
-        if dns.is_finished() { return dns.join().ok_or(io::ErrorKind::BrokenPipe)?; }
+        if dns.is_finished() {
+            let answer = dns.join().ok_or(io::ErrorKind::BrokenPipe)?;
+            if answer.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrNotAvailable) {
+                failed(fail::Code::Lookup(LOOKUP_CODE.load(std::sync::atomic::Ordering::Relaxed)));
+            }
+            return answer;
+        }
         drop(dns);
         thread::sleep(SLICE);
     }
@@ -239,7 +266,8 @@ pub(in crate::runtime) fn tcp_listener(
 }
 
 pub(super) fn listen(addr: SocketAddrV4) -> io::Result<impl FnMut() -> io::Result<Fd>> {
-    let listener = tcp_listener(addr, None)?;
+    begin(fail::Step::Listen);
+    let listener = tcp_listener(addr, None).inspect_err(failed_errno)?;
     Ok(move || listener.accept_connection())
 }
 
@@ -464,9 +492,11 @@ pub(super) fn exchange<T>(
     body: impl FnOnce(&mut Stream<'_>) -> io::Result<T>,
 ) -> io::Result<T> {
     let owner = park::account_owner(a.visit)?;
-    let fd = connect_tcp(target, owner, || a.check())?;
+    begin(fail::Step::Connect);
+    let fd = connect_tcp(target, owner, || a.check()).inspect_err(failed_errno)?;
 
     a.check()?;
+    begin(fail::Step::Setup);
 
     with_connection(&fd, name, None, |connection| {
         let mut stream = Stream {
@@ -474,12 +504,16 @@ pub(super) fn exchange<T>(
             attempt: a,
             owner,
         };
-        stream.retry(|c| unsafe { handshake(c) })?;
+        begin(fail::Step::Handshake);
+        stream.retry(|c| unsafe { handshake(c) }).inspect_err(failed_sdk)?;
         stream.attempt.check()?;
-        let result = body(&mut stream)?;
+        begin(fail::Step::Exchange);
+        let result = body(&mut stream).inspect_err(failed_sdk)?;
         stream.attempt.check()?;
         Ok(result)
     })
+    // A set-up call's own SDK result (the steps inside noted theirs already).
+    .inspect_err(|e| if NOTE.with(|n| n.get().step) == fail::Step::Setup { failed_sdk(e) })
 }
 
 unsafe fn import_ca(ctx: *mut Context, ca: &[u8]) -> io::Result<()> {

@@ -354,6 +354,7 @@ impl Trial {
         let (_, generation) = self.login.scope(Some(visit)).unwrap();
         let serial = SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let started_job = self.job.start("ssc-account", Some(96 * 1024), move || {
+                sdk::take_note();
                 let result = attempt.and_then(|a| {
                     run(
                         a,
@@ -368,6 +369,8 @@ impl Trial {
                         },
                     )
                 });
+                // Ruling 1308 B: the step and number it ended at, never an address, code or body.
+                if let Err(error) = &result { crate::runtime::event(&https::failure::line("opensmash", sdk::take_note(), error)); }
                 BUSY.store(false, Ordering::Release);
                 result
             });
@@ -441,13 +444,15 @@ fn request(
         a.deadline = a.deadline.min(end);
     }
     let ip = sdk::resolve(&a, host)?;
-    sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), host, |stream| {
+    let response = sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), host, |stream| {
         stream.send(q.bytes())?;
         if renewal {
             stream.mark_sent();
         }
         https::response(stream)
-    })
+    });
+    super::pando_account::note_status(&response);
+    response
 }
 
 struct SavedAttempt {
@@ -493,6 +498,7 @@ fn run(
     } else {
         // The console's own address in any range serves the sign-in page (operator order
         // 2026-12-20, coordinator Ruling 502); only one nothing can reach is refused.
+        sdk::begin(https::failure::Step::Listen);
         let lan = super::super::room_status::lan_address()
             .filter(|ip| crate::relay::unicast(*ip))
             .ok_or(io::ErrorKind::AddrNotAvailable)?;

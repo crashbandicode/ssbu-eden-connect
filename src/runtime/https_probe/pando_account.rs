@@ -170,7 +170,10 @@ impl PandoAccount {
         let saved = self.saved.clone();
         let serial = trial::serial();
         let started = self.job.start("ssc-pando-account", Some(64 * 1024), move || {
+            sdk::take_note();
             let result = run(visit, serial, path, device, sign_in, saved, generation);
+            // Ruling 1308 B: the step and number it ended at, never an address, code or body.
+            if let Err(error) = &result { crate::runtime::event(&https::failure::line("pando", sdk::take_note(), error)); }
             BUSY.store(false, Ordering::Release);
             result
         });
@@ -193,6 +196,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
     }
     // As OpenSmash's LAN sign-in (`trial::run`): the console's own address in any range serves
     // the page (Ruling 502); only one nothing can reach is refused.
+    sdk::begin(https::failure::Step::Listen);
     let lan = super::super::room_status::lan_address()
         .filter(|ip| crate::relay::unicast(*ip))
         .ok_or(io::ErrorKind::AddrNotAvailable)?;
@@ -360,8 +364,18 @@ fn request(visit: https::Visit, serial: u64, q: &Scratch) -> io::Result<https::R
     let mut a = Attempt::new(visit, 12);
     a.trial_serial = Some(serial);
     let ip = sdk::resolve(&a, API)?;
-    sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), API, |stream| {
+    let response = sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), API, |stream| {
         stream.send(q.bytes())?;
         https::response(stream)
-    })
+    });
+    note_status(&response);
+    response
+}
+
+/// Ruling 1308 B: an answer that is not a success names its status in the failure note.
+pub(super) fn note_status(response: &io::Result<https::Response>) {
+    if let Ok(r) = response.as_ref().filter(|r| !(200..300).contains(&r.status)) {
+        sdk::begin(https::failure::Step::Answer);
+        sdk::failed(https::failure::Code::Status(r.status));
+    }
 }
