@@ -278,3 +278,12 @@ Found on the first hardware test of 0.3.0: Pando worked in Eden, but on a Switch
 - Each step that can fail has its own line in `events.log` (`pando tls ended reason=…`), without addresses, names or certificate data.
 - Known limit: SSC needs an update when Pando replaces that server key or its root. Measured 2026-12-28: the server certificate has about 717 days left, the root about 9.9 years.
 - Pando's default certificate (sent when no name is given) is self-signed and is regenerated, so it is not accepted.
+
+### 2026-12-29 · Pando signs in with a phone, not a PC helper
+
+Operator order for 0.3.1 (coordinator Ruling 1252). It reverses the P2 design step "one browser sign-in" (`artifacts/phase23/ssc-pando/PROTOCOL.md`), which used a Python helper on a PC.
+
+- The console serves OpenSmash's LAN sign-in page, status line and QR code. The page's **Sign in** link is Pando's `/connect` with the public desktop client id, PKCE S256, a state and `http://127.0.0.1:<port>/callback` on a dynamic port where nothing listens. The player pastes the address the phone lands on.
+- The console checks that address (exact scheme, host, port and path; no fragment; the state in constant time; one bounded `code`; an `error` ends the attempt; parameters it does not know are ignored, RFC 6749 4.1.2), takes one answer, and exchanges the code itself at `POST /api/oauth/token` with the seat's device id, through the same pinned host and TLS rules as the account jobs. Only a 200 JSON answer with a usable bearer and a nonzero `account.pid` is saved. Ten minutes per attempt, as OpenSmash.
+- `tools/pando_sign_in.py`, the `pando1` import and the Eden hand-off files are gone; files 0.3.0 left are deleted at Pando's Sign in and Sign out. Pando's Email and Password rows show **Pando: Choose Sign in**.
+- Eden serves the same page on its host's address (Eden's `nifm` answers the selected interface's IPv4 and its sockets are host sockets), except while Eden is in one of its multiplayer rooms, whose sockets go through the room. Tests: `a_pasted_pando_return_address_signs_in_through_a_fake_account_server`, `wrong_state_port_or_path_second_use_denied_late_and_malformed_returns_are_refused`, `the_token_answer_needs_a_200_json_bearer_and_a_nonzero_account`, `the_sign_in_link_is_pandos_connect_page_with_pkce_and_a_loopback_redirect`, `the_pkce_challenge_is_rfc_7636s`. Not yet tested: a real phone, Pando's live server with this exchange, Eden or a Switch.

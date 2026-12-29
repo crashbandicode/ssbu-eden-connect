@@ -2,6 +2,10 @@
 
 Earlier versions are described on their [release pages](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases).
 
+## v0.3.1
+
+- Pando sign-in needs only a phone: scan the QR code, sign in to Pando, and paste the address the phone ends on into the page. The PC helper is gone, and the files it left are deleted at the next Pando Sign in or Sign out.
+
 ## v0.3.0
 
 - Rooms made here hold four players. You can also join an Eden room of up to eight, so SSC and Eden players can play together. Everyone in a room needs 0.3.0.
