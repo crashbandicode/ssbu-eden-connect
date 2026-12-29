@@ -130,6 +130,10 @@ fn creator_one_to_one_and_broadcast_follow_the_room_detour_and_return_once() {
     assert!(room.coordinator().granted().any(|g| g.endpoints.contains(&creator) && g.told & 3 == 3), "the creator opened its own end");
     assert!(room.hub.participant.as_deref_mut().unwrap().carrier(0).is_some(), "the creator's carrier holds the route");
     pump(&mut room);
+    assert!(room.coordinator().granted().any(|g| g.endpoints.contains(&creator)), "the route is still granted");
+    assert!(room.members[C].pairs.participant.as_deref().unwrap().forwarded().iter().any(Option::is_some), "C forwards for the pair");
+    assert!(room.members[B].pairs.participant.as_deref_mut().unwrap().carrier(0).is_some_and(|carrier| carrier.proved()), "B's end proved");
+    assert!(room.hub.participant.as_deref_mut().unwrap().carrier(0).is_some(), "the creator's carrier still holds the route");
     assert!(room.hub.own_carrying(&b), "the creator's end proved its own endpoint path");
 
     let mut sent = Vec::new();
@@ -194,12 +198,14 @@ fn creator_link_loss_keeps_the_member() {
     let (host, b) = (room.host_socket, room.members[B].socket);
     room.apart.extend([(host, b), (b, host)]);
     let mut sent = Vec::new();
+    // One packet each way per 100 ms: fewer than the direct window (8) wait before the
+    // fall-back, so none is the stream-lane overflow that Ruling 1004 B lets go like UDP.
     for n in 0..30u8 {
         let one = room.host_packet(B, &[0xa1, n]);
         room.host_send(&one);
         let back = room.packet_to_host(B, &[0xa2, n]);
         room.send(B, &back);
-        room.now += 50;
+        room.now += 100;
         room.pass();
         sent.push((one, back));
     }
@@ -224,8 +230,8 @@ fn creator_link_answers_only_the_room_addresses() {
     let mut room = Room::secure_with_creator_links(3, (1 << B) | (1 << C) | (1 << D), 1 << B);
     let stranger = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 77), 4_077);
     let (host, b_socket) = (room.host_socket, room.members[B].socket);
-    // Each end's own pass probes its one candidate; the passes are read, not delivered.
-    let mut guest_probe = None;
+    // Both ends' own passes, read and not delivered: every probe goes to a room address only.
+    // The creator probes; a guest answers on a creator pair.
     let mut creator_probe = None;
     for _ in 0..8 {
         let now = room.now;
@@ -236,30 +242,38 @@ fn creator_link_answers_only_the_room_addresses() {
             let Wire::Direct(to, frame) = wire else { continue };
             if !frame.starts_with(b"EDMP") { continue; }
             assert!(to == host || to == b_socket, "a creator link probes only the room addresses");
-            if to == host { guest_probe.get_or_insert(frame); } else { creator_probe.get_or_insert(frame); }
+            if to == b_socket { creator_probe.get_or_insert(frame); }
         }
-        if guest_probe.is_some() && creator_probe.is_some() { break; }
+        if creator_probe.is_some() { break; }
         room.now += PROBE_EVERY_MS;
     }
-    let (guest_probe, creator_probe) = (guest_probe.expect("B probes the creator"), creator_probe.expect("the creator probes B"));
+    let creator_probe = creator_probe.expect("the creator probes B");
     let now = room.now;
-    // B's probe from a stranger's address: the creator answers nothing and proves nothing.
-    let inbox = room.hub.own_inbox().expect("the creator's own links have an inbox");
-    let mut sent = Vec::new();
-    inbox.offer(stranger, &guest_probe);
-    while room.hub.own_direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
-    assert!(sent.is_empty(), "no answer to another source");
-    assert!(own_link(&room, B).unwrap().route.is_none());
-    // The same probe from B's observed room address is answered there.
-    inbox.offer(b_socket, &guest_probe);
-    while room.hub.own_direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
-    assert!(sent.iter().any(|wire| matches!(wire, Wire::Direct(to, _) if *to == b_socket)));
-    // The creator's probe from a stranger's address: B answers nothing.
+    // The creator's probe from a stranger's address: B answers nothing and proves nothing.
     let mut sent = Vec::new();
     assert!(room.members[B].pairs.inbox().offer(stranger, &creator_probe));
     while room.members[B].pairs.direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
     assert!(sent.is_empty(), "no answer to another source");
     assert!(guest_link(&room, B).unwrap().route.is_none());
+    // From the room connection's address B answers, to that address only.
+    assert!(room.members[B].pairs.inbox().offer(host, &creator_probe));
+    while room.members[B].pairs.direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
+    let answer = sent.iter().find_map(|wire| match wire {
+        Wire::Direct(to, frame) if frame.starts_with(b"EDMP") => { assert_eq!(*to, host); Some(frame.clone()) }
+        _ => None,
+    }).expect("B answers the creator's probe");
+    // B's answer from a stranger's address: the creator takes nothing from it.
+    let inbox = room.hub.own_inbox().expect("the creator's own links have an inbox");
+    let mut sent = Vec::new();
+    inbox.offer(stranger, &answer);
+    while room.hub.own_direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
+    assert!(sent.is_empty(), "no answer to another source");
+    assert!(own_link(&room, B).unwrap().route.is_none(), "nothing proved from another source");
+    // The same answer from B's observed room address is taken: the proof goes on there.
+    inbox.offer(b_socket, &answer);
+    while room.hub.own_direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
+    let taken = own_link(&room, B).unwrap().route == Some(b_socket) || sent.iter().any(|wire| matches!(wire, Wire::Direct(to, _) if *to == b_socket));
+    assert!(taken, "the creator takes B's answer from its room address");
 }
 
 /// Contract section 4 step 9: a renewed room code changes no key of the creator pair.
