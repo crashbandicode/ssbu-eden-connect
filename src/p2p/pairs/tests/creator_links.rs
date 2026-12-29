@@ -174,7 +174,13 @@ fn creator_one_to_one_and_broadcast_follow_the_room_detour_and_return_once() {
         assert_eq!(host_arrived(&room, back), 1);
     }
     let to_b = own_counts(&room, B);
-    assert!(to_b.via_sent >= 40 && to_b.hub == 0, "{to_b:?}");
+    // Core a94f31b (R34, Ruling 1345): a route carries game data only once its end has heard
+    // the far end. The first pass's two copies for B (its broadcast copy and its one-to-one) go
+    // the old way and arrive (above); every later one goes over the route: 2 + 38 = 40.
+    let per_pass = 2;
+    assert!(to_b.via_sent == 40 - per_pass && to_b.hub == 0, "{to_b:?}");
+    let at_b = guest_link(&room, B).map(|link| link.stream.counts).unwrap();
+    assert_eq!(at_b.via_received, 40 - per_pass, "B took every copy of the route: {at_b:?}");
     // C carried it; the chair never carries its own pair.
     assert!(room.members[C].pairs.stream_forwarded().0 >= 60);
 

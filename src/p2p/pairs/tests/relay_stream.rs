@@ -82,9 +82,13 @@ fn the_volunteer_leaving_mid_stream_moves_the_copies_to_the_host_and_none_arrive
 #[test]
 fn a_spent_allowance_sends_the_copy_through_the_host_and_one_to_one_still_flows() {
     let mut room = relay_through_c(hub_pair());
-    // Large frames, all in one moment: more than 32 KiB of them in one window.
-    let sent: Vec<_> = (0..40u8).map(|n| {
-        let frame = room.broadcast(B, &[&[0x75, n][..], &[7; 900][..]].concat());
+    // Large frames, all in one moment: more of them in one window than the sender's allowance
+    // takes (Ruling 1346: 374,850 B, `tunnel_budget::WINDOW` mirrors the core's). Each copy costs
+    // more than its frame, so one frame more than the window holds in frame bytes overruns it.
+    let size = room.broadcast(B, &[&[0x75, 0, 0][..], &[7; 900][..]].concat()).len();
+    let count = crate::p2p::tunnel_budget::WINDOW / size + 1;
+    let sent: Vec<_> = (0..count).map(|n| {
+        let frame = room.broadcast(B, &[&[0x75][..], &(n as u16).to_be_bytes()[..], &[7; 900][..]].concat());
         room.stream(B, &frame);
         frame
     }).collect();
@@ -92,7 +96,7 @@ fn a_spent_allowance_sends_the_copy_through_the_host_and_one_to_one_still_flows(
     room.pass();
     for frame in &sent { assert_eq!(arrived(&room, D, frame), 1); }
     let to_d = counts(&room, B, D);
-    assert!(to_d.via_sent > 0 && to_d.hub > 0 && to_d.via_sent + to_d.hub == 40, "{to_d:?}");
+    assert!(to_d.via_sent > 0 && to_d.hub > 0 && to_d.via_sent + to_d.hub == count as u32, "{to_d:?}");
     assert!(to_d.via_budget > 0, "{to_d:?}");
     let packet = room.packet(B, D, b"one to one");
     assert!(room.send(B, &packet));
@@ -317,6 +321,21 @@ fn pair_kind(frame: &[u8], kind: PairKind) -> bool {
 
 fn check_one_to_one_detour(guest_carrier: bool) {
     let mut room = room_detour(guest_carrier);
+    // Core a94f31b (R34, Ruling 1345): a route carries game data only once its end has heard
+    // the far end. Through a guest carrier B hears D a pass or two after the grant (traced: B's
+    // end rejects D's first announcements until its own end has proved). A copy sent before then
+    // goes the old way and is not lost; the product's passes then open the route.
+    if guest_carrier {
+        let first = room.broadcast(B, b"before the route opened");
+        assert_eq!(room.stream(B, &first), Some(true));
+        assert_eq!(counts(&room, B, D).via_sent, 0, "the first copy goes through the host");
+        for _ in 0..4 {
+            room.now += 50;
+            room.pass();
+            super::release::pump(&mut room);
+        }
+        assert_eq!(arrived(&room, D, &first), 1, "the first copy arrived through the host");
+    }
     let broadcast = room.broadcast(B, b"room detour broadcast");
     assert_eq!(room.stream(B, &broadcast), Some(true));
     if guest_carrier { super::release::pump(&mut room); }
@@ -376,4 +395,52 @@ fn r1248_one_to_one_follows_the_guest_carrier_and_returns_once() {
 #[test]
 fn r1248_one_to_one_follows_the_creator_and_returns_once() {
     check_one_to_one_detour(false);
+}
+
+/// Ruling 1356: every route kind carries BOTH directions. Guest carrier, the creator as carrier,
+/// and a volunteer, right after the grant, in the product's pass order: B and D each stream a
+/// copy to the other on every pass. Every copy arrives exactly once in each direction, and every
+/// one but the first copy of a direction goes over the route (R34: a copy sent before the end
+/// has heard the far end goes the old way, and is not lost).
+#[test]
+fn every_route_kind_carries_both_directions_without_loss() {
+    for kind in ["guest carrier", "creator carrier", "volunteer"] {
+        let mut room = match kind {
+            "guest carrier" => room_detour(true),
+            "creator carrier" => room_detour(false),
+            _ => super::release::relay_through_c(hub_pair()),
+        };
+        let mut sent: Vec<(usize, usize, Vec<u8>, bool)> = Vec::new();
+        for k in 0..8u8 {
+            for (from, to) in [(B, D), (D, B)] {
+                let frame = room.broadcast(from, &[0xd0, from as u8, k]);
+                let before = counts(&room, from, to).via_sent;
+                assert_eq!(room.stream(from, &frame), Some(true));
+                sent.push((from, to, frame, counts(&room, from, to).via_sent > before));
+            }
+            room.now += 50;
+            room.pass();
+            for at in [B, D] {
+                let (_, taken) = room.relay_turn(at, true);
+                room.deliver(at, taken);
+            }
+            let (now, mut out) = (room.now, Vec::new());
+            room.members[C].pairs.forward_transit(now, &mut |path, frame| { out.push(wire_of(path, frame)); true });
+            room.deliver(C, out);
+        }
+        for _ in 0..4 {
+            room.now += 50;
+            room.pass();
+            let (now, mut out) = (room.now, Vec::new());
+            room.members[C].pairs.forward_transit(now, &mut |path, frame| { out.push(wire_of(path, frame)); true });
+            room.deliver(C, out);
+        }
+        for (from, to) in [(B, D), (D, B)] {
+            let mine: Vec<_> = sent.iter().filter(|(f, t, ..)| *f == from && *t == to).collect();
+            for (k, (_, _, frame, _)) in mine.iter().enumerate() {
+                assert_eq!(arrived(&room, to, frame), 1, "{kind}: copy {k} of {from}>{to} arrived once");
+            }
+            assert!(mine.iter().skip(1).all(|(.., via)| *via), "{kind}: {from}>{to} after the first copy goes over the route");
+        }
+    }
 }
