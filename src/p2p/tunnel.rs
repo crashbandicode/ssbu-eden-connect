@@ -36,8 +36,10 @@ pub(crate) struct GuestTunnel {
 /// Ruling 1333 C: the up direction of a carried guest's tunnel window, as the guest's room
 /// transport asks it. Only the room worker uses it (the socket and the transport are both its).
 #[derive(Clone)]
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
 pub(crate) struct GameWindow(Arc<Mutex<TunnelBudget>>);
 
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
 impl GameWindow {
     /// Whether a room packet of `len` bytes may go to ENet at `now`; false: drop it (counted).
     /// A lock the worker cannot take asks nothing of the window.
@@ -50,6 +52,7 @@ impl GuestTunnel {
     }
 
     /// Ruling 1333 C: the window the room transport asks before a room packet goes to ENet.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn game_window(&self) -> GameWindow { GameWindow(self.window.clone()) }
 
     /// The tunnel's sealed datagram of `n` bytes was written: the carrier charges it to this
@@ -238,5 +241,21 @@ mod tests {
         assert_eq!(written, 0);
         let counts = guest.counts();
         assert_eq!((counts.renewals, counts.renewal_unsent, counts.renewal_acks), (0, 0, 0));
+    }
+    /// Ruling 1333 C: what the guest writes into its tunnel is charged to the up window its room
+    /// transport asks: after twenty full datagrams little game room is left, and a room packet
+    /// that does not fit is refused and counted.
+    #[test]
+    fn what_the_guest_writes_is_charged_to_the_window_its_transport_asks() {
+        use crate::p2p::tunnel_budget::{COPY_OVERHEAD, GAME_SHARE, IP_UDP};
+        let mut join = carried_join();
+        let mut guest = tunnel(&mut join);
+        let window = guest.game_window();
+        let now = join.joined_at + 1;
+        for _ in 0..20 { assert_eq!(guest.send(now, &[0x12; ADMISSION_DATAGRAM_MAX], &mut |_, _| true), ADMISSION_DATAGRAM_MAX); }
+        let room = GAME_SHARE.saturating_sub(20 * (ADMISSION_DATAGRAM_MAX + IP_UDP)) / (200 + COPY_OVERHEAD);
+        let admitted = (0..100).take_while(|_| window.admit(200, now)).count();
+        assert!(admitted <= room, "{admitted} admitted, at most {room} fit beside what was written");
+        assert_eq!((guest.counts().game_admitted, guest.counts().game_dropped), (admitted as u32, 1));
     }
 }

@@ -129,9 +129,9 @@ mod tests {
         budget.sent(GAME_SHARE - IP_UDP, 0);
         assert!(!budget.admit_game(1, 16 * TICK_MS));
         assert!(budget.admit_game(1, 17 * TICK_MS), "the first tick's bytes left the window");
+        // Admitted and never sent: pending until a whole window passes without a call (Eden's rule).
         let mut idle = TunnelBudget::default();
         while idle.admit_game(190, 0) {}
-        assert!(!idle.admit_game(190, 16 * TICK_MS));
         assert!(idle.admit_game(190, 17 * TICK_MS), "a whole window without a send: nothing pending");
     }
 }

@@ -261,7 +261,7 @@ fn string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(&(s.len() as u32).to_be_bytes());
     out.extend_from_slice(s);
 }
-/// 0.3.2 admission (Ruling 1333 C): Server::game_gate, asked with a member's address and a room
+/// 0.3.2 admission (Ruling 1333 C): `Server::game_gate`, asked with a member's address and a room
 /// packet's length.
 pub type GameGate<A> = Box<dyn FnMut(&A, usize) -> bool + Send>;
 

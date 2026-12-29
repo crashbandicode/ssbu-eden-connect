@@ -118,7 +118,7 @@ struct Queues {
     from_enet: VecDeque<(SocketAddrV4, Box<[u8]>)>,
     counts: TunnelCounts,
     /// Ruling 1333 C: each carried seat's down direction of its carrier's window, as this room
-    /// sends into it (	unnel_budget), by slot.
+    /// sends into it (`tunnel_budget`), by slot.
     windows: [TunnelBudget; SEATS],
 }
 
