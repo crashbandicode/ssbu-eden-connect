@@ -95,14 +95,17 @@ fn an_optional_control_without_room_costs_no_seat_and_no_sequence() {
     assert!(!told && !sealed && sent.is_empty(), "nothing sealed or sent without room");
     assert!(!room.hub.seats[at].retired, "the member keeps its seat");
     drop(full);
-    // With room: the next real control seals and the member opens it (its order is whole).
-    let generation = room.generation;
-    let roster = room.members[B].pairs.roster.unwrap();
-    let told = Hub::tell_if_room(&mut room.hub.seats[at], &budget, ADMISSION_FRAME_MAX, &mut message, &mut |to, frame| { sent.push((*to, frame.map(<[u8]>::to_vec))); true }, |control, out| control.seal_roster(roster, out));
-    assert!(told && sent.len() == 1);
-    let frame = sent[0].1.clone().unwrap();
-    let (own, now) = (room.members[B].room, room.now);
-    assert!(room.members[B].pairs.control(&frame[1..], own, now, &mut noise, &mut |_, _| true).is_ok());
-    assert_eq!(room.members[B].pairs.roster.map(|roster| roster.generation()), Some(generation));
-    assert!(room.ended.is_empty());
+    // With room the control is offered to the core; one it declines is no refusal either.
+    let mut asked = false;
+    let told = Hub::tell_if_room(&mut room.hub.seats[at], &budget, ADMISSION_FRAME_MAX, &mut message, &mut |to, frame| { sent.push((*to, frame.map(<[u8]>::to_vec))); true }, |_, _| { asked = true; None });
+    assert!(asked && !told && sent.is_empty() && !room.hub.seats[at].retired);
+    // The control's order is whole: the next roster B is told (D leaves) opens at B.
+    let gone = room.members[D].id;
+    let seat = room.hub.seats.iter().find(|seat| seat.member == gone).unwrap().seat;
+    room.hub.released(seat);
+    room.members.remove(D);
+    room.generation += 1;
+    room.announce();
+    assert_eq!(room.members[B].pairs.roster.map(|roster| roster.generation()), Some(room.generation));
+    assert!(room.retired.is_empty() && room.ended.is_empty());
 }

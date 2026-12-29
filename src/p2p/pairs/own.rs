@@ -101,7 +101,7 @@ impl Hub {
             // A member that joined through a carrier has no direct leg (R1260 A): no candidate (its
             // transport address is the carrier's), and the pair starts blocked on the room connection.
             let mut candidates = [None; PAIR_CANDIDATES_MAX];
-            candidates[0] = Some(seat.address).filter(|_| seat.direct);
+            candidates[0] = seat.direct.then_some(seat.address);
             let mut link = Link::new(seat.member, Some(seat.room), session, candidates, None, now, now.saturating_add(u64::from(PROVE_MS)), true);
             link.ended = !seat.direct;
             self.own.get_or_insert_with(|| Own::new(own)).links.push(link);
