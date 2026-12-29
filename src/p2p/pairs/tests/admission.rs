@@ -601,7 +601,8 @@ fn a_carried_seats_pair_never_gets_the_creator_as_its_detour() {
             let now = 6 * 60 * 60 * 1_000 + round * 2_000;
             let mut chair_legs = [RelayLegSample::default(); 8];
             (chair_legs[carrier], chair_legs[guest]) = (leg(15), leg(15));
-            pool.observe_creator_pair_report(chair_legs, 0, now, now);
+            // The creator's own row, as `chair_legs` gives it (its spare at the core's 16 KiB).
+            assert!(pool.observe_local_route_report(chair_legs, 16 * 1024, 0, now, now), "round {round}: the creator's row");
             for (member, at_creator, own) in [
                 (&mut join.carrier_control, &mut join.carrier_at_creator, carrier),
                 (&mut join.guest_control, &mut join.guest_at_creator, guest),
@@ -610,9 +611,8 @@ fn a_carried_seats_pair_never_gets_the_creator_as_its_detour() {
                 legs[chair] = leg(15);
                 legs[if own == carrier { guest } else { carrier }] = leg(62);
                 let mut report = [0; ROUTE_REPORT_V2_BYTES];
-                if let Some(len) = member.seal_route_report_v2(pool.consent(), legs, 2_048, 0, now, now, &mut report) {
-                    pool.accept_route_report_v2(at_creator, &report[..len], now);
-                }
+                let len = member.seal_route_report_v2(pool.consent(), legs, 2_048, 0, now, now, &mut report).expect("a report sealed");
+                assert!(pool.accept_route_report_v2(at_creator, &report[..len], now), "round {round}: a member's report taken");
             }
             let decision = if marked {
                 WorkerRoutes { worker: &mut join.creator, worker_now }.step(&mut pool, &evidence, now)
