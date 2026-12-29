@@ -186,10 +186,10 @@ fn only_direct_members_with_the_admission_bit_are_carriers() {
 }
 
 /// The creator's nomination of the member at `at` for its admission place, sealed on that
-/// member's control at the creator.
+/// member's control at the creator, asked at the worker's own time (`Room::worker_now`).
 fn nominate(room: &mut Room, at: usize) -> Vec<u8> {
     use eden_mainline_adapter::secure::ADMISSION_CONTROL_MAX;
-    let (now, member) = (room.now, room.members[at].id);
+    let (now, member) = (room.worker_now(room.now), room.members[at].id);
     let worker = &mut room.secure.as_deref_mut().unwrap().worker;
     let (seat, _, control) = room.hub.admission_carriers().find(|(_, held, _)| *held == member).expect("a carrier");
     let mut out = [0; ADMISSION_CONTROL_MAX];
