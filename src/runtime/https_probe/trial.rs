@@ -87,9 +87,9 @@ impl Trial {
     pub(in crate::runtime) fn account_status(&mut self) -> &'static str {
         let mut store=self.saved.lock().unwrap();
         match store.load(Path::new(STORE)) {
-            Ok(Some(_)) if store.persistent() => "Signed in",
+            Ok(Some(_)) if store.persistent(Path::new(STORE)) => "Signed in",
             Ok(Some(_)) => "Signed in for this boot",
-            Ok(None) if store.persistent() => "Choose Sign in",
+            Ok(None) if store.persistent(Path::new(STORE)) => "Choose Sign in",
             Ok(None) => "Sign in for this boot",
             Err(_) => "Account storage error",
         }
@@ -294,7 +294,7 @@ impl Trial {
             self.ended = if ok { None } else { ended.or(Some(Cause::LoginFailed)) };
             // Without a readable device key the record lives in memory only:
             // say so here as the Account status line already does.
-            let kept = ok && self.saved.lock().unwrap().persistent();
+            let kept = ok && self.saved.lock().unwrap().persistent(Path::new(STORE));
             self.message=Some(if kept { "Signed in" } else if ok { "Signed in for this boot" } else { "Sign-in ended" });
         }
     }

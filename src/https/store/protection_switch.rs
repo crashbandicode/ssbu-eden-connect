@@ -37,6 +37,7 @@ pub(super) fn hash(input:&[u8], out:&mut [u8;32]) {
     unsafe {skyline::nn::crypto::GenerateSha256Hash(out.as_mut_ptr(),32,input.as_ptr(),input.len() as _);}
 }
 pub(super) fn nonce(out:&mut [u8;NONCE])->io::Result<()> { crate::entropy::fill(out) }
+pub(super) fn random(out:&mut [u8])->io::Result<()> { crate::entropy::fill(out) }
 
 pub(super) fn encrypt(key:&Key, nonce:&[u8;NONCE], input:&[u8], out:&mut [u8], tag:&mut [u8;TAG])->io::Result<()> {
     let count=unsafe {encrypt_ccm(out.as_mut_ptr(),out.len(),tag.as_mut_ptr(),TAG,key.0.bytes().as_ptr(),16,

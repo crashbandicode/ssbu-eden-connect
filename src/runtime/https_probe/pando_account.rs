@@ -100,7 +100,7 @@ impl PandoAccount {
     pub(in crate::runtime) fn account_status(&mut self) -> &'static str {
         let mut store = self.saved.lock().unwrap();
         match store.load(Path::new(ROOT)) {
-            Ok(Some(_)) if store.persistent() => text::STATUS_SIGNED_IN,
+            Ok(Some(_)) if store.persistent(Path::new(ROOT)) => text::STATUS_SIGNED_IN,
             Ok(Some(_)) => text::STATUS_THIS_BOOT,
             Ok(None) => text::STATUS_SIGN_IN,
             Err(_) => text::STATUS_STORAGE,
@@ -136,7 +136,7 @@ impl PandoAccount {
         let ok = matches!(result, Some(Ok(())));
         // Saved, but the account API could not be reached: the session stays.
         let unreachable = matches!(&result, Some(Err(e)) if e.kind() == io::ErrorKind::NotConnected);
-        let kept = ok && self.saved.lock().unwrap().persistent();
+        let kept = ok && self.saved.lock().unwrap().persistent(Path::new(ROOT));
         self.message = Some(if kept { text::STATUS_SIGNED_IN } else if ok { text::STATUS_THIS_BOOT }
             else if unreachable { text::UNREACHABLE } else { text::SIGN_IN_ENDED });
         crate::runtime::event(if ok { "pando sign-in saved" } else { "pando sign-in ended" });

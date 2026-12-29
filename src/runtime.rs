@@ -1330,6 +1330,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
         event(&line("worker", placed(WORKER)));
         if watching { event(&line("waiter", placed(WAITER))); }
     }
+    // Before any account store is used: where SSC runs decides whether a store may use SSC's own id.
+    quickplay::publish_store_host();
     let mut new_host=false;
     let mut attempt: Option<Box<p2p::Attempt>> = None;
     let mut keys = p2p::Keys::new();

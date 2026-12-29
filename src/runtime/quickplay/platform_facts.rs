@@ -1,5 +1,6 @@
-//! The read-only facts behind where Pando is told SSC runs (Rulings 1000, 1015 A). Read once, on the
-//! Pando visit's helper thread, never on a game thread. The verdicts are in
+//! The read-only facts behind where Pando is told SSC runs (Rulings 1000, 1015 A), and whether the
+//! account stores may use SSC's own id (Ruling 1307 B1). Read on SSC's worker before its first pass
+//! and once on the Pando visit's helper thread, never on a game thread. The verdicts are in
 //! `https::pando::presence`; no value read here is kept, logged or sent.
 use crate::https::pando::presence::{fact_a, fact_b, fact_c, first_code_start, Fact, MESOSPHERE_META, NSD_QUERY};
 
@@ -65,6 +66,16 @@ fn code_fact() -> Fact {
     let aslr = get_info(ASLR_REGION_ADDRESS, CURRENT_PROCESS, 0).ok();
     match (code, aslr) { (Some(code), Some(aslr)) => fact_c(code, aslr), _ => Fact::Unknown }
 }
+/// Ruling 1307 B1: the facts' verdict for the account stores' device key (Ruling 1000: an emulator
+/// if any fact says so). Published, never logged as a value.
+pub(super) fn store_host(facts: [Fact; 3]) -> crate::https::store::Host {
+    crate::https::store::Host::of(facts.contains(&Fact::Emulator), facts.contains(&Fact::Console))
+}
+
+/// A, B and C now, for the account stores: SSC's worker before its first pass. nsd's fact may
+/// not be readable yet; the Pando visit publishes its own read later.
+pub(super) fn read_host() -> crate::https::store::Host { store_host(read()) }
+
 /// A, B and C, each a verdict only.
 fn read() -> [Fact; 3] {
     let a = fact_a(super::retail_tcp::fixed_names::sdk_resolve(NSD_QUERY).as_ref());

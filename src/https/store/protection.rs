@@ -10,6 +10,8 @@ mod platform;
 #[cfg(all(test,not(target_os="switch")))]
 #[path="protection_host.rs"]
 mod platform;
+#[cfg(all(test,not(target_os="switch")))]
+pub(super) use platform::IDENTITY;
 
 pub(crate) fn digest(input: &[u8]) -> [u8; 32] {
     let mut out = [0; 32];
@@ -24,10 +26,76 @@ pub(super) const OVERHEAD: usize = HEADER.len() + NONCE + TAG;
 pub(super) const OPENSMASH_LABEL: &[u8] = b"Smash Switch Connect/OpenSmash/session/v2";
 pub(super) const PANDO_LABEL: &[u8] = b"Smash Switch Connect/Pando/session/v1";
 pub(super) struct Key(Scratch);
+
+/// Where SSC runs, as far as the device key cares (Ruling 1307 B1): the platform detection's
+/// verdict, published by the plugin. `Unknown` until it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Host { Unknown = 0, Console = 1, Emulator = 2 }
+
+impl Host {
+    /// The verdict of the detection's facts: an emulator only when one of them says so; a
+    /// console when none does and at least one says console; otherwise not known.
+    pub(crate) fn of(emulator: bool, console: bool) -> Self {
+        if emulator { Self::Emulator } else if console { Self::Console } else { Self::Unknown }
+    }
+}
+
+#[cfg(not(test))]
+static HOST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Host::Unknown as u8);
+#[cfg(test)]
+thread_local! { static HOST: std::cell::Cell<u8> = const { std::cell::Cell::new(Host::Unknown as u8) }; }
+
+/// The plugin publishes the detection's verdict. A later verdict never takes an emulator back:
+/// the facts only add evidence, and a key made from SSC's own id must keep opening.
+pub(crate) fn set_host(host: Host) {
+    #[cfg(not(test))]
+    HOST.fetch_max(host as u8, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(test)]
+    HOST.with(|h| h.set(h.get().max(host as u8)));
+}
+
+fn host() -> Host {
+    #[cfg(not(test))]
+    let value = HOST.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(test)]
+    let value = HOST.with(std::cell::Cell::get);
+    match value { 2 => Host::Emulator, 1 => Host::Console, _ => Host::Unknown }
+}
+
+
+/// Where the device key comes from.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    /// The title's pseudo-device ID.
+    Title([u8; 16]),
+    /// SSC's own id: an emulator whose pseudo-device ID is zero or missing.
+    Own,
+    /// No key: the account is kept in RAM for this boot, as before.
+    None,
+}
+
+/// Ruling 1307 B1. A usable pseudo-device ID is always used. Without one (zero or missing),
+/// only a host the detection names an emulator uses SSC's own id; a console, or a host not
+/// known yet, keeps RAM only, as before.
+pub(super) fn source(id: Option<[u8; 16]>, host: Host) -> Source {
+    match (id.filter(|id| *id != [0; 16]), host) {
+        (Some(id), _) => Source::Title(id),
+        (None, Host::Emulator) => Source::Own,
+        (None, Host::Console | Host::Unknown) => Source::None,
+    }
+}
+
+/// Random bytes for SSC's own id (the platform's random source).
+pub(super) fn random(out: &mut [u8]) -> io::Result<()> { platform::random(out) }
+
 #[derive(Default)]
 pub(super) enum Binding {
     #[default] Unchecked,
     Unavailable,
+    /// No usable pseudo-device ID, and the host was not known as an emulator. The verdict can
+    /// arrive after the first use (the nsd fact needs Pando's visit): once it says emulator,
+    /// the next use resolves the key again.
+    NoId,
     Available(Key),
 }
 impl Binding {
@@ -42,12 +110,21 @@ impl Binding {
         Self::Available(key)
     }
 
-    /// The device key has not been looked up yet (this store's first use this boot).
-    pub(super) fn unchecked(&self) -> bool { matches!(self, Self::Unchecked) }
+    /// The next `key` looks the device key up (this store's first use this boot, or the
+    /// first since the host became known as an emulator).
+    pub(super) fn unchecked(&self) -> bool {
+        matches!(self, Self::Unchecked) || (matches!(self, Self::NoId) && host() == Host::Emulator)
+    }
 
-    pub(super) fn key(&mut self, label: &[u8]) -> Option<&Key> {
-        if matches!(self, Self::Unchecked) {
-            *self=platform::identity().map_or(Self::Unavailable, |id| Self::from_id(id, label));
+    /// The key. `own` reads or makes SSC's own id; if it cannot, the account stays in RAM for
+    /// this boot (no second try, no loop).
+    pub(super) fn key(&mut self, label: &[u8], own: impl FnOnce() -> io::Result<[u8; 16]>) -> Option<&Key> {
+        if self.unchecked() {
+            *self = match source(platform::identity(), host()) {
+                Source::Title(id) => Self::from_id(id, label),
+                Source::Own => own().map_or(Self::Unavailable, |id| Self::from_id(id, label)),
+                Source::None => Self::NoId,
+            };
         }
         match self { Self::Available(key) => Some(key), _ => None }
     }

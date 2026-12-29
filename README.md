@@ -178,7 +178,7 @@ Build with `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo
 
 <details><summary>Saved OpenSmash sign-in</summary>
 
-Only the renewable OpenSmash credential is saved. Sign out removes it. If the console identifier is unavailable, sign-in lasts for this boot. This protects against a copied SD file being loaded on another console and against tampering; it does not protect against someone who has both the SD and that console's identifier.
+Only the renewable OpenSmash credential is saved. Sign out removes it. The saved sign-in is locked to the console's identifier. An emulator that gives no identifier, such as stock Eden, gets one that SSC makes once and keeps in its folder (`seal.id`), so the sign-in is kept across restarts there too. On a Switch without an identifier, sign-in lasts for this boot. This protects against a copied SD file being loaded on another console and against tampering; it does not protect against someone who has both the SD and that console's identifier. With SSC's own identifier both are in the same folder, so a copy of the whole folder opens elsewhere.
 
 </details>
 
