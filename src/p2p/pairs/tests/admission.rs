@@ -430,7 +430,7 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     // Nothing is late (the tunnel is empty after the last second); every copy the sending ends
     // dropped is one that did not arrive.
     assert!(tunnel.dropped[0] as usize <= counts[1] + counts[2] && tunnel.dropped[1] as usize <= counts[4] + counts[5], "{report}");
-    let (_, _, untunneled) = carried_room_load(false, &mut |_, _| ());
+    let (_, _, untunneled) = carried_room_load(false, &mut |_| (), &mut |_, _| ());
     // Ruling 1342 1: B-D's route now comes from the room-route step only (before, the consent pass
     // took it at 12.3 s). That step reads the members' reports, and a report from B crosses the
     // tunnel on the pass it was sent or the next one (the control bound above): one pass of 50 ms.
@@ -443,16 +443,17 @@ type Sent = Vec<(usize, Vec<u8>)>;
 /// The overload case: the room of the 30 s case with B's room connection held to the tunnel's
 /// limits, the rig's load both ways, the product's pass. The room, every broadcast sent, and when
 /// (ms after the load began) the creator granted B–D a route through C.
-fn carried_room_overload() -> (Room, Sent, Option<u64>) { carried_room_load(true, &mut |_, _| ()) }
+fn carried_room_overload() -> (Room, Sent, Option<u64>) { carried_room_load(true, &mut |_| (), &mut |_, _| ()) }
 
 /// The overload case's room and load; with `tunneled` B's room connection crosses the tunnel's limits.
 /// `watch` sees the room after every pass, with the ms since the load began.
-fn carried_room_load(tunneled: bool, watch: &mut dyn FnMut(&Room, u64)) -> (Room, Sent, Option<u64>) {
+fn carried_room_load(tunneled: bool, setup: &mut dyn FnMut(&mut Room), watch: &mut dyn FnMut(&Room, u64)) -> (Room, Sent, Option<u64>) {
     let all = (1 << B) | (1 << C) | (1 << D);
     let mut room = Room::secure_tunneled_apart(3, &[(B, D)], all, all, 1 << B);
     room.settle();
     for at in [B, C, D] { room.members[at].pairs.relay_consent(true); }
     if tunneled { room.tunnel_member(B); }
+    setup(&mut room);
     let (start, senders) = (room.now, [B, C, D, CREATOR]);
     let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
     let (mut sent, mut granted) = (Vec::new(), None);
@@ -498,6 +499,7 @@ fn carried_room_plays(tunneled: bool, per_step: u32, size: usize) -> (Room, Vec<
     room.settle();
     for at in [B, C, D] { room.members[at].pairs.relay_consent(true); }
     if tunneled { room.tunnel_member(B); }
+    setup(&mut room);
     let senders = [B, C, D, CREATOR];
     let mut sent: Vec<(usize, Vec<u8>)> = Vec::new();
     for step in 0..600u32 {
@@ -535,4 +537,84 @@ fn arrived(room: &Room, at: usize, sent: &[u8]) -> usize {
 fn host_arrived(room: &Room, sent: &[u8]) -> usize {
     let (route, body) = Route::read(sent).unwrap();
     room.host_got.iter().filter(|wire| Route::read(wire).is_some_and(|(r, b)| r.from == route.from && b == body)).count()
+}
+
+/// Ruling 1343 (R1342 point 2): C, the only way for B–D, does not install the grant the room
+/// step gives it (as a carrier whose places are taken). It releases that grant at once, so the
+/// pair's slot is free again on the next pass; the creator does not give C that pair again
+/// before C's next route report; and at no time does a grant for the pair stay with C for more
+/// than two passes.
+#[test]
+fn a_relay_that_does_not_install_a_grant_frees_the_pairs_slot_at_once() {
+    let mut held = Vec::new();
+    let mut reports_at_release = None;
+    let mut regranted_after_report = None;
+    carried_room_load(true, &mut |room| {
+        room.members[C].pairs.participant.as_deref_mut().expect("C's participant").declines = true;
+    }, &mut |room, ms| {
+        let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
+        let routes = room.coordinator().routes();
+        let with_c = room.coordinator().granted().any(|grant| grant.endpoints.contains(&b) && grant.endpoints.contains(&d)
+            && (grant.relay == Some(c) || grant.relay.is_none() && grant.candidates.contains(&Some(c))));
+        if !with_c && held.last().is_some_and(|(_, was)| *was) && reports_at_release.is_none() { reports_at_release = Some(routes.reports); }
+        if with_c && !held.last().is_none_or(|(_, was)| *was) {
+            if let Some(before) = reports_at_release { regranted_after_report.get_or_insert(routes.reports > before); }
+        }
+        held.push((ms, with_c));
+    });
+    let first = held.iter().position(|(_, with_c)| *with_c).expect("the room step gave C the pair");
+    let longest = held.split(|(_, with_c)| !*with_c).map(<[_]>::len).max().unwrap_or(0);
+    assert!(longest <= 2, "a grant stayed with C for {longest} passes (first at {} ms)", held[first].0);
+    assert!(reports_at_release.is_some(), "C's slot was never freed");
+    assert_ne!(regranted_after_report, Some(false), "C was given the pair again before a new report");
+}
+/// Ruling 1344 (core 6c50557): a pair with a seat that joined through a carrier never gets the
+/// creator as its latency detour, on SSC's worker selector. The carrier and the guest reach each
+/// other slowly (62 ms) and the creator fast (15 ms each): unmarked (the pool's own selector),
+/// these rows take the creator as the detour; with the guest marked carried, never.
+#[test]
+fn a_carried_seats_pair_never_gets_the_creator_as_its_detour() {
+    use crate::p2p::participant::allocate::{RouteSelector, WorkerRoutes};
+    use eden_mainline_adapter::secure::{admission_fixture::carried_join, relay::{AllocationPool, RelayLegSample, RelayRouteEvidence, ROUTE_REPORT_V2_BYTES}};
+    let mut chosen = [None, None];
+    for (case, marked) in [false, true].into_iter().enumerate() {
+        let mut join = carried_join();
+        let roster = join.roster();
+        let worker_now = join.joined_at + 1;
+        let index = |id: [u8; 16]| roster.members().binary_search(&id).unwrap();
+        let (chair, carrier, guest) = (index(roster.coordinator()), index(join.carrier_control.grant().member), index(join.guest_control.grant().member));
+        let grant = join.guest_at_creator.grant();
+        let mut pool = AllocationPool::new(roster, grant.room, grant.coordinator_generation, 4).unwrap();
+        let mut evidence = RelayRouteEvidence { roster_generation: roster.generation(), capable: 0b111, ..Default::default() };
+        evidence.proved[chair] = (1 << carrier) | (1 << guest);
+        evidence.proved[carrier] = (1 << chair) | (1 << guest);
+        evidence.proved[guest] = (1 << chair) | (1 << carrier);
+        let leg = |ms: u16| RelayLegSample { srtt_ms: ms, ..Default::default() };
+        for round in 0..8u64 {
+            let now = 6 * 60 * 60 * 1_000 + round * 2_000;
+            let mut chair_legs = [RelayLegSample::default(); 8];
+            (chair_legs[carrier], chair_legs[guest]) = (leg(15), leg(15));
+            pool.observe_creator_pair_report(chair_legs, 0, now, now);
+            for (member, at_creator, own) in [
+                (&mut join.carrier_control, &mut join.carrier_at_creator, carrier),
+                (&mut join.guest_control, &mut join.guest_at_creator, guest),
+            ] {
+                let mut legs = [RelayLegSample::default(); 8];
+                legs[chair] = leg(15);
+                legs[if own == carrier { guest } else { carrier }] = leg(62);
+                let mut report = [0; ROUTE_REPORT_V2_BYTES];
+                if let Some(len) = member.seal_route_report_v2(pool.consent(), legs, 2_048, 0, now, now, &mut report) {
+                    pool.accept_route_report_v2(at_creator, &report[..len], now);
+                }
+            }
+            let decision = if marked {
+                WorkerRoutes { worker: &mut join.creator, worker_now }.step(&mut pool, &evidence, now)
+            } else {
+                pool.relay_route_step(&evidence, now)
+            };
+            if let Some(decision) = decision { chosen[case] = chosen[case].or(Some(decision.relay == roster.coordinator())); }
+            if marked { assert!(decision.is_none_or(|decision| decision.relay != roster.coordinator()), "round {round}: the creator as a carried seat's detour"); }
+        }
+    }
+    assert_eq!(chosen[0], Some(true), "unmarked, the same rows take the creator (the case is real)");
 }

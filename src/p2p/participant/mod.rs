@@ -120,6 +120,9 @@ pub(crate) struct Participant {
     pub(crate) released: u32,
     /// R1263 C2: routes over a member that started or ended since the log last took them.
     notes: [Option<RouteNote>; NOTES],
+    /// Tests only: this member installs no relay grant (as one whose places are taken).
+    #[cfg(test)]
+    pub(crate) declines: bool,
 }
 
 /// R1263 C2: one route over a member started (`Installed`: carried by a member or by the
@@ -131,7 +134,7 @@ const NOTES: usize = 4;
 
 impl Default for Participant {
     fn default() -> Self {
-        Self { carriers: std::array::from_fn(|_| None), consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None, released: 0, notes: [None; NOTES] }
+        Self { carriers: std::array::from_fn(|_| None), consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None, released: 0, notes: [None; NOTES], #[cfg(test)] declines: false }
     }
 }
 
@@ -405,6 +408,8 @@ impl Participant {
             if let Some(consent) = self.member.consent() { self.consented(consent); }
             return true;
         }
+        #[cfg(test)]
+        if self.declines && frame.starts_with(&member_header(MemberKind::RelayGrant)) { return false; }
         // Try the negotiated room scope before the separate volunteer scope.
         if control.room_routing() && frame.starts_with(&member_header(MemberKind::RelayGrant)) {
             if let Some(forward) = self.forward.as_deref_mut() {
