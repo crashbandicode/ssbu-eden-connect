@@ -35,6 +35,12 @@ pub(super) struct OutsideJoin {
 }
 
 impl OutsideJoin {
+    /// A volunteer was found but not yet visited.
+    #[cfg(test)]
+    pub(super) fn hint_waiting(&self) -> bool {
+        self.hint.is_some() && !self.issued
+    }
+
     fn stop(&mut self, dht: &mut Rendezvous) {
         for (target, _) in self.targets.iter_mut().filter_map(Option::take) {
             target.stop(dht);

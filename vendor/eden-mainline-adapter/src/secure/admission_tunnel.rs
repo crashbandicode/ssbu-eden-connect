@@ -602,7 +602,10 @@ struct LeaseProof {
     wire: [u8; RENEW_WIRE],
     copies: u8,
     replies: u8,
-    ack: Option<[u8; RENEW_WIRE]>,
+    /// The pair completed for this proof. Each reply seals its ACK afresh on
+    /// the hop: a cached sealed copy would fall behind the far end's replay
+    /// window once the route carries traffic between the two.
+    acked: bool,
 }
 
 impl LeaseProof {
@@ -727,7 +730,7 @@ impl Carrier {
                 wire: input.try_into().ok()?,
                 copies: 1,
                 replies: 0,
-                ack: None,
+                acked: false,
             });
         }
 
@@ -735,21 +738,12 @@ impl Carrier {
             && renewal.proofs.iter().all(|proof| {
                 proof
                     .as_ref()
-                    .is_some_and(|proof| proof.ack.is_none() && proof.fresh(now))
+                    .is_some_and(|proof| !proof.acked && proof.fresh(now))
             });
         if completed {
             let deadline = now.checked_add(VOLUNTEER_LEASE_MS)?;
-            let mut acks = [[0; RENEW_WIRE]; 2];
-            for (peer, (hop, ack)) in hops.iter_mut().zip(&mut acks).enumerate() {
-                hop.seal_renewal(
-                    self.scope,
-                    RENEW_ACK,
-                    renewal.proofs[peer].as_ref()?.round,
-                    ack,
-                )?;
-            }
-            for (proof, ack) in renewal.proofs.iter_mut().zip(acks) {
-                proof.as_mut()?.ack = Some(ack);
+            for proof in &mut renewal.proofs {
+                proof.as_mut()?.acked = true;
             }
             self.life.deadline = Some(deadline);
             renewal.forwarded = false;
@@ -762,11 +756,8 @@ impl Carrier {
             }
             let Some(proof) = proof
                 .as_mut()
-                .filter(|proof| proof.fresh(now) && proof.replies < proof.copies)
+                .filter(|proof| proof.acked && proof.fresh(now) && proof.replies < proof.copies)
             else {
-                continue;
-            };
-            let Some(ack) = &proof.ack else {
                 continue;
             };
             // The successful second proof can complete two requests. Each
@@ -774,7 +765,9 @@ impl Carrier {
             let Some(budget) = Bytes::spend_shared(windows, peer ^ 1, now, stream_wire_cost(RENEW_BODY)) else {
                 continue;
             };
-            wire.copy_from_slice(ack);
+            if hops[peer].seal_renewal(self.scope, RENEW_ACK, proof.round, wire).is_none() {
+                continue;
+            }
             if submit(self.endpoints[peer], wire) {
                 windows[peer ^ 1] = budget;
                 proof.replies += 1;
@@ -1418,7 +1411,9 @@ mod tests {
                 &mut windows,
                 |to, wire| {
                     assert_eq!(to, GUEST);
-                    assert_eq!(wire, ack[0].1.as_slice());
+                    // The same ACK, sealed afresh on the hop: never the earlier bytes again.
+                    assert_eq!(wire.len(), ack[0].1.len());
+                    assert_ne!(wire, ack[0].1.as_slice());
                     true
                 }
             ),
@@ -1553,7 +1548,9 @@ mod tests {
                     }
                 }
                 if index != 3 && retry == 1 {
-                    assert_eq!(acknowledgements, replayed);
+                    // Each answer is sealed afresh on its hop, not resent from a cache.
+                    assert_ne!(acknowledgements[0], replayed[0]);
+                    assert_ne!(acknowledgements[1], replayed[1]);
                     assert!(guest.open_renewal_ack(clock, MEMBER, &replayed[0]));
                     assert!(creator.open_renewal_ack(clock, MEMBER, &replayed[1]));
                     assert!(lease_probe(&mut guest, clock, false, &mut input).is_none());
@@ -1568,7 +1565,15 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum LeaseCase { OnTime, CreatorFirstLate, GuestFirstLate, LostAck }
+    enum LeaseCase {
+        OnTime,
+        CreatorFirstLate,
+        GuestFirstLate,
+        LostAck,
+        CreatorFirstRetryAfterPair,
+        OneSendPerCall,
+        LoadBeforeRetry,
+    }
 
     /// R38 (Ruling 1358, rig rc-v4): an outside route over more than four lease periods (9 opportunities, 252 s,
     /// synthetic time). Both ends renew at every opportunity, copies arrive with 40-60 ms of varying delay, and the
@@ -1599,7 +1604,23 @@ mod tests {
             for copy in 0..RENEW_COPIES as u64 {
                 let sent = start + 100 + copy * RENEW_TIMEOUT_MS;
                 let delay = if (opportunity + copy) % 2 == 0 { 60 } else { 40 };
-                for side in 0..2 {
+                // Coordinator check (rc-v4): every period the creator's proof arrives first, the guest's
+                // completes the pair, the creator's ack from that pair is lost, and its retry copy of the
+                // same round reaches the volunteer after the pair is complete.
+                let order = if matches!(case, LeaseCase::OnTime | LeaseCase::CreatorFirstLate
+                    | LeaseCase::GuestFirstLate | LeaseCase::LostAck) { [0, 1] } else { [1, 0] };
+                if case == LeaseCase::LoadBeforeRetry && copy == 1 {
+                    // Game load on the creator's hop between the completed pair and the creator's retry copy:
+                    // more sealed datagrams than the hop's replay window holds, each opened by the creator.
+                    for index in 0..100 {
+                        let at = sent - 1_000 + index * 5;
+                        let (_, n) = guest.seal(at, b"load", &mut input).unwrap();
+                        let forwarded = carrier.forward(at, (GUEST, &input[..n]), &mut output, &mut windows, |_, _| true)
+                            .unwrap_or_else(|| panic!("{case:?}: load {index} forwarded at {opportunity}"));
+                        assert_eq!(creator.open(at, MEMBER, &output[..forwarded], &mut scratch, &mut plain), Some(4));
+                    }
+                }
+                for side in order {
                     if acked[side] {
                         continue;
                     }
@@ -1616,7 +1637,14 @@ mod tests {
                     let before = carrier.renewal.as_ref().unwrap().proofs[side].as_ref().map(|proof| proof.round);
                     let mut acks = Vec::new();
                     let taken = carrier.renew(at, ([GUEST, CREATOR][side], &wire[..len]), &mut output, &mut windows,
-                        |target, bytes| { acks.push((usize::from(target == CREATOR), bytes.to_vec())); true });
+                        |target, bytes| {
+                            // A volunteer whose sink takes one datagram per call (Eden's collector).
+                            if case == LeaseCase::OneSendPerCall && !acks.is_empty() {
+                                return false;
+                            }
+                            acks.push((usize::from(target == CREATOR), bytes.to_vec()));
+                            true
+                        });
                     let after = carrier.renewal.as_ref().unwrap().proofs[side].as_ref().map(|proof| proof.round);
                     if before != after {
                         taken_at[side] = Some(at);
@@ -1629,7 +1657,9 @@ mod tests {
                         }
                     }
                     for (slot, ack) in acks {
-                        let lost_ack = case == LeaseCase::LostAck && opportunity == 2 && slot == 1 && copy == 0;
+                        let lost_ack = slot == 1 && copy == 0
+                            && (case == LeaseCase::LostAck && opportunity == 2
+                                || matches!(case, LeaseCase::CreatorFirstRetryAfterPair | LeaseCase::LoadBeforeRetry));
                         if lost_ack {
                             continue;
                         }
@@ -1640,6 +1670,10 @@ mod tests {
                     }
                 }
             }
+            if matches!(case, LeaseCase::CreatorFirstRetryAfterPair | LeaseCase::OneSendPerCall | LeaseCase::LoadBeforeRetry) {
+                assert_eq!(acked, [true; 2], "{case:?}: both ends acked at opportunity {opportunity}; \
+                    declined copies: early {early}, deadline {late_deadline}, other {other}");
+            }
         }
         let end = BEGIN + 9 * LEASE_OPPORTUNITY_MS + 30_000;
         assert!(guest.live(end) && creator.live(end),
@@ -1649,7 +1683,15 @@ mod tests {
 
     #[test]
     fn an_outside_route_renews_over_four_leases() {
-        for case in [LeaseCase::OnTime, LeaseCase::CreatorFirstLate, LeaseCase::GuestFirstLate, LeaseCase::LostAck] {
+        for case in [
+            LeaseCase::OnTime,
+            LeaseCase::CreatorFirstLate,
+            LeaseCase::GuestFirstLate,
+            LeaseCase::LostAck,
+            LeaseCase::CreatorFirstRetryAfterPair,
+            LeaseCase::OneSendPerCall,
+            LeaseCase::LoadBeforeRetry,
+        ] {
             outside_route_over_four_leases(case);
         }
     }

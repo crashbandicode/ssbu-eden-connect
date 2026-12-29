@@ -26,7 +26,12 @@ const STEP: u64 = 10;
 const HOST: usize = 0;
 const GUEST: usize = 1;
 const VOLUNTEER: usize = 2;
-const ACTORS: usize = 6;
+/// Actors that may run a worker; endpoints after them have none behind them:
+/// further creator routes, then nominated members.
+const SEATED_ACTORS: usize = 6;
+const SILENT_ROUTES: usize = 3;
+const SILENT_MEMBERS: usize = 6;
+const ACTORS: usize = SEATED_ACTORS + SILENT_ROUTES + SILENT_MEMBERS;
 const ATTACH_CHALLENGE: [u8; 16] = [7; 16];
 const ATTACH_FIELDS: &[u8] = b"volunteer admission fixture";
 
@@ -64,6 +69,8 @@ struct Fabric {
     direct_drops: usize,
     silent_member: Option<usize>,
     member_drops: usize,
+    silent: BTreeSet<usize>,
+    first_volunteer_hello: Option<u64>,
     last_direct_hello: Option<Vec<u8>>,
     hold_outside_confirm: bool,
     outside_confirm: Option<Vec<u8>>,
@@ -95,6 +102,12 @@ impl Fabric {
                 return; // No local mapping-probe hairpin.
             }
             let seats = (seat.min(destination), seat.max(destination));
+            if self.silent.contains(&destination) {
+                return;
+            }
+            if seat == GUEST && destination == VOLUNTEER {
+                self.first_volunteer_hello.get_or_insert(self.now);
+            }
             if self.silent_member == Some(destination) {
                 if seat == GUEST
                     && Datagram::decode(bytes).is_some_and(|frame| frame.header.kind == Kind::Hello)
@@ -595,6 +608,158 @@ fn join_with_ready_volunteer(order: RouteOrder) {
 }
 
 #[test]
+fn three_silent_routes_and_six_silent_members_still_reach_the_volunteer() {
+    join_past_silent_routes_and_members(3);
+}
+
+#[test]
+fn one_silent_route_and_six_silent_members_reach_the_volunteer() {
+    join_past_silent_routes_and_members(1);
+}
+
+/// The shape of the eight-seat volunteer row: the late guest's lookups name
+/// four creator endpoints (two on the main record) and six members, none of
+/// which it can reach; only the ready volunteer can.
+#[test]
+fn four_silent_routes_and_six_silent_members_reach_the_volunteer() {
+    join_past_silent_routes_and_members(4);
+}
+
+/// `routes` creator endpoints, the first the creator's own, and every
+/// nominated member stay silent for the whole Join window.
+fn join_past_silent_routes_and_members(routes: usize) {
+    let began = Instant::now();
+    let _restore = RestoreClock;
+    let fabric = new_fabric(false, false);
+    let (mut host_rng, mut guest_rng, mut volunteer_rng) = (entropy(11), entropy(81), entropy(151));
+    let (mut host, mut volunteer, join_start) =
+        ready_room(&fabric, began, &mut host_rng, &mut volunteer_rng);
+    let extra = (SEATED_ACTORS..SEATED_ACTORS + routes - 1).collect::<Vec<_>>();
+    let members =
+        (SEATED_ACTORS + SILENT_ROUTES..SEATED_ACTORS + SILENT_ROUTES + SILENT_MEMBERS)
+            .collect::<Vec<_>>();
+    fabric.lock().unwrap().silent = extra.iter().chain(&members).copied().collect();
+
+    advance(&fabric, began, join_start);
+    let mut guest = worker(&fabric, GUEST, join_start, &mut guest_rng);
+    {
+        let mut wire = fabric.lock().unwrap();
+        let route = guest.current.main_id(Side::Host);
+        let nomination = guest.current.member_admission_id();
+        let issuers: Vec<_> = wire.seeds.keys().copied().collect();
+        for issuer in issuers {
+            for &seat in &extra {
+                wire.values.entry((issuer, route)).or_default().insert(actor(seat));
+            }
+            for &seat in &members {
+                wire.values.entry((issuer, nomination)).or_default().insert(actor(seat));
+            }
+        }
+    }
+    let mut most_candidates = 0;
+    let mut visit_seen = false;
+    let mut held_at_fallback = None;
+    let mut hint_held = 0;
+    let admitted = (join_start..join_start + JOIN_WINDOW_MS)
+        .step_by(STEP as usize)
+        .find_map(|now| {
+            advance(&fabric, began, now);
+            turn(&mut host, now, &mut host_rng);
+            turn(&mut guest, now, &mut guest_rng);
+            turn(&mut volunteer, now, &mut volunteer_rng);
+            most_candidates = most_candidates.max(guest.candidates.len());
+            visit_seen |= guest.admission_visit.is_some();
+            if now == join_start + 6_000 {
+                held_at_fallback = Some((
+                    guest.candidates.len(),
+                    guest.admission_visit.is_some(),
+                ));
+            }
+            // The volunteer's hint, once found, is visited at the next turn at the latest:
+            // attempts that have gone silent hold no place against it.
+            if guest.outside_guest.as_ref().is_some_and(|outside| outside.hint_waiting()) {
+                hint_held += 1;
+            }
+            guest.take_handoff().map(|handoff| (now, handoff.authenticated))
+        });
+    let (first_hello, readiness) = {
+        let wire = fabric.lock().unwrap();
+        (
+            wire.first_volunteer_hello.map(|at| at - join_start),
+            wire.first_readiness_query.map(|at| at - join_start),
+        )
+    };
+    let Some((now, mut admitted)) = admitted else {
+        panic!(
+            "{routes} silent routes: no admission in the Join window; most candidates \
+             {most_candidates}, visit {visit_seen}, held at 6 s {held_at_fallback:?}, \
+             readiness query at {readiness:?} ms, first Hello to the volunteer at \
+             {first_hello:?} ms, hint held {hint_held} turns"
+        );
+    };
+    assert!(admitted.admission_tunneled(), "{routes} silent routes: not through the volunteer");
+    assert!(
+        hint_held <= 1,
+        "{routes} silent routes: the volunteer's hint waited {hint_held} turns for a place; most \
+         candidates {most_candidates}, visit {visit_seen}, held at 6 s {held_at_fallback:?}, \
+         first Hello to the volunteer at {first_hello:?} ms"
+    );
+    let attach = host
+        .next_outside_attachment(now)
+        .expect("typed volunteer attachment");
+    let proof = admitted
+        .attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS)
+        .unwrap();
+    assert!(host.verify_outside_attach(
+        attach.seat,
+        now,
+        (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof),
+    ));
+    assert!(host.commit_outside(attach.seat, now));
+
+    // The volunteer forwards the newcomer's data to the creator and back.
+    let mut endpoint = admitted.take_admission_endpoint().unwrap();
+    assert!(endpoint.attached(now));
+    let mut relay = RelayForwarder::new([3; 16]);
+    let (mut sealed, mut egress) = ([0; ADMISSION_WIRE_MAX], [0; ADMISSION_WIRE_MAX]);
+    let mut scratch = [0; INNER_MAX];
+    let payload = [0x5A; ADMISSION_DATAGRAM_MAX];
+    let mut plain = [0; ADMISSION_DATAGRAM_MAX];
+    let (to, len) = endpoint.seal(now, &payload, &mut sealed).unwrap();
+    assert!(to == actor(VOLUNTEER));
+    let mut delivery = None;
+    assert!(volunteer
+        .volunteer_forward(&mut relay, now, (actor(GUEST), &sealed[..len]), &mut egress, |to, packet| {
+            assert!(to == actor(HOST));
+            delivery = Some(packet.to_vec());
+            true
+        })
+        .is_some());
+    assert_eq!(
+        host.open_outside(actor(VOLUNTEER), now, &delivery.unwrap(), &mut scratch, &mut plain),
+        Some((attach.seat, payload.len())),
+    );
+    let (to, len) = host.seal_outside(attach.seat, now, &payload, &mut sealed).unwrap();
+    assert!(to == actor(VOLUNTEER));
+    let mut delivery = None;
+    assert!(volunteer
+        .volunteer_forward(&mut relay, now, (actor(HOST), &sealed[..len]), &mut egress, |to, packet| {
+            assert!(to == actor(GUEST));
+            delivery = Some(packet.to_vec());
+            true
+        })
+        .is_some());
+    assert_eq!(
+        endpoint.open(now, actor(VOLUNTEER), &delivery.unwrap(), &mut plain),
+        Some(payload.len()),
+    );
+
+    let wire = fabric.lock().unwrap();
+    assert!(wire.direct_drops != 0);
+    assert!(readiness.is_some_and(|at| at <= 6_000 + STEP));
+}
+
+#[test]
 fn a_well_formed_wrong_code_reaches_no_volunteer() {
     let began = Instant::now();
     let _restore = RestoreClock;
@@ -632,7 +797,7 @@ fn authenticated_full_from_the_creator_suppresses_outside_join() {
 
     // Fill actual persistent seats via real direct admission. Forcing the
     // non-persistent Full state would stop the creator's authenticated replies.
-    for actor_index in VOLUNTEER + 1..ACTORS {
+    for actor_index in VOLUNTEER + 1..SEATED_ACTORS {
         let mut fill_rng = entropy(101 + actor_index as u8 * 10);
         advance(&fabric, began, start);
         let mut filler = worker(&fabric, actor_index, start, &mut fill_rng);
