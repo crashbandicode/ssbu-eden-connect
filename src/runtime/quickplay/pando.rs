@@ -9,7 +9,7 @@
 //! two atomics. Log lines name neither host, nor any address.
 use super::super::libc;
 use crate::helper::{Helper, Poll};
-use crate::relay::quickplay::pando::{self, visit::Carried, Addresses, Redirect, RouteSet, Verdict};
+use crate::relay::quickplay::pando::{self, visit::Carried, Addresses, OwnClass, Redirect, RetailClass, RouteSet, Verdict};
 use std::{
     ffi::CStr,
     net::Ipv4Addr,
@@ -26,7 +26,10 @@ const PANDO: &CStr = c"pandoproject.net";
 static REDIRECT: Redirect = Redirect::new();
 /// A check's serial, and whether a Pando selection asked for it (only then are routes built).
 type Job = (u32, bool);
-static CHECK: Mutex<Helper<Job, Option<RouteSet>>> =Mutex::new(Helper::new("ssc-pando-check", Some(32 * 1024), check));
+/// What a check found: the routes (a selection's only) and the classes of both answers
+/// (Ruling 1310 A5), and whether the console is a real Switch by the hardware facts.
+pub(super) struct Checked { routes: Option<RouteSet>, pub(super) own: OwnClass, pub(super) retail: RetailClass, pub(super) console: bool }
+static CHECK: Mutex<Helper<Job, Checked>> =Mutex::new(Helper::new("ssc-pando-check", Some(32 * 1024), check));
 /// When the last check was handed out (`dashboard::tick`), and how many retries were made.
 static LAST_POST: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
@@ -102,7 +105,7 @@ fn lookup(name: &CStr) -> Addresses {
 /// The helper's job: publish the verdict of check `serial` (Nintendo's row, unchanged from
 /// C13). Only the newest check can publish. For a Pando selection its answer is the visit's
 /// routes, built from SSC's own answer for Pando's host (`visit_routes`, C14a).
-fn check((serial, visit): Job) -> Option<RouteSet> {
+fn check((serial, visit): Job) -> Checked {
     let retail = lookup(RETAIL);
     let answered = retail != Addresses::default();
     // Pando's name is looked up only where C13 did (a retail answer to compare) or for a selection.
@@ -111,11 +114,12 @@ fn check((serial, visit): Job) -> Option<RouteSet> {
     let console = *CONSOLE.get_or_init(super::platform_facts::console_by_hardware);
     let verdict = if answered { pando::check_verdict(&retail, &own, console) } else { Verdict::Unknown };
     let _ = REDIRECT.publish(serial, verdict);
-    if visit { pando::visit_routes(&retail, &own) } else { None }
+    let routes = if visit { pando::visit_routes(&retail, &own) } else { None };
+    Checked { routes, own: OwnClass::of(&own), retail: RetailClass::of(&retail), console }
 }
 
 /// Hand a new check to the helper. Plugin threads only; never waits.
-fn post(helper: &mut Helper<Job, Option<RouteSet>>, now: u64, visit: bool) -> Option<u32> {
+fn post(helper: &mut Helper<Job, Checked>, now: u64, visit: bool) -> Option<u32> {
     if matches!(helper.take(), Poll::Busy) { return None; }
     let serial = REDIRECT.begin();
     LAST_POST.store(now.max(1), Relaxed);
@@ -156,12 +160,13 @@ pub(in crate::runtime) fn service(now: u64) {
 
 /// The player chose the Pando row: a fresh check, waited for up to `limit` on the editor
 /// thread. The visit's routes only when this check finished and built them from Pando's own
-/// answer (no emulator redirect needed). Selects nothing itself.
+/// answer (no emulator redirect needed). Selects nothing itself. With the routes, what this
+/// check found (None when it did not finish, or the hooks are missing).
 #[inline(never)]
-pub(super) fn select(limit: Duration, now: u64) -> Option<RouteSet> {
+pub(super) fn select(limit: Duration, now: u64) -> (Option<RouteSet>, Option<Checked>) {
     // The common TCP installer can succeed without the fixed name and TLS hooks.
     // Without those hooks the visit cannot map and pin its own WebSockets.
-    if !super::retail_tcp::fixed_names::available() { return None; }
+    if !super::retail_tcp::fixed_names::available() { return (None, None); }
     let until = Instant::now() + limit;
     let mut helper = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
     // An earlier check still out (the boot one) is let finish first; its answer never admits.
@@ -169,18 +174,19 @@ pub(super) fn select(limit: Duration, now: u64) -> Option<RouteSet> {
         match post(&mut helper, now, true) {
             Some(serial) => break serial,
             None if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
-            None => return None,
+            None => return (None, None),
         }
     };
-    let routes = loop {
+    let checked = loop {
         match helper.take() {
             Poll::Busy if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
-            Poll::Done(routes) => break routes,
-            _ => return None,
+            Poll::Done(checked) => break checked,
+            _ => return (None, None),
         }
     };
     // The lock is held throughout, so this answer is the job of `serial`, not of a later check.
-    if pando::visit_admits(REDIRECT.answer(serial), routes.is_some()) { routes } else { None }
+    let routes = checked.routes.filter(|_| pando::visit_admits(REDIRECT.answer(serial), true));
+    (routes, Some(checked))
 }
 
 /// Carries the routes a selection's check built to the visit's open; a selection that built
