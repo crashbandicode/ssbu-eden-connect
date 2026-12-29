@@ -348,3 +348,37 @@ fn the_creators_own_links_take_a_bounded_heap_with_three_guests() {
     let freed = BASE - live;
     assert!(freed <= OWN_HEAP_WITH_THREE, "the creator's own links with three guests: {freed} bytes");
 }
+
+/// a0d9's review note: the host's gate keeps an ordinary game datagram at one prefix compare.
+/// Every datagram a creator link or a guest link sends straight (probe, recovery probe, data,
+/// stream copy, feedback) and every relay envelope starts with it; nothing else does, and the
+/// pair inbox takes nothing without it.
+#[test]
+fn every_pair_datagram_has_the_gates_prefix_and_game_datagrams_do_not() {
+    let mut room = mixed();
+    prove(&mut room);
+    let (now, mut sent) = (room.now, Vec::new());
+    let one = room.host_packet(B, b"one");
+    room.hub.own_route(&one, now, &|_, _| true, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+    let all = room.host_broadcast(b"all");
+    room.hub.own_route(&all, now, &|_, _| true, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+    let back = room.packet_to_host(B, b"back");
+    room.members[B].pairs.route(&back, now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+    for _ in 0..4 {
+        room.now += PROBE_EVERY_MS;
+        let now = room.now;
+        room.hub.own_tick(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        room.hub.own_recover(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        room.members[B].pairs.tick(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+    }
+    let straight: Vec<Vec<u8>> = sent.into_iter().filter_map(|wire| match wire { Wire::Direct(_, frame) => Some(frame), _ => None }).collect();
+    assert!(straight.len() >= 3, "the passes sent datagrams straight");
+    assert!(straight.iter().all(|frame| pair_prefix(frame)));
+    assert!(pair_prefix(&participant::envelope_with([5; 16], 40)));
+    // A room packet, an ENet command and an empty datagram: no prefix, and no inbox takes them.
+    let inbox = room.hub.own_inbox().unwrap();
+    for game in [one.clone(), vec![0x80, 0x00, 0x12, 0x34, 0x01], Vec::new()] {
+        assert!(!pair_prefix(&game));
+        assert!(!inbox.offer(room.members[B].socket, &game));
+    }
+}

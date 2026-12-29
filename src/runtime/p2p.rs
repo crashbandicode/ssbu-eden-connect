@@ -161,7 +161,8 @@ impl Gate {
             Self::Open | Self::Rendezvous | Self::Standby(_) => return false,
             // Ruling 1250 Goal A: an admitted member's pair datagram for the creator's own links.
             // The staying chair's relay queue keeps the envelopes while it has one.
-            Self::Hub { members, relay, own: Some(own), .. } if members.passes(from) && !(relay.is_some() && crate::p2p::participant::envelope(datagram)) && own.offer(from, datagram) => return true,
+            // One prefix compare first: an ordinary game datagram costs no member lookup.
+            Self::Hub { members, relay, own: Some(own), .. } if crate::p2p::pairs::pair_prefix(datagram) && members.passes(from) && !(relay.is_some() && crate::p2p::participant::envelope(datagram)) && own.offer(from, datagram) => return true,
             // Every other datagram costs this one prefix compare, before any member lookup.
             _ if !crate::p2p::participant::envelope(datagram) => return false,
             Self::Hub { members, relay, .. } => relay.as_ref().filter(|_| members.passes(from)),

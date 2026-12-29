@@ -1921,6 +1921,12 @@ impl Inbox {
     }
 }
 
+/// Whether `datagram` can be a pair's at all: a route or recovery probe (EDMP), a pair frame
+/// (EDMT) or a relay envelope (EDMR) all start alike. One prefix compare, so a gate can keep
+/// every ordinary game datagram at that cost before any member lookup (Ruling 1250 Goal A).
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub(crate) fn pair_prefix(datagram: &[u8]) -> bool { datagram.get(..3) == Some(&b"EDM"[..]) }
+
 /// A guest's links as the relay forwarder sees them (step S5): the roster and the proved,
 /// live direct legs to the two members it forwards for.
 struct LinkLegs<'a> {
