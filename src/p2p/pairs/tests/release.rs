@@ -47,11 +47,20 @@ fn direct_both_ways(room: &Room, at: usize, far: usize) -> bool {
     room.members[at].pairs.links.iter().any(|link| link.member == far && !link.ended && link.direct && link.inbound)
 }
 
-/// The endpoints' relay turns and the relay's forwarding turn, a few rounds: everything they
+/// The members' passes as the product runs them (runtime/p2p.rs: `tick`, then the relay turn),
+/// the endpoints' relay turns and the relay's forwarding turn, a few rounds: everything they
 /// send is carried (envelopes to C wait for its forwarding turn). The release frames sent.
+/// Core a94f31b (R34, Ruling 1345): a route carries game data only once its end has heard the
+/// far end; the ends announce themselves from `tick`, so a pass without it never hears.
 pub(super) fn pump(room: &mut Room) -> Vec<Wire> {
     let mut releases = Vec::new();
     for _ in 0..8 {
+        for at in [B, C, D] {
+            let (now, mut sent) = (room.now, Vec::new());
+            room.members[at].pairs.tick(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            releases.extend(sent.iter().filter(|wire| release_frame(wire)).map(wire_of_copy));
+            room.deliver(at, sent);
+        }
         for at in [B, D] {
             let (_, taken) = room.relay_turn(at, true);
             releases.extend(taken.iter().filter(|wire| release_frame(wire)).map(wire_of_copy));
