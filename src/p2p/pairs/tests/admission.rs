@@ -453,9 +453,11 @@ fn carried_room_overload() -> (Room, Sent, Option<u64>) { carried_room_load(true
 /// `watch` sees the room after every pass, with the ms since the load began.
 /// The rig's `smash` load: 3 broadcasts of 190 B per 50 ms from each player.
 const RIG: (u32, usize) = (3, 190);
-/// Above Ruling 1346's 350,000 B/s: 10 broadcasts of 1,000 B per 50 ms from each player (B's two
-/// copies through its tunnel alone are about 470,000 B/s).
-const OVER_LIMIT: (u32, usize) = (10, 1_000);
+/// Above Ruling 1346's limit: 5 broadcasts of 1,000 B per 50 ms from each player. B's two copies
+/// through its tunnel are about 252,000 B per window each way, over an end's game share (179,233 B)
+/// and, both ways together, over the helper's one allowance (374,850 B). Five a pass stay within
+/// what one member's pass takes (`HELD`, 32), so the direct pair is not the case's limit.
+const OVER_LIMIT: (u32, usize) = (5, 1_000);
 
 fn carried_room_load(tunneled: bool, (per_step, size): (u32, usize), setup: &mut dyn FnMut(&mut Room), watch: &mut dyn FnMut(&mut Room, u64)) -> (Room, Sent, Option<u64>) {
     let all = (1 << B) | (1 << C) | (1 << D);
