@@ -222,3 +222,53 @@ pub fn carried_join() -> CarriedJoin {
         creator_addr, member_addr, guest_addr, joined_at,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exported_carried_join_has_a_live_seat_and_three_worker_sockets() {
+        let mut room = carried_join();
+        let roster = room.roster();
+        let carrier = room.carrier_control.grant().member;
+        let guest = room.guest_control.grant().member;
+        assert_ne!(room.carrier_seat, room.seat);
+        assert_ne!(carrier, guest);
+        assert!(roster.members().contains(&carrier));
+        assert!(roster.members().contains(&guest));
+        assert_eq!(room.observed, Some(room.guest_addr));
+        assert!((NEXT_JOIN..NEXT_JOIN + JOIN_WINDOW_MS).contains(&room.joined_at));
+        assert_eq!(room.creator.bound(), room.creator_addr);
+        assert_eq!(room.member.bound(), room.member_addr);
+        assert_eq!(room.guest.bound(), room.guest_addr);
+        assert_eq!(room.creator.occupancy(room.joined_at).unwrap().members, 3);
+
+        let now = room.joined_at;
+        let payload = b"fixture";
+        let mut wire = [0; super::super::super::ADMISSION_WIRE_MAX];
+        let (destination, len) = room.endpoint.seal(now, payload, &mut wire).unwrap();
+        assert_eq!(destination, room.member_addr);
+        assert!(room.send_raw(Side3::Guest, destination, &wire[..len]));
+        let (source, packet) = room.next_raw(Side3::Member).unwrap();
+        assert_eq!(source, room.guest_addr);
+        let mut forwarded = [0; super::super::super::ADMISSION_WIRE_MAX];
+        let len = room.forwarder.admission_forward(
+            &mut room.carrier_control,
+            now,
+            (source, &packet),
+            &mut forwarded,
+            |to, _| to == room.creator_addr,
+        ).unwrap();
+        assert!(room.send_raw(Side3::Member, room.creator_addr, &forwarded[..len]));
+        let (source, packet) = room.next_raw(Side3::Creator).unwrap();
+        assert_eq!(source, room.member_addr);
+        let mut scratch = [0; super::super::super::admission_tunnel::INNER_MAX];
+        let mut opened = [0; super::super::super::ADMISSION_DATAGRAM_MAX];
+        assert_eq!(
+            room.creator.open_carried(source, now, &packet, &mut scratch, &mut opened),
+            Some((room.seat, payload.len()))
+        );
+        assert_eq!(&opened[..payload.len()], payload);
+    }
+}
