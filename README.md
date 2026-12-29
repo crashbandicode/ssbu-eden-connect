@@ -1,6 +1,6 @@
 # Smash Switch Connect
 
-**v0.3.1.** The room code now renews by itself while you wait in the lobby, and the new code is shown there. Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down.
+**v0.3.1.** The room code now renews by itself while you wait in the lobby, and the new code is shown there. Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down. Pando sign-in now needs only a phone.
 
 - **Room by code.** One player creates a room and reads out an eight-character code, the others type it; no address, port or forwarding. A room made here holds four players. You can also join an Eden room, which holds up to eight. See [Room by code](#room-by-code).
 - **Online services.** Press **L3** with **Online** highlighted (GameCube controller: hold **X + Y**) to move between Nintendo, [Pando](#pando) and OpenSmash Online. Each private service keeps its own save; your Nintendo save is not written.
@@ -57,7 +57,6 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 - SSC 0.3.1, SSC 0.3.0 and the released Eden build with rooms by code can share rooms. SSC 0.2.x and Eden 2026.12.26 use an older protocol.
 - If you have 0.3.1 or 0.3.0 and join an older room, you usually read **Update required**.
 - SSC 0.2.8 trying a 0.3.1 or 0.3.0 room reads **Could not connect. Check code, version and network.** Eden 2026.12.26 says the other player's Eden uses an incompatible direct-connection version.
-- An SSC player in an Eden room of more than four has not been tried yet.
 
 **How players connect**
 
