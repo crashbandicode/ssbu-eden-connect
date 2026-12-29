@@ -5,6 +5,7 @@
 //! ENet's answers, on its own pass. Only the room worker takes the lock, and never blocks on it.
 
 use eden_mainline_adapter::secure::{SeatId, SecureRendezvous, ADMISSION_DATAGRAM_MAX, ADMISSION_WIRE_MAX};
+use crate::p2p::tunnel_budget::TunnelBudget;
 use std::{collections::VecDeque, net::{Ipv4Addr, SocketAddrV4}, sync::{atomic::{AtomicU32, Ordering::Relaxed}, Arc, Mutex}};
 
 /// Ruling 1285 D: core results and lock attempts that change nothing but were dropped without a
@@ -116,6 +117,9 @@ struct Queues {
     /// ENet's datagrams to a carried seat: local address and bytes.
     from_enet: VecDeque<(SocketAddrV4, Box<[u8]>)>,
     counts: TunnelCounts,
+    /// Ruling 1333 C: each carried seat's down direction of its carrier's window, as this room
+    /// sends into it (	unnel_budget), by slot.
+    windows: [TunnelBudget; SEATS],
 }
 
 /// R1265 D: one end of the admission tunnel, counts only (no address, no identity), for the
@@ -141,18 +145,22 @@ pub(crate) struct TunnelCounts {
     pub(crate) renewal_acks: u32,
     /// From the carrier or volunteer and no tunnel datagram at all: dropped, never ENet's.
     pub(crate) foreign: u32,
+    /// Ruling 1333 C: room packets the tunnel's window had game room for, and those dropped
+    /// before ENet for want of it.
+    pub(crate) game_admitted: u32,
+    pub(crate) game_dropped: u32,
 }
 
 impl TunnelCounts {
     /// R1265 D: one count-only trace line for side when a count other than the throughput
     /// changed, or at most every 256 datagrams carried each way; was is the last one logged.
     pub(crate) fn line(self, side: &str, was: &mut Self) -> Option<String> {
-        let quiet = |c: Self| (c.unopened, c.oversize, c.unsealed, c.unsent, c.dropped, c.renewal_unsent, c.foreign);
+        let quiet = |c: Self| (c.unopened, c.oversize, c.unsealed, c.unsent, c.dropped, c.renewal_unsent, c.foreign, c.game_dropped);
         let moved = self.opened >= was.opened.saturating_add(256) || self.sealed >= was.sealed.saturating_add(256);
         if quiet(self) == quiet(*was) && !moved { return None; }
         *was = self;
-        Some(format!("p2p admission tunnel side={side} read={} opened={} unopened={} sealed={} oversize={} unsealed={} unsent={} dropped={} renewals={} renewal_unsent={} renewal_acks={} foreign={}",
-            self.read, self.opened, self.unopened, self.sealed, self.oversize, self.unsealed, self.unsent, self.dropped, self.renewals, self.renewal_unsent, self.renewal_acks, self.foreign))
+        Some(format!("p2p admission tunnel side={side} read={} opened={} unopened={} sealed={} oversize={} unsealed={} unsent={} dropped={} renewals={} renewal_unsent={} renewal_acks={} foreign={} game_admitted={} game_dropped={}",
+            self.read, self.opened, self.unopened, self.sealed, self.oversize, self.unsealed, self.unsent, self.dropped, self.renewals, self.renewal_unsent, self.renewal_acks, self.foreign, self.game_admitted, self.game_dropped))
     }
 }
 
@@ -174,6 +182,7 @@ impl Carried {
         let Some(mut queues) = self.queues() else { LOST.count(ADD_BUSY); return None };
         let slot = queues.seats.iter().position(|held| *held == Some(seat))
             .or_else(|| queues.seats.iter().position(Option::is_none))?;
+        if queues.seats[slot] != Some(seat) { queues.windows[slot] = TunnelBudget::default(); }
         queues.seats[slot] = Some(seat);
         queues.outside[slot] = outside.then_some(None);
         Some(local_address(slot))
@@ -185,6 +194,7 @@ impl Carried {
         let Some(slot) = queues.seats.iter().position(|held| *held == Some(seat)) else { return };
         queues.seats[slot] = None;
         queues.outside[slot] = None;
+        queues.windows[slot] = TunnelBudget::default();
         let gone = local_address(slot);
         queues.to_enet.retain(|(at, _)| *at != gone);
         queues.from_enet.retain(|(at, _)| *at != gone);
@@ -228,6 +238,19 @@ impl Carried {
     /// tuple is known (its first datagram opened), only from that tuple. Nothing is queued here.
     pub(crate) fn outside_from(&self, from: SocketAddrV4) -> bool {
         self.queues().is_some_and(|queues| queues.outside.iter().flatten().any(|tuple| tuple.is_none_or(|tuple| tuple == from)))
+    }
+
+    /// Ruling 1333 C: whether a room packet of `len` bytes for the ENet address `to` may go to
+    /// ENet at `now`. Only a carried seat's local address is asked; any other address is no
+    /// tunnel's and always may. A carried seat's copy needs game room in its carrier's window.
+    pub(crate) fn admit_game(&self, to: SocketAddrV4, len: usize, now: u64) -> bool {
+        let Some(slot) = Self::slot_of(to) else { return true };
+        // Only the room worker locks; a lock it cannot take asks nothing of the window.
+        let Some(mut queues) = self.queues() else { return true };
+        if queues.seats[slot].is_none() { return true; }
+        let admitted = queues.windows[slot].admit_game(len, now);
+        if admitted { queues.counts.game_admitted += 1; } else { queues.counts.game_dropped += 1; }
+        admitted
     }
 
     /// The room socket: the next opened datagram for ENet, into `out`.
@@ -281,7 +304,12 @@ impl Carried {
             let Some(seat) = queues.seats[slot].and_then(SeatId::from_raw) else { continue };
             let sealed_for = if queues.outside[slot].is_some() { room.seal_outside(seat, now, &datagram, &mut wire) } else { room.seal_carried(seat, now, &datagram, &mut wire) };
             let Some((carrier, n)) = sealed_for else { queues.counts.unsealed += 1; continue };
-            if write(carrier, &wire[..n]) { sealed += 1; queues.counts.sealed += 1; } else { queues.counts.unsent += 1; }
+            if write(carrier, &wire[..n]) {
+                sealed += 1;
+                queues.counts.sealed += 1;
+                // The carrier charges it to this seat's down window.
+                queues.windows[slot].sent(n, now);
+            } else { queues.counts.unsent += 1; }
         }
         // 0.3.2 outside admission (Ruling 1273 A, Ruling 1289 C3): each outside seat's lease on
         // the refresh opportunity of every pass; the core seals one only when it is due and
@@ -290,7 +318,7 @@ impl Carried {
             if queues.outside[slot].is_none() { continue; }
             let Some(seat) = queues.seats[slot].and_then(SeatId::from_raw) else { continue };
             let Some((volunteer, n)) = room.seal_outside_renewal(seat, now, true, &mut wire) else { continue };
-            if write(volunteer, &wire[..n]) { queues.counts.renewals += 1; } else { queues.counts.renewal_unsent += 1; }
+            if write(volunteer, &wire[..n]) { queues.counts.renewals += 1; queues.windows[slot].sent(n, now); } else { queues.counts.renewal_unsent += 1; }
         }
         (opened, sealed)
     }
@@ -483,5 +511,31 @@ mod tests {
         carried.remove(join.seat.get());
         assert_eq!(carried.seat_of(local), None);
         assert!(!carried.send_from_enet(local, &[0x64; 10]));
+    }
+    /// Ruling 1333 C: only a carried seat's local address is asked. Its room packets take the
+    /// window's game share and no more, what the pump writes to its carrier is charged to that
+    /// seat's window, and a seat that leaves takes its window with it.
+    #[test]
+    fn a_carried_seats_room_packets_use_only_its_windows_game_share() {
+        use crate::p2p::tunnel_budget::{COPY_OVERHEAD, GAME_SHARE, IP_UDP};
+        let mut join = carried_join();
+        let carried = Carried::default();
+        let local = carried.add(join.seat.get(), false).unwrap();
+        let member = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 9);
+        let now = join.joined_at + 1;
+        let fit = GAME_SHARE / (200 + COPY_OVERHEAD);
+        for _ in 0..fit { assert!(carried.admit_game(local, 200, now)); }
+        assert!(!carried.admit_game(local, 200, now), "the share is used");
+        assert!((0..100).all(|_| carried.admit_game(member, 200, now)), "no tunnel: never asked");
+        assert_eq!(carried.counts().map(|c| (c.game_admitted, c.game_dropped)), Some((fit as u32, 1)));
+        // Gone and back: a fresh window.
+        carried.remove(join.seat.get());
+        let local = carried.add(join.seat.get(), false).unwrap();
+        // What the pump writes is charged: twenty 1,000 B datagrams leave little game room.
+        for _ in 0..20 { assert!(carried.send_from_enet(local, &[0x66; 1_000])); }
+        assert_eq!(carried.pump(&mut join.creator, now, &mut |_, _| true), (0, 20));
+        let room = GAME_SHARE.saturating_sub(20 * (1_000 + IP_UDP)) / (200 + COPY_OVERHEAD);
+        let admitted = (0..fit).take_while(|_| carried.admit_game(local, 200, now)).count();
+        assert!(admitted <= room, "{admitted} admitted, at most {room} fit beside what was sent");
     }
 }

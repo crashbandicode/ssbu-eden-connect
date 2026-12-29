@@ -13,8 +13,14 @@
 //! refuses it. Anything else that does not fit is the product's failed reliable send: the
 //! creator sends the member away (server.rs `send_pair`/`send_member`), or the guest's session
 //! ends. From then on nothing more crosses that member's room connection.
+//!
+//! Ruling 1333 C: each sending end mirrors its direction of the window with the product's
+//! `TunnelBudget`, charged what it writes, and drops a room packet (the game's own data) that the
+//! window's game share has no room for before its reliable queue takes it, as client.rs and
+//! server.rs do. Control and pair frames are never asked.
 
 use super::*;
+use crate::p2p::tunnel_budget::TunnelBudget;
 use crate::reliable::Budget;
 
 /// The carrier's byte window per direction, and its span: 17 bins of 63 ms.
@@ -65,6 +71,9 @@ pub(super) struct Tunnel {
     pub(super) room_crossed: [u32; 2],
     /// Room packets the sending end dropped before its reliable queue, per direction.
     pub(super) dropped: [u32; 2],
+    /// Ruling 1333 C: each sending end's mirror of its direction of the window, as the product
+    /// keeps it (the guest's `GuestTunnel`, the creator's carried seat in `Carried`).
+    windows: [TunnelBudget; 2],
 }
 
 impl Tunnel {
@@ -72,7 +81,7 @@ impl Tunnel {
         Box::new(Self {
             member, releasing: false, queues: Default::default(), crossed: Default::default(),
             budgets: [Budget::default(), Budget::default()], refused: [0; 2], carried: [0; 2], control_wait_ms: [0; 2], ended: None,
-            peak: [0; 2], room_crossed: [0; 2], dropped: [0; 2],
+            peak: [0; 2], room_crossed: [0; 2], dropped: [0; 2], windows: Default::default(),
         })
     }
 
@@ -83,6 +92,12 @@ impl Tunnel {
     /// `room`: a room packet (the game's own data, not a pair frame or control).
     fn queue(&mut self, direction: usize, now: u64, (control, game, room): (bool, bool, bool), len: usize, item: Item) {
         if self.ended.is_some() { return; }
+        // Ruling 1333 C: a room packet goes to the reliable queue only while the sending end's
+        // window has game room for it (client.rs `game_admits`, server.rs `route`).
+        if room && !self.windows[direction].admit_game(len, now) {
+            self.dropped[direction] += 1;
+            return;
+        }
         let budget = &self.budgets[direction];
         if game && !budget.half_holds(1, len) {
             self.refused[direction] += 1;
@@ -93,6 +108,9 @@ impl Tunnel {
             for queue in &mut self.queues { queue.clear(); }
             return;
         };
+        // One message a datagram: the sending end writes it sealed now (ENet's command, the
+        // tunnel's 120 B); the carrier charges that and IPv4/UDP's 28 B.
+        self.windows[direction].sent(len + ENET_COMMAND + 120, now);
         self.queues[direction].push_back(Queued { at: now, control, room, len, item, _charge: charge });
     }
 
