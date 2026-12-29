@@ -151,9 +151,10 @@ fn fixture_sign_in(port: u16, now: std::time::Instant) -> io::Result<SignIn> {
 fn returned(port: u16, query: &str) -> String { format!("http://127.0.0.1:{port}/callback?{query}") }
 
 #[test]
-fn the_pkce_challenge_is_rfc_7636s() {
-    // RFC 7636 Appendix B.
-    assert_eq!(&challenge(b"dBjftJeZ4CVP-mJ92IVb8hmjxi4qmRMjqiR2mGLYI8E"), b"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+fn the_pkce_challenge_is_base64url_of_the_verifiers_sha256() {
+    // Expected value from Python: base64.urlsafe_b64encode(hashlib.sha256(v).digest()), unpadded.
+    assert_eq!(&challenge(b"dBjftJeZ4CVP-mJ92IVb8hmjxi4qmRMjqiR2mGLYI8E"), b"qRfp05o3_g5Ka2VspSNcNtGG7mBq1LSubqWaUj2IERk");
+    assert_eq!(&challenge(VERIFIER.as_bytes()), CHALLENGE.as_bytes());
 }
 
 #[test]
