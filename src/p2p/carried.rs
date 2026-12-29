@@ -196,6 +196,19 @@ impl Carried {
         true
     }
 
+    /// 0.3.2 outside admission: a tunnel datagram from someone who is no member (an outside
+    /// seat's volunteer, or a stranger while that seat's tuple is not known yet). The room's
+    /// own carried seats go first: it never pushes a queued datagram out and takes at most half
+    /// of the places. Whether it was kept.
+    pub(crate) fn offer_outside(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        if !datagram.starts_with(b"EDRA") || datagram.len() > ADMISSION_WIRE_MAX { return false; }
+        let Some(mut queues) = self.queues() else { LOST.count(OFFER_BUSY); return false };
+        queues.counts.read += 1;
+        if queues.inbound.len() >= HELD / 2 { queues.counts.dropped += 1; return false; }
+        queues.inbound.push_back((from, datagram.into()));
+        true
+    }
+
     /// 0.3.2 outside admission: whether a tunnel datagram from `from`, who is no member, may be
     /// an outside route's: only while an outside seat is held, and once that seat's volunteer
     /// tuple is known (its first datagram opened), only from that tuple. Nothing is queued here.
@@ -343,6 +356,35 @@ mod tests {
         assert!(seats.queues.take_for_enet(&mut enet).is_none());
         seats.release(4);
         assert!(!seats.outside(4) && !seats.queues.outside_from(volunteer));
+    }
+
+    /// While an outside seat's volunteer tuple is not known yet, anyone's tunnel datagram
+    /// passes the gate. Such a burst never pushes out a member-carried seat's datagrams and
+    /// leaves them half of the places.
+    #[test]
+    fn a_strangers_burst_costs_the_member_carried_seats_nothing() {
+        let mut seats = CarriedSeats::default();
+        seats.attach(4, None, true, true).unwrap();
+        let (carrier, stranger) = (
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 5), 5),
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9),
+        );
+        let mut datagram = vec![0; 80];
+        datagram[..6].copy_from_slice(b"EDRA\x01\x01");
+        for _ in 0..HELD / 2 { assert!(seats.queues.offer(carrier, &datagram)); }
+        let kept = (0..HELD).filter(|_| seats.queues.offer_outside(stranger, &datagram)).count();
+        assert_eq!(kept, 0, "a full half belongs to the member-carried seats");
+        for _ in 0..HELD / 2 { assert!(seats.queues.offer(carrier, &datagram)); }
+        let from = |who| seats.queues.queues().unwrap().inbound.iter().filter(|(from, _)| *from == who).count();
+        assert_eq!((from(carrier), from(stranger)), (HELD, 0), "every member-carried datagram kept");
+
+        // An empty queue takes a stranger's burst up to half, and the carrier's still fit.
+        let seats = { let mut fresh = CarriedSeats::default(); fresh.attach(4, None, true, true).unwrap(); fresh };
+        let kept = (0..HELD).filter(|_| seats.queues.offer_outside(stranger, &datagram)).count();
+        assert_eq!(kept, HELD / 2);
+        for _ in 0..HELD / 2 { assert!(seats.queues.offer(carrier, &datagram)); }
+        let from = |who| seats.queues.queues().unwrap().inbound.iter().filter(|(from, _)| *from == who).count();
+        assert_eq!((from(carrier), from(stranger)), (HELD / 2, HELD / 2));
     }
 
     /// A guest's ENet datagram through the carrier reaches ENet at the seat's local address, and

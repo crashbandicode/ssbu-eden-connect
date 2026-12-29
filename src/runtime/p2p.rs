@@ -173,7 +173,9 @@ impl Gate {
             // 0.3.2 admission: a carrying member's tunnel datagram, for the room worker's pass.
             // 0.3.2 outside admission: an outside seat's route reaches the creator from its
             // volunteer, who is no member; the core opens or drops it on the worker's pass.
-            Self::Hub { members, carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && (members.passes(from) || carried.outside_from(from)) => { carried.offer(from, datagram); return true; }
+            Self::Hub { members, carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && members.passes(from) => { carried.offer(from, datagram); return true; }
+            // Someone who is no member takes no place from the room's own carried seats.
+            Self::Hub { carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && carried.outside_from(from) => { carried.offer_outside(from, datagram); return true; }
             // One prefix compare first: an ordinary game datagram costs no member lookup.
             Self::Hub { members, relay, own: Some(own), .. } if crate::p2p::pairs::pair_prefix(datagram) && members.passes(from) && !(relay.is_some() && crate::p2p::participant::envelope(datagram)) && own.offer(from, datagram) => return true,
             // Every other datagram costs this one prefix compare, before any member lookup.
@@ -1971,7 +1973,12 @@ impl Attempt {
                 }
             }
             for slot in &mut self.held {
-                if slot.is_some_and(|(seat, _)| !room.seat_live(seat, now)) { *slot = None; }
+                // A seat the adapter let go (its guest never attached, or it timed out) frees its
+                // carried address, hint and outside mark too: nothing else releases them, and an
+                // outside seat without a known tuple would keep the gate open to anyone.
+                if let Some((seat, _)) = *slot {
+                    if !room.seat_live(seat, now) { self.carried.release(seat.get()); *slot = None; }
+                }
             }
             let occupied = self.held.iter().any(Option::is_some);
             self.hosted |= occupied;
