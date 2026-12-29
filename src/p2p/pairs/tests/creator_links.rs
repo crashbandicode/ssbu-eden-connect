@@ -467,3 +467,44 @@ fn every_pair_datagram_has_the_gates_prefix_and_game_datagrams_do_not() {
         assert!(!inbox.offer(room.members[B].socket, &game));
     }
 }
+
+/// a0d9 (review of c058e63, Ruling 1295 F): a bare chair feedback frame takes its place in the
+/// receiver's trace. Over the creator's chair detour B sends D data, D sends B data so B owes it
+/// feedback, B's next passes send that feedback bare (no game data) through the chair, then B
+/// sends data again. D's link to B saw every frame of B's sequence: nothing counted missing.
+/// Before c058e63 the bare frame was dropped ahead of the trace: one hole per feedback frame.
+#[test]
+fn a_bare_chair_feedback_frame_leaves_no_hole_in_the_trace() {
+    let mut room = Room::secure_with_creator_links(3, (1 << B) | (1 << D), (1 << B) | (1 << D));
+    room.settle();
+    prove(&mut room);
+    let start = room.now + 10_000;
+    for round in 0..3 {
+        room.now = start + 2_000 * round;
+        report_chair_detour(&mut room, 0, 0);
+        room.announce();
+    }
+    assert!(chair_carries(&room, B, D) && chair_carries(&room, D, B), "the chair detour is up");
+    let first = room.broadcast(B, b"data before the feedback");
+    room.stream(B, &first);
+    assert_eq!(arrived(&room, D, &first), 1);
+    let owed = room.broadcast(D, b"data that B acknowledges");
+    room.stream(D, &owed);
+    assert_eq!(arrived(&room, B, &owed), 1);
+    // B's own passes, with no game data of its own: its feedback for D goes bare.
+    // B's stream sequence as D's trace saw it: a bare frame moves it, without game data.
+    let top = |room: &Room| room.members[D].pairs.links.iter().find(|link| link.member == room.members[B].id).unwrap().stream.top();
+    let before = top(&room);
+    let mut bare = false;
+    for _ in 0..20 {
+        room.now += 50;
+        room.pass();
+        if top(&room) > before { bare = true; break; }
+    }
+    assert!(bare, "B sent its feedback bare through the chair and D's trace took its place");
+    let second = room.broadcast(B, b"data after the feedback");
+    room.stream(B, &second);
+    assert_eq!(arrived(&room, D, &second), 1);
+    assert!(chair_carries(&room, B, D), "still over the chair");
+    assert_eq!(pair_counts(&room, D, B).missing, 0, "the bare feedback frame is in D's trace");
+}

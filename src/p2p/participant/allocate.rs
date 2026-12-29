@@ -302,6 +302,19 @@ impl RouteSelector for WorkerRoutes<'_> {
     }
 }
 
+/// Ruling 1303 B: what the creator's own link to a member says of their leg, each pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreatorLeg {
+    /// A direct own link that is live.
+    Direct,
+    /// An own link that is not (or not yet) direct.
+    Down,
+    /// The member joined through a carrier: no direct leg at all.
+    Carried,
+    /// The member's seat is gone.
+    Gone,
+}
+
 /// The coordinator's S6 state beside its pool (on the heap inside `consent::Coordinator`).
 pub(crate) struct Routes {
     pub(crate) evidence: Evidence,
@@ -309,6 +322,8 @@ pub(crate) struct Routes {
     /// Pairs whose fallback the hub carried and whose return it has not (by roster index,
     /// both bits). Pair state, not evidence: it only says which hub-carried data counts.
     pub(crate) fallen: [u8; MEMBERS],
+    /// Ruling 1303 B: (creator, member) pairs whose member joined through a carrier (both bits).
+    pub(crate) carried: [u8; MEMBERS],
     pub(crate) granted: [Option<Granted>; 3],
     clock: Instant,
     #[cfg(test)]
@@ -369,7 +384,7 @@ pub(crate) struct Asking {
 impl Routes {
     pub(crate) fn new(room: [u8; 16], term: u64) -> Self {
         Self {
-            evidence: Evidence::default(), capable: 0, fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
+            evidence: Evidence::default(), capable: 0, fallen: [0; MEMBERS], carried: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
             reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, opened: None, asking: None, collections: 0, asked: 0, reached: 0,
             released: 0, unreleased: 0, notices: [None, None, None], untold: 0, hub_rtt: [([0; 16], 0); MEMBERS], rtt_refused: 0, rtt_sums: (0, 0), rtt_shown: (0, 0), own_return: None,
         }
@@ -498,6 +513,19 @@ impl consent::Coordinator {
         }
     }
 
+    /// Ruling 1303 B (a0d9's answer): the creator's own legs enter the evidence, once per pass
+    /// from `own_tick`, for each member of this roster but the coordinator. A direct, live own
+    /// link proves (creator, member); one that is not clears that. A member that joined through
+    /// a carrier has no direct leg from the start: (creator, member) is stranded both ways, and
+    /// it asks for a collection as a new stranded guest pair does, or again under the guest
+    /// pairs' existing rule (the last collection a steady window old, no grant naming either
+    /// end): a first collection that came before the carrier's leg to the newcomer was proved is
+    /// then followed by one that has it. A member whose seat is gone has both cleared.
+    pub(crate) fn creator_legs(&mut self, leg: &dyn Fn(&Id) -> Option<CreatorLeg>) {
+        // Red: the creator's own legs are not evidence yet.
+        let _ = leg;
+    }
+
     /// A new roster's pool keeps the fallen pairs of `old` whose members it still holds;
     /// no evidence crosses (their next hub-carried data strands them again).
     pub(crate) fn keep_fallen(&mut self, old: &consent::Coordinator) {
@@ -545,12 +573,14 @@ impl consent::Coordinator {
 
     /// Whether some stranded pair of `seated` members (never the coordinator) has a
     /// consenting candidate: a seated member other than its endpoints and the coordinator.
+    /// Ruling 1303 B: a creator pair whose far end joined through a carrier qualifies too.
     fn needed(&self, seated: &[Id]) -> bool {
         let (roster, consent) = (self.roster, self.pool.consent());
         let members = roster.members();
         let fit = |id: &Id| *id != roster.coordinator() && seated.contains(id);
+        let ends = |_: usize, first: &Id, _: usize, second: &Id| fit(first) && fit(second);
         members.iter().enumerate().any(|(a, first)| members.iter().enumerate().skip(a + 1).any(|(b, second)| {
-            fit(first) && fit(second) && self.routes.evidence.stranded(a, b)
+            ends(a, first, b, second) && self.routes.evidence.stranded(a, b)
                 && members.iter().enumerate().any(|(c, relay)| {
                     if c == a || c == b || !fit(relay) { return false; }
                     let room = (1 << a) | (1 << b) | (1 << c);

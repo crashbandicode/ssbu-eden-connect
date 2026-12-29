@@ -107,6 +107,10 @@ pub(super) struct StreamTrace {
 }
 
 impl StreamTrace {
+    /// The highest stream sequence taken so far (tests).
+    #[cfg(test)]
+    pub(super) fn top(&self) -> u64 { self.top }
+
     /// An authenticated stream frame of `sequence` in `term` opened; `data` whether it
     /// carried a copy. Each term's sequence starts at 1: a newer term starts `top` over; a
     /// frame of an older term, or below `top`, is one counted missing that came after all.

@@ -336,6 +336,16 @@ impl Hub {
             if let Some(coordinator) = party.coordinator.as_deref_mut() {
                 let mut samples = links.iter().filter_map(|link| Some((link.member, link.session.relay_stream_sample(now)?)));
                 coordinator.creator_pairs(&mut samples);
+                // Ruling 1303 B: the creator's own legs as evidence (a carried member's is
+                // stranded both ways, a live direct one is proved; a gone seat clears them).
+                use crate::p2p::participant::allocate::CreatorLeg;
+                let links = &*links;
+                coordinator.creator_legs(&|member| {
+                    let Some(seat) = seats.iter().find(|seat| seat.member == *member && !seat.retired) else { return Some(CreatorLeg::Gone) };
+                    if !seat.direct { return Some(CreatorLeg::Carried); }
+                    let link = links.iter().find(|link| link.member == *member)?;
+                    Some(if link.direct && !link.ended { CreatorLeg::Direct } else { CreatorLeg::Down })
+                });
             }
         }
         for link in links.iter_mut() {

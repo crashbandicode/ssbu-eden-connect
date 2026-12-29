@@ -338,3 +338,57 @@ fn the_worker_selector_routes_a_carried_seat_with_the_clocks_hours_apart() {
     let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { bytes.fill(0x5c); Ok(()) };
     assert!(routes.allocate(&mut pool, &evidence, decision, pool_now, &mut fill).is_some(), "the grant is made on the pool's clock");
 }
+
+/// Ruling 1303 B (a0d9): the creator pair of a guest that joined through a carrier gets its
+/// evidence from the plugin itself. With B carried and C, D direct: the creator's own legs
+/// strand (creator, B) both ways and prove (creator, C) and (creator, D); that stranded creator
+/// pair opens a collection, whose reports prove the carrier's leg to B. A first collection
+/// that came too early is followed by a second once it is a steady window old and no grant
+/// names either end; never sooner.
+#[test]
+fn a_carried_guests_creator_pair_is_stranded_and_collects_its_carriers_legs() {
+    use crate::p2p::participant::allocate::STEADY_WINDOW_MS;
+    let all = (1 << B) | (1 << C) | (1 << D);
+    let mut room = Room::secure_tunneled(3, all, all, 1 << B);
+    room.settle();
+    let index = |room: &Room, id: &Id| room.members[0].pairs.roster.unwrap().members().binary_search(id).unwrap();
+    let both = |rows: &[u8], a: usize, b: usize| rows[a] & (1 << b) != 0 && rows[b] & (1 << a) != 0;
+    let creator = creator(&room);
+    let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
+    // The creator's own links settle: C and D direct, B blocked from the start.
+    for _ in 0..40 {
+        room.now += 50;
+        room.pass();
+        if own_link(&room, C).is_some_and(|link| link.direct && !link.ended) && own_link(&room, D).is_some_and(|link| link.direct && !link.ended) { break; }
+    }
+    let start = room.now;
+    super::release::coordinator_mut(&mut room).at(start);
+    room.pass();
+    let (h, ib, ic, id) = (index(&room, &creator), index(&room, &b), index(&room, &c), index(&room, &d));
+    let evidence = room.coordinator().routes().evidence;
+    assert!(both(&evidence.stranded[..], h, ib), "(creator, carried guest) stranded both ways");
+    assert!(both(&evidence.proved[..], h, ic) && both(&evidence.proved[..], h, id), "the creator's live direct legs are proved");
+    assert!(!both(&evidence.proved[..], h, ib));
+    // The coordinator's pass opens a collection for it; the members answer with their legs.
+    room.announce();
+    let routes = room.coordinator().routes();
+    assert_eq!(routes.collections, 1, "the stranded creator pair asked for the carriers' legs");
+    assert!(routes.reached >= 1);
+    let evidence = routes.evidence;
+    assert!(both(&evidence.proved[..], ic, ib) || both(&evidence.proved[..], id, ib), "a carrier's leg to the carried guest is proved");
+    // Too early is followed by a second collection: not before a steady window, then once.
+    super::release::coordinator_mut(&mut room).at(start + STEADY_WINDOW_MS - 1);
+    room.pass();
+    room.announce();
+    assert_eq!(room.coordinator().routes().collections, 1, "never sooner than a steady window");
+    super::release::coordinator_mut(&mut room).at(start + STEADY_WINDOW_MS);
+    room.pass();
+    room.announce();
+    assert_eq!(room.coordinator().routes().collections, 2, "asked again under the guest pairs' rule");
+    // B's seat goes: its creator pair is neither stranded nor proved any more.
+    let seat = room.hub.seats.iter_mut().find(|seat| seat.member == b).unwrap();
+    seat.retired = true;
+    room.pass();
+    let evidence = room.coordinator().routes().evidence;
+    assert!(!both(&evidence.stranded[..], h, ib) && !both(&evidence.proved[..], h, ib));
+}

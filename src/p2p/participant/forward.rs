@@ -61,6 +61,9 @@ pub(crate) struct Forward {
     permitted: bool,
     /// R1265 D: the admission place's counts and byte windows.
     admission: AdmissionCounts,
+    /// Ruling 1292: a room grant for a blocked pair was installed; the volunteer's next pass
+    /// tells the core to reclaim the place.
+    reclaim: bool,
 }
 
 impl Forward {
@@ -69,7 +72,7 @@ impl Forward {
     pub(crate) fn new(local: Id) -> Box<Self> {
         let mut relay = RelayForwarder::new(local);
         relay.set_consent(true);
-        Box::new(Self { relay, consent: None, out: Box::new([0; MAX_FRAME]), room_grants: [None; 2], room_drain: [None; 2], permitted: true, admission: AdmissionCounts::default() })
+        Box::new(Self { relay, consent: None, out: Box::new([0; MAX_FRAME]), room_grants: [None; 2], room_drain: [None; 2], permitted: true, admission: AdmissionCounts::default(), reclaim: false })
     }
 
     /// The member's own relay setting. Off clears the grants and every queued envelope at once.
@@ -94,7 +97,13 @@ impl Forward {
     #[inline(never)]
     pub(crate) fn install(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         let Some(consent) = self.consent else { return false };
-        self.relay.install(control, consent, frame).is_some()
+        let installed = self.relay.install(control, consent, frame).is_some();
+        // Ruling 1292 (Eden e152c9379d): the coordinator allocates a consent grant only for a
+        // pair it saw stranded (participant/allocate.rs, the stranded check before
+        // `allocate_reported_with_hub_rtt`), and every SSC guest consents (runtime/p2p.rs
+        // `links`). Its install carries no marker to read and always serves a blocked pair of
+        // this room: the same reclaim as a marked room grant.
+        installed
     }
 
     /// A negotiated automatic grant does not require the volunteer setting.
@@ -105,8 +114,15 @@ impl Forward {
         }).or_else(|| self.room_drain.iter().position(Option::is_some)) else { return false };
         let Some(nonce) = self.relay.install_room_grant(control, consent, frame) else { return false };
         (self.room_grants[at], self.room_drain[at]) = (Some(nonce), None);
+        // Ruling 1292: only the coordinator's authenticated blocked-pair marker on this live,
+        // just installed grant takes the forwarding place back from an outside route; a latency
+        // detour, an older room's grant (no marker) or a stale one never does.
         true
     }
+
+    /// Ruling 1292: a grant installed since the last read serves a blocked pair. Read once.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn take_reclaim(&mut self) -> bool { std::mem::take(&mut self.reclaim) }
 
     /// A healthy return (EDMI 21) of a room grant this member carries: the core forwards what
     /// is left of that scope within its remaining credit until the deadline, and nothing new.

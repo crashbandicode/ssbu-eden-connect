@@ -98,7 +98,7 @@ const DIRECT_WINDOW: usize = wire_view::DIRECT_WINDOW;
 // Refactor R2: the core's values equal the literals they replaced.
 const _: () = assert!(DIRECT_WINDOW == 8 && HAND_OVER_MS == 20_000);
 /// The pair datagrams one worker pass keeps for the links: the socket's read budget.
-const HELD: usize = 32;
+pub(crate) const HELD: usize = 32;
 /// Ruling 1285 C: the held places admission datagrams may take at most.
 const ADMISSION_HELD: usize = HELD / 2;
 /// The largest control frame: a roster.
@@ -1560,6 +1560,40 @@ impl Hub {
     /// the start of a transfer, and in a room taken over, the creator nominates nobody.
     pub(crate) fn nominates(&self) -> bool { self.transfer.is_none() && self.taken.is_none() }
 
+    /// 0.3.2 admission, the creator's turn for its carriers: a nomination for each, then each
+    /// one's revocations and closes. Ruling 1295 B: every capable carrier is asked on every pass,
+    /// also one nominated before. The core revokes a nomination by itself (room full, admission
+    /// paused, invite over) and gives no second one while it holds one, so after a full room has
+    /// a vacancy again under the same code a member is nominated again; nothing here remembers a
+    /// nomination. A nomination needs the wall clock (`utc`, Ruling 1285 E) and room for the
+    /// whole frame (`fits`); `send` queues one sealed control message for a member. Whether the
+    /// room has a carrier.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn admission_pass(&mut self, worker: &mut eden_mainline_adapter::secure::SecureRendezvous, (utc, now): (Option<u64>, u64), fits: &dyn Fn(usize) -> bool, send: &mut dyn FnMut(&Id, &[u8]) -> bool) -> bool {
+        use eden_mainline_adapter::secure::{SeatId, ADMISSION_CONTROL_MAX};
+        // Ruling 1285 B: from the start of a hand-over, and in a room taken over, nobody.
+        let nominates = self.nominates();
+        let mut message = [0u8; 1 + ADMISSION_CONTROL_MAX];
+        message[0] = crate::model::CONTROL_MESSAGE;
+        let mut carriers = false;
+        for (seat, member, control) in self.admission_carriers() {
+            carriers = true;
+            let Some(id) = SeatId::from_raw(seat) else { continue };
+            if let Some(utc) = utc.filter(|_| nominates && fits(message.len())) {
+                if let Some(n) = worker.admission_nominate(id, control, (utc, now), &mut message[1..]) {
+                    send(&member, &message[..1 + n]);
+                }
+            }
+            worker.admission_service((id, control), now, |wire| {
+                let mut sealed = Vec::with_capacity(1 + wire.len());
+                sealed.push(crate::model::CONTROL_MESSAGE);
+                sealed.extend_from_slice(wire);
+                fits(sealed.len()) && send(&member, &sealed)
+            });
+        }
+        carriers
+    }
+
     /// 0.3.2 admission: the seat and control of `member` when it may carry joins.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn admission_carrier(&mut self, member: &Id) -> Option<(u64, &mut MemberControl)> {
@@ -1833,6 +1867,14 @@ struct Queue {
     /// 0.3.2 admission (R1270 A3): the kept DHT worker's gate and the DHT classifier; DHT
     /// datagrams from unknown nodes go there, only while the gate is open.
     dht: Option<KeptDht>,
+    /// 0.3.2 volunteering (Ruling 1295 C): the places of this pass that an outside route's
+    /// datagrams took on this member's forwarder, until the pass's own datagrams are used up.
+    outside: usize,
+}
+
+impl Queue {
+    /// The places this pass leaves for the member's own datagrams: the outside route's take theirs.
+    fn places(&self) -> usize { HELD.saturating_sub(self.outside) }
 }
 
 /// Per forwarding grant slot (current, standby): its nonce and its endpoints' proved addresses.
@@ -1868,7 +1910,7 @@ const ADMISSION_CONTROLS: [[u8; 6]; 3] = [
 
 impl Inbox {
     fn new() -> Self {
-        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; FORWARD_SLOTS], transit: VecDeque::new(), room_routing: false, held: VecDeque::new(), admission: false, dht: None };
+        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; FORWARD_SLOTS], transit: VecDeque::new(), room_routing: false, held: VecDeque::new(), admission: false, dht: None, outside: 0 };
         Self(Arc::new(Shared { queue: Mutex::new(queue), dropped: AtomicU32::new(0), busy: AtomicU32::new(0), full: AtomicU32::new(0) }))
     }
 
@@ -1885,7 +1927,7 @@ impl Inbox {
                 return self.keep_own(&mut queue, from, datagram);
             }
             let transit = queue.forwarded.iter().flatten().any(|(grant, sources)| grant[..] == *nonce && sources.contains(&Some(from)));
-            if !transit || queue.held.len() + queue.transit.len() >= HELD {
+            if !transit || queue.held.len() + queue.transit.len() >= queue.places() {
                 return false;
             }
             // Ruling 1006 C1: gameplay a volunteer carries goes on with the pass's own reads
@@ -1902,7 +1944,7 @@ impl Inbox {
     }
 
     fn keep_own(&self, queue: &mut Queue, from: SocketAddrV4, datagram: &[u8]) -> bool {
-        if queue.held.len() >= HELD {
+        if queue.held.len() >= queue.places() {
             // Ruling 1006 C1 keeps the gameplay envelopes this member carries in this lane.
             // They stay source-only candidates: our own packet takes the newest one's place.
             let (held, nonces) = (&mut queue.held, &queue.nonces);
@@ -1910,7 +1952,7 @@ impl Inbox {
             let _ = held.remove(at);
             self.missed();
         }
-        if queue.held.len() + queue.transit.len() >= HELD {
+        if queue.held.len() + queue.transit.len() >= queue.places() {
             let _ = queue.transit.pop_back();
             self.missed();
         }
@@ -1998,7 +2040,7 @@ impl Inbox {
         // Ruling 1285 C: the member's own game goes first: admission datagrams take at most
         // half of the held places, the rest stays for its pair frames.
         let admission = queue.held.iter().filter(|(_, kept)| kept.starts_with(b"EDRA")).count();
-        if admission >= ADMISSION_HELD || queue.held.len() + queue.transit.len() >= HELD {
+        if admission >= ADMISSION_HELD || queue.held.len() + queue.transit.len() >= queue.places() {
             self.0.full.fetch_add(1, Relaxed);
             return false;
         }
@@ -2047,7 +2089,27 @@ impl Inbox {
     }
 
     fn take(&self) -> Option<(SocketAddrV4, Box<[u8]>)> {
-        self.0.queue.try_lock().ok()?.held.pop_front()
+        let mut queue = self.0.queue.try_lock().ok()?;
+        let next = queue.held.pop_front();
+        // The pass's own datagrams are used up: its outside places end with it.
+        if next.is_none() { queue.outside = 0; }
+        next
+    }
+
+    /// 0.3.2 volunteering (Ruling 1295 C): whether an outside route's datagram may take one of
+    /// this pass's places: only while at least as many places are left after it as outside
+    /// datagrams already took (Eden's rule, review/eden-0.3.2-volunteer d2b3a2ce89). An outside
+    /// burst that comes first so takes at most half of the pass, and the member's own datagrams
+    /// of that pass still find theirs. No number of its own: the pass's existing `HELD`.
+    fn outside_may(&self) -> bool {
+        let Ok(queue) = self.0.queue.try_lock() else { return false };
+        let used = queue.held.len() + queue.transit.len() + queue.outside;
+        used < HELD
+    }
+
+    /// An outside route's datagram took one of this pass's places.
+    fn outside_took(&self) {
+        if let Ok(mut queue) = self.0.queue.try_lock() { queue.outside += 1; }
     }
 }
 
@@ -3457,6 +3519,30 @@ impl Pairs {
         if self.leaving || self.tunneled || self.succession.is_some() { return; }
         let Self { participant, control, .. } = self;
         if let Some(forward) = participant.as_deref_mut().and_then(Participant::forwarder) { sync(forward.relay_mut(), control); }
+    }
+
+    /// 0.3.2 volunteering (CONTRACT-volunteer.md line 45, Ruling 1295 C): an outside route's
+    /// datagram on this member's forwarder, so it spends the same byte window as the room's
+    /// grants, and one of this pass's places. `forward` gets the forwarder and whether the pass
+    /// still has a place for it (false: it must send nothing); it says whether a datagram went
+    /// out. None while this member has no live forwarder (leaving, in a hand-over, joined
+    /// through a carrier, or never given one): the volunteer then uses its own.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn outside_forward(&mut self, forward: &mut dyn FnMut(&mut eden_mainline_adapter::secure::relay::RelayForwarder, bool) -> bool) -> Option<bool> {
+        if self.leaving || self.tunneled || self.succession.is_some() { return None; }
+        let Self { participant, inbox, .. } = self;
+        let relay = participant.as_deref_mut().and_then(Participant::forwarder)?.relay_mut();
+        let allow = inbox.outside_may();
+        let sent = forward(relay, allow);
+        if sent { inbox.outside_took(); }
+        Some(sent)
+    }
+
+    /// Ruling 1292: a room grant this member installed serves a blocked pair of its room, so
+    /// an outside route must give the forwarding place back. Read once.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn take_reclaim(&mut self) -> bool {
+        self.participant.as_deref_mut().and_then(Participant::forwarder).is_some_and(|forward| forward.take_reclaim())
     }
 
     /// R1265 D: what this member's admission place carried and refused so far.
@@ -6847,6 +6933,9 @@ mod tests {
 
     /// 0.3.2: joining through a room member (no direct leg, control buffer, refused control).
     mod admission;
+
+    /// 0.3.2 volunteering: the pass's outside places, nominations after a full room, reclaim.
+    mod volunteer;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.
