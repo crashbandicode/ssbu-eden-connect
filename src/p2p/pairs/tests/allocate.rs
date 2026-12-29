@@ -70,7 +70,7 @@ fn the_consenting_member_with_both_legs_proved_is_granted_to_all_three() {
     // The serial was read before distribution and is the pool's.
     assert_eq!(room.coordinator().pool().allocation_serial(made[0].slot), Some(made[0].serial));
     assert!(holds(&room, 1) && holds(&room, 2) && !holds(&room, 0));
-    assert_eq!(room.members[0].pairs.relaying(), 2, "Relaying for 2 players");
+    assert_eq!(room.members[0].pairs.relaying(), 2, "The guest carries both endpoints");
     // Told once: the next pass sends nothing new.
     assert_eq!(room.announce().grants, 0);
 }

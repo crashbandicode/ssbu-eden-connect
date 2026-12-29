@@ -62,10 +62,9 @@ Create a room or join one with its code. Both are in the SSC menu under **Room b
 **How players connect**
 
 - Players find each other on the public BitTorrent DHT, or directly on the same network, then open a direct path.
-- Gameplay goes straight between two players who can connect directly.
+- Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down.
 - Two players in the same house can connect directly, even when the room's creator is somewhere else.
-- Two guests who cannot connect directly reach each other through the room creator, or through a third guest who offered to help.
-- To offer, turn on **Let other players in this room connect through me** on the **Room by code** page. It is off by default and uses up to about 0.6 Mbit/s up and down. You cannot read or change what you carry.
+- When a direct path fails, gameplay can go through another member of the same room. The room creator can still carry traffic between guests who cannot connect directly.
 
 
 **Leaving**

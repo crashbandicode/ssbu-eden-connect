@@ -12,7 +12,6 @@ use std::sync::Mutex;
 use crate::helper::{Helper, Poll};
 
 pub(super) use crate::form_input::Action;
-use crate::form_input::relay_consent;
 pub(super) static REQUEST: crate::form_input::FormRequests = crate::form_input::FormRequests::new();
 static VISIT: AtomicU32 = AtomicU32::new(1);
 // The worker owns the fields and password. Only a form generation crosses
@@ -93,11 +92,9 @@ pub(super) struct Labels {
     pub account_password_set: bool,
     pub region: crate::relay::official::Choice,
     pub message: &'static str,
-    /// The Room by code page's relay consent, as the card held it at the last read.
-    pub relay_consent: bool,
 }
 static LABELS: Mutex<Labels> = Mutex::new(Labels {
-    address:[0;32],port:[0;6],has_password:false,solo_private:false,solo_service:None,profile:Profile::Eden,email_set:false,account_password_set:false,region:crate::relay::official::Choice::Auto,message:"",relay_consent:false,
+    address:[0;32],port:[0;6],has_password:false,solo_private:false,solo_service:None,profile:Profile::Eden,email_set:false,account_password_set:false,region:crate::relay::official::Choice::Auto,message:"",
 });
 pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
 pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().map(|v| *v) }
@@ -109,10 +106,6 @@ pub(super) struct Editor {
     private:bool,
     /// The Room by code page: `Some(true)` creates a room, `Some(false)` joins with `password`.
     code: Option<bool>,
-    /// Consent to relay for other members of a room by code (`p2p-relay-on`), read from the
-    /// card when the page opens, at a room's start and on each toggle. Off by default.
-    /// Recorded only: nothing forwards in this step.
-    relay_consent: bool,
     official: Option<crate::relay::official::Choice>,
     profile: Profile,
     signin: Option<bool>,
@@ -144,7 +137,7 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,code:None,relay_consent:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,code:None,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None,keyboard:Helper::new("eden-keyboard",None,show)}
     }
@@ -166,12 +159,6 @@ impl Editor {
             self.account = account;
         }
     }
-    /// The card's relay consent, on the worker: Off unless the empty flag opens for reading.
-    fn read_relay_consent(&mut self) {
-        self.relay_consent = relay_consent::stored(std::path::Path::new(super::P2P_ROOT));
-    }
-    /// The relay consent row's value, for the room this worker runs (step S3).
-    pub(super) fn relay_consent(&self) -> bool { self.relay_consent }
     fn publish(&self, message: &'static str) {
         super::log_status(message);
         self.set_labels(message);
@@ -192,7 +179,6 @@ impl Editor {
             address,port:label(&self.port.to_string()),has_password:self.lobby_editor.as_ref().map_or(!self.password.is_empty(), solo::Draft::has_code),profile:self.profile,
             solo_private:self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
             solo_service:self.lobby_editor.as_ref().map(|draft| draft.service),
-            relay_consent:self.relay_consent,
             email_set:open_account && !self.account.email.is_empty(),account_password_set:open_account && !self.account.password.is_empty(),region:self.lobby_editor.as_ref().and_then(|draft| draft.region_choice()).or(self.official).unwrap_or_default(),message,
         };
     }
@@ -642,19 +628,11 @@ impl Editor {
                 self.official=None; self.editing_account=false; self.private=false; self.hosting=false;
                 self.profile=Profile::Eden;
                 self.code=Some(false);
-                self.read_relay_consent();
                 self.publish("");
             }
             n if n==Action::Code as u8 && self.code.is_some() => self.edit(Field::Code),
-            n if n==Action::RelayConsent as u8 && self.code.is_some() => {
-                let (on, written) = relay_consent::toggle(std::path::Path::new(super::P2P_ROOT));
-                self.relay_consent = on;
-                super::event(if written.is_ok() { relay_consent::consent_event(on) } else { relay_consent::WRITE_FAILED });
-                self.publish("");
-            }
             n if n==Action::CodeCreate as u8 && self.code.is_some() => {
                 self.signin=None;
-                self.read_relay_consent();
                 self.code=Some(true);
                 room_status::publish(room_status::Status::Pending);
                 self.submitted=true;
@@ -702,7 +680,6 @@ impl Editor {
                 self.signin=None;
                 if self.code.is_some() {
                     if crate::p2p::code::normalise(&self.password).is_none() {self.publish("Enter the room code");return;}
-                    self.read_relay_consent();
                     self.code=Some(false);
                 } else if self.official.is_some() {
                     if let Err(message) = crate::relay::official::partition(&self.password, super::v3_lobby::enabled()) {

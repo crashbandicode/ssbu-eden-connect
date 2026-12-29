@@ -1,6 +1,6 @@
 //! The room worker publishes a coherent, already formatted status line.
 //! The UI copies a fixed-size value and can keep its last frame on contention.
-use crate::{form_input::relay_consent, model::Occupancy, p2p::state::Shown, proxy::Profile};
+use crate::{model::Occupancy, p2p::state::Shown, proxy::Profile};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Mutex;
 
@@ -28,8 +28,7 @@ pub(super) enum Status {
     /// The creator's leaving waited on its hand-over and the room is left: what the
     /// hand-over came to stays in the line.
     Handed(crate::p2p::handover::Notice),
-    /// A member of a room by code that relays for `u8` other players (approved text
-    /// "Relaying for N players"). A passing line like the hand-over notices (Ruling 803): the forwarder that publishes it gives the room's usual line back.
+    /// A passing status for a member carrying traffic for other players in the room.
     Relaying(u8, Occupancy),
 }
 
@@ -45,7 +44,7 @@ pub(super) fn publish(value: Status) {
 
 /// A stored `Relaying` line's count-only events.log line (`p2p via relaying=N`).
 pub(super) fn relaying_event(value: Status) {
-    if let Status::Relaying(players, _) = value { super::event(&relay_consent::status_event(players)); }
+    if let Status::Relaying(players, _) = value { super::event(&format!("p2p via relaying={players}")); }
 }
 
 /// Return the fixed text of a changed line separately so its caller can stamp the
@@ -83,7 +82,8 @@ fn text(value: Status) -> String {
         Status::Handover(Some(notice), ..) => notice.text().into(),
         Status::Handover(None, n, _) => crate::p2p::handover::host_line(n),
         Status::Handed(notice) => notice.text().into(),
-        Status::Relaying(players, _) => relay_consent::status_text(players),
+        Status::Relaying(1, _) => "Routing for 1 player in this room".into(),
+        Status::Relaying(players, _) => format!("Routing for {players} players in this room"),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
             "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
@@ -162,7 +162,7 @@ fn fixed_part(value: Status, text: &str) -> String {
         Status::Handover(None, ..) => "Room".into(),
         Status::Handed(notice) => notice.fixed().into(),
         // The count goes to events.log on its own line (`p2p via relaying=N`).
-        Status::Relaying(..) => "Relaying for".into(),
+        Status::Relaying(..) => "Routing for".into(),
         Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) | Status::Finding => text.to_owned(),
     }
 }

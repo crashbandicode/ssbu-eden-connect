@@ -238,6 +238,8 @@ fn block_direct(mut pairs: Pairs) -> Pairs {
 pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>) -> Box<dyn crate::client::Links> {
     let mut pairs = Pairs::new(control);
     pairs.set_local_interface(local);
+    // Offer to forward within this room, including when its coordinator speaks the older protocol.
+    pairs.relay_consent(true);
     // Eden test seats only (feature `test-block-direct`, Ruling 799).
     #[cfg(feature = "test-block-direct")]
     let pairs = block_direct(pairs);
@@ -345,8 +347,6 @@ impl crate::client::Links for GuestLinks {
         let Self { pairs, socket, visit, message, .. } = self;
         pairs.forward_transit(now_ms(), &mut Self::carry(socket, *visit, message, &mut |_| false));
     }
-
-    fn relay_consent(&mut self, on: bool) { self.pairs.relay_consent(on); }
 
     fn recover(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) {
         let Self { pairs, socket, visit, message, .. } = self;

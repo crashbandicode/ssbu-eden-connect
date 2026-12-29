@@ -244,7 +244,6 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Code,2)=>"Create room",
             (Page::Code,3)=>if labels.has_password {"Room code  ••••••••"} else {"Room code\nnot set"},
             (Page::Code,4)=>"Join",
-            (Page::Code,5)=>crate::form_input::relay_consent::row(labels.relay_consent),
             (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official rooms",
             (Page::SoloSettings,1)=>if labels.message.is_empty() {"Solo lobby settings"} else {labels.message},
             (Page::SoloSettings,2)=>labels.solo_service.map_or("Select service", |service| service.banner()),

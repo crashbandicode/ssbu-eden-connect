@@ -25,7 +25,7 @@ These clips show Eden Connect v0.1.x. In Smash Switch Connect, choose **Join Ede
 - While the host waits on the room list or in the waiting room and a place is free, the room keeps getting new codes by itself, also before anyone has joined.
 - Away from those screens, a room nobody has joined closes 10 minutes after it was created or last renewed. A room with players keeps them, reads **Room by code · connected** and gets a new code when the host is back.
 - A full room shows no code.
-- Gameplay goes straight between players who can connect directly. Others are reached through the room creator, or through a guest who turned on **Let other players in this room connect through me** (off by default, up to about 0.6 Mbit/s up and down).
+- Players in a room automatically help carry each other’s gameplay when that gives a better connection. The room creator can still carry traffic between guests who cannot connect directly.
 
 
 ## Join a room by code

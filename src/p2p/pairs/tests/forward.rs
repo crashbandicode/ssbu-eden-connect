@@ -87,7 +87,7 @@ impl Relayed {
         let member = &mut room.members[RELAY];
         assert_eq!(member.pairs.relaying(), 0);
         member.pairs.control(&wire[..n], member.room, now, &mut noise, &mut |_, _| true).unwrap();
-        assert_eq!(member.pairs.relaying(), 2, "Relaying for 2 players");
+        assert_eq!(member.pairs.relaying(), 2, "The guest carries both endpoints");
         let mut relayed = Self { room, roster, consent, paths };
         relayed.prove();
         relayed

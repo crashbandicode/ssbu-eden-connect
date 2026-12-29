@@ -2,7 +2,6 @@
 //! and the controller that dismissed it is released.
 pub(crate) mod main_online;
 pub(crate) mod lobby_keys;
-pub(crate) mod relay_consent;
 
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
@@ -17,7 +16,7 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, CodeForm, CodeCreate, Code, OpenSmashMenu=40, InternalOnline, NextService, SoloSettings=48, SoloService, SoloPrivacy, SoloSave, RelayConsent }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, CodeForm, CodeCreate, Code, OpenSmashMenu=40, InternalOnline, NextService, SoloSettings=48, SoloService, SoloPrivacy, SoloSave }
 
 pub(crate) const SOLO_ACTIONS: [Action; 5] = [
     Action::SoloService, Action::Region, Action::SoloPrivacy, Action::Password, Action::SoloSave,
@@ -29,9 +28,8 @@ pub(crate) const PRIVATE_ACTIONS: [Action; 4] = [
     Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings,
 ];
 
-/// The Room by code page: create a room, type a code, join with it, and the relay consent
-/// row after Join (Ruling 803: today's three rows keep their places).
-pub(crate) const CODE_ACTIONS: [Action; 4] = [Action::CodeCreate, Action::Code, Action::Submit, Action::RelayConsent];
+/// The Room by code actions, in display order.
+pub(crate) const CODE_ACTIONS: [Action; 3] = [Action::CodeCreate, Action::Code, Action::Submit];
 
 pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
 
@@ -189,28 +187,14 @@ mod tests {
         assert_eq!(q.take(), Some((9, Action::Submit as u8)));
     }
 
-    const KINDS: [Action; 29] = [
+    const KINDS: [Action; 28] = [
         Action::JoinForm, Action::HostForm, Action::Address, Action::Port, Action::Password,
         Action::Submit, Action::Players, Action::AccountForm, Action::Email, Action::AccountPassword,
         Action::PrivateJoin, Action::PrivateHost, Action::SignIn, Action::SignOut, Action::FewerSeats,
         Action::MoreSeats, Action::OfficialForm, Action::Region, Action::OpenSmashMenu,
         Action::InternalOnline, Action::NextService, Action::SoloSettings, Action::SoloService,
         Action::SoloPrivacy, Action::SoloSave, Action::CodeForm, Action::CodeCreate, Action::Code,
-        Action::RelayConsent,
     ];
-
-    #[test]
-    fn the_relay_consent_row_is_a_plain_request_after_join() {
-        assert_eq!(Action::RelayConsent as u8, Action::SoloSave as u8 + 1);
-        assert!(CODE_ACTIONS[..3] == [Action::CodeCreate, Action::Code, Action::Submit]);
-        assert!(CODE_ACTIONS[3] == Action::RelayConsent);
-        let q = FormRequests::new();
-        assert!(q.post(7, Action::RelayConsent));
-        // No keyboard: the toggle never holds input.
-        assert!(!q.keyboard_owns_input(1));
-        assert_eq!(q.take(), Some((7, Action::RelayConsent as u8)));
-        assert_eq!(q.take(), None);
-    }
 
     #[test]
     fn a_returning_save_with_native_still_owned_at_main_takes_only_the_next_l3() {
@@ -231,7 +215,7 @@ mod tests {
     #[test]
     fn room_code_input_keeps_ownership_until_the_keyboard_button_is_released() {
         assert!(Page::Code.has_keyboard());
-        assert!(CODE_ACTIONS == [Action::CodeCreate, Action::Code, Action::Submit, Action::RelayConsent]);
+        assert!(CODE_ACTIONS == [Action::CodeCreate, Action::Code, Action::Submit]);
         let q = FormRequests::new();
         for action in CODE_ACTIONS {
             assert!(q.post(7, action));

@@ -4589,8 +4589,7 @@ impl Pairs {
         Self::watch_forwarded(&self.inbox, &self.links, Some(party));
     }
 
-    /// This guest's own relay setting (the S2 row; S3 calls this on the worker). Off ends its
-    /// forwarding and what its inbox keeps for it at once.
+    /// Update the guest's local forwarding state and the envelopes its inbox accepts.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_relay(&mut self, on: bool) {
         let member = self.member();
@@ -4600,17 +4599,14 @@ impl Pairs {
         }
     }
 
-    /// How many players this guest relays for (0 or 2): the room line's "Relaying for N
-    /// players" (`room_status::Status::Relaying`, step S2) reads it on the worker.
+    /// How many players this guest routes for, as shown on its room status line.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn relaying(&self) -> u8 { self.participant.as_deref().map_or(0, Participant::relaying) }
 
     /// Relay grants this guest let go so far (step S7): released by it, or told released.
     pub(crate) fn released(&self) -> u32 { self.participant.as_deref().map_or(0, |party| party.released) }
 
-    /// This console's relay consent row, from the room worker on each pass (step S2's
-    /// value). Off withdraws on the next pass what this generation's coordinator took (S3),
-    /// and ends this guest's forwarding and what its inbox keeps for it at once (S5).
+    /// Set the in-room forwarding offer. Off withdraws the offer and ends forwarding.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn relay_consent(&mut self, on: bool) {
         if std::mem::replace(&mut self.relay_on, on) != on {
