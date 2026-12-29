@@ -28,13 +28,13 @@ fn mixed() -> Room {
 fn creator(room: &Room) -> Id { room.hub.creator.unwrap() }
 
 /// The guest at `at`'s link to the creator.
-fn guest_link<'r>(room: &'r Room, at: usize) -> Option<&'r Link> {
+fn guest_link(room: &Room, at: usize) -> Option<&Link> {
     let creator = creator(room);
     room.members[at].pairs.links.iter().find(|link| link.member == creator)
 }
 
 /// The creator's own link to the guest at `at`.
-fn own_link<'r>(room: &'r Room, at: usize) -> Option<&'r Link> {
+fn own_link(room: &Room, at: usize) -> Option<&Link> {
     let member = room.members[at].id;
     room.hub.own.as_deref().and_then(|own| own.links.iter().find(|link| link.member == member))
 }
@@ -307,4 +307,30 @@ fn report_creator_detour(room: &mut Room, straight: u16) {
         srtt_ms: if *member == b { straight } else if *member == d { 20 } else { 10 }, rttvar_ms: 0, loss_basis_points: 0,
     });
     room.hub.round_trips(&mut |_, _| RelayLegSample { srtt_ms: 10, rttvar_ms: 0, loss_basis_points: 0 });
+}
+
+/// Owed check (brief item 4): the heap the creator's own links take in a full room (three
+/// guests, every link proved and a full direct window to one of them): the links with their
+/// sessions and windows, the inbox and the two frame buffers. Measured by what dropping it frees:
+/// 14,176 bytes on the host at ac9a60b.
+const OWN_HEAP_WITH_THREE: usize = 16 * 1024;
+
+#[test]
+fn the_creators_own_links_take_a_bounded_heap_with_three_guests() {
+    let mut room = Room::secure_with_creator_links(3, (1 << B) | (1 << C) | (1 << D), (1 << B) | (1 << C) | (1 << D));
+    room.settle();
+    prove(&mut room);
+    room.reach = false;
+    for n in 0..8u8 {
+        let one = room.host_packet(B, &[0xc1, n]);
+        room.host_send(&one);
+    }
+    let own = room.hub.own.take().expect("the creator holds its links");
+    assert_eq!(own.links.len(), 3);
+    const BASE: usize = 1 << 40;
+    HEAP.with(|heap| heap.set((BASE, BASE, true)));
+    drop(own);
+    let (live, _, _) = HEAP.with(|heap| heap.replace((0, 0, false)));
+    let freed = BASE - live;
+    assert!(freed <= OWN_HEAP_WITH_THREE, "the creator's own links with three guests: {freed} bytes");
 }
