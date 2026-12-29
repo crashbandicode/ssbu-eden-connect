@@ -28,7 +28,7 @@ pub struct CarriedJoin {
     pub carrier_at_creator: Box<MemberControl>,
     pub carrier_control: Box<MemberControl>,
     /// The carrier's forwarder after `admission_begin` and the nomination.
-    pub forwarder: RelayForwarder,
+    pub forwarder: Box<RelayForwarder>,
     /// The carried guest's seat at the creator, with its observed address.
     pub seat: SeatId,
     pub observed: Option<SocketAddrV4>,

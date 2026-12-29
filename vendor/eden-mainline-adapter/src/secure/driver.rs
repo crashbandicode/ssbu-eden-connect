@@ -2746,8 +2746,12 @@ impl SecureRendezvous {
                 || self.lan.is_some_and(|lan| lan.permits(*endpoint.ip())))
     }
 
-    #[cfg(test)]
-    fn offer(&mut self, endpoint: SocketAddrV4, epoch: u64, now: u64) {
+    #[cfg(any(test, all(
+        feature = "host-test-fixtures",
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )))]
+    pub(crate) fn offer(&mut self, endpoint: SocketAddrV4, epoch: u64, now: u64) {
         let room_tag = if let Some(edge) = self.guest_edge.as_ref()
             .filter(|edge| edge.keys.epoch() == epoch)
         {
