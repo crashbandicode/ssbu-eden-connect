@@ -53,9 +53,14 @@ impl Hub {
         self.participant.as_deref().is_some_and(|party| party.carrying(member).is_some())
     }
 
-    /// The roster of the hub's current pool.
-    fn own_roster(&self) -> Option<Roster> {
-        self.participant.as_deref()?.coordinator.as_deref().map(consent::Coordinator::roster)
+    /// The roster of the hub's current pool. Ruling 1254: the creator's own routes use the
+    /// pool's present consent snapshot, the one the hub seals for its members; the hub's
+    /// participant takes it here before any of its routes is used.
+    fn own_roster(&mut self) -> Option<Roster> {
+        let party = self.participant.as_deref_mut()?;
+        let (roster, consent) = party.coordinator.as_deref().map(|pool| (pool.roster(), pool.pool().consent()))?;
+        if party.consent() != consent { party.consented(consent); }
+        Some(roster)
     }
 
     /// After `announce`, on the same pass: an introduction naming the creator for each seat

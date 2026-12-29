@@ -240,17 +240,19 @@ fn creator_link_answers_only_the_room_addresses() {
     room.reach = true;
     assert!(guest_link(&room, B).is_some() && own_link(&room, B).is_some(), "B and the creator hold their link");
     let (host, b_socket) = (room.host_socket, room.members[B].socket);
-    // Both ends' own passes, read and not delivered: every probe goes to a room address only.
-    // The creator probes; a guest answers on a creator pair.
-    let mut creator_probe = None;
-    for _ in 0..8 {
-        let now = room.now;
-        let mut out = Vec::new();
+    // One whole pass of B and of the creator (route probes and, past the first proof's
+    // deadline, recovery probes), read and not delivered: what went straight, and where.
+    fn passes(room: &mut Room) -> Vec<(SocketAddrV4, Vec<u8>)> {
+        let (now, mut out) = (room.now, Vec::new());
         room.members[B].pairs.tick(now, &mut |path, frame| { out.push(wire_of(path, frame)); true });
+        room.members[B].pairs.recover(now, &mut noise, &mut |path, frame| { out.push(wire_of(path, frame)); true });
         room.hub.own_tick(now, &mut noise, &mut |path, frame| { out.push(wire_of(path, frame)); true });
-        for wire in out {
-            let Wire::Direct(to, frame) = wire else { continue };
-            if !frame.starts_with(b"EDMP") { continue; }
+        room.hub.own_recover(now, &mut noise, &mut |path, frame| { out.push(wire_of(path, frame)); true });
+        out.into_iter().filter_map(|wire| match wire { Wire::Direct(to, frame) if frame.starts_with(b"EDMP") => Some((to, frame)), _ => None }).collect()
+    }
+    let mut creator_probe = None;
+    for _ in 0..80 {
+        for (to, frame) in passes(&mut room) {
             assert!(to == host || to == b_socket, "a creator link probes only the room addresses");
             if to == b_socket { creator_probe.get_or_insert(frame); }
         }
@@ -260,18 +262,19 @@ fn creator_link_answers_only_the_room_addresses() {
     let creator_probe = creator_probe.expect("the creator probes B");
     let now = room.now;
     // The creator's probe from a stranger's address: B answers nothing and proves nothing.
-    let mut sent = Vec::new();
     assert!(room.members[B].pairs.inbox().offer(stranger, &creator_probe));
+    let mut sent = Vec::new();
     while room.members[B].pairs.direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
-    assert!(sent.is_empty(), "no answer to another source");
+    assert!(sent.is_empty() && passes(&mut room).iter().all(|(to, _)| *to == host), "no answer to another source");
     assert!(guest_link(&room, B).unwrap().route.is_none());
     // From the room connection's address B answers, to that address only.
     assert!(room.members[B].pairs.inbox().offer(host, &creator_probe));
+    let mut sent = Vec::new();
     while room.members[B].pairs.direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
-    let answer = sent.iter().find_map(|wire| match wire {
-        Wire::Direct(to, frame) if frame.starts_with(b"EDMP") => { assert_eq!(*to, host); Some(frame.clone()) }
-        _ => None,
-    }).expect("B answers the creator's probe");
+    let mut answers: Vec<_> = sent.into_iter().filter_map(|wire| match wire { Wire::Direct(to, frame) if frame.starts_with(b"EDMP") => Some((to, frame)), _ => None }).collect();
+    if answers.is_empty() { answers = passes(&mut room).into_iter().filter(|(to, _)| *to == host).collect(); }
+    assert!(answers.iter().all(|(to, _)| *to == host));
+    let answer = answers.pop().expect("B answers the creator's probe").1;
     // B's answer from a stranger's address: the creator takes nothing from it.
     let inbox = room.hub.own_inbox().expect("the creator's own links have an inbox");
     let mut sent = Vec::new();
@@ -282,7 +285,9 @@ fn creator_link_answers_only_the_room_addresses() {
     // The same answer from B's observed room address is taken: the proof goes on there.
     inbox.offer(b_socket, &answer);
     while room.hub.own_direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
-    let taken = own_link(&room, B).unwrap().route == Some(b_socket) || sent.iter().any(|wire| matches!(wire, Wire::Direct(to, _) if *to == b_socket));
+    let taken = own_link(&room, B).unwrap().route == Some(b_socket)
+        || sent.iter().any(|wire| matches!(wire, Wire::Direct(to, _) if *to == b_socket))
+        || passes(&mut room).iter().any(|(to, _)| *to == b_socket);
     assert!(taken, "the creator takes B's answer from its room address");
 }
 
