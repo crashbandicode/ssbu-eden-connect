@@ -786,10 +786,11 @@ mod tests {
 
     /// Was `a_return_to_nintendo_does_not_hide_the_rest_of_the_l3_cycle`: it kept the cycle going
     /// past a failed row (`after_fallback`). There is no cycle: the choice stays on the failed row
-    /// (`selection::tests::a_signed_out_or_unreachable_choice_stays_selected`), and a reload that
-    /// removes the chosen row makes the choice Nintendo.
+    /// (`selection::tests::a_signed_out_or_unreachable_choice_stays_selected`). Since ad37728
+    /// (Ruling 1319) a reload that removes the chosen row holds the choice as it is: the switch
+    /// gets no target, and the choice does not become Nintendo by itself.
     #[test]
-    fn a_reload_that_removes_the_chosen_row_makes_the_choice_nintendo() {
+    fn a_reload_that_removes_the_chosen_row_holds_the_choice() {
         use ServiceId::*;
         let text = lines(&[row("aa", 1), row("bb", 2), row("cc", 3), row("dd", 4)]);
         let boot = file_rows(text.as_bytes());
@@ -797,11 +798,12 @@ mod tests {
         let choice = selection::Selection::new();
         choice.publish_offered(enabled);
         assert_eq!(choice.choose(File2), Some(Nintendo));
-        assert_eq!(choice.target(enabled), File2);
+        assert_eq!(choice.target(enabled), Ok(File2));
         let changed = lines(&[row("aa", 1), row("cc", 3)]);
         let reduced = EnabledServices::read_with(changed.as_bytes(), &boot);
-        assert_eq!(choice.target(reduced), Nintendo);
-        assert_eq!(choice.selected(), Nintendo);
+        assert_eq!(choice.target(reduced), Err(File2));
+        assert_eq!(choice.selected(), File2);
+        assert!(!choice.nintendo_selected());
     }
 
     #[test]
