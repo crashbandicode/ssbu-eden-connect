@@ -81,10 +81,10 @@ fn check_healthy_return(guest_carrier: bool) {
     let (b, d) = (room.members[B].id, room.members[D].id);
     for (at, far) in [(B, d), (D, b)] {
         let pairs = &room.members[at].pairs;
-        assert!(pairs.participant.as_deref().map_or(true, |party| party.nonces().iter().all(|nonce| *nonce == [0; 16])), "no endpoint path left");
+        assert!(pairs.participant.as_deref().is_none_or(|party| party.nonces().iter().all(|nonce| *nonce == [0; 16])), "no endpoint path left");
         assert!(pairs.links.iter().all(|link| link.member != far || link.chair_stream.is_none()), "no chair stream left");
     }
-    assert!(room.members[C].pairs.participant.as_deref().map_or(true, |party| party.forwarded().iter().all(Option::is_none)), "no forwarding scope left");
+    assert!(room.members[C].pairs.participant.as_deref().is_none_or(|party| party.forwarded().iter().all(Option::is_none)), "no forwarding scope left");
     // A returned route is counted like a release told (a chair stream never was counted).
     for at in [B, C, D] { assert_eq!(room.members[at].pairs.released(), u32::from(guest_carrier), "the return is counted once"); }
     assert!(room.retired.is_empty() && room.ended.is_empty());

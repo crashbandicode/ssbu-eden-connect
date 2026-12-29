@@ -48,7 +48,7 @@ impl Own {
 
 impl Hub {
     /// The creator's identity in the roster, once drawn.
-    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn creator_id(&self) -> Option<Id> { self.creator }
 
     /// Whether the creator's own end carries gameplay to `member` on a proved room detour.
