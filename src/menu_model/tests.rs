@@ -414,16 +414,17 @@ fn the_picker_waits_for_its_view_and_keeps_an_untaken_pick() {
     assert!(draw[..draw.find("\n}\n").unwrap()].contains("let cursor = picker_cursor(view);"));
 }
 
-/// Ruling 1330 B (review finding 2): a switch that renews the form generation under an open Online
-/// Settings keeps the page and reads its rows again; only leaving the page (B, the panel closing)
-/// forgets it.
+/// Ruling 1330 B (review finding 2, and the coordinator for the IP page): a switch that renews the
+/// form generation under an open page keeps it and reads its rows again; only leaving the page
+/// (B, the panel closing) forgets it.
 #[test]
 fn a_switch_under_open_settings_keeps_the_page() {
     let editor = include_str!("../runtime/editor.rs");
     let renew = &editor[editor.find("if self.visit!=visit {").unwrap()..];
     let renew = &renew[..renew.find("\n        }\n").unwrap()];
-    assert!(renew.contains("if LEAVE.swap(false, Ordering::AcqRel) || self.form != Form::Settings {"));
-    assert!(renew.contains("self.open_settings(false);"));
+    assert!(renew.contains("_ if LEAVE.swap(false, Ordering::AcqRel) => {"));
+    assert!(renew.contains("Form::Settings => self.open_settings(false),"));
+    assert!(renew.contains("Form::Ip => self.open_ip(self.menu.ip_form == crate::menu_model::IpForm::Create),"), "the IP page too");
     let frame = include_str!("../runtime/dashboard.rs");
     let back = &frame[frame.find("} else if nav.page.menu().is_some() && edge&B!=0 {").unwrap()..];
     assert!(back[..1 + back[1..].find("} else if").unwrap()].contains("editor::leave_page();"));

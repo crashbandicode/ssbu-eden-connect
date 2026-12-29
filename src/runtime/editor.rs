@@ -706,13 +706,13 @@ impl Editor {
         let visit=VISIT.load(Ordering::Acquire);
         if self.visit!=visit {
             erase(&mut self.password); self.visit=visit; self.submitted=false; self.join_after_code = false;
-            if LEAVE.swap(false, Ordering::AcqRel) || self.form != Form::Settings {
-                self.lobby_editor = None; self.form = Form::None;
-                self.publish("");
-            } else {
-                // Ruling 1330 B: a switch renewed the generation under the open Online Settings:
-                // the page stays and reads its rows again.
-                self.open_settings(false);
+            // Ruling 1330 B: a switch renewed the generation under an open page: every page stays
+            // and reads its rows again; only leaving it (B, the panel closing) forgets it.
+            match self.form {
+                _ if LEAVE.swap(false, Ordering::AcqRel) => { self.lobby_editor = None; self.form = Form::None; self.code = None; self.publish(""); }
+                Form::Settings => self.open_settings(false),
+                Form::Ip => self.open_ip(self.menu.ip_form == crate::menu_model::IpForm::Create),
+                Form::Main | Form::None => { self.code = None; self.publish(""); }
             }
         }
         if self.submitted {
