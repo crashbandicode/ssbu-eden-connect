@@ -18,7 +18,7 @@ use super::migration::{MigrationState, SNAPSHOT_BYTES};
 use super::pair_session::PairSession;
 use super::pairs::PairIdentity;
 use super::relay::{Consent, ReleaseKey, Scope, RELAY_RELEASE_KIND, ROUTE_REPORT_KIND};
-use super::relay::feedback::{MIN_INTERVAL_MS, ReleaseWindow, RouteReport, RELAY_RELEASE_BODY};
+use super::relay::feedback::{MIN_INTERVAL_MS, RelayLegSample, ReleaseWindow, RouteReport, RouteReportV2, RELAY_RELEASE_BODY};
 
 const HEADER_BYTES: usize = 16;
 const TAG_BYTES: usize = 16;
@@ -184,6 +184,7 @@ pub(super) struct RelayControlScope {
 #[derive(Default)]
 struct RelayFeedbackTx {
     report: Option<(u64, RouteReport)>,
+    report_v2: Option<(u64, u64, RouteReportV2)>,
     releases: ReleaseWindow,
 }
 
@@ -222,6 +223,7 @@ impl MemberControl {
         &mut self, consent: Consent, rtt_ms: [u16; MAX_ROOM_MEMBERS],
         spare: u16, now: u64, out: &mut [u8],
     ) -> Option<usize> {
+        if self.room_routing { return None; }
         let channel = self.relay_feedback_scope(MemberSide::Member)?;
         if !consent.belongs_to(&channel.roster, channel.room, channel.term) {
             return None;
@@ -247,6 +249,37 @@ impl MemberControl {
         }
         let len = self.seal_relay_feedback(ROUTE_REPORT_KIND, &report.encode(), out)?;
         self.relay_feedback_tx.get_or_insert_default().report = Some((now, report));
+        Some(len)
+    }
+
+    /// A fresh gameplay measurement (or a withdrawal) may consume one
+    /// existing report slot. An idle caller has nothing new to report.
+    pub fn seal_route_report_v2(
+        &mut self, consent: Consent, legs: [RelayLegSample; MAX_ROOM_MEMBERS],
+        spare: u16, mean_ack_delay_ms: u16, sampled_at: u64, now: u64, out: &mut [u8],
+    ) -> Option<usize> {
+        if !self.room_routing || now.checked_sub(sampled_at)? > MIN_INTERVAL_MS {
+            return None;
+        }
+        let channel = self.relay_feedback_scope(MemberSide::Member)?;
+        if !consent.belongs_to(&channel.roster, channel.room, channel.term) {
+            return None;
+        }
+        let members = channel.roster.members();
+        let own = members.binary_search(&channel.member).ok()?;
+        let row = RouteReportV2 {
+            term: channel.term, roster: channel.roster.generation(), revision: consent.revision,
+            spare: spare.min(super::relay::FORWARD_LIMIT), legs, mean_ack_delay_ms,
+        };
+        if !row.valid_legs(own, members.len()) || self.relay_feedback_tx.as_ref()
+            .and_then(|state| state.report_v2).is_some_and(|(last, sample, previous)| {
+                now < last.saturating_add(MIN_INTERVAL_MS) || sampled_at <= sample && row == previous
+            })
+        {
+            return None;
+        }
+        let len = self.seal_relay_feedback(ROUTE_REPORT_KIND, &row.encode(), out)?;
+        self.relay_feedback_tx.get_or_insert_default().report_v2 = Some((now, sampled_at, row));
         Some(len)
     }
 
@@ -382,6 +415,7 @@ pub struct MemberControl {
     side: MemberSide,
     authority: Option<(SeatId, Weak<Mutex<ActiveMembers>>)>,
     local_endpoint_report: bool,
+    room_routing: bool,
     tx: u64,
     rx: u64,
     send: Zeroizing<[u8; 32]>,
@@ -438,6 +472,7 @@ impl MemberControl {
             side,
             authority: None,
             local_endpoint_report: false,
+            room_routing: false,
             tx: 0,
             rx: 0,
             send,
@@ -1197,6 +1232,7 @@ impl MemberControl {
             intro,
             member: self.grant.member,
             until_ms,
+            room_routing: self.room_routing,
         })
     }
 
@@ -1287,6 +1323,15 @@ impl MemberControl {
             return None;
         }
         self.introduced.iter().position(|&member| member == [0; 16])
+    }
+
+    pub(super) fn with_room_routing(mut self, enabled: bool) -> Self {
+        self.room_routing = enabled;
+        self
+    }
+
+    pub fn room_routing(&self) -> bool {
+        self.room_routing
     }
 
     pub(super) fn with_local_endpoint_report(mut self, enabled: bool) -> Self {
@@ -1629,6 +1674,7 @@ pub struct ReceivedIntroduction {
     intro: Introduction,
     member: [u8; 16],
     until_ms: u64,
+    room_routing: bool,
 }
 
 impl ReceivedIntroduction {
@@ -1650,7 +1696,7 @@ impl ReceivedIntroduction {
         if now_ms >= self.until_ms || self.generation.strong_count() == 0 {
             return None;
         }
-        PairSession::new(
+        let mut pair = PairSession::new(
             self.intro.identity,
             self.member,
             &self.intro.secret,
@@ -1658,7 +1704,9 @@ impl ReceivedIntroduction {
             self.until_ms,
             self.intro.lifetime_ms,
             self.peer,
-        )
+        )?;
+        if self.room_routing { pair.enable_route_sampling(); }
+        Some(pair)
     }
 }
 

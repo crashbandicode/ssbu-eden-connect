@@ -407,6 +407,7 @@ pub struct SecureRendezvous {
     guest_full: bool,
     grant_required: bool,
     local_endpoint_reports: bool,
+    room_routing: bool,
     discovered: bool,
     monotonic: u64,
     incompatible_frames: u32,
@@ -792,6 +793,7 @@ impl SecureRendezvous {
             guest_full: false,
             grant_required: false,
             local_endpoint_reports: false,
+            room_routing: false,
             discovered: false,
             monotonic: now_ms,
             incompatible_frames: 0,
@@ -1747,6 +1749,24 @@ impl SecureRendezvous {
     ) -> bool {
         self.admission_dispatch_allowed(now) && !self.paused
             && self.host.as_mut().is_some_and(|host| host.verify_attach(seat, peer, now, challenge, join_fields, proof))
+    }
+
+    /// Offer authenticated in-room routing capability before the first tick.
+    pub fn enable_room_routing(&mut self) -> bool {
+        if self.ticked {
+            return false;
+        }
+        self.room_routing = true;
+        if let Some(host) = &mut self.host {
+            host.enable_room_routing();
+        }
+        true
+    }
+
+    fn optional_offer(&self) -> u32 {
+        use super::wire::{LOCAL_ENDPOINT_REPORT, ROOM_ROUTING};
+        (u32::from(self.local_endpoint_reports) * LOCAL_ENDPOINT_REPORT)
+            | (u32::from(self.room_routing) * ROOM_ROUTING)
     }
 
     /// Enable the optional attached-member report before the first tick.
@@ -3066,6 +3086,7 @@ impl SecureRendezvous {
         now: u64,
         entropy: &mut impl Entropy,
     ) -> io::Result<()> {
+        let optional_offer = self.optional_offer();
         let current = self.current.epoch();
         let adjacent = self.guest_edge.as_ref().map(|edge| &edge.keys);
         let rotation = self.rotation.as_deref();
@@ -3109,7 +3130,7 @@ impl SecureRendezvous {
                     free + 1
                 };
                 let keys = guest_keys(route).expect("eligible guest route");
-                let retry = Guest::for_attempt(route.endpoint, keys, PREVIOUS, now, self.join_group, entropy, self.local_endpoint_reports)
+                let retry = Guest::for_attempt(route.endpoint, keys, PREVIOUS, now, self.join_group, entropy, optional_offer)
                     .map_err(entropy_error)?;
                 self.previous_trials[index] = Some(route);
                 if self.selected == Some(route) {
@@ -3173,7 +3194,7 @@ impl SecureRendezvous {
             }
             let guest = if self.host.is_none() {
                 let keys = guest_keys(route).expect("eligible guest route");
-                Some(Guest::for_attempt(route.endpoint, keys, CURRENT, now, self.join_group, entropy, self.local_endpoint_reports)
+                Some(Guest::for_attempt(route.endpoint, keys, CURRENT, now, self.join_group, entropy, optional_offer)
                     .map_err(entropy_error)?)
             } else {
                 None
@@ -3278,7 +3299,7 @@ impl SecureRendezvous {
         let destination = SocketAddrV4::new(lan.broadcast(), HOST_LAN_PORT);
         if self.lan_solicit_available {
             self.lan_solicit_available = false;
-            self.lan_solicit = Some(Box::new(Guest::for_attempt(destination, &self.current, CURRENT, now, self.join_group, entropy, self.local_endpoint_reports)
+            self.lan_solicit = Some(Box::new(Guest::for_attempt(destination, &self.current, CURRENT, now, self.join_group, entropy, self.optional_offer())
                 .map_err(entropy_error)?));
         }
         let Some(guest) = self.lan_solicit.as_mut() else {

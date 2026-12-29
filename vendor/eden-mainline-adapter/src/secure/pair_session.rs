@@ -766,7 +766,9 @@ impl PairSession {
         self.peer = owner;
         self.install_scope(term.term, term.roster);
         self.data = pending.data;
+        let sampling = self.stream.state.direct.sampling_enabled();
         self.stream = pending.stream;
+        if sampling { self.stream.state.enable_route_sampling(); }
         self.controls = controls;
         self.ack = ack;
         self.authority = authority;
@@ -852,6 +854,13 @@ impl PairSession {
             StreamSend::PendingAck
         } else if self.stream_in_hold(now_ms) {
             StreamSend::Probe
+        } else if self.pending_term.is_none() && self.stream.state.room_detour
+            && self.stream_route_live() && self.transport.both_direct()
+            && self.stream.state.direct.sampled_probe_due(now_ms)
+        {
+            // While a room grant carries data, keep refreshing the proved
+            // direct path with the existing bounded probe and ACK frames.
+            StreamSend::Probe
         } else if self.stream.state.direct.ack_due() {
             StreamSend::Ack
         } else {
@@ -863,6 +872,29 @@ impl PairSession {
     /// The caller uses the existing hub FALLBACK at the second deadline.
     pub fn stream_stalled(&self, now_ms: u64) -> bool {
         self.can_hold_stream() && self.stream.state.direct.stalled(now_ms)
+    }
+
+    pub(super) fn enable_route_sampling(&mut self) {
+        self.stream.state.enable_route_sampling();
+    }
+
+    /// Record accepted dispatch of these exact direct stream bytes on the
+    /// room socket. This is telemetry only and cannot authorize a route.
+    pub fn note_route_stream_dispatch(&mut self, frame: &[u8], now: u64) -> bool {
+        if frame.len() < STREAM_OVERHEAD || &frame[..5] != CURRENT || frame[5] != STREAM
+            || frame[6] != self.side || frame[8..24] != self.identity.pair
+        {
+            return false;
+        }
+        let sequence = u64::from_be_bytes(frame[24..32].try_into().expect("stream header"));
+        let term = u64::from_be_bytes(frame[32..40].try_into().expect("stream header"));
+        term == self.traffic_term && self.stream.state.direct.note_route_dispatch(sequence, now)
+    }
+
+    /// ACK turnaround on the proved direct leg. The coordinator normalizes
+    /// this sample with the other member's measured ACK dispatch delay.
+    pub fn relay_stream_sample(&self, now_ms: u64) -> Option<super::relay::RelayStreamSample> {
+        self.stream_route_live().then(|| self.stream.state.sample(now_ms)).flatten()
     }
 
     /// Timestamp of the most recent authenticated stream watermark advance.
@@ -920,6 +952,10 @@ impl PairSession {
         if mode == StreamSend::Data && stream.state.relay_active {
             stream.state.direct.restart_wait();
             stream.state.relay_active = false;
+            if stream.state.room_detour {
+                stream.state.reset_receive_loss();
+                stream.state.room_detour = false;
+            }
         }
         stream.state.record_sent(sequence);
         stream.state.direct.sent(sequence, !packet.is_empty(), probe, now_ms);
@@ -958,27 +994,33 @@ impl PairSession {
             }
             &mut pending.stream
         };
-        let (sequence, ack, len) = Self::read_stream(stream, frame, output)?;
+        let (sequence, ack, len) = Self::read_stream(
+            &mut stream.state, &stream.keys.rx, frame, output,
+            super::relay::route_sample::StreamCarrier::Direct, now_ms,
+        )?;
         stream.state.direct.received(sequence, ackable, ack, now_ms);
         Some(PairPacket::Stream(len))
     }
 
-    fn read_stream(stream: &mut Stream, frame: &[u8], output: &mut [u8]) -> Option<(u64, u64, usize)> {
+    fn read_stream(
+        state: &mut StreamState, key: &[u8; 32], frame: &[u8], output: &mut [u8],
+        carrier: super::relay::route_sample::StreamCarrier, now: Option<u64>,
+    ) -> Option<(u64, u64, usize)> {
         let len = frame.len() - PAIR_OVERHEAD;
         let sequence = u64::from_be_bytes(frame[24..32].try_into().ok()?);
-        if !stream.state.accepts(sequence) {
+        if !state.accepts(sequence) {
             return None;
         }
         let (header, rest) = frame.split_at(HEADER);
         let (body, tag) = rest.split_at(len);
         let plain = output.get_mut(..len)?;
-        open(&stream.keys.rx, sequence, header, body, tag, plain)?;
+        open(key, sequence, header, body, tag, plain)?;
         if frame[7] == STREAM_PROBE && len != ACK_BYTES {
             plain.zeroize();
             return None;
         }
         let ack = u64::from_be_bytes(plain[..ACK_BYTES].try_into().expect("checked length"));
-        stream.state.commit_receive(sequence);
+        state.commit_receive(sequence, carrier, now);
         plain.copy_within(ACK_BYTES.., 0);
         plain[len - ACK_BYTES..].zeroize();
         Some((sequence, ack, len - ACK_BYTES))
@@ -996,13 +1038,28 @@ impl PairSession {
         true
     }
 
+    pub(super) fn mark_room_detour(&mut self) {
+        if !self.stream.state.room_detour {
+            self.stream.state.room_detour = true;
+            self.stream.state.direct.restart_wait();
+            self.stream.state.reset_receive_loss();
+        }
+    }
+
     pub(super) fn write_relay_stream(
         &mut self, lane: &mut StreamLane, packet: &[u8], probe: bool, output: &mut [u8], now_ms: u64,
+    ) -> Option<usize> {
+        self.write_aux_stream(lane, (packet, probe), None, output, now_ms)
+    }
+
+    fn write_aux_stream(
+        &mut self, lane: &mut StreamLane, (packet, probe): (&[u8], bool),
+        key: Option<&[u8; 32]>, output: &mut [u8], now_ms: u64,
     ) -> Option<usize> {
         let sequence = self.stream.state.next_sequence()?;
         let flags = if probe { STREAM_PROBE } else { 0 };
         let size = self.seal_parts(
-            &self.stream.keys.tx, [STREAM, flags], (sequence, self.traffic_term),
+            key.unwrap_or(&self.stream.keys.tx), [STREAM, flags], (sequence, self.traffic_term),
             [&lane.watermark(), packet], output,
         )?;
         self.stream.state.record_sent(sequence);
@@ -1017,16 +1074,23 @@ impl PairSession {
     pub(super) fn open_relay_stream(
         &mut self, lane: &mut StreamLane, frame: &[u8], output: &mut [u8], now_ms: u64,
     ) -> Option<usize> {
-        if !(STREAM_OVERHEAD..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&frame.len())
-            || &frame[..5] != CURRENT || frame[5] != STREAM || frame[6] != (self.side ^ 1)
-            || frame[7] > STREAM_PROBE || frame[8..24] != self.identity.pair
-            || frame[32..40] != self.traffic_term.to_be_bytes()
-        {
+        if !self.relay_stream_header(frame) {
             return None;
         }
-        let (sequence, ack, len) = Self::read_stream(&mut self.stream, frame, output)?;
+        let (sequence, ack, len) = Self::read_stream(
+            &mut self.stream.state, &self.stream.keys.rx, frame, output,
+            super::relay::route_sample::StreamCarrier::Relay, Some(now_ms),
+        )?;
         lane.received(sequence, len != 0 || frame[7] == STREAM_PROBE, ack, Some(now_ms));
         Some(len)
+    }
+
+
+    fn relay_stream_header(&self, frame: &[u8]) -> bool {
+        (STREAM_OVERHEAD..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&frame.len())
+            && &frame[..5] == CURRENT && frame[5] == STREAM && frame[6] == (self.side ^ 1)
+            && frame[7] <= STREAM_PROBE && frame[8..24] == self.identity.pair
+            && frame[32..40] == self.traffic_term.to_be_bytes()
     }
 
     /// Direct receipt evidence is emitted only after pair authentication.
@@ -1288,6 +1352,129 @@ fn open(
 }
 
 
+/// A room-carried stream authorized by a sealed current-term grant naming
+/// the coordinator. Only the introduced pair can authenticate the payload.
+pub struct ChairStream {
+    scope: super::relay::Scope,
+    identity: PairIdentity,
+    keys: FrameKeys,
+    side: u8,
+    lane: StreamLane,
+    budget: super::relay::Bytes,
+    last_sent: Option<u64>,
+    last_probe: Option<u64>,
+}
+
+impl ChairStream {
+    fn live(&self, pair: &PairSession, control: &MemberControl) -> bool {
+        let Some(channel) = control.relay_feedback_scope(super::member_control::MemberSide::Member)
+            else { return false };
+        let scope = self.scope;
+        control.room_routing() && pair.identity == self.identity && pair.side == self.side
+            && pair.relay_grant_matches(scope.stamp()) && pair.can_stream_relay(scope.term)
+            && (channel.room, channel.term, channel.roster.generation(), channel.member) ==
+                (scope.room, scope.term, scope.roster, scope.endpoints[usize::from(self.side)])
+    }
+
+    pub fn grant_nonce(&self) -> [u8; 16] { self.scope.nonce }
+
+    pub fn seal(
+        &mut self, pair: &mut PairSession, control: &MemberControl,
+        packet: &[u8], now: u64, out: &mut [u8],
+    ) -> Option<usize> {
+        if packet.len() > STREAM_PAYLOAD_MAX || pair.handover_pending() || !self.live(pair, control)
+            || !pair.transport.both_direct()
+        {
+            return None;
+        }
+        let hold = pair.relay_stream_in_hold(&mut self.lane, now);
+        if !packet.is_empty() && hold {
+            return None;
+        }
+        let probe = packet.is_empty() && hold && self.last_probe.is_none_or(|sent| {
+            now.saturating_sub(sent) >= super::timing::ACK_WAIT_MS
+        });
+        if packet.is_empty() && (!probe && !self.lane.ack_due()
+            || self.last_sent.is_some_and(|sent| now.saturating_sub(sent) < TICK_MS))
+        {
+            return None;
+        }
+        let mut budget = self.budget.clone();
+        if !budget.spend(now, super::relay::stream_wire_cost(STREAM_OVERHEAD + packet.len()),
+                         super::relay::STREAM_FORWARD_LIMIT)
+        {
+            return None;
+        }
+        let size = pair.write_aux_stream(&mut self.lane, (packet, probe), Some(&self.keys.tx), out, now)?;
+        if !packet.is_empty() {
+            pair.mark_room_detour();
+        }
+        self.budget = budget;
+        self.last_sent = Some(now);
+        if probe {
+            self.last_probe = Some(now);
+        }
+        Some(size)
+    }
+
+    pub fn open(
+        &mut self, pair: &mut PairSession, control: &MemberControl,
+        frame: &[u8], now: u64, out: &mut [u8],
+    ) -> Option<usize> {
+        if !self.live(pair, control) || !pair.relay_stream_header(frame) {
+            return None;
+        }
+        let (sequence, ack, len) = PairSession::read_stream(
+            &mut pair.stream.state, &self.keys.rx, frame, out,
+            super::relay::route_sample::StreamCarrier::Relay, Some(now),
+        )?;
+        self.lane.received(sequence, len != 0 || frame[7] == STREAM_PROBE, ack, Some(now));
+        Some(len)
+    }
+
+    pub fn stalled(&self, now: u64) -> bool { self.lane.stalled(now) }
+
+    pub fn seal_release(&self, control: &mut MemberControl, now: u64, out: &mut [u8]) -> Option<usize> {
+        control.seal_relay_release(self.scope, self.identity.members[usize::from(self.side)], None, now, out)
+    }
+}
+
+impl PairSession {
+    pub fn open_chair_grant(
+        &mut self, control: &mut MemberControl, consent: super::relay::Consent, frame: &[u8],
+    ) -> Option<Box<ChairStream>> {
+        let channel = control.relay_feedback_scope(super::member_control::MemberSide::Member)?;
+        if self.handover_pending() || !control.room_routing() || !self.transport.both_direct()
+            || !self.can_stream_relay(channel.term) || channel.room != self.identity.room
+            || channel.member != self.identity.members[usize::from(self.side)]
+        {
+            return None;
+        }
+        let (sequence, original) = control.open_relay_material(frame)?;
+        let scope = super::relay::Scope::decode(&original[..])?;
+        if !scope.room_routing() || scope.relay != channel.roster.coordinator()
+            || scope.room != channel.room || scope.term != channel.term
+            || scope.endpoints != self.identity.members || !scope.matches(&channel.roster, consent)
+            || self.identity.roster_generation > scope.roster || scope.stamp() <= self.relay_grant
+        {
+            return None;
+        }
+        let key = |base: &[u8]| {
+            let mut key = Zeroizing::new([0; 32]);
+            Hkdf::<Sha256>::new(Some(&scope.nonce), base)
+                .expand(b"multi/v6/room-carried-stream", &mut key[..]).ok()?;
+            Some(key)
+        };
+        let keys = FrameKeys { tx: key(&self.stream.keys.tx[..])?, rx: key(&self.stream.keys.rx[..])? };
+        self.relay_grant = scope.stamp();
+        control.commit_relay_material(sequence);
+        Some(Box::new(ChairStream {
+            scope, identity: self.identity, keys, side: self.side, lane: StreamLane::default(),
+            budget: super::relay::Bytes::default(), last_sent: None, last_probe: None,
+        }))
+    }
+}
+
 impl PairSession {
     pub fn open_relay_grant(
         &mut self, control: &mut MemberControl, consent: super::relay::Consent,
@@ -1318,9 +1505,10 @@ impl PairSession {
         let installed = if let Some(standby) = standby {
             standby.open(control, consent, &payload)?
         } else {
-            super::relay::Installed::decode(
-                &control.relay_roster()?, consent, grant.room, grant.coordinator_generation,
-                grant.member, &payload, None,
+            super::relay::Installed::decode_for(
+                &control.relay_roster()?, consent,
+                (grant.room, grant.coordinator_generation, grant.member),
+                &payload, None, control.room_routing(),
             )?
         };
         let super::relay::Installed::Endpoint(carrier) = installed else { return None };

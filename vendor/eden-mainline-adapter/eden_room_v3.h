@@ -307,6 +307,9 @@ uint32_t eden_room_m2_open_addresses(eden_room_m2_control*, const uint8_t*, size
     eden_room_m2_roster_addresses*);
 size_t eden_room_m2_seal_intro(eden_room_m2_control*, const eden_room_m2_intro_info*,
     const uint8_t secret[32], uint8_t*, size_t);
+/* On a routing-capable admitted control, issue the usual introduction to a
+   member and return the chair's local pair. The ordinary proof exchange and
+   budgets apply. The member opens it with eden_room_m2_open_intro. */
 uint32_t eden_room_m2_open_intro(eden_room_m2_control*, const uint8_t*, size_t, uint64_t now_ms,
     const uint8_t challenge[16], eden_room_m2_intro_info*, eden_room_m2_pair**);
 void eden_room_m2_pair_stop(eden_room_m2_pair*);
@@ -720,6 +723,83 @@ uint32_t eden_room_m3b_relay_report_seal(eden_room_m2_control*, const eden_room_
    The most recent authenticated row is retained until the next ranking slot. */
 uint32_t eden_room_m3b_relay_report_accept(eden_room_m3b_relay_pool*, eden_room_m2_control*,
     const uint8_t report[EDEN_ROOM_M3B_ROUTE_REPORT], uint64_t now);
+#define EDEN_ROOM_M3B_ROUTE_REPORT_V2 108
+#define EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN UINT16_MAX
+#define EDEN_ROOM_M3B_ROUTE_LOSS_UNKNOWN UINT16_MAX
+#define EDEN_ROOM_M3B_ROUTE_REQUEST_DETOUR 1
+#define EDEN_ROOM_M3B_ROUTE_RETURN_DIRECT 2
+typedef struct eden_room_m3b_relay_leg_sample {
+    uint16_t srtt_ms, rttvar_ms, loss_basis_points;
+} eden_room_m3b_relay_leg_sample;
+typedef struct eden_room_m3b_relay_stream_timing {
+    eden_room_m3b_relay_leg_sample leg;
+    uint16_t mean_ack_delay_ms;
+    uint64_t sampled_at_ms;
+} eden_room_m3b_relay_stream_timing;
+/* Note a successful UDP submission of a direct stream frame immediately
+   after send, before sealing another frame on this pair. No sample is
+   recorded for a failed send. This never changes delivery or proof state. */
+uint32_t eden_room_m3b_relay_note_stream_dispatch(eden_room_m2_pair*, const uint8_t* frame,
+    size_t bytes, uint64_t now_ms);
+/* Read live direct-leg timing after processing this turn's gameplay ACKs. */
+uint32_t eden_room_m3b_relay_stream_sample(const eden_room_m2_pair*, uint64_t now_ms,
+    eden_room_m3b_relay_stream_timing* out);
+typedef struct eden_room_m3b_route_evidence {
+    uint64_t roster_generation;
+    uint8_t capable;
+    uint8_t proved[8], stranded[8], forwarding[8];
+} eden_room_m3b_route_evidence;
+typedef struct eden_room_m3b_route_decision {
+    uint32_t action;
+    uint8_t endpoints[2][16];
+    uint8_t relay[16];
+    uint64_t serial;
+} eden_room_m3b_route_decision;
+
+uint32_t eden_room_enable_room_routing(eden_room_v3_handle*);
+uint32_t eden_room_m3b_relay_control_capable(const eden_room_m2_control*);
+/* proved, stranded and forwarding are mutual graph masks in authenticated
+   roster order. A decision does not change any grant or carrier. */
+uint32_t eden_room_m3b_relay_route_step(eden_room_m3b_relay_pool*, const eden_room_m3b_route_evidence*,
+    uint64_t now_ms, eden_room_m3b_route_decision* out);
+/* Revalidate a request from relay_route_step, allocate, then seal the
+   existing grant frame to the remote participants. Prove before switching. */
+uint32_t eden_room_m3b_relay_allocate_room_route(eden_room_m3b_relay_pool*,
+    const eden_room_m3b_route_evidence*, const eden_room_m3b_route_decision*,
+    uint64_t now_ms, eden_room_v3_entropy, void* entropy_context, eden_room_m3b_relay_choice*);
+typedef struct {
+    uint8_t nonce[16], members[2][16];
+} eden_room_m3b_relay_room_grant;
+uint32_t eden_room_m3b_relay_forwarder_install_room(eden_room_m3b_relay_forwarder*, eden_room_m2_control*,
+    const eden_room_m3b_relay_consent*, const uint8_t grant[EDEN_ROOM_M3B_RELAY_GRANT],
+    eden_room_m3b_relay_room_grant* out);
+uint32_t eden_room_m3b_relay_forwarder_clear_room(eden_room_m3b_relay_forwarder*, const uint8_t nonce[16]);
+/* OK if this exact room allocation is still installed, NO_RESULT if absent. */
+uint32_t eden_room_m3b_relay_forwarder_has_room(const eden_room_m3b_relay_forwarder*, const uint8_t nonce[16]);
+/* OK for an authenticated room grant, NO_RESULT for a legacy or transfer grant. */
+uint32_t eden_room_m3b_relay_path_is_room_route(const eden_room_m3b_relay_path*);
+/* Pass the two proved legs in grant member order. All grants on a
+   forwarder share its queues and allowances, after local gameplay. */
+uint32_t eden_room_m3b_relay_forwarder_receive_room(eden_room_m3b_relay_forwarder*, eden_room_m2_pair* leg_a,
+    eden_room_m2_pair* leg_b, const eden_room_m3b_relay_state*, eden_dht_endpoint source,
+    const uint8_t* wire, size_t bytes);
+uint32_t eden_room_m3b_relay_forwarder_stream_room(eden_room_m3b_relay_forwarder*, eden_room_m2_pair* leg_a,
+    eden_room_m2_pair* leg_b, const eden_room_m3b_relay_state*, eden_dht_endpoint source,
+    const uint8_t* wire, size_t bytes, uint64_t now, uint8_t scratch[EDEN_ROOM_M3B_RELAY_FRAME],
+    eden_room_m3b_relay_submit, void* context);
+uint32_t eden_room_m3b_relay_forwarder_dispatch_room(eden_room_m3b_relay_forwarder*, eden_room_m2_pair* leg_a,
+    eden_room_m2_pair* leg_b, const eden_room_m3b_relay_state*, const uint8_t nonce[16], uint64_t now,
+    uint8_t scratch[EDEN_ROOM_M3B_RELAY_FRAME], eden_room_m3b_relay_submit, void* context);
+/* sampled_at_ms is the local time of the newest gameplay observation. Keep
+   already sealed frames in member control order across backpressure. */
+uint32_t eden_room_m3b_relay_report_v2_seal(eden_room_m2_control*, const eden_room_m3b_relay_consent*,
+    const eden_room_m3b_relay_leg_sample legs[8], uint16_t spare_bytes_per_second,
+    uint16_t mean_ack_delay_ms, uint64_t sampled_at_ms, uint64_t now_ms, uint8_t out[EDEN_ROOM_M3B_ROUTE_REPORT_V2]);
+uint32_t eden_room_m3b_relay_observe_local(eden_room_m3b_relay_pool*,
+    const eden_room_m3b_relay_leg_sample legs[8], uint16_t spare_bytes_per_second,
+    uint16_t mean_ack_delay_ms, uint64_t sampled_at_ms, uint64_t now_ms);
+uint32_t eden_room_m3b_relay_report_v2_accept(eden_room_m3b_relay_pool*, eden_room_m2_control*,
+    const uint8_t* frame, size_t length, uint64_t now_ms);
 uint32_t eden_room_m3b_relay_path_release_seal(const eden_room_m3b_relay_path*, eden_room_m2_control*,
     uint64_t now, uint8_t out[EDEN_ROOM_M3B_RELAY_RELEASE]);
 uint32_t eden_room_m3b_relay_forwarder_release_seal(const eden_room_m3b_relay_forwarder*, eden_room_m2_control*,
@@ -774,6 +854,31 @@ uint32_t eden_room_m3b_relay_open(eden_room_m3b_relay_path*, const eden_room_m2_
    allowance declines from holds. On successful open, kind 7 with zero bytes
    is internal feedback. The result's first_sequence and incarnation are the
    authenticated sequence and term. Tick stream_ack on each worker pass. */
+/* A chair grant reuses an admitted room connection. Reliable pair data never
+ * uses this carrier. Empty input to seal requests paced stream feedback.
+ * A successful open with zero bytes is feedback. Buffers may not alias. */
+typedef struct eden_room_m3b_chair_stream eden_room_m3b_chair_stream;
+typedef uint32_t (*eden_room_m3b_chair_submit)(void*, const uint8_t*, size_t);
+eden_room_m3b_chair_stream* eden_room_m3b_chair_grant_open(
+    eden_room_m2_pair*, eden_room_m2_control*, const eden_room_m3b_relay_consent*, const uint8_t[304]);
+void eden_room_m3b_chair_stream_stop(eden_room_m3b_chair_stream*);
+uint32_t eden_room_m3b_chair_stream_nonce(const eden_room_m3b_chair_stream*, uint8_t[16]);
+uint32_t eden_room_m3b_chair_stream_stalled(const eden_room_m3b_chair_stream*, uint64_t);
+uint32_t eden_room_m3b_chair_stream_seal(eden_room_m3b_chair_stream*, eden_room_m2_pair*,
+    const eden_room_m2_control*, const uint8_t*, size_t, uint64_t, uint8_t[1080], size_t*);
+uint32_t eden_room_m3b_chair_stream_open(eden_room_m3b_chair_stream*, eden_room_m2_pair*,
+    const eden_room_m2_control*, const uint8_t*, size_t, uint64_t, uint8_t[1024], size_t*);
+uint32_t eden_room_m3b_chair_stream_forward(eden_room_m3b_relay_pool*,
+    const eden_room_m2_control* sender, const eden_room_m2_control* recipient,
+    const uint8_t*, size_t, uint64_t, eden_room_m3b_chair_submit, void*);
+uint32_t eden_room_m3b_chair_stream_release_seal(
+    const eden_room_m3b_chair_stream*, eden_room_m2_control*, uint64_t, uint8_t[72]);
+/* Open once. Bit 8/9 reports release at the old/room forwarder respectively.
+ * A chair stream is withdrawn only when its grant nonce matches the result. */
+uint32_t eden_room_m3b_relay_release_notice_open_v2(eden_room_m2_control*, const uint8_t[72],
+    const eden_room_m3b_relay_path* const*, size_t, eden_room_m3b_relay_forwarder*,
+    eden_room_m3b_relay_forwarder*, uint32_t*, uint8_t[16]);
+
 uint32_t eden_room_m3b_relay_stream_seal(eden_room_m3b_relay_path*, eden_room_m2_pair*,
     eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, const uint8_t*, size_t, uint64_t now,
     uint8_t frame[1144], eden_room_m3b_relay_output*);

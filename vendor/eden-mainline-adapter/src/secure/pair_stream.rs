@@ -1,4 +1,5 @@
 use super::replay::Replay;
+use super::relay::{RelayStreamSample, route_sample::{ReceiveLoss, RouteSamples, StreamCarrier}};
 use super::timing::{ACK_STRIKES, ACK_WAIT_MS};
 
 #[derive(Default)]
@@ -7,6 +8,8 @@ pub(super) struct StreamState {
     sent: u64,
     pub(super) direct: StreamLane,
     pub(super) relay_active: bool,
+    pub(super) room_detour: bool,
+    incoming_loss: Option<Box<ReceiveLoss>>,
 }
 
 impl StreamState {
@@ -22,8 +25,27 @@ impl StreamState {
         sequence != 0 && self.replay.might_accept(sequence)
     }
 
-    pub(super) fn commit_receive(&mut self, sequence: u64) {
+    pub(super) fn commit_receive(&mut self, sequence: u64, carrier: StreamCarrier, now: Option<u64>) {
+        if let (Some(loss), Some(now)) = (&mut self.incoming_loss, now) {
+            loss.observe(&self.replay, carrier, sequence, now);
+        }
         self.replay.commit(sequence);
+    }
+
+    pub(super) fn enable_route_sampling(&mut self) {
+        self.direct.enable_sampling();
+        self.incoming_loss.get_or_insert_default();
+    }
+
+    pub(super) fn reset_receive_loss(&mut self) {
+        if let Some(loss) = &mut self.incoming_loss {
+            **loss = ReceiveLoss::default();
+        }
+    }
+
+    pub(super) fn sample(&self, now: u64) -> Option<RelayStreamSample> {
+        let loss = self.incoming_loss.as_ref().and_then(|loss| loss.direct_per_mille(now));
+        self.direct.sample(now, loss)
     }
 
     pub(super) fn key_used(&self) -> bool {
@@ -43,14 +65,36 @@ pub(super) struct StreamLane {
     wait_since: Option<u64>,
     last_progress: Option<u64>,
     hold_reported: bool,
+    samples: Option<Box<RouteSamples>>,
 }
 
 impl StreamLane {
+    pub(super) fn enable_sampling(&mut self) {
+        self.samples.get_or_insert_default();
+    }
+
+    pub(super) fn sampling_enabled(&self) -> bool { self.samples.is_some() }
+
+    pub(super) fn note_route_dispatch(&mut self, sequence: u64, now: u64) -> bool {
+        self.samples.as_mut().is_some_and(|samples| samples.note_dispatch(sequence, now))
+    }
+
+    fn sample(&self, now: u64, loss: Option<u16>) -> Option<RelayStreamSample> {
+        self.samples.as_ref()?.live_report(now, loss)
+    }
+
+    pub(super) fn sampled_probe_due(&self, now: u64) -> bool {
+        self.samples.as_ref().is_some_and(|samples| samples.probe_due(now))
+    }
+
     pub(super) fn watermark(&self) -> [u8; 8] {
         self.last_ackable_received.to_be_bytes()
     }
 
     pub(super) fn sent(&mut self, sequence: u64, data: bool, probe: bool, now_ms: u64) {
+        if let Some(samples) = &mut self.samples {
+            samples.sealed(sequence, data || probe, self.last_ackable_received, now_ms);
+        }
         self.announced = self.last_ackable_received;
         if data || probe {
             self.last_ackable_sent = sequence;
@@ -65,10 +109,14 @@ impl StreamLane {
 
     /// Update only after the stream tag has authenticated the header and body.
     pub(super) fn received(&mut self, sequence: u64, ackable: bool, ack: u64, now_ms: Option<u64>) {
-        if ackable {
-            self.last_ackable_received = self.last_ackable_received.max(sequence);
+        if ackable && sequence > self.last_ackable_received {
+            self.last_ackable_received = sequence;
+            if let Some(samples) = &mut self.samples { samples.receive_data(now_ms); }
         }
         if ack > self.peer_ack && ack <= self.last_ackable_sent {
+            if let (Some(samples), Some(at)) = (&mut self.samples, now_ms) {
+                samples.acknowledged(ack, at);
+            }
             self.peer_ack = ack;
             self.sends_without_progress = 0;
             self.wait_since = None;
@@ -87,7 +135,8 @@ impl StreamLane {
 
     /// Report once, when a worker actually uses the hold.
     pub(super) fn enter_hold(&mut self, now_ms: u64) -> Option<bool> {
-        self.holding(now_ms).then(|| !std::mem::replace(&mut self.hold_reported, true))
+        if !self.holding(now_ms) { return None; }
+        Some(!std::mem::replace(&mut self.hold_reported, true))
     }
 
     pub(super) fn holding(&self, now_ms: u64) -> bool {
@@ -106,6 +155,7 @@ impl StreamLane {
         // Keep the replay window and nonce sequence across recovery on the
         // same key. Old feedback cannot keep a new route's wait alive.
         self.restart_wait();
+        if let Some(samples) = &mut self.samples { **samples = RouteSamples::default(); }
         self.announced = self.last_ackable_received;
     }
 

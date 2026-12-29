@@ -9,14 +9,94 @@ use crate::secure::{
     member_control::{MemberControl, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES, RELAY_INTENT_BYTES},
     reachability::Reports,
     roster_limits::MAX_ROOM_MEMBERS,
-    pair_session::{PairSession, PAIR_PAYLOAD_MAX, STREAM_PAYLOAD_MAX},
+    pair_session::{ChairStream, PairSession, PAIR_PAYLOAD_MAX, STREAM_PAYLOAD_MAX},
     relay::{self, AllocationPool, Consent, EndpointPath, FrameClass, MAX_FRAME, MAX_INNER,
         RelayForwarder, RouteOption, Standby, StandbyAssignment, FeedbackStats,
-        RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, RelayHubRtt, ReleaseReceipt, StreamForwardStats},
+        RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, ROUTE_REPORT_V2_BYTES,
+        RelayHubRtt, RelayLegSample, RelayRouteDecision, RelayRouteEvidence, RelayStreamSample, ReleaseReceipt, StreamForwardStats},
 };
 
 fn result(value: bool) -> u32 {
     if value { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_control_capable(control: *const MemberControl) -> u32 {
+    u32::from(unsafe { control.as_ref() }.is_some_and(MemberControl::room_routing))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_route_step(
+    pool: *mut AllocationPool, evidence: *const RelayRouteEvidence, now: u64, out: *mut RelayRouteDecision,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(RelayRouteDecision::default()) };
+    let (Some(pool), Some(evidence)) = (unsafe { pool.as_mut() }, unsafe { evidence.as_ref() })
+        else { return INVALID; };
+    if !pool.relay_route_evidence_valid(evidence) { return INVALID; }
+    let Some(choice) = pool.relay_route_step(evidence, now) else { return NO_RESULT; };
+    unsafe { out.write(choice) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_note_stream_dispatch(
+    pair: *mut PairSession, frame: *const u8, bytes: usize, now: u64,
+) -> u32 {
+    let Some(pair) = (unsafe { pair.as_mut() }) else { return INVALID; };
+    if frame.is_null() || bytes > MAX_FRAME { return INVALID; }
+    result(pair.note_route_stream_dispatch(unsafe { slice::from_raw_parts(frame, bytes) }, now))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_stream_sample(
+    pair: *const PairSession, now: u64, out: *mut RelayStreamSample,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(RelayStreamSample {
+        leg: RelayLegSample::default(), mean_ack_delay_ms: relay::UNKNOWN_ACK_DELAY_MS, sampled_at_ms: 0,
+    }) };
+    let Some(pair) = (unsafe { pair.as_ref() }) else { return INVALID; };
+    let Some(sample) = pair.relay_stream_sample(now) else { return NO_RESULT; };
+    unsafe { out.write(sample) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_report_v2_seal(
+    control: *mut MemberControl, consent: *const Consent, legs: *const [RelayLegSample; MAX_ROOM_MEMBERS],
+    spare: u16, mean_ack_delay_ms: u16, sampled_at: u64, now: u64, out: *mut [u8; ROUTE_REPORT_V2_BYTES],
+) -> u32 {
+    let (Some(control), Some(consent), Some(legs)) = (
+        unsafe { control.as_mut() }, unsafe { consent.as_ref() }, unsafe { legs.as_ref() },
+    ) else { return INVALID; };
+    if out.is_null() { return INVALID; }
+    let mut frame = [0; ROUTE_REPORT_V2_BYTES];
+    if control.seal_route_report_v2(*consent, *legs, spare, mean_ack_delay_ms, sampled_at, now, &mut frame).is_none() {
+        return NO_RESULT;
+    }
+    unsafe { out.write(frame) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_observe_local(
+    pool: *mut AllocationPool, legs: *const [RelayLegSample; MAX_ROOM_MEMBERS], spare: u16,
+    mean_ack_delay_ms: u16, sampled_at: u64, now: u64,
+) -> u32 {
+    let (Some(pool), Some(legs)) = (unsafe { pool.as_mut() }, unsafe { legs.as_ref() })
+        else { return INVALID; };
+    result(pool.observe_local_route_report(*legs, spare, mean_ack_delay_ms, sampled_at, now))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_report_v2_accept(
+    pool: *mut AllocationPool, control: *mut MemberControl, frame: *const u8, length: usize, now: u64,
+) -> u32 {
+    let (Some(pool), Some(control)) = (unsafe { pool.as_mut() }, unsafe { control.as_mut() })
+        else { return INVALID; };
+    if frame.is_null() || length != ROUTE_REPORT_V2_BYTES { return INVALID; }
+    result(pool.accept_route_report_v2(control, unsafe { slice::from_raw_parts(frame, length) }, now))
 }
 
 #[unsafe(no_mangle)]
@@ -124,6 +204,24 @@ pub unsafe extern "C" fn eden_room_m3b_relay_allocate(
     };
     let Some(serial) = serial else { return NO_RESULT; };
     *out = RelayChoice { slot: u32::from(slot), serial };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_allocate_room_route(
+    pool: *mut AllocationPool, evidence: *const RelayRouteEvidence, decision: *const RelayRouteDecision,
+    now: u64, entropy: Option<RandomFill>, context: *mut c_void, out: *mut RelayChoice,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(RelayChoice { slot: 0, serial: 0 }) };
+    let (Some(pool), Some(evidence), Some(decision), Some(entropy)) = (
+        unsafe { pool.as_mut() }, unsafe { evidence.as_ref() }, unsafe { decision.as_ref() }, entropy,
+    ) else { return INVALID; };
+    if !pool.relay_route_evidence_valid(evidence) { return INVALID; }
+    let Some(slot) = pool.allocate_room_route(evidence, *decision, now, &mut random(entropy, context))
+        else { return NO_RESULT; };
+    let Some(serial) = pool.allocation_serial(slot) else { return NO_RESULT; };
+    unsafe { out.write(RelayChoice { slot: u32::from(slot), serial }) };
     OK
 }
 
@@ -334,6 +432,25 @@ pub unsafe extern "C" fn eden_room_m3b_relay_release_notice_open(
     control: *mut MemberControl, frame: *const [u8; RELAY_RELEASE_BYTES],
     paths: *const *const EndpointPath, count: usize, relay: *mut RelayForwarder, matched_paths: *mut u32,
 ) -> u32 {
+    unsafe { open_release_notice(control, frame, paths, count, [relay, ptr::null_mut()], matched_paths, ptr::null_mut()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_release_notice_open_v2(
+    control: *mut MemberControl, frame: *const [u8; RELAY_RELEASE_BYTES],
+    paths: *const *const EndpointPath, count: usize, relay: *mut RelayForwarder, room_relay: *mut RelayForwarder,
+    matched_paths: *mut u32, nonce: *mut [u8; 16],
+) -> u32 {
+    if nonce.is_null() { return INVALID; }
+    unsafe { open_release_notice(control, frame, paths, count, [relay, room_relay], matched_paths, nonce) }
+}
+
+unsafe fn open_release_notice(
+    control: *mut MemberControl, frame: *const [u8; RELAY_RELEASE_BYTES],
+    paths: *const *const EndpointPath, count: usize, relays: [*mut RelayForwarder; 2],
+    matched_paths: *mut u32, nonce: *mut [u8; 16],
+) -> u32 {
+    if !nonce.is_null() { unsafe { nonce.write([0; 16]); } }
     if matched_paths.is_null() { return INVALID; }
     unsafe { matched_paths.write(0) };
     if count > 6 || (count != 0 && paths.is_null()) { return INVALID; }
@@ -347,9 +464,12 @@ pub unsafe extern "C" fn eden_room_m3b_relay_release_notice_open(
             matched |= 1 << index;
         }
     }
-    if unsafe { relay.as_mut() }.is_some_and(|relay| relay.apply_release(released)) {
-        matched |= 1 << 8;
+    for (index, relay) in relays.into_iter().enumerate() {
+        if unsafe { relay.as_mut() }.is_some_and(|relay| relay.apply_release(released)) {
+            matched |= 1 << (8 + index);
+        }
     }
+    if !nonce.is_null() { unsafe { nonce.write(released.nonce()); } }
     unsafe { matched_paths.write(matched) };
     OK
 }
@@ -602,6 +722,103 @@ pub unsafe extern "C" fn eden_room_m3b_relay_stream_open(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_chair_grant_open(
+    pair: *mut PairSession, control: *mut MemberControl, consent: *const Consent,
+    frame: *const [u8; RELAY_GRANT_BYTES],
+) -> *mut ChairStream {
+    let (Some(pair), Some(control), Some(consent), Some(frame)) = (
+        unsafe { pair.as_mut() }, unsafe { control.as_mut() },
+        unsafe { consent.as_ref() }, unsafe { frame.as_ref() },
+    ) else { return ptr::null_mut(); };
+    pair.open_chair_grant(control, *consent, frame).map_or(ptr::null_mut(), Box::into_raw)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_chair_stream_stop(path: *mut ChairStream) {
+    if !path.is_null() { drop(unsafe { Box::from_raw(path) }); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_chair_stream_nonce(path: *const ChairStream, out: *mut [u8; 16]) -> u32 {
+    if out.is_null() { return INVALID; }
+    let path = unsafe { path.as_ref() };
+    unsafe { out.write(path.map_or([0; 16], ChairStream::grant_nonce)); }
+    if path.is_some() { OK } else { INVALID }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_chair_stream_stalled(path: *const ChairStream, now: u64) -> u32 {
+    u32::from(unsafe { path.as_ref() }.is_some_and(|path| path.stalled(now)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_chair_stream_seal(
+    path: *mut ChairStream, pair: *mut PairSession, control: *const MemberControl,
+    packet: *const u8, size: usize, now: u64, frame: *mut [u8; MAX_INNER], written: *mut usize,
+) -> u32 {
+    if written.is_null() { return INVALID; }
+    unsafe { written.write(0); }
+    if size > STREAM_PAYLOAD_MAX || packet.is_null() && size != 0 { return INVALID; }
+    let (Some(path), Some(pair), Some(control), Some(frame)) = (
+        unsafe { path.as_mut() }, unsafe { pair.as_mut() },
+        unsafe { control.as_ref() }, unsafe { frame.as_mut() },
+    ) else { return INVALID; };
+    let packet = if size == 0 { &[] } else { unsafe { slice::from_raw_parts(packet, size) } };
+    let Some(wire_size) = path.seal(pair, control, packet, now, frame) else { return NO_RESULT; };
+    unsafe { written.write(wire_size); }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_chair_stream_open(
+    path: *mut ChairStream, pair: *mut PairSession, control: *const MemberControl,
+    frame: *const u8, size: usize, now: u64, plain: *mut [u8; PAIR_PAYLOAD_MAX], written: *mut usize,
+) -> u32 {
+    if written.is_null() { return INVALID; }
+    unsafe { written.write(0); }
+    if frame.is_null() || size > MAX_INNER { return INVALID; }
+    let (Some(path), Some(pair), Some(control), Some(plain)) = (
+        unsafe { path.as_mut() }, unsafe { pair.as_mut() },
+        unsafe { control.as_ref() }, unsafe { plain.as_mut() },
+    ) else { return INVALID; };
+    let frame = unsafe { slice::from_raw_parts(frame, size) };
+    let Some(payload) = path.open(pair, control, frame, now, plain) else { return NO_RESULT; };
+    unsafe { written.write(payload); }
+    OK
+}
+
+type ChairSubmit = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> u32;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_chair_stream_forward(
+    pool: *mut AllocationPool, sender: *const MemberControl, recipient: *const MemberControl,
+    frame: *const u8, size: usize, now: u64, submit: Option<ChairSubmit>, context: *mut c_void,
+) -> u32 {
+    if frame.is_null() || size > MAX_INNER { return INVALID; }
+    let (Some(pool), Some(sender), Some(recipient), Some(submit)) = (
+        unsafe { pool.as_mut() }, unsafe { sender.as_ref() }, unsafe { recipient.as_ref() }, submit,
+    ) else { return INVALID; };
+    let frame = unsafe { slice::from_raw_parts(frame, size) };
+    result(pool.forward_chair_stream(sender, recipient, frame, now, |sealed| {
+        (unsafe { submit(context, sealed.as_ptr(), sealed.len()) }) == 1
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_chair_stream_release_seal(
+    path: *const ChairStream, control: *mut MemberControl, now: u64, out: *mut [u8; RELAY_RELEASE_BYTES],
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write([0; RELAY_RELEASE_BYTES]); }
+    let (Some(path), Some(control)) = (unsafe { path.as_ref() }, unsafe { control.as_mut() })
+        else { return INVALID; };
+    let mut frame = [0; RELAY_RELEASE_BYTES];
+    if path.seal_release(control, now, &mut frame).is_none() { return NO_RESULT; }
+    unsafe { out.write(frame); }
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_stream_budget_dropped(path: *const EndpointPath) -> u64 {
     unsafe { path.as_ref() }.map_or(0, EndpointPath::stream_budget_dropped)
 }
@@ -705,6 +922,103 @@ pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_stream(
     let (Some(a), Some(b)) = (leg_a.relay_leg(), leg_b.relay_leg()) else { return NO_RESULT; };
     let wire = unsafe { slice::from_raw_parts(wire, bytes) };
     result(relay.forward_stream((&state.0, state.1), [a, b], (source.into(), wire), now, frame, |endpoint, frame| {
+        (unsafe { submit(context, endpoint.into(), frame.as_ptr(), frame.len()) }) == 1
+    }).is_some())
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct RoomRelayGrant {
+    nonce: [u8; 16],
+    members: [[u8; 16]; 2],
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_install_room(
+    relay: *mut RelayForwarder, control: *mut MemberControl, consent: *const Consent,
+    frame: *const [u8; RELAY_GRANT_BYTES], out: *mut RoomRelayGrant,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(RoomRelayGrant::default()) };
+    let (Some(relay), Some(control), Some(consent), Some(frame)) = (
+        unsafe { relay.as_mut() }, unsafe { control.as_mut() }, unsafe { consent.as_ref() },
+        unsafe { frame.as_ref() },
+    ) else { return INVALID; };
+    let Some(nonce) = relay.install_room_grant(control, *consent, frame) else { return NO_RESULT; };
+    let Some(members) = relay.room_grant_members(nonce) else { return NO_RESULT; };
+    unsafe { out.write(RoomRelayGrant { nonce, members }) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_has_room(
+    relay: *const RelayForwarder, nonce: *const [u8; 16],
+) -> u32 {
+    let (Some(relay), Some(nonce)) = (unsafe { relay.as_ref() }, unsafe { nonce.as_ref() })
+        else { return INVALID; };
+    result(relay.room_grant_members(*nonce).is_some())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_path_is_room_route(path: *const EndpointPath) -> u32 {
+    let Some(path) = (unsafe { path.as_ref() }) else { return INVALID; };
+    result(path.is_room_route())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_clear_room(
+    relay: *mut RelayForwarder, nonce: *const [u8; 16],
+) -> u32 {
+    let (Some(relay), Some(nonce)) = (unsafe { relay.as_mut() }, unsafe { nonce.as_ref() })
+        else { return INVALID; };
+    result(relay.clear_room_grant(*nonce))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_receive_room(
+    relay: *mut RelayForwarder, leg_a: *mut PairSession, leg_b: *mut PairSession, state: *const RelayState,
+    source: Endpoint, frame: *const u8, bytes: usize,
+) -> u32 {
+    if frame.is_null() || bytes > MAX_FRAME || leg_a == leg_b { return INVALID; }
+    let (Some(relay), Some(leg_a), Some(leg_b), Some(state)) = (
+        unsafe { relay.as_mut() }, unsafe { leg_a.as_mut() }, unsafe { leg_b.as_mut() },
+        unsafe { state.as_ref().and_then(|state| state.open()) },
+    ) else { return INVALID; };
+    let (Some(a), Some(b)) = (leg_a.relay_leg(), leg_b.relay_leg()) else { return NO_RESULT; };
+    result(relay.receive_room((&state.0, state.1), [a, b], source.into(), unsafe { slice::from_raw_parts(frame, bytes) }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_stream_room(
+    relay: *mut RelayForwarder, leg_a: *mut PairSession, leg_b: *mut PairSession, state: *const RelayState,
+    source: Endpoint, wire: *const u8, bytes: usize, now: u64, frame: *mut [u8; MAX_FRAME],
+    submit: Option<RelaySubmit>, context: *mut c_void,
+) -> u32 {
+    if wire.is_null() || bytes > MAX_FRAME || leg_a == leg_b { return INVALID; }
+    let (Some(relay), Some(leg_a), Some(leg_b), Some(state), Some(frame), Some(submit)) = (
+        unsafe { relay.as_mut() }, unsafe { leg_a.as_mut() }, unsafe { leg_b.as_mut() },
+        unsafe { state.as_ref().and_then(|state| state.open()) }, unsafe { frame.as_mut() }, submit,
+    ) else { return INVALID; };
+    let (Some(a), Some(b)) = (leg_a.relay_leg(), leg_b.relay_leg()) else { return NO_RESULT; };
+    let wire = unsafe { slice::from_raw_parts(wire, bytes) };
+    result(relay.forward_room_stream((&state.0, state.1), [a, b], (source.into(), wire), now, frame, |endpoint, frame| {
+        (unsafe { submit(context, endpoint.into(), frame.as_ptr(), frame.len()) }) == 1
+    }).is_some())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_dispatch_room(
+    relay: *mut RelayForwarder, leg_a: *mut PairSession, leg_b: *mut PairSession, state: *const RelayState,
+    nonce: *const [u8; 16], now: u64, frame: *mut [u8; MAX_FRAME], submit: Option<RelaySubmit>, context: *mut c_void,
+) -> u32 {
+    if leg_a == leg_b { return INVALID; }
+    let (Some(relay), Some(leg_a), Some(leg_b), Some(state), Some(nonce), Some(frame), Some(submit)) = (
+        unsafe { relay.as_mut() }, unsafe { leg_a.as_mut() }, unsafe { leg_b.as_mut() },
+        unsafe { state.as_ref().and_then(|state| state.open()) }, unsafe { nonce.as_ref() },
+        unsafe { frame.as_mut() }, submit,
+    ) else { return INVALID; };
+    let (Some(a), Some(b)) = (leg_a.relay_leg(), leg_b.relay_leg()) else { return NO_RESULT; };
+    result(relay.dispatch_room(*nonce, (&state.0, state.1), [a, b], now, frame, |endpoint, frame| {
         (unsafe { submit(context, endpoint.into(), frame.as_ptr(), frame.len()) }) == 1
     }).is_some())
 }

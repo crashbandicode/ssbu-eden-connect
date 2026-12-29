@@ -34,7 +34,7 @@ fn offer_with_report(
     route: u8, group: JoinGroup, now: u64, local_report: bool,
 ) -> Visit {
     let source = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, route), 10_001);
-    let mut guest = Guest::for_attempt(INCUMBENT, keys, CURRENT, now, group, entropy, local_report)
+    let mut guest = Guest::for_attempt(INCUMBENT, keys, CURRENT, now, group, entropy, u32::from(local_report) * super::super::wire::LOCAL_ENDPOINT_REPORT)
         .unwrap();
     let hello = outbound(&mut guest, now);
     let nonce = Frame::parse(&hello).unwrap().context.guest;

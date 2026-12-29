@@ -73,6 +73,7 @@ pub struct Authenticated {
     pub(crate) grant: Option<Box<(Grant, AttachProof)>>,
     member_control_taken: bool,
     local_endpoint_report: bool,
+    room_routing: bool,
     pending_control: Option<Box<MemberControl>>,
 }
 
@@ -81,7 +82,13 @@ impl Authenticated {
         Self {
             peer, key, grant: None, member_control_taken: false, local_endpoint_report,
             pending_control: None,
+            room_routing: false,
         }
+    }
+
+    pub(super) fn with_room_routing(mut self, enabled: bool) -> Self {
+        self.room_routing = enabled;
+        self
     }
 
     pub fn expects_local_endpoint_report(&self) -> bool {
@@ -98,7 +105,8 @@ impl Authenticated {
         }
         let grant = *self.grant()?;
         let control = self.pending_control.get_or_insert_with(|| Box::new(
-            MemberControl::new(grant, &self.key, MemberSide::Member).with_local_endpoint_report(true),
+            MemberControl::new(grant, &self.key, MemberSide::Member)
+                .with_local_endpoint_report(true).with_room_routing(self.room_routing),
         ));
         control.seal_local_endpoint(endpoint)
     }
@@ -121,7 +129,7 @@ impl Authenticated {
             return None;
         }
         Some(self.pending_control.take().unwrap_or_else(|| Box::new(
-            MemberControl::new(grant, &self.key, MemberSide::Member),
+            MemberControl::new(grant, &self.key, MemberSide::Member).with_room_routing(self.room_routing),
         )))
     }
 
@@ -179,6 +187,7 @@ pub struct Host {
     duplicate_join_groups: u32,
     room_full: Option<RoomFullCounts>,
     local_endpoint_reports: bool,
+    room_routing: bool,
 }
 
 impl Host {
@@ -233,6 +242,7 @@ impl Host {
             duplicate_join_groups: 0,
             room_full: None,
             local_endpoint_reports: false,
+            room_routing: false,
         })
     }
 
@@ -419,6 +429,9 @@ impl Host {
                 context.host = nonce(entropy)?;
                 let capacity = self.seats.as_ref().map_or(0, |seats| seats.counts().capacity);
                 context.host_offer = CAPABILITIES | (u32::from(capacity) << 16);
+                if capacity != 0 && self.room_routing {
+                    context.host_offer |= context.guest_offer & super::wire::ROOM_ROUTING;
+                }
                 if capacity != 0 && self.local_endpoint_reports {
                     context.host_offer |= context.guest_offer & super::wire::LOCAL_ENDPOINT_REPORT;
                 }
@@ -629,7 +642,8 @@ impl Host {
             if credential.is_some() {
                 member_control = Some(Box::new(
                     MemberControl::new(grant, &key, MemberSide::Coordinator)
-                        .with_local_endpoint_report(id.context.local_endpoint_report()),
+                        .with_local_endpoint_report(id.context.local_endpoint_report())
+                        .with_room_routing(id.context.room_routing()),
                 ));
             }
             decision = Some(wire);
@@ -711,6 +725,10 @@ impl Host {
         join_fields: &[u8], proof: &[u8; 32],
     ) -> bool {
         self.verify_attach_with_local_endpoint(seat, peer, now, challenge, (join_fields, 0), proof).is_some()
+    }
+
+    pub(super) fn enable_room_routing(&mut self) {
+        self.room_routing = true;
     }
 
     pub(super) fn enable_local_endpoint_reports(&mut self) {

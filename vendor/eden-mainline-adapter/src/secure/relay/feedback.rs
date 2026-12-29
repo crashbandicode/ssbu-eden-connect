@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 
 use super::{AllocationPool, EndpointPath, FORWARD_LIMIT, MemberControl, MemberId, RelayForwarder, RouteOption, Scope};
+use super::route_sample::UNKNOWN_LOSS;
 use crate::secure::member_control::{CONTROL_OVERHEAD, MemberSide};
 use crate::secure::roster_limits::MAX_ROOM_MEMBERS;
 
@@ -82,6 +83,130 @@ impl RouteReport {
     }
 }
 
+/// The extended admitted route report carries one delay-corrected gameplay
+/// sample per authenticated roster slot. A zero RTT is an absent sample.
+pub(in crate::secure) const ROUTE_REPORT_V2_BODY: usize = 28 + 6 * MAX_ROOM_MEMBERS;
+pub const ROUTE_REPORT_V2_BYTES: usize = ROUTE_REPORT_V2_BODY + CONTROL_OVERHEAD;
+const BASIS_POINTS: u16 = 10_000;
+pub const UNKNOWN_ACK_DELAY_MS: u16 = u16::MAX;
+const MAX_ACK_DELAY_MS: u16 = 100;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct RelayLegSample {
+    pub srtt_ms: u16,
+    pub rttvar_ms: u16,
+    pub loss_basis_points: u16,
+}
+
+impl RelayLegSample {
+    fn valid(self) -> bool {
+        (self.loss_basis_points == UNKNOWN_LOSS
+            || self.loss_basis_points <= BASIS_POINTS && self.loss_basis_points.is_multiple_of(10))
+            && (self.srtt_ms != 0 || self.rttvar_ms == 0)
+    }
+
+    pub(super) fn high_loss(self) -> bool {
+        const LOSS_CEILING_BASIS_POINTS: u16 = 100;
+        self.loss_basis_points != UNKNOWN_LOSS && self.loss_basis_points > LOSS_CEILING_BASIS_POINTS
+    }
+
+    pub(in crate::secure) fn cost(self, receiver_delay_ms: u16) -> Option<u32> {
+        if receiver_delay_ms > MAX_ACK_DELAY_MS || self.srtt_ms == 0 {
+            return None;
+        }
+        let transit = self.srtt_ms.checked_sub(receiver_delay_ms)?.max(1);
+        Some(u32::from(transit) + 2 * u32::from(self.rttvar_ms))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::secure) struct RouteReportV2 {
+    pub term: u64,
+    pub roster: u64,
+    pub revision: u64,
+    pub spare: u16,
+    pub legs: [RelayLegSample; MAX_ROOM_MEMBERS],
+    pub mean_ack_delay_ms: u16,
+}
+
+impl RouteReportV2 {
+    pub fn encode(self) -> [u8; ROUTE_REPORT_V2_BODY] {
+        let mut out = [0; ROUTE_REPORT_V2_BODY];
+        out[..8].copy_from_slice(&self.term.to_be_bytes());
+        out[8..16].copy_from_slice(&self.roster.to_be_bytes());
+        out[16..24].copy_from_slice(&self.revision.to_be_bytes());
+        out[24..26].copy_from_slice(&self.spare.to_be_bytes());
+        let delay_offset = ROUTE_REPORT_V2_BODY - 2;
+        out[delay_offset..].copy_from_slice(&self.mean_ack_delay_ms.to_be_bytes());
+        let (slots, _) = out[26..delay_offset].as_chunks_mut::<6>();
+        for (slot, sample) in slots.iter_mut().zip(self.legs) {
+            slot[..2].copy_from_slice(&sample.srtt_ms.to_be_bytes());
+            slot[2..4].copy_from_slice(&sample.rttvar_ms.to_be_bytes());
+            slot[4..].copy_from_slice(&sample.loss_basis_points.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn decode(body: [u8; ROUTE_REPORT_V2_BODY]) -> Self {
+        let delay_offset = ROUTE_REPORT_V2_BODY - 2;
+        let (slots, _) = body[26..delay_offset].as_chunks::<6>();
+        let legs = std::array::from_fn(|index| {
+            let [rtt_hi, rtt_lo, var_hi, var_lo, loss_hi, loss_lo] = slots[index];
+            RelayLegSample {
+                srtt_ms: u16::from_be_bytes([rtt_hi, rtt_lo]),
+                rttvar_ms: u16::from_be_bytes([var_hi, var_lo]),
+                loss_basis_points: u16::from_be_bytes([loss_hi, loss_lo]),
+            }
+        });
+        Self {
+            term: word(&body[..8]),
+            roster: word(&body[8..16]),
+            revision: word(&body[16..24]),
+            spare: u16::from_be_bytes([body[24], body[25]]),
+            legs,
+            mean_ack_delay_ms: u16::from_be_bytes([body[delay_offset], body[delay_offset + 1]]),
+        }
+    }
+
+    pub fn valid_legs(self, own: usize, members: usize) -> bool {
+        own < members && members <= MAX_ROOM_MEMBERS
+            && self.spare <= FORWARD_LIMIT
+            && self.legs[own] == RelayLegSample::default()
+            && self.legs[..members].iter().copied().all(RelayLegSample::valid)
+            && self.legs[members..].iter().all(|leg| *leg == RelayLegSample::default())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_report_keeps_legacy_scope_and_has_fixed_big_endian_slots() {
+    let mut report = RouteReportV2 {
+        term: 1, roster: 2, revision: 3, spare: 1_024,
+        legs: [RelayLegSample::default(); MAX_ROOM_MEMBERS],
+        mean_ack_delay_ms: 23,
+    };
+    report.legs[2] = RelayLegSample { srtt_ms: 50, rttvar_ms: 8, loss_basis_points: 100 };
+    assert_eq!(ROUTE_REPORT_V2_BYTES, 108);
+    let wire = report.encode();
+    assert_eq!(wire[..26], RouteReport {
+        term: 1, roster: 2, revision: 3, spare: 1_024, rtt: [0; MAX_ROOM_MEMBERS],
+    }.encode()[..26]);
+    assert_eq!(wire[38..44], [0, 50, 0, 8, 0, 100]);
+    assert_eq!(RouteReportV2::decode(wire), report);
+    assert!(report.valid_legs(1, 4));
+    assert!(!report.valid_legs(2, 4));
+    assert!(!report.valid_legs(1, 2));
+    assert_eq!(wire[74..], [0, 23]);
+    assert_eq!(report.legs[2].cost(23), Some(43));
+    assert_eq!(report.legs[2].cost(UNKNOWN_ACK_DELAY_MS), None);
+    report.legs[2].loss_basis_points += 10;
+    assert!(report.legs[2].high_loss());
+    report.legs[2].loss_basis_points = UNKNOWN_LOSS;
+    assert!(!report.legs[2].high_loss());
+    assert_eq!(report.encode()[42..44], [0xff; 2]);
+}
+
 fn word(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(bytes.try_into().expect("control word width"))
 }
@@ -112,6 +237,8 @@ pub struct ReleaseKey {
 }
 
 impl ReleaseKey {
+    pub fn nonce(self) -> [u8; 16] { self.nonce }
+
     pub(in crate::secure) fn from_scope(scope: Scope) -> Self {
         Self { term: scope.term, roster: scope.roster, serial: scope.serial, nonce: scope.nonce }
     }
@@ -186,10 +313,25 @@ pub struct FeedbackStats {
 struct Source {
     report: Option<(u64, RouteReport)>,
     pending_report: Option<RouteReport>,
+    report_v2: Option<(u64, RouteReportV2)>,
+    pending_report_v2: Option<RouteReportV2>,
     releases: ReleaseWindow,
 }
 
 impl Source {
+    fn promote_report_v2(&mut self, now: u64) {
+        let Some((last, _)) = self.report_v2 else { return; };
+        let due = last.saturating_add(MIN_INTERVAL_MS);
+        if now < due { return; }
+        if let Some(row) = self.pending_report_v2.take() { self.report_v2 = Some((due, row)); }
+    }
+
+    fn effective_report_v2(&self, now: u64) -> Option<(u64, RouteReportV2)> {
+        let (stamp, row) = self.report_v2?;
+        if now < stamp { return None; }
+        let due = stamp.saturating_add(MIN_INTERVAL_MS);
+        Some(self.pending_report_v2.filter(|_| now >= due).map_or((stamp, row), |row| (due, row)))
+    }
     fn promote_report(&mut self, now: u64) {
         let Some((last, _)) = self.report else { return };
         let due = last.saturating_add(MIN_INTERVAL_MS);
@@ -221,6 +363,7 @@ impl AllocationPool {
     /// Collect a member's own advisory row. The caller independently qualifies
     /// both direct legs before including a candidate in allocation options.
     pub fn accept_route_report(&mut self, control: &mut MemberControl, frame: &[u8], now: u64) -> bool {
+        if control.room_routing() { return false; }
         let Some(channel) = control.relay_feedback_scope(MemberSide::Coordinator) else { return false };
         if (channel.room, channel.term, channel.roster) != (self.room, self.term, self.roster) {
             return false;
@@ -248,6 +391,71 @@ impl AllocationPool {
         }
         source.report = Some((now, row));
         true
+    }
+
+    /// Open a v2 report only on this pool's negotiated, admitted control.
+    pub fn accept_route_report_v2(&mut self, control: &mut MemberControl, frame: &[u8], now: u64) -> bool {
+        if !control.room_routing() { return false; }
+        let Some(channel) = control.relay_feedback_scope(MemberSide::Coordinator) else { return false; };
+        if (channel.room, channel.term, channel.roster) != (self.room, self.term, self.roster) {
+            return false;
+        }
+        let Some(body) = control.open_relay_feedback::<ROUTE_REPORT_V2_BODY>(frame, ROUTE_REPORT_KIND) else {
+            return false;
+        };
+        let row = RouteReportV2::decode(body);
+        let Ok(index) = self.roster.members().binary_search(&channel.member) else { return false; };
+        if (row.term, row.roster, row.revision) != (self.term, self.roster.generation(), self.consent.revision)
+            || !row.valid_legs(index, self.roster.members().len())
+        {
+            return false;
+        }
+        self.store_route_row(index, row, now)
+    }
+
+    /// Record the coordinator's existing admitted-transport measurements.
+    /// Their round trips use the transport's reliable acknowledgements.
+    pub fn observe_local_route_report(
+        &mut self, legs: [RelayLegSample; MAX_ROOM_MEMBERS], spare: u16,
+        mean_ack_delay_ms: u16, sampled_at_ms: u64, now: u64,
+    ) -> bool {
+        let members = self.roster.members();
+        let Ok(index) = members.binary_search(&self.roster.coordinator()) else { return false; };
+        if !now.checked_sub(sampled_at_ms).is_some_and(|age| age <= MIN_INTERVAL_MS) {
+            return false;
+        }
+        let row = RouteReportV2 {
+            term: self.term, roster: self.roster.generation(), revision: self.consent.revision,
+            spare, legs, mean_ack_delay_ms,
+        };
+        row.valid_legs(index, members.len()) && self.store_route_row(index, row, now)
+    }
+
+    fn store_route_row(&mut self, index: usize, row: RouteReportV2, now: u64) -> bool {
+        let state = self.feedback.get_or_insert_with(Feedback::boxed);
+        let source = &mut state.sources[index];
+        source.promote_report_v2(now);
+        if source.report_v2.is_some_and(|(last, _)| now < last.saturating_add(MIN_INTERVAL_MS)) {
+            source.pending_report_v2 = Some(row);
+            state.stats.report_throttled = state.stats.report_throttled.saturating_add(1);
+            return false;
+        }
+        source.report_v2 = Some((now, row));
+        true
+    }
+
+    pub(super) fn current_route_row(&self, index: usize, now: u64) -> Option<(u64, RouteReportV2)> {
+        let (stamp, row) = self.feedback.as_ref()?.sources.get(index)?.effective_report_v2(now)?;
+        (row.revision == self.consent.revision).then_some((stamp, row))
+    }
+
+    pub(super) fn sampled_route_row(&self, index: usize, now: u64) -> Option<(u64, RouteReportV2)> {
+        self.route_row_within(index, now, MIN_INTERVAL_MS)
+    }
+
+    pub(super) fn route_row_within(&self, index: usize, now: u64, window: u64) -> Option<(u64, RouteReportV2)> {
+        let (stamp, row) = self.current_route_row(index, now)?;
+        (now.checked_sub(stamp)? <= window).then_some((stamp, row))
     }
 
     pub(super) fn choose_reported(
@@ -374,7 +582,9 @@ impl RelayForwarder {
             self.clear_standby();
             return true;
         }
-        false
+        let nonce = self.room_routes.iter().flatten().find(|carrier| key.matches(carrier.scope))
+            .map(|carrier| carrier.scope.nonce);
+        nonce.is_some_and(|nonce| self.clear_room_grant(nonce))
     }
 }
 
@@ -402,6 +612,10 @@ mod tests {
     }
 
     fn fixture(capacity: u8) -> (AllocationPool, Vec<Controls>, Arc<Mutex<ActiveMembers>>) {
+        fixture_with_routing(capacity, false)
+    }
+
+    fn fixture_with_routing(capacity: u8, routing: bool) -> (AllocationPool, Vec<Controls>, Arc<Mutex<ActiveMembers>>) {
         let mut members = [CHAIR, A, B, C, D, [0; 16], [0; 16], [0; 16]];
         if capacity == 4 { members[4] = [0; 16]; }
         let roster = Roster::new(4, CHAIR, members).unwrap();
@@ -418,8 +632,10 @@ mod tests {
                 capacity, transfer_policy: Default::default(),
             };
             let exporter = [member[0]; 32];
-            let mut hub = MemberControl::new(grant, &exporter, MemberSide::Coordinator);
-            let mut guest = MemberControl::new(grant, &exporter, MemberSide::Member);
+            let mut hub = MemberControl::new(grant, &exporter, MemberSide::Coordinator)
+                .with_room_routing(routing);
+            let mut guest = MemberControl::new(grant, &exporter, MemberSide::Member)
+                .with_room_routing(routing);
             hub.bind(seat(member), &active);
             synchronize(&mut hub, &mut guest, roster);
             controls.push(Controls { hub, guest });
@@ -427,52 +643,198 @@ mod tests {
         (AllocationPool::new(roster, ROOM, 1, capacity).unwrap(), controls, active)
     }
 
-    fn synchronize(hub: &mut MemberControl, guest: &mut MemberControl, roster: Roster) {
-        let mut wire = [0; 256];
-        let size = hub.seal_roster(roster, &mut wire).unwrap();
-        assert_eq!(guest.open_roster(&wire[..size]), Some(roster));
+    #[test]
+    fn delay_normalized_route_reports_choose_a_proved_detour_after_three_windows() {
+        use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let evidence = RelayRouteEvidence {
+            roster_generation: 4, capable: 0b1111,
+            ..RelayRouteEvidence::default()
+        };
+        let delay = [0, 12, 47, 18];
+        let path = [[0, 0, 0, 0], [0, 0, 90, 10], [0, 90, 0, 12], [0, 10, 12, 0]];
+        for window in 0..3 {
+            let now = window * MIN_INTERVAL_MS;
+            for (index, control) in controls.iter_mut().enumerate() {
+                let own = index + 1;
+                let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                for (other, &rtt) in path[own].iter().enumerate() {
+                    if rtt != 0 { legs[other].srtt_ms = rtt + delay[other]; }
+                }
+                let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+                assert_eq!(control.guest.seal_route_report_v2(
+                    pool.consent(), legs, 2_048, delay[own], now, now, &mut wire,
+                ), Some(wire.len()));
+                assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+                assert!(!pool.accept_route_report_v2(&mut control.hub, &wire, now));
+            }
+            let decision = pool.relay_route_step(&evidence, now);
+            if window < 2 { assert_eq!(decision, None); } else {
+                let decision = decision.unwrap();
+                assert_eq!((decision.action, decision.endpoints, decision.relay), (ROUTE_REQUEST_DETOUR, ENDPOINTS, C));
+            }
+        }
+        let mut stranded = evidence;
+        stranded.stranded[1] = 1 << 2;
+        stranded.stranded[2] = 1 << 1;
+        let current = 2 * MIN_INTERVAL_MS;
+        assert_eq!(pool.relay_route_step(&stranded, current), None);
+        stranded.proved[1] = 1 << 3;
+        stranded.proved[2] = 1 << 3;
+        stranded.proved[3] = (1 << 1) | (1 << 2);
+        assert_eq!(pool.relay_route_step(&stranded, current).unwrap().relay, C);
+        assert!(pool.relay_route_step(&stranded, current + MIN_INTERVAL_MS + 1).is_none());
     }
 
-    fn permit(pool: &mut AllocationPool, controls: &mut Controls, allow: bool) {
-        let mut wire = [0; 64];
-        let size = controls.guest.seal_relay_intent(allow, &mut wire).unwrap();
-        assert_eq!(pool.record_intent(controls.hub.open_relay_intent(&wire[..size]).unwrap()), Some(true));
+    #[test]
+    fn chair_detour_ranks_existing_room_links_without_new_proofs() {
+        use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
+        for (chair_loss, both_legs, expected) in [
+            (0, true, true),
+            (50, true, true),
+            (110, true, false),
+            (0, false, false),
+        ] {
+            let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+            let evidence = RelayRouteEvidence {
+                roster_generation: 4, capable: 0b0111, ..RelayRouteEvidence::default()
+            };
+            for round in 0..3 {
+                let now = round * MIN_INTERVAL_MS;
+                let mut chair_legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                chair_legs[1] = RelayLegSample {
+                    srtt_ms: 15, loss_basis_points: chair_loss, ..RelayLegSample::default()
+                };
+                if both_legs {
+                    chair_legs[2].srtt_ms = 15;
+                }
+                assert!(pool.observe_local_route_report(chair_legs, 2_048, 0, now, now));
+                for (reporter, remote) in [(0, 2), (1, 1)] {
+                    let control = &mut controls[reporter];
+                    let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                    legs[remote].srtt_ms = 90;
+                    let mut sealed = [0; ROUTE_REPORT_V2_BYTES];
+                    assert_eq!(control.guest.seal_route_report_v2(
+                        pool.consent(), legs, 2_048, 0, now, now, &mut sealed,
+                    ), Some(sealed.len()));
+                    assert!(pool.accept_route_report_v2(&mut control.hub, &sealed, now));
+                }
+                let decision = pool.relay_route_step(&evidence, now);
+                if round == 2 && expected {
+                    let decision = decision.unwrap();
+                    assert_eq!((decision.action, decision.endpoints, decision.relay),
+                               (ROUTE_REQUEST_DETOUR, ENDPOINTS, CHAIR));
+                    assert!(pool.allocate_room_route(&evidence, decision, now, &mut entropy).is_some());
+                } else {
+                    assert_eq!(decision, None);
+                }
+            }
+        }
     }
 
-    fn consent(pool: &AllocationPool, controls: &mut Controls) -> super::super::Consent {
-        let mut wire = [0; 64];
-        let size = controls.hub.seal_relay_consent(pool.consent(), &mut wire).unwrap();
-        controls.guest.open_relay_consent(&wire[..size]).unwrap()
+    #[test]
+    fn chair_carried_stream_is_pair_sealed_and_bound_to_current_grant() {
+        use crate::secure::{pair_session::PairPacket, pairs::Transport, relay::MAX_INNER};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let (mut pool, mut peers, _active) = fixture_with_routing(4, true);
+        let [a, b, other] = peers.as_mut_slice() else { panic!("fixture seats") };
+        let live = Arc::new(());
+        let id = PairIdentity {
+            room: ROOM, pair: [7; 16], coordinator_generation: 1,
+            roster_generation: pool.roster.generation(), members: ENDPOINTS,
+        };
+        let [mut a_pair, mut b_pair] = ENDPOINTS.map(|member| PairSession::new(
+            id, member, &[7; 32], member, 1_000, 1_000, Arc::downgrade(&live),
+        ).unwrap());
+        let [a_addr, b_addr] = [1, 2].map(|part|
+            SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, part), 20_000));
+        let ping = a_pair.probe(1).unwrap();
+        let answer = b_pair.receive_probe(a_addr, &ping, 2).unwrap().reply.unwrap();
+        let confirm = a_pair.receive_probe(b_addr, &answer, 3).unwrap().reply.unwrap();
+        let done = b_pair.receive_probe(a_addr, &confirm, 4).unwrap().reply.unwrap();
+        a_pair.receive_probe(b_addr, &done, 5).unwrap();
+        let cutover = |sender: &mut PairSession, receiver: &mut PairSession| {
+            let mut frame = [0; 128];
+            let mut plain = [0; 64];
+            let size = sender.offer_direct(&mut frame).unwrap();
+            let Some(PairPacket::AcceptedOffer(offer)) =
+                receiver.open(Transport::Hub, &frame[..size], &mut plain)
+            else { panic!("cutover offer"); };
+            let size = receiver.acknowledge_direct(offer, &mut frame).unwrap();
+            assert_eq!(sender.open(Transport::Hub, &frame[..size], &mut plain), Some(PairPacket::DirectActive));
+        };
+        cutover(&mut a_pair, &mut b_pair);
+        cutover(&mut b_pair, &mut a_pair);
+
+        let mut sealed_a = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
+        let mut sealed_b = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
+        let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, &mut entropy).unwrap();
+        let serial = pool.allocation_serial(slot).unwrap();
+        pool.seal_grant(slot, &mut a.hub, &mut sealed_a).unwrap();
+        pool.seal_grant(slot, &mut b.hub, &mut sealed_b).unwrap();
+        let consent = pool.consent();
+        assert!(a_pair.open_relay_grant(&mut a.guest, consent, &sealed_a, 6, &mut entropy).is_none());
+        let mut a_carried = a_pair.open_chair_grant(&mut a.guest, consent, &sealed_a).unwrap();
+        let mut b_carried = b_pair.open_chair_grant(&mut b.guest, consent, &sealed_b).unwrap();
+        assert_eq!(a_carried.grant_nonce(), b_carried.grant_nonce());
+
+        let mut frame = [0; MAX_INNER];
+        let mut plain = [0; MAX_INNER];
+        let size = a_carried.seal(&mut a_pair, &a.guest, b"carried", 6, &mut frame).unwrap();
+        assert!(!pool.forward_chair_stream(&other.hub, &b.hub, &frame[..size], 7, |_| panic!("wrong sender")));
+        assert!(pool.forward_chair_stream(&a.hub, &b.hub, &frame[..size], 7, |bytes| bytes == &frame[..size]));
+        assert_eq!(b_pair.open_at(Transport::Direct(a_addr), &frame[..size], &mut plain, 8), None);
+        assert_eq!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], 8, &mut plain), Some(7));
+        assert_eq!(&plain[..7], b"carried");
+        assert_eq!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], 9, &mut plain), None);
+
+        let size = a_carried.seal(&mut a_pair, &a.guest, b"retired grant", 10, &mut frame).unwrap();
+        let mut receipt = pool.release_with_notice(ROOM, 1, pool.roster.generation(), serial).unwrap();
+        let mut notice = [0; RELAY_RELEASE_BYTES];
+        receipt.seal_notice(&mut b.hub, &mut notice).unwrap();
+        assert_eq!(b.guest.open_relay_release_notice(&notice).unwrap().nonce(), b_carried.grant_nonce());
+        assert!(!pool.forward_chair_stream(&a.hub, &b.hub, &frame[..size], 11, |_| panic!("released")));
+        let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, &mut entropy).unwrap();
+        pool.seal_grant(slot, &mut b.hub, &mut sealed_b).unwrap();
+        let mut next = b_pair.open_chair_grant(&mut b.guest, consent, &sealed_b).unwrap();
+        assert_ne!(b_carried.grant_nonce(), next.grant_nonce());
+        assert_eq!(next.open(&mut b_pair, &b.guest, &frame[..size], 12, &mut plain), None);
+        assert_eq!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], 12, &mut plain), None);
     }
 
-    fn rtt(a: u16, b: u16) -> [u16; 8] {
-        [0, a, b, 0, 0, 0, 0, 0]
-    }
+    #[test]
+    fn room_grants_open_without_volunteer_consent_and_release_only_the_named_grant() {
+        let (mut pool, mut controls, _active) = fixture_with_routing(8, true);
+        let mut relay = RelayForwarder::new(C);
+        let mut wire = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
+        let first = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).unwrap();
+        let (_, mut old_controls, _old_active) = fixture_with_routing(8, false);
+        assert!(pool.seal_grant(first, &mut old_controls[0].hub, &mut wire).is_none());
 
-    fn sample(pool: &mut AllocationPool, controls: &mut Controls, a: u16, b: u16, spare: u16) {
-        let snapshot = consent(pool, controls);
-        let mut wire = [0; ROUTE_REPORT_BYTES];
-        assert_eq!(controls.guest.seal_route_report(snapshot, rtt(a, b), spare, 0, &mut wire), Some(wire.len()));
-        assert!(pool.accept_route_report(&mut controls.hub, &wire, 0));
-    }
+        let forward = &mut controls[2];
+        assert!(pool.seal_grant(first, &mut forward.hub, &mut wire).is_some());
+        let first_nonce = relay.install_room_grant(&mut forward.guest, pool.consent(), &wire).unwrap();
+        assert_eq!(relay.room_grant_members(first_nonce), Some(ENDPOINTS));
+        assert!(relay.install_room_grant(&mut forward.guest, pool.consent(), &wire).is_none());
 
-    fn routes() -> [RouteOption; 2] {
-        // These numbers are never used to rank the reported choice.
-        [RouteOption { relay: C, leg_rtt_ms: [1; 2], spare_bytes_per_second: u16::MAX },
-         RouteOption { relay: D, leg_rtt_ms: [0; 2], spare_bytes_per_second: 0 }]
-    }
+        let second = pool.allocate_room_scope([A, D], C, &mut entropy).unwrap();
+        assert!(pool.seal_grant(second, &mut forward.hub, &mut wire).is_some());
+        let second_nonce = relay.install_room_grant(&mut forward.guest, pool.consent(), &wire).unwrap();
+        assert_eq!(relay.room_grant_members(second_nonce), Some([A, D]));
+        assert_eq!(relay.room_grant_members(first_nonce), Some(ENDPOINTS));
 
-    fn entropy(out: &mut [u8]) -> io::Result<()> {
-        out.fill(7);
-        Ok(())
-    }
-
-    fn selected(pool: &mut AllocationPool, options: &[RouteOption], now: u64) -> MemberId {
-        let slot = pool.allocate_reported(ENDPOINTS, options, None, now, &mut entropy).unwrap();
-        let allocation = pool.allocations[usize::from(slot)].as_ref().unwrap();
-        let scope = allocation.scope;
-        assert!(pool.release(scope.serial));
-        scope.relay
+        relay.set_consent(false);
+        assert_eq!(relay.room_grant_members(first_nonce), Some(ENDPOINTS));
+        let first_serial = pool.allocation_serial(first).unwrap();
+        let mut released = pool.release_with_notice(ROOM, 1, 4, first_serial).unwrap();
+        let mut notice = [0; RELAY_RELEASE_BYTES];
+        assert!(released.seal_notice(&mut forward.hub, &mut notice).is_some());
+        let key = forward.guest.open_relay_release_notice(&notice).unwrap();
+        assert!(relay.apply_release(key));
+        assert!(!relay.apply_release(key));
+        assert!(relay.room_grant_members(first_nonce).is_none());
+        assert_eq!(relay.room_grant_members(second_nonce), Some([A, D]));
     }
 
     #[test]

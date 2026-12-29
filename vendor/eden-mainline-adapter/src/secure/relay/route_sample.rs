@@ -1,0 +1,313 @@
+use super::{RelayLegSample, UNKNOWN_ACK_DELAY_MS, feedback::MIN_INTERVAL_MS};
+use crate::secure::pair_delivery::DIRECT_WINDOW;
+
+const EWMA_FRACTION: u32 = 8;
+pub(super) const UNKNOWN_LOSS: u16 = u16::MAX;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::secure) enum StreamCarrier {
+    Direct,
+    Relay,
+}
+
+/// Count only authenticated receives that have aged out of the existing
+/// replay window, and only within runs on one physical carrier.
+#[derive(Default)]
+pub(in crate::secure) struct ReceiveLoss {
+    run: Option<(StreamCarrier, u64)>,
+    window: Option<u64>,
+    ambiguous: bool,
+    expected: u64,
+    received: u64,
+    previous: Option<(u64, u16)>,
+}
+
+impl ReceiveLoss {
+    pub fn observe(
+        &mut self, window: &crate::secure::replay::Replay, carrier: StreamCarrier,
+        sequence: u64, now: u64,
+    ) {
+        let slot = now / MIN_INTERVAL_MS;
+        if self.window.is_some_and(|previous| slot < previous) {
+            return;
+        }
+        if self.window != Some(slot) {
+            self.previous = self.window.and_then(|previous| {
+                (!self.ambiguous && self.expected > 0 && slot - previous == 1).then(|| {
+                    let missing = self.expected.saturating_sub(self.received);
+                    let per_mille = ((u128::from(missing) * 1_000) / u128::from(self.expected)) as u16;
+                    (slot, per_mille)
+                })
+            });
+            self.window = Some(slot);
+            self.expected = 0;
+            self.received = 0;
+            self.ambiguous = false;
+        }
+        let Some((current, since)) = self.run else {
+            self.run = Some((carrier, sequence));
+            return;
+        };
+        if current != carrier {
+            self.run = Some((carrier, sequence));
+            self.previous = None;
+            self.ambiguous = true;
+            return;
+        }
+        if carrier == StreamCarrier::Direct && !self.ambiguous {
+            let (expected, received) = window.retiring(sequence, since);
+            self.expected = self.expected.saturating_add(expected);
+            self.received = self.received.saturating_add(received);
+        }
+    }
+
+    pub fn direct_per_mille(&self, now: u64) -> Option<u16> {
+        let (slot, loss) = self.previous?;
+        (now / MIN_INTERVAL_MS == slot && !self.ambiguous
+            && self.run.is_some_and(|(carrier, _)| carrier == StreamCarrier::Direct)).then_some(loss)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub struct RelayStreamSample {
+    pub leg: RelayLegSample,
+    pub mean_ack_delay_ms: u16,
+    pub sampled_at_ms: u64,
+}
+
+
+#[derive(Clone, Copy)]
+struct Sealed {
+    sequence: u64,
+    ackable: bool,
+    acknowledgement: u64,
+    opened_at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sent {
+    sequence: u64,
+    at: u64,
+}
+
+/// Track only the bounded set of exact sends that may still be sampled.
+/// Neither retransmission nor an ACK for an unrecorded send supplies RTT.
+#[derive(Default)]
+pub(in crate::secure) struct RouteSamples {
+    sent: [Option<Sent>; DIRECT_WINDOW],
+    next: usize,
+    last_sent: u64,
+    last_dispatched_at: Option<u64>,
+    last_ack: u64,
+    last_sent_acknowledgement: u64,
+    sealed: Option<Sealed>,
+    estimate: Option<Estimate>,
+    pending_ack_at: Option<u64>,
+    ack_mean_scaled: Option<u32>,
+    ack_mean_at: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct Estimate {
+    rtt: u32,
+    variance: u32,
+    sampled_at: u64,
+}
+
+impl RouteSamples {
+    pub fn receive_data(&mut self, at: Option<u64>) {
+        self.pending_ack_at = at;
+    }
+
+    fn emit_feedback(&mut self, opened_at: Option<u64>, at: u64) {
+        let Some(delay) = opened_at.and_then(|received| at.checked_sub(received))
+            .and_then(|delay| u16::try_from(delay).ok())
+        else { return; };
+        let sample = u32::from(delay) * EWMA_FRACTION;
+        self.ack_mean_scaled = Some(self.ack_mean_scaled.map_or(sample, |old| (7 * old + sample) / 8));
+        self.ack_mean_at = Some(at);
+    }
+
+    pub fn live_report(&self, now: u64, loss_per_mille: Option<u16>) -> Option<RelayStreamSample> {
+        let (leg, sampled_at_ms) = self.report(loss_per_mille.map_or(UNKNOWN_LOSS, |loss| loss * 10))?;
+        if now.checked_sub(sampled_at_ms)? > MIN_INTERVAL_MS {
+            return None;
+        }
+        let mean_ack_delay_ms = self.ack_mean_at.filter(|&at| {
+            now.checked_sub(at).is_some_and(|age| age <= MIN_INTERVAL_MS)
+        }).and(self.ack_mean_scaled).map_or(UNKNOWN_ACK_DELAY_MS, |scaled| (scaled / EWMA_FRACTION) as u16);
+        Some(RelayStreamSample { leg, mean_ack_delay_ms, sampled_at_ms })
+    }
+
+    /// The routing sample starts only when the socket accepts the datagram.
+    /// A caller opening another send before dispatch loses the older sample.
+    pub fn sealed(&mut self, sequence: u64, ackable: bool, acknowledgement: u64, now: u64) {
+        if ackable {
+            self.last_dispatched_at = Some(now);
+        }
+        self.sealed = Some(Sealed { sequence, ackable, acknowledgement, opened_at: self.pending_ack_at });
+    }
+
+    pub fn note_dispatch(&mut self, sequence: u64, now: u64) -> bool {
+        let Some(sent) = self.sealed.filter(|sent| sent.sequence == sequence) else { return false; };
+        self.sealed = None;
+        if sent.acknowledgement > self.last_sent_acknowledgement {
+            self.last_sent_acknowledgement = sent.acknowledgement;
+            self.emit_feedback(sent.opened_at, now);
+        }
+        if sent.ackable {
+            self.dispatched(sequence, now);
+        }
+        true
+    }
+
+    pub fn probe_due(&self, now: u64) -> bool {
+        self.last_dispatched_at.is_none_or(|last| {
+            now.checked_sub(last).is_some_and(|elapsed| elapsed >= MIN_INTERVAL_MS)
+        })
+    }
+
+    pub fn dispatched(&mut self, sequence: u64, at: u64) {
+        if sequence <= self.last_sent {
+            // A receipt cannot identify which dispatch it covered.
+            if let Some(entry) = self.sent.iter_mut()
+                .find(|entry| entry.is_some_and(|entry| entry.sequence == sequence))
+            {
+                *entry = None;
+            }
+            return;
+        }
+        self.last_sent = sequence;
+        self.last_dispatched_at = Some(at);
+        self.sent[self.next] = Some(Sent { sequence, at });
+        self.next = (self.next + 1) % self.sent.len();
+    }
+
+    pub fn acknowledged(&mut self, sequence: u64, at: u64) {
+        if sequence <= self.last_ack {
+            return;
+        }
+        self.last_ack = sequence;
+        let send = self.sent.iter().flatten().find(|sent| sent.sequence == sequence).copied();
+        for entry in &mut self.sent {
+            if entry.is_some_and(|sent| sent.sequence <= sequence) {
+                *entry = None;
+            }
+        }
+        let Some(elapsed) = send.and_then(|send| at.checked_sub(send.at)) else { return; };
+        let Ok(elapsed) = u16::try_from(elapsed.max(1)) else { return; };
+        let sample = u32::from(elapsed) * EWMA_FRACTION;
+        self.estimate = Some(match self.estimate {
+            None => Estimate { rtt: sample, variance: 0, sampled_at: at },
+            Some(old) => Estimate {
+                rtt: (7 * old.rtt + sample) / 8,
+                variance: (3 * old.variance + old.rtt.abs_diff(sample)) / 4,
+                sampled_at: at,
+            },
+        });
+    }
+
+    pub fn report(&self, loss_basis_points: u16) -> Option<(RelayLegSample, u64)> {
+        let sample = self.estimate?;
+        Some((RelayLegSample {
+            srtt_ms: (sample.rtt / EWMA_FRACTION) as u16,
+            rttvar_ms: (sample.variance / EWMA_FRACTION) as u16,
+            loss_basis_points,
+        }, sample.sampled_at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_transit_is_independent_of_ack_dispatch_delay() {
+        let mut immediate = RouteSamples::default();
+        let mut delayed = RouteSamples::default();
+        for seq in 1..=8 {
+            let at = seq * 100;
+            immediate.dispatched(seq, at);
+            delayed.dispatched(seq, at);
+            immediate.acknowledged(seq, at + 20);
+            delayed.acknowledged(seq, at + 67);
+        }
+        let immediate = immediate.report(0).unwrap().0;
+        let delayed = delayed.report(0).unwrap().0;
+        assert_eq!(immediate.srtt_ms, 20);
+        assert_eq!(delayed.srtt_ms, 67);
+        assert_eq!(immediate.cost(0), delayed.cost(47));
+        assert_eq!(delayed.cost(101), None);
+    }
+
+    #[test]
+    fn route_sample_starts_at_accepted_dispatch_and_feedback_wait_is_local() {
+        let mut a = RouteSamples::default();
+        let mut b = RouteSamples::default();
+        for sequence in 1..=8 {
+            let at = sequence * 100;
+            a.sealed(sequence, true, 0, at);
+            assert!(a.note_dispatch(sequence, at + 6));
+            assert!(!a.note_dispatch(sequence, at + 6));
+            b.receive_data(Some(at + 16));
+            b.sealed(sequence, false, sequence, at + 19);
+            assert!(b.note_dispatch(sequence, at + 59));
+            a.acknowledged(sequence, at + 69);
+        }
+        let mean = b.ack_mean_scaled.unwrap() / EWMA_FRACTION;
+        let sample = a.report(0).unwrap().0;
+        assert_eq!(mean, 43);
+        assert_eq!(sample.srtt_ms, 63);
+        assert_eq!(sample.cost(mean as u16), Some(20));
+    }
+
+    #[test]
+    fn incoming_loss_counts_only_completed_reorder_slots() {
+        use crate::secure::replay::Replay;
+
+        let run = |late: bool| {
+            let mut replay = Replay::default();
+            let mut sample = ReceiveLoss::default();
+            let mut record = |sequence, now| {
+                assert!(replay.might_accept(sequence));
+                sample.observe(&replay, StreamCarrier::Direct, sequence, now);
+                replay.commit(sequence);
+            };
+            record(1, 0);
+            record(3, 0);
+            if late { record(2, 1); }
+            for sequence in 4..=100 { record(sequence, 500); }
+            record(101, MIN_INTERVAL_MS);
+            sample.direct_per_mille(MIN_INTERVAL_MS)
+        };
+        assert_eq!(run(true), Some(0));
+        assert_eq!(run(false), Some(27));
+    }
+
+    #[test]
+    fn mixed_carrier_interval_never_qualifies_as_loss() {
+        use crate::secure::replay::Replay;
+
+        let mut replay = Replay::default();
+        let mut sample = ReceiveLoss::default();
+        for sequence in 1..=100 {
+            sample.observe(&replay, StreamCarrier::Direct, sequence, 500);
+            replay.commit(sequence);
+        }
+        sample.observe(&replay, StreamCarrier::Relay, 101, MIN_INTERVAL_MS);
+        replay.commit(101);
+        sample.observe(&replay, StreamCarrier::Direct, 102, MIN_INTERVAL_MS);
+        assert_eq!(sample.direct_per_mille(MIN_INTERVAL_MS), None);
+    }
+
+    #[test]
+    fn no_sample_for_unknown_or_ambiguous_feedback() {
+        let mut samples = RouteSamples::default();
+        samples.acknowledged(1, 20);
+        samples.dispatched(2, 25);
+        samples.dispatched(2, 30);
+        samples.acknowledged(2, 40);
+        assert!(samples.report(0).is_none());
+    }
+}

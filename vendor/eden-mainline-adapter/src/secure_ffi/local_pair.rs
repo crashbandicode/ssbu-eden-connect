@@ -14,6 +14,17 @@ pub unsafe extern "C" fn eden_room_enable_local_reports(handle: *mut c_void) -> 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_enable_room_routing(handle: *mut c_void) -> u32 {
+    call(handle, |handle| {
+        if handle.room.as_mut().is_some_and(|room| room.enable_room_routing()) {
+            OK
+        } else {
+            NO_RESULT
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_local_report_seal(
     guest: *mut c_void, endpoint: Endpoint, out: *mut [u8; LOCAL_ENDPOINT_REPORT_BYTES],
 ) -> u32 {

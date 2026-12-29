@@ -14,6 +14,25 @@ impl Replay {
         self.high.checked_sub(seq).is_none_or(|back| back < 64 && self.seen & (1 << back) == 0)
     }
 
+    /// Count the portion that the next authenticated high watermark will
+    /// move beyond the receive window. A late in-window datagram still
+    /// turns a gap into a receive before this point.
+    pub(super) fn retiring(&self, next: u64, since: u64) -> (u64, u64) {
+        let start = self.high.saturating_sub(63).max(since);
+        let end = next.saturating_sub(63);
+        let expected = end.saturating_sub(start);
+        let seen_end = end.min(self.high.saturating_add(1));
+        let received = if seen_end > start {
+            let shift = self.high + 1 - seen_end;
+            let len = seen_end - start;
+            let mask = u64::MAX >> (64 - len);
+            u64::from(((self.seen >> shift) & mask).count_ones())
+        } else {
+            0
+        };
+        (expected, received)
+    }
+
     pub(super) fn commit(&mut self, seq: u64) {
         if let Some(back) = self.high.checked_sub(seq) {
             self.seen |= 1 << back;

@@ -71,27 +71,25 @@ impl Guest {
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Self, HandshakeError> {
-        Ok(Self::with_nonce(peer, keys, slot, now_ms, nonce(entropy)?, false))
+        Ok(Self::with_nonce(peer, keys, slot, now_ms, nonce(entropy)?, 0))
     }
 
     pub(super) fn for_attempt(
         peer: SocketAddrV4, keys: &EpochSecret, slot: u8, now: u64, group: JoinGroup,
-        entropy: &mut impl Entropy, local_endpoint_report: bool,
+        entropy: &mut impl Entropy, optional_offer: u32,
     ) -> Result<Self, HandshakeError> {
         let mut route_nonce = nonce(entropy)?;
         route_nonce[..group.len()].copy_from_slice(&group);
-        Ok(Self::with_nonce(peer, keys, slot, now, route_nonce, local_endpoint_report))
+        Ok(Self::with_nonce(peer, keys, slot, now, route_nonce, optional_offer))
     }
 
     fn with_nonce(
         peer: SocketAddrV4, keys: &EpochSecret, slot: u8, now_ms: u64, value: Nonce,
-        local_endpoint_report: bool,
+        optional_offer: u32,
     ) -> Self {
         let mut context = Context::fresh(keys.epoch(), value);
         context.slot = slot;
-        if local_endpoint_report {
-            context.guest_offer |= super::wire::LOCAL_ENDPOINT_REPORT;
-        }
+        context.guest_offer |= optional_offer & super::wire::OPTIONAL_OFFER;
         Self {
             peer,
             context,
@@ -145,7 +143,7 @@ impl Guest {
         }
         let mut direct = Self::for_attempt(
             peer, keys, self.context.slot, now, join_group(self.context.guest), entropy,
-            self.context.guest_offer & super::wire::LOCAL_ENDPOINT_REPORT != 0,
+            self.context.guest_offer & super::wire::OPTIONAL_OFFER,
         )?;
         direct.sends = self.sends;
         direct.until = self.until;
@@ -432,7 +430,8 @@ impl Guest {
             }
             let key = confirm(output, frame.body, keys, self.context);
             if let Some(control) = &mut self.control {
-                control.verified = Some(Authenticated::new(peer, key?, self.context.local_endpoint_report()));
+                control.verified = Some(Authenticated::new(peer, key?, self.context.local_endpoint_report())
+                    .with_room_routing(self.context.room_routing()));
                 if let Some((from, bytes)) = control.early.take() {
                     self.receive_control(from, &bytes, now_ms);
                 }
