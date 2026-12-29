@@ -237,26 +237,28 @@ impl Rows {
 
 /// The rows of `page` for this view.
 pub(crate) fn rows(page: Page, v: &View) -> Rows {
-    use Row::*;
+    // The rows by a short name; the three that share a name with a value type are spelt out.
+    use Row::{Account, AccountPassword, BrowseRooms, Create, CreateRoom, Email, HostIp, Join, JoinRoom, OnlineSettings,
+        Password, Port, Region, Room, RoomCode, SelectedService, SignIn, SignOut, Volunteering, YourIp};
+    let (connect, service, via, room_type) = (Row::ConnectBy, Row::Service, Row::SignInVia, Row::RoomType);
     match page {
         Page::Main => match v.connect {
-            ConnectBy::Code => Rows::of(&[ConnectBy, CreateRoom, JoinRoom, Volunteering, OnlineSettings]),
-            ConnectBy::Ip => Rows::of(&[ConnectBy, RoomType, CreateRoom, JoinRoom, OnlineSettings]),
+            ConnectBy::Code => Rows::of(&[connect, CreateRoom, JoinRoom, Volunteering, OnlineSettings]),
+            ConnectBy::Ip => Rows::of(&[connect, room_type, CreateRoom, JoinRoom, OnlineSettings]),
         },
         Page::Ip => {
             let (first, last) = match v.form { IpForm::Create => (YourIp, Create), IpForm::Join => (HostIp, Join) };
             if v.room_type.has_password() { Rows::of(&[first, Port, Password, last]) } else { Rows::of(&[first, Port, last]) }
         }
         Page::Settings => match (v.service, v.signed_in, v.via) {
-            (Service::Pando, false, _) => Rows::of(&[SelectedService, Service, SignIn]),
-            (Service::Pando, true, _) => Rows::of(&[SelectedService, Service, Account, SignOut]),
-            (Service::OpenSmash, false, _) if !EMAIL_SIGN_IN => Rows::of(&[SelectedService, Service, SignIn]),
-            (Service::OpenSmash, false, SignInVia::Qr) => Rows::of(&[SelectedService, Service, SignInVia, SignIn]),
-            (Service::OpenSmash, false, SignInVia::Email) => Rows::of(&[SelectedService, Service, SignInVia, Email, AccountPassword, SignIn]),
-            (Service::OpenSmash, true, _) if v.private => Rows::of(&[SelectedService, Service, Account, Region, Room, RoomCode, BrowseRooms, SignOut]),
-            (Service::OpenSmash, true, _) => Rows::of(&[SelectedService, Service, Account, Region, Room, BrowseRooms, SignOut]),
-        },
-        Page::Picker => {
+            (Service::Pando, false, _) => Rows::of(&[SelectedService, service, SignIn]),
+            (Service::Pando, true, _) => Rows::of(&[SelectedService, service, Account, SignOut]),
+            (Service::OpenSmash, false, _) if !EMAIL_SIGN_IN => Rows::of(&[SelectedService, service, SignIn]),
+            (Service::OpenSmash, false, SignInVia::Qr) => Rows::of(&[SelectedService, service, via, SignIn]),
+            (Service::OpenSmash, false, SignInVia::Email) => Rows::of(&[SelectedService, service, via, Email, AccountPassword, SignIn]),
+            (Service::OpenSmash, true, _) if v.private => Rows::of(&[SelectedService, service, Account, Region, Room, RoomCode, BrowseRooms, SignOut]),
+            (Service::OpenSmash, true, _) => Rows::of(&[SelectedService, service, Account, Region, Room, BrowseRooms, SignOut]),
+        },        Page::Picker => {
             let mut list = [Row::Entry(0); MAX_ENTRIES];
             let n = v.entries().len();
             for (i, slot) in list[..n].iter_mut().enumerate() { *slot = Row::Entry(i as u8); }
