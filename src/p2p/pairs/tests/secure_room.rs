@@ -125,6 +125,12 @@ impl Room {
         Self::secure_with_links(guests, &[], routing, 0, 0, admission)
     }
 
+    /// As `secure_tunneled`, with the direct datagrams of each listed pair lost both ways, as
+    /// `secure_apart` (a carried joiner that reaches only its carrier).
+    pub(super) fn secure_tunneled_apart(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8, tunneled: u8) -> Self {
+        Self::secure_with_links(guests, apart, routing, creator, tunneled, 0)
+    }
+
     /// 0.3.2 admission: as `secure_with_creator_links`; the guests in `tunneled` joined through a
     /// carrying member, so their room connection has no direct leg. The creator holds their
     /// observed address `TUNNELED_HINT` as a hint only.

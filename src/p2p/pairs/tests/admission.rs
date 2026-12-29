@@ -392,3 +392,49 @@ fn a_carried_guests_creator_pair_is_stranded_and_collects_its_carriers_legs() {
     let evidence = room.coordinator().routes().evidence;
     assert!(!both(&evidence.stranded[..], h, ib) && !both(&evidence.proved[..], h, ib));
 }
+/// Ruling 1331 follow-up (Eden's proof rows: a carried joiner's gameplay ~96 % missing). SSC's
+/// pair layer with a carried joiner AND two other members over 30 s of play: B joined through
+/// C (no direct leg to the creator) and reaches D only through others (B-D lost both ways).
+/// Every member and the creator stream a broadcast every 50 ms; every copy of B's reaches C, D
+/// and the creator, and every copy of the others' reaches B: direct where a leg is proved,
+/// otherwise on the room connection (the hub), which in a real room is B's tunnel through C.
+/// What this harness does not model: the tunnel's own byte window and ENet over it.
+#[test]
+fn a_carried_joiner_plays_30_seconds_with_two_members_and_the_creator() {
+    let all = (1 << B) | (1 << C) | (1 << D);
+    let mut room = Room::secure_tunneled_apart(3, &[(B, D)], all, all, 1 << B);
+    room.settle();
+    for at in [B, C, D] { room.members[at].pairs.relay_consent(true); }
+    let senders = [B, C, D, CREATOR];
+    let mut sent: Vec<(usize, Vec<u8>)> = Vec::new();
+    for step in 0..600u32 {
+        room.now += 50;
+        for &from in &senders {
+            let mut payload = vec![0xa5, from as u8];
+            payload.extend_from_slice(&step.to_be_bytes());
+            let wire = if from == CREATOR { room.host_broadcast(&payload) } else { room.broadcast(from, &payload) };
+            if from == CREATOR { room.host_send(&wire); } else { room.stream(from, &wire); }
+            sent.push((from, wire));
+        }
+        room.pass();
+        if step % 20 == 0 { room.announce(); }
+    }
+    // A few passes to land what is still on its way.
+    for _ in 0..10 { room.now += 50; room.pass(); }
+    let got = |room: &Room, at: usize, wire: &[u8]| if at == CREATOR { host_arrived(room, wire) } else { arrived(room, at, wire) };
+    let missing = |from: usize, to: usize| sent.iter().filter(|(by, wire)| *by == from && got(&room, to, wire) == 0).count();
+    let counts = [(B, C), (B, D), (B, CREATOR), (C, B), (D, B), (CREATOR, B)].map(|(from, to)| missing(from, to));
+    assert_eq!(counts, [0; 6], "missing copies of 600 for B>C, B>D, B>creator, C>B, D>B, creator>B");
+}
+
+/// How often the game frame of `sent` reached the member at `at`.
+fn arrived(room: &Room, at: usize, sent: &[u8]) -> usize {
+    let (route, body) = Route::read(sent).unwrap();
+    room.members[at].got.iter().filter(|wire| Route::read(wire).is_some_and(|(r, b)| r.from == route.from && b == body)).count()
+}
+
+/// How often the game frame of `sent` reached the creator's own game.
+fn host_arrived(room: &Room, sent: &[u8]) -> usize {
+    let (route, body) = Route::read(sent).unwrap();
+    room.host_got.iter().filter(|wire| Route::read(wire).is_some_and(|(r, b)| r.from == route.from && b == body)).count()
+}
