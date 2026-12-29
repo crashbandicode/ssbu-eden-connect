@@ -252,6 +252,50 @@ pub(in crate::runtime::quickplay) fn warm() {
     drop(JOBS.visit.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
 }
 
+unsafe extern "C" {
+    #[link_name = "_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTimeE"]
+    fn network_clock_now(time: *mut skyline::nn::time::PosixTime) -> u32;
+}
+
+static NOTICE_GATE: std::sync::Mutex<Option<NoticeGate>> = std::sync::Mutex::new(None);
+
+/// Editor worker, every pass. A disconnect notice handed over by the error-queue hook, during a
+/// private visit whose tables are lent: if the network clock call fails, add the kind-0 record
+/// the game's own state 15 could not (one per notice and visit). Never on Nintendo: Nintendo's
+/// visits lend nothing, and the home copy kept for them is never written here.
+pub(in crate::runtime::quickplay) fn repeat_notice() {
+    let notice = NOTICE.take_notice();
+    let Ok(mut slot) = NOTICE_GATE.try_lock() else { return };
+    let gate = slot.get_or_insert_with(NoticeGate::default);
+    if !notice && gate.pending.is_none() {
+        return;
+    }
+    let visit = match super::super::service_scope() {
+        ServiceScope::Private(bound) => Some(stamp(bound)),
+        _ => None,
+    };
+    let owner = BIRTH.load(Acquire);
+    let base = base();
+    let _ = gate.step(
+        notice,
+        visit,
+        || {
+            let mut time = skyline::nn::time::PosixTime::default();
+            unsafe { network_clock_now(&mut time) }
+        },
+        || {
+            let mut time = skyline::nn::time::PosixTime::default();
+            (skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut time) == 0).then_some(time.time)
+        },
+        || unsafe { super::live::newest_kind_of(base, owner) },
+        |user| {
+            let visit = visit.ok_or(io::ErrorKind::PermissionDenied)?;
+            JOBS.with_lent(visit, || unsafe { super::live::add_clean_record_idle(base, owner, user) })
+        },
+        &mut |line| crate::runtime::event(line),
+    );
+}
+
 pub(in crate::runtime::quickplay) fn install() -> bool {
     fn report_guard(offset: usize) {
         crate::runtime::event(&format!("Private rating guard mismatch at Main+{offset:#x}"));

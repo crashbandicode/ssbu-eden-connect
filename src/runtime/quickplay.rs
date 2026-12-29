@@ -157,6 +157,13 @@ pub(in crate::runtime) fn preparing_service(key: u64) -> Option<BoundService> {
     park::allows(bound).then_some(bound)
 }
 
+/// Editor worker: the repeating disconnect notice of a private visit (rating::repeat_notice).
+pub(in crate::runtime) fn repeat_notice() {
+    if private_selected_this_boot() {
+        rating::repeat_notice();
+    }
+}
+
 pub(in crate::runtime) fn service_scope() -> ServiceScope {
     let key = NATIVE.load(Ordering::Acquire);
     if key != 0 && READY.load(Ordering::Acquire) == key && storage_permits(key) {

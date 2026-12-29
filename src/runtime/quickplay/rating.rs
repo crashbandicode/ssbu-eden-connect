@@ -210,6 +210,19 @@ impl Jobs {
         Ok(())
     }
 
+    /// Run `write` only while the tables are lent to visit `key`. The visit lock is held
+    /// throughout, so no claim or retire runs beside the write.
+    fn with_lent<T>(&self, key: u64, write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        if true {
+            // red: the behaviour comes in the next commit
+            let _ = write; return Err(io::ErrorKind::PermissionDenied.into()); }
+        let visit = self.visit.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        if key == 0 || visit.key != key || visit.closing || self.fault.load(Acquire) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        write()
+    }
+
     #[cfg(test)]
     fn start(&self, key: u64) -> bool {
         self.start_checked(key).is_ok()
@@ -414,6 +427,134 @@ impl WriteOutcome {
     }
 }
 
+/// The disconnect notice as the game queues it: error -993, type 6, from login state 14
+/// (.16823c0, return .16823c4). The game ends a repeat of it only by adding a newer kind-0
+/// record (state 15, .1682460), and that append gives up at once when
+/// `nn::time::StandardNetworkSystemClock::GetCurrentTime` fails (.17051cc).
+const NOTICE_CODE: u32 = -993i32 as u32;
+const NOTICE_TYPE: u8 = 6;
+const NOTICE_FROM: usize = 0x16823c4;
+const NOTICE_HELD: u64 = 1 << 63;
+
+/// The word the existing error-queue hook (.167ebf0) hands over: one store, nothing else.
+pub(crate) struct NoticeWord(AtomicUsize);
+
+impl NoticeWord {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// Game hook: store the queued error, its type and the caller's text offset.
+    pub(crate) fn hand_over(&self, code: u32, kind: u8, from: usize) {
+        let word = NOTICE_HELD | u64::from(kind) << 56 | ((from as u64 >> 2) & 0xff_ffff) << 32 | u64::from(code);
+        self.0.store(word as usize, Relaxed);
+    }
+
+    /// Worker: true once for each handed-over disconnect notice.
+    fn take_notice(&self) -> bool {
+        if true {
+            // red: the behaviour comes in the next commit
+            let _ = self.0.swap(0, Relaxed); return false; }
+        let word = self.0.swap(0, Relaxed) as u64;
+        word & NOTICE_HELD != 0
+            && word as u32 == NOTICE_CODE
+            && (word >> 56) as u8 & 0x7f == NOTICE_TYPE
+            && ((word >> 32) & 0xff_ffff) << 2 == NOTICE_FROM as u64
+    }
+}
+
+pub(crate) static NOTICE: NoticeWord = NoticeWord::new();
+
+/// What one worker pass did with a notice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoticeStep {
+    Idle,
+    /// Not a private visit with lent tables, or that visit already got its record.
+    Left,
+    /// The network clock works: the game adds kind 0 itself.
+    ClockOk,
+    /// The owner was busy; the clock's answer is kept for the next pass.
+    Waiting,
+    Added,
+    /// The newest record is no longer kind 5 or 6: the game's own append got there.
+    Superseded,
+    Failed,
+}
+
+struct PendingNotice {
+    visit: u64,
+    clock: u32,
+    user: Option<u64>,
+}
+
+/// One kind-0 record per notice, only for a private visit whose tables are lent, only after
+/// the network clock call failed. The clock is asked once per notice.
+#[derive(Default)]
+struct NoticeGate {
+    pending: Option<PendingNotice>,
+    done: u64,
+}
+
+fn clock_text(result: u32) -> String {
+    format!("{:04}-{:04}", 2000 + (result & 0x1ff), (result >> 9) & 0x1fff)
+}
+
+impl NoticeGate {
+    /// `visit`: the private visit the tables are lent to, if any. `network`: the SDK network
+    /// clock call (0 = it worked). `user`: the user clock. `newest`: the newest record's kind.
+    /// `write`: add the record under the owner rule; `Ok(Some(kind))` added on top of `kind`,
+    /// `Ok(None)` the newest record is no longer 5 or 6.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        notice: bool,
+        visit: Option<u64>,
+        network: impl FnOnce() -> u32,
+        user: impl FnOnce() -> Option<u64>,
+        newest: impl FnOnce() -> Option<u8>,
+        write: impl FnOnce(Option<u64>) -> io::Result<Option<u8>>,
+        line: &mut dyn FnMut(&str),
+    ) -> NoticeStep {
+        if true {
+            // red: the behaviour comes in the next commit
+            let _ = (&notice, &visit, &network, &user, &newest, &write, &line); return NoticeStep::Idle; }
+        if self.pending.as_ref().is_some_and(|p| Some(p.visit) != visit) {
+            self.pending = None; // switched away: nothing is written for the old visit
+        }
+        if notice && self.pending.is_none() {
+            let Some(visit) = visit.filter(|&v| v != self.done) else { return NoticeStep::Left };
+            let clock = network();
+            if clock == 0 {
+                let kind = newest().map_or_else(|| "none".to_string(), |k| k.to_string());
+                line(&format!("history notice=-993 newest_kind={kind} network_clock=ok action=none"));
+                return NoticeStep::ClockOk;
+            }
+            self.pending = Some(PendingNotice { visit, clock, user: user() });
+        }
+        let Some(pending) = self.pending.take() else { return NoticeStep::Idle };
+        let clock = clock_text(pending.clock);
+        match write(pending.user) {
+            Ok(Some(kind)) => {
+                self.done = pending.visit;
+                line(&format!("history notice=-993 newest_kind={kind} network_clock={clock} action=kind0_added"));
+                NoticeStep::Added
+            }
+            Ok(None) => {
+                line(&format!("history notice=-993 newest_kind=other network_clock={clock} action=none"));
+                NoticeStep::Superseded
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.pending = Some(pending);
+                NoticeStep::Waiting
+            }
+            Err(_) => {
+                line(&format!("history notice=-993 network_clock={clock} action=not_added"));
+                NoticeStep::Failed
+            }
+        }
+    }
+}
+
 #[path = "rating/live.rs"]
 mod live;
 #[cfg(target_os = "switch")]
@@ -421,11 +562,135 @@ pub(super) use live::OrdinaryRatings;
 #[cfg(target_os = "switch")]
 mod native;
 #[cfg(target_os = "switch")]
-pub(super) use native::{claim, install, retire, warm, write_line};
+pub(super) use native::{claim, install, repeat_notice, retire, warm, write_line};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PANDO_VISIT: u64 = (2 << 32) | 7;
+    const CLOCK_MISMATCH: u32 = 116 | 102 << 9; // 2116-0102
+    const OTHER_VISIT: u64 = (3 << 32) | 8;
+
+    /// One gate pass with counted calls; `write` answers with `written`.
+    fn pass(
+        gate: &mut NoticeGate,
+        notice: bool,
+        visit: Option<u64>,
+        clock: u32,
+        written: io::Result<Option<u8>>,
+    ) -> (NoticeStep, [u32; 3], Vec<String>) {
+        let mut calls = [0u32; 3];
+        let mut lines = Vec::new();
+        let mut written = Some(written);
+        let step = {
+            let calls = std::cell::RefCell::new(&mut calls);
+            gate.step(
+                notice,
+                visit,
+                || { calls.borrow_mut()[0] += 1; clock },
+                || { calls.borrow_mut()[1] += 1; Some(5_000) },
+                || Some(6),
+                |user| {
+                    calls.borrow_mut()[2] += 1;
+                    assert_eq!(user, Some(5_000));
+                    written.take().unwrap()
+                },
+                &mut |line| lines.push(line.to_string()),
+            )
+        };
+        (step, calls, lines)
+    }
+
+    #[test]
+    fn the_hook_word_is_the_notice_only_for_minus_993_type_6_from_login_state_14() {
+        let word = NoticeWord::new();
+        assert!(!word.take_notice());
+        word.hand_over(-993i32 as u32, 6, 0x16823c4);
+        assert!(word.take_notice());
+        assert!(!word.take_notice(), "taken once");
+        for (code, kind, from) in [(-992i32 as u32, 6, 0x16823c4), (-993i32 as u32, 2, 0x16823c4), (-993i32 as u32, 6, 0x16823c8)] {
+            word.hand_over(code, kind, from);
+            assert!(!word.take_notice(), "{code:#x} {kind} {from:#x}");
+        }
+    }
+
+    #[test]
+    fn clock_fails_one_record_is_added_and_logged() {
+        let mut gate = NoticeGate::default();
+        let (step, calls, lines) = pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(Some(6)));
+        assert_eq!(step, NoticeStep::Added);
+        assert_eq!(calls, [1, 1, 1]);
+        assert_eq!(lines, ["history notice=-993 newest_kind=6 network_clock=2116-0102 action=kind0_added"]);
+        assert!(lines.iter().all(|l| !l.contains("refus")));
+    }
+
+    #[test]
+    fn clock_works_nothing_is_written() {
+        let mut gate = NoticeGate::default();
+        let (step, calls, lines) = pass(&mut gate, true, Some(PANDO_VISIT), 0, Ok(Some(6)));
+        assert_eq!(step, NoticeStep::ClockOk);
+        assert_eq!(calls, [1, 0, 0]);
+        assert_eq!(lines, ["history notice=-993 newest_kind=6 network_clock=ok action=none"]);
+    }
+
+    #[test]
+    fn nintendo_nothing_not_even_a_clock_call() {
+        let mut gate = NoticeGate::default();
+        let (step, calls, lines) = pass(&mut gate, true, None, CLOCK_MISMATCH, Ok(Some(6)));
+        assert_eq!(step, NoticeStep::Left);
+        assert_eq!(calls, [0, 0, 0]);
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn a_second_notice_in_the_same_visit_adds_nothing() {
+        let mut gate = NoticeGate::default();
+        assert_eq!(pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(Some(6))).0, NoticeStep::Added);
+        let (step, calls, _) = pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(Some(6)));
+        assert_eq!(step, NoticeStep::Left);
+        assert_eq!(calls, [0, 0, 0]);
+        // A later visit is a new one.
+        assert_eq!(pass(&mut gate, true, Some(OTHER_VISIT), CLOCK_MISMATCH, Ok(Some(6))).0, NoticeStep::Added);
+    }
+
+    #[test]
+    fn the_games_own_append_first_means_no_record() {
+        let mut gate = NoticeGate::default();
+        let (step, _, lines) = pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(None));
+        assert_eq!(step, NoticeStep::Superseded);
+        assert_eq!(lines, ["history notice=-993 newest_kind=other network_clock=2116-0102 action=none"]);
+    }
+
+    #[test]
+    fn a_busy_owner_is_waited_for_without_asking_the_clock_again_and_a_switch_drops_it() {
+        let mut gate = NoticeGate::default();
+        let busy = || Err(io::ErrorKind::WouldBlock.into());
+        assert_eq!(pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, busy()).0, NoticeStep::Waiting);
+        let (step, calls, _) = pass(&mut gate, false, Some(PANDO_VISIT), 0, Ok(Some(6)));
+        assert_eq!(step, NoticeStep::Added);
+        assert_eq!(calls, [0, 0, 1], "the clock is asked once per notice");
+        // Waiting, then the visit switches away: nothing is written for the old visit.
+        let mut gate = NoticeGate::default();
+        assert_eq!(pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, busy()).0, NoticeStep::Waiting);
+        let (step, calls, lines) = pass(&mut gate, false, Some(OTHER_VISIT), CLOCK_MISMATCH, Ok(Some(6)));
+        assert_eq!((step, calls), (NoticeStep::Idle, [0, 0, 0]));
+        assert!(lines.is_empty());
+        let (step, calls, _) = pass(&mut gate, false, None, CLOCK_MISMATCH, Ok(Some(6)));
+        assert_eq!((step, calls), (NoticeStep::Idle, [0, 0, 0]));
+    }
+
+    #[test]
+    fn the_lent_write_runs_only_for_the_visit_the_tables_are_lent_to() {
+        let jobs = Jobs::new();
+        let mut ran = 0;
+        assert!(jobs.with_lent(PANDO_VISIT, || { ran += 1; Ok(()) }).is_err(), "nothing lent: Nintendo");
+        jobs.claim(PANDO_VISIT, || Ok(())).unwrap();
+        assert!(jobs.with_lent(OTHER_VISIT, || { ran += 1; Ok(()) }).is_err());
+        assert!(jobs.with_lent(0, || { ran += 1; Ok(()) }).is_err());
+        jobs.with_lent(PANDO_VISIT, || { ran += 1; Ok(()) }).unwrap();
+        assert_eq!(ran, 1);
+    }
 
     #[test]
     fn start_names_the_first_refusing_condition_in_order() {

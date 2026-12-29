@@ -637,6 +637,7 @@ impl Editor {
     pub(super) fn service(&mut self, scratch: &mut [u8], dispatch: impl FnOnce(Command<'_>,Profile)) {
         super::quickplay::save_view::settle();
         super::quickplay::save_view::seed();
+        super::quickplay::repeat_notice();
         super::quickplay::pando::service(super::dashboard::tick());
         self.trial.service(scratch);
         super::https_probe::pando_account().service();
