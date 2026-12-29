@@ -408,7 +408,8 @@ fn a_carried_joiner_plays_30_seconds_with_two_members_and_the_creator() {
 /// R1332 5 found SSC's answer to the tunnel's limits under the rig's `smash` load: nothing lost,
 /// but every room packet through B's tunnel waited in its reliable queue, which grew by about 36
 /// a second each way (13 s behind at 31 s), and room control waited behind it (Ruling 1333 C).
-/// The same 30 s, run as the product runs (`play_pass`), with the rig's one-to-one messages (4 a
+/// Since Ruling 1346 (350,000 B/s per helper and direction) the load is above that limit
+/// (`OVER_LIMIT`), so the gate still has to drop. The same 30 s, run as the product runs (`play_pass`), with the rig's one-to-one messages (4 a
 /// second per ordered pair) beside the broadcasts, and a consent change of D's at 10 s and back
 /// at 12 s, so control goes down to B while the tunnel is loaded. Required: B keeps its seat;
 /// nothing waits in the tunnel at the end; control crosses on the pass it was sent; the direct
@@ -421,7 +422,7 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     let (room, sent, granted) = carried_room_overload();
     let counts = missing(&room, &sent);
     let tunnel = room.tunnel();
-    let report = format!("missing of 1,800 B>C B>D B>creator C>B D>B creator>B = {counts:?}; queued up/down = {:?}; dropped up/down = {:?}; refused = {:?}; crossed = {:?}; peak = {:?}; longest control wait up/down ms = {:?}; ended = {:?}; B-D granted via C at ms = {granted:?}",
+    let report = format!("missing B>C B>D B>creator C>B D>B creator>B = {counts:?}; queued up/down = {:?}; dropped up/down = {:?}; refused = {:?}; crossed = {:?}; peak = {:?}; longest control wait up/down ms = {:?}; ended = {:?}; B-D granted via C at ms = {granted:?}",
         tunnel.queued(), tunnel.dropped, tunnel.refused, tunnel.carried, tunnel.peak, tunnel.control_wait_ms, tunnel.ended);
     assert!(tunnel.ended.is_none(), "B's seat ended: {report}");
     assert_eq!(tunnel.queued(), [0, 0], "nothing may wait in the tunnel: {report}");
@@ -430,7 +431,7 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     // Nothing is late (the tunnel is empty after the last second); every copy the sending ends
     // dropped is one that did not arrive.
     assert!(tunnel.dropped[0] as usize <= counts[1] + counts[2] && tunnel.dropped[1] as usize <= counts[4] + counts[5], "{report}");
-    let (_, _, untunneled) = carried_room_load(false, &mut |_| (), &mut |_, _| ());
+    let (_, _, untunneled) = carried_room_load(false, OVER_LIMIT, &mut |_| (), &mut |_, _| ());
     // Ruling 1342 1: B-D's route now comes from the room-route step only (before, the consent pass
     // took it at 12.3 s). That step reads the members' reports, and a report from B crosses the
     // tunnel on the pass it was sent or the next one (the control bound above): one pass of 50 ms.
@@ -443,11 +444,17 @@ type Sent = Vec<(usize, Vec<u8>)>;
 /// The overload case: the room of the 30 s case with B's room connection held to the tunnel's
 /// limits, the rig's load both ways, the product's pass. The room, every broadcast sent, and when
 /// (ms after the load began) the creator granted B–D a route through C.
-fn carried_room_overload() -> (Room, Sent, Option<u64>) { carried_room_load(true, &mut |_| (), &mut |_, _| ()) }
+fn carried_room_overload() -> (Room, Sent, Option<u64>) { carried_room_load(true, OVER_LIMIT, &mut |_| (), &mut |_, _| ()) }
 
 /// The overload case's room and load; with `tunneled` B's room connection crosses the tunnel's limits.
 /// `watch` sees the room after every pass, with the ms since the load began.
-fn carried_room_load(tunneled: bool, setup: &mut dyn FnMut(&mut Room), watch: &mut dyn FnMut(&mut Room, u64)) -> (Room, Sent, Option<u64>) {
+/// The rig's `smash` load: 3 broadcasts of 190 B per 50 ms from each player.
+const RIG: (u32, usize) = (3, 190);
+/// Above Ruling 1346's 350,000 B/s: 10 broadcasts of 1,000 B per 50 ms from each player (B's two
+/// copies through its tunnel alone are about 470,000 B/s).
+const OVER_LIMIT: (u32, usize) = (10, 1_000);
+
+fn carried_room_load(tunneled: bool, (per_step, size): (u32, usize), setup: &mut dyn FnMut(&mut Room), watch: &mut dyn FnMut(&mut Room, u64)) -> (Room, Sent, Option<u64>) {
     let all = (1 << B) | (1 << C) | (1 << D);
     let mut room = Room::secure_tunneled_apart(3, &[(B, D)], all, all, 1 << B);
     room.settle();
@@ -460,10 +467,10 @@ fn carried_room_load(tunneled: bool, setup: &mut dyn FnMut(&mut Room), watch: &m
     for step in 0..600u32 {
         room.now += 50;
         if step == 200 || step == 240 { room.members[D].pairs.relay_consent(step == 240); }
-        for (&from, copy) in senders.iter().flat_map(|from| (0..3u32).map(move |copy| (from, copy))) {
+        for (&from, copy) in senders.iter().flat_map(|from| (0..per_step).map(move |copy| (from, copy))) {
             let mut payload = vec![0xa5, from as u8];
-            payload.extend_from_slice(&(step * 3 + copy).to_be_bytes());
-            payload.resize(190, 0x5a);
+            payload.extend_from_slice(&(step * per_step + copy).to_be_bytes());
+            payload.resize(size, 0x5a);
             let wire = if from == CREATOR { room.host_broadcast(&payload) } else { room.broadcast(from, &payload) };
             if from == CREATOR { room.host_send(&wire); } else { room.stream(from, &wire); }
             sent.push((from, wire));
@@ -550,7 +557,7 @@ fn a_relay_that_does_not_install_a_grant_frees_the_pairs_slot_at_once() {
     let mut held = Vec::new();
     let mut reports_at_release = None;
     let mut regranted_after_report = None;
-    carried_room_load(true, &mut |room| {
+    carried_room_load(true, RIG, &mut |room| {
         room.members[C].pairs.participant.as_deref_mut().expect("C's participant").declines = true;
     }, &mut |room, ms| {
         let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
@@ -626,7 +633,7 @@ fn a_carried_seats_pair_never_gets_the_creator_as_its_detour() {
 fn a_refusal_the_connection_did_not_take_goes_on_a_later_pass() {
     let mut held = Vec::new();
     let mut deaf_until = None;
-    carried_room_load(true, &mut |room| {
+    carried_room_load(true, RIG, &mut |room| {
         room.members[C].pairs.participant.as_deref_mut().expect("C's participant").declines = true;
     }, &mut |room, ms| {
         let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);

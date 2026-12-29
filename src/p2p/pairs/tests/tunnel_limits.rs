@@ -24,7 +24,7 @@ use crate::p2p::tunnel_budget::TunnelBudget;
 use crate::reliable::Budget;
 
 /// The carrier's byte window per direction, and its span: 17 bins of 63 ms.
-const WINDOW_BYTES: usize = 32_768;
+const WINDOW_BYTES: usize = crate::p2p::tunnel_budget::WINDOW;
 const WINDOW_MS: u64 = 17 * 63;
 /// The tunnel's own bytes per datagram (EDRA header and tag, the inner seal) and IPv4/UDP's.
 const OVERHEAD: usize = 120 + 28;

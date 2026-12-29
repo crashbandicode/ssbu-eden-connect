@@ -12,15 +12,20 @@
 //! One owner thread (the room worker) uses it; the caller gives the time in milliseconds.
 
 /// The carrier's window, as the core spends it (adapter relay.rs `Bytes::spend`,
-/// admission_tunnel.rs `forward`): 17 ticks of 63 ms, 32,768 B per direction, each forwarded
-/// datagram charged its sealed size plus IPv4/UDP's 28 B. Mirrored only.
+/// admission_tunnel.rs `forward`): 17 ticks of 63 ms per direction, each forwarded datagram
+/// charged its sealed size plus IPv4/UDP's 28 B. Mirrored only. Ruling 1346 (operator, 12-29):
+/// a helper carries at most 350,000 B/s in each direction, headers included: 374,850 B per
+/// 1.071 s window. The core's limit comes with its pin; this mirror needs that pin.
 pub(crate) const TICK_MS: u64 = 63;
 pub(crate) const TICKS: usize = 17;
-pub(crate) const WINDOW: usize = 32 * 1024;
+pub(crate) const WINDOW: usize = 350_000 * (TICKS * TICK_MS as usize) / 1_000;
 pub(crate) const IP_UDP: usize = 28;
-/// What game packets may use of the window: three quarters. The last quarter (8,192 B per
-/// 1.071 s) stays for control, pair frames, acknowledgements and resends (Eden's `GameShare`).
-pub(crate) const GAME_SHARE: usize = WINDOW - WINDOW / 4;
+/// What stays free of game packets for control, pair frames, acknowledgements and resends:
+/// 8,192 B per window, as before Ruling 1346 (the last quarter of the old 32,768 B window).
+pub(crate) const CONTROL_FREE: usize = 8 * 1024;
+/// What game packets may use of the window: all of it but the control part (Eden's `GameShare`).
+pub(crate) const GAME_SHARE: usize = WINDOW - CONTROL_FREE;
+const _: () = assert!(WINDOW == 374_850 && GAME_SHARE == 366_658);
 /// A game packet's cost before ENet framed and sealed it: its message, ENet's reliable command
 /// (12 B), the tunnel's inner seal (at most 56 B), EDRA (64 B) and IPv4/UDP (28 B). ENet may put
 /// several into one datagram, so this is an upper estimate (Eden's `CopyOverhead`).
