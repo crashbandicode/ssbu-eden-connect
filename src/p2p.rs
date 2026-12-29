@@ -17,6 +17,9 @@ pub(crate) mod tunnel;
 /// 0.3.2 admission, creator side: the room connections of guests that joined through a carrier.
 #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
 pub(crate) mod carried;
+// 0.3.2 admission: a carrying member's kept DHT worker (Ruling 1270 A).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod member_dht;
 #[cfg(test)]
 mod joiners;
 pub(crate) mod pairs;

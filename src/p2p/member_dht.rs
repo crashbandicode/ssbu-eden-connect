@@ -1,0 +1,181 @@
+//! 0.3.2 admission (Ruling 1270 A): a member that carries joins keeps its own DHT worker
+//! after its join, so a joiner can find the nomination it publishes. Game-independent.
+//!
+//! - Kept only while the member's control agreed member admission, and dropped at leave,
+//!   room close or exit (the caller owns that lifetime).
+//! - Idle until nominated: the worker is ticked only while it publishes a nomination, so a
+//!   member without one sends no DHT packet at all (the DHT's own table maintenance included).
+//!   On revoke, expiry or a full room it is idle again on the same pass.
+//! - The room socket's gate takes DHT datagrams from unknown nodes for the worker only while
+//!   a nomination is published, within the host ingress's limits (24 datagrams of at most
+//!   2,048 B). Otherwise it stays as in 0.3.1.
+//! - The member's own game goes first: the caller runs `turn` after its gameplay on the pass.
+
+use std::{collections::VecDeque, net::SocketAddrV4, sync::{Arc, Mutex}};
+
+/// DHT datagrams the gate keeps for the worker at most, and their largest size: the host's
+/// ingress limits.
+pub(crate) const DHT_HELD: usize = 24;
+pub(crate) const DHT_BYTES: usize = 2048;
+
+/// What a member's kept worker does for its admission place.
+pub(crate) trait Worker {
+    /// Whether a nomination is published after the last sync or withdraw.
+    fn publishing(&self) -> bool;
+    /// One DHT tick: only while publishing.
+    fn tick(&mut self, utc: u64, now: u64);
+    /// Stop every publication of this member at once.
+    fn withdraw(&mut self);
+}
+
+#[derive(Default)]
+struct Held {
+    open: bool,
+    queue: VecDeque<(SocketAddrV4, Box<[u8]>)>,
+    /// DHT datagrams left out for a full queue.
+    full: u32,
+}
+
+/// The gate's side of the kept worker: shared by the room socket's gate (`offer`) and the
+/// worker's socket (`take`), both on the room worker.
+#[derive(Clone, Default)]
+pub(crate) struct DhtGate(Arc<Mutex<Held>>);
+
+impl DhtGate {
+    /// Whether the DHT datagram `datagram` from `from` was kept for the worker: only while the
+    /// gate is open, only what `dht` classifies as DHT, within the bounds.
+    pub(crate) fn offer(&self, _from: SocketAddrV4, _datagram: &[u8], _dht: impl Fn(&[u8]) -> bool) -> bool {
+        false
+    }
+
+    /// The worker's next datagram, copied into `out`.
+    pub(crate) fn take(&self, _out: &mut [u8]) -> Option<(SocketAddrV4, usize)> {
+        None
+    }
+
+    /// Whether the gate is open to unknown DHT nodes now.
+    pub(crate) fn is_open(&self) -> bool { self.0.try_lock().is_ok_and(|held| held.open) }
+
+    /// DHT datagrams left out for a full queue so far.
+    pub(crate) fn full(&self) -> u32 { self.0.try_lock().map_or(0, |held| held.full) }
+
+    fn set(&self, _open: bool) {}
+}
+
+/// A member's kept DHT worker and its gate.
+pub(crate) struct MemberDht<W: Worker> {
+    worker: W,
+    gate: DhtGate,
+}
+
+impl<W: Worker> MemberDht<W> {
+    pub(crate) fn new(worker: W, gate: DhtGate) -> Self { Self { worker, gate } }
+
+    /// One pass, after the member's own game traffic: `sync` brings the place's publication up
+    /// to date on the worker; the worker ticks only while it publishes, and the gate is open
+    /// exactly then. Whether it ticked.
+    pub(crate) fn turn(&mut self, _sync: impl FnOnce(&mut W), _utc: u64, _now: u64) -> bool {
+        false
+    }
+
+    /// The member leaves, its room closes or the program exits: nothing is left published and
+    /// the gate is closed.
+    pub(crate) fn leave(&mut self) {}
+
+    #[cfg(test)]
+    fn worker(&self) -> &W { &self.worker }
+}
+
+impl<W: Worker> Drop for MemberDht<W> {
+    fn drop(&mut self) { self.leave(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    /// A worker that counts what it was asked; `published` is what the last sync left.
+    #[derive(Default)]
+    struct Counting { published: bool, ticks: u32, withdrawn: u32 }
+
+    impl Worker for Counting {
+        fn publishing(&self) -> bool { self.published }
+        fn tick(&mut self, _: u64, _: u64) { self.ticks += 1; }
+        fn withdraw(&mut self) { self.published = false; self.withdrawn += 1; }
+    }
+
+    const NODE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 6881);
+    const KRPC: &[u8] = b"d1:ad2:id20:abcdefghijklmnopqrste1:q4:ping1:t2:aa1:y1:qe";
+
+    fn dht(datagram: &[u8]) -> bool { datagram.starts_with(b"d1:") }
+
+    fn member() -> (MemberDht<Counting>, DhtGate) {
+        let gate = DhtGate::default();
+        (MemberDht::new(Counting::default(), gate.clone()), gate)
+    }
+
+    /// R1270 A5 row 1: without a nomination the kept worker sends nothing after the join: it is
+    /// never ticked, and the gate takes no DHT datagram from an unknown node.
+    #[test]
+    fn without_a_nomination_the_kept_worker_is_never_ticked_and_the_gate_stays_shut() {
+        let (mut member, gate) = member();
+        for pass in 0..100 { assert!(!member.turn(|_| {}, 1, pass * 16)); }
+        assert_eq!(member.worker().ticks, 0);
+        assert!(!gate.is_open() && !gate.offer(NODE, KRPC, dht));
+        assert!(gate.take(&mut [0; DHT_BYTES]).is_none());
+    }
+
+    /// R1270 A5 row 2 (SSC's part; the core's fixture finds the publication): with a nomination
+    /// the worker ticks on each pass and the gate keeps DHT datagrams for it, and nothing else,
+    /// within the host ingress's limits.
+    #[test]
+    fn a_nomination_ticks_the_worker_and_opens_the_gate_to_dht_only() {
+        let (mut member, gate) = member();
+        assert!(member.turn(|worker| worker.published = true, 1, 16));
+        assert_eq!(member.worker().ticks, 1);
+        assert!(gate.is_open());
+        assert!(gate.offer(NODE, KRPC, dht));
+        assert!(!gate.offer(NODE, b"EDMT\x02 not dht", dht));
+        assert!(!gate.offer(NODE, &[b'd'; DHT_BYTES + 1], |_| true));
+        let mut out = [0; DHT_BYTES];
+        assert_eq!(gate.take(&mut out), Some((NODE, KRPC.len())));
+        assert_eq!(&out[..KRPC.len()], KRPC);
+        for _ in 0..DHT_HELD { assert!(gate.offer(NODE, KRPC, dht)); }
+        assert!(!gate.offer(NODE, KRPC, dht));
+        assert_eq!(gate.full(), 1);
+        assert!(member.turn(|_| {}, 1, 32));
+        assert_eq!(member.worker().ticks, 2);
+    }
+
+    /// R1270 A5 row 3: a revoked or expired nomination leaves the worker idle on the same pass,
+    /// the gate shut and nothing queued for it.
+    #[test]
+    fn a_revoke_is_silent_on_the_same_pass_and_shuts_the_gate() {
+        let (mut member, gate) = member();
+        assert!(member.turn(|worker| worker.published = true, 1, 16));
+        assert!(gate.offer(NODE, KRPC, dht));
+        assert!(!member.turn(|worker| worker.published = false, 1, 32));
+        assert_eq!(member.worker().ticks, 1);
+        assert!(!gate.is_open() && !gate.offer(NODE, KRPC, dht));
+        assert!(gate.take(&mut [0; DHT_BYTES]).is_none());
+    }
+
+    /// R1270 A5 row 4: leaving in the middle of a publication withdraws it at once and leaves
+    /// nothing behind: no publication, a shut gate, an empty queue and no further tick.
+    #[test]
+    fn leaving_mid_publication_leaves_nothing_behind() {
+        let (mut member, gate) = member();
+        assert!(member.turn(|worker| worker.published = true, 1, 16));
+        assert!(gate.offer(NODE, KRPC, dht));
+        member.leave();
+        assert_eq!(member.worker().withdrawn, 1);
+        assert!(!member.worker().publishing());
+        assert!(!gate.is_open() && gate.take(&mut [0; DHT_BYTES]).is_none());
+        // A dropped worker withdraws too.
+        let (mut dropped, gate) = super::tests::member();
+        assert!(dropped.turn(|worker| worker.published = true, 1, 16));
+        drop(dropped);
+        assert!(!gate.is_open());
+    }
+}
