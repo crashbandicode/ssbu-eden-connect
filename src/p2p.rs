@@ -20,6 +20,9 @@ pub(crate) mod carried;
 // 0.3.2 admission: a carrying member's kept DHT worker (Ruling 1270 A).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod member_dht;
+// 0.3.2: volunteering for other rooms (CONTRACT-volunteer.md, Ruling 1283).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod volunteer;
 #[cfg(test)]
 mod joiners;
 pub(crate) mod pairs;
