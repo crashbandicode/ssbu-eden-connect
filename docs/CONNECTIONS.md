@@ -1,6 +1,6 @@
 # Which connections work
 
-Most home connections work: one player creates a room, the others type the code, and nobody has to change router settings. Some pairs of internet connections cannot reach each other. This page shows what was tried.
+With a room code, one player creates a room, the others type the code, and nobody has to change router settings. Some pairs of internet connections cannot reach each other. This page shows what was tried.
 
 [Back to the main page](../README.md)
 
