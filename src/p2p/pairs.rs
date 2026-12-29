@@ -1826,7 +1826,7 @@ struct Queue {
     admission: bool,
     /// 0.3.2 admission (R1270 A3): the kept DHT worker's gate and the DHT classifier; DHT
     /// datagrams from unknown nodes go there, only while the gate is open.
-    dht: Option<(crate::p2p::member_dht::DhtGate, fn(&[u8]) -> bool)>,
+    dht: Option<KeptDht>,
 }
 
 /// Per forwarding grant slot (current, standby): its nonce and its endpoints' proved addresses.
@@ -1848,6 +1848,9 @@ struct Shared {
 /// has, or a relay envelope under one of its grant nonces, and no more than one pass reads.
 #[derive(Clone)]
 pub(crate) struct Inbox(Arc<Shared>);
+
+/// R1270 A3: the kept DHT worker's gate and what classifies a DHT datagram.
+type KeptDht = (crate::p2p::member_dht::DhtGate, fn(&[u8]) -> bool);
 
 /// 0.3.2 admission: the member-control headers of the creator's controls for a member's
 /// admission place (EDMI 22 nomination, 23 flight, 24 route). The core opens them; this routes.
@@ -2001,6 +2004,7 @@ impl Inbox {
     }
 
     /// 0.3.2 admission: the kept DHT worker's gate, and what classifies a DHT datagram.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn keep_dht(&self, gate: crate::p2p::member_dht::DhtGate, dht: fn(&[u8]) -> bool) {
         if let Ok(mut queue) = self.0.queue.try_lock() { queue.dht = Some((gate, dht)); }
     }
@@ -3436,6 +3440,7 @@ impl Pairs {
 
     /// R1270 A: the member's kept worker syncs its place's publication: `sync` gets the
     /// forwarder and this member's control; nothing without a forwarder or after leaving.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn admission_sync(&mut self, sync: impl FnOnce(&mut eden_mainline_adapter::secure::relay::RelayForwarder, &mut MemberControl)) {
         if self.leaving || self.tunneled { return; }
         let Self { participant, control, .. } = self;

@@ -299,6 +299,7 @@ impl Forward {
     }
 
     /// The core forwarder, for the member's own worker to sync the place's publication.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn relay_mut(&mut self) -> &mut RelayForwarder { &mut self.relay }
 
     /// R1265 D: what the admission place carried and refused so far.

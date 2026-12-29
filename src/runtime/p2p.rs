@@ -1019,7 +1019,7 @@ impl Attempt {
         let mut utc = Utc::default();
         // Without the wall clock the room's code is not carried over; the room is.
         let utc_ms = utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
-        let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit, None), &[], lan.is_some()).map_err(|_| "socket")?;
+        let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit, None, DhtGate::default()), &[], lan.is_some()).map_err(|_| "socket")?;
         let mut fill = entropy;
         let RestoredHost { driver: mut room, seats } = SecureRendezvous::new_successor(dht, *successor, lan, (now, utc_ms), &mut fill).map_err(|_| "restore")?;
         room.enable_room_routing();

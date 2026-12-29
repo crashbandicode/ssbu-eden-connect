@@ -35,6 +35,7 @@ struct Held {
     /// DHT datagrams left out for a full queue.
     full: u32,
     /// The worker's socket reads only from this queue (after the member's join).
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     kept: bool,
 }
 
@@ -69,11 +70,13 @@ impl DhtGate {
 
     /// From the member's join on: the worker's socket reads only from this queue, never the
     /// room socket, which the room transport reads alone.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn keep(&self) {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kept = true;
     }
 
     /// Whether the worker's socket reads from this queue.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn kept(&self) -> bool { self.0.try_lock().is_ok_and(|held| held.kept) }
 
     /// Whether the gate is open to unknown DHT nodes now.
