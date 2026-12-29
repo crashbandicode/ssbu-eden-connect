@@ -279,7 +279,8 @@ impl<S: Socket> Client<S> {
     /// the tunnel's datagram size before CONNECT; the creator's other peers keep the stock size.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub fn by_code_tunneled(sock: S, addr: S::Address, nick: &str, prove: Prove, report: Option<Box<[u8]>>) -> Result<Self,&'static str> {
-        Self::open(sock, addr, Join::Proof(nick.into(), prove, report))
+        let mtu = u16::try_from(eden_mainline_adapter::secure::ADMISSION_DATAGRAM_MAX).map_err(|_| "transport_init")?;
+        Self::open_sized(sock, addr, Join::Proof(nick.into(), prove, report), Some(mtu))
     }
     /// Returns to a room whose creator handed it over to the member at `addr`. `own` is the
     /// room address this guest keeps. The caller gives the client this guest's links, whose
@@ -362,6 +363,10 @@ impl<S: Socket> Client<S> {
         }
     }
     fn open(sock: S, addr: S::Address, join: Join) -> Result<Self,&'static str> {
+        Self::open_sized(sock, addr, join, None)
+    }
+    /// `mtu`: the datagram size ENet offers in its CONNECT; None keeps ENet's stock size.
+    fn open_sized(sock: S, addr: S::Address, join: Join, mtu: Option<u16>) -> Result<Self,&'static str> {
         let since=Instant::now();
         let channels=if matches!(join, Join::Standby) { STANDBY_CHANNELS } else { model::ROOM_CHANNELS };
         let leg = match &join {
@@ -371,6 +376,7 @@ impl<S: Socket> Client<S> {
         };
         let socket = ClientSocket { inner: sock, leg };
         let mut host=Host::new(socket, HostSettings {peer_limit:1,channel_limit:channels,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
+        if let Some(mtu) = mtu { host.set_mtu(mtu).map_err(|_| "transport_init")?; }
         host.connect(addr,channels,0).map_err(|_| "transport_connect")?;
         Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join),links:None,order:Box::default()})
     }

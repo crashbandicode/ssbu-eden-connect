@@ -1958,11 +1958,15 @@ impl Inbox {
     }
 }
 
-/// Whether `datagram` can be a pair's at all: a route or recovery probe (EDMP), a pair frame
-/// (EDMT) or a relay envelope (EDMR) all start alike. One prefix compare, so a gate can keep
+/// Whether `datagram` can be a pair's or an admission tunnel's at all: a route or recovery probe
+/// (EDMP), a pair frame (EDMT), a relay envelope (EDMR) or an admission datagram (EDRA) all start
+/// alike. One prefix compare, so a gate can keep
 /// every ordinary game datagram at that cost before any member lookup (Ruling 1250 Goal A).
 #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-pub(crate) fn pair_prefix(datagram: &[u8]) -> bool { datagram.get(..3) == Some(&b"EDM"[..]) }
+pub(crate) fn pair_prefix(datagram: &[u8]) -> bool {
+    // 0.3.2: admission datagrams (EDRA) share the two-byte stem and differ in the third byte only.
+    datagram.get(..2) == Some(&b"ED"[..]) && matches!(datagram.get(2), Some(b'M' | b'R'))
+}
 
 /// A guest's links as the relay forwarder sees them (step S5): the roster and the proved,
 /// live direct legs to the two members it forwards for.
