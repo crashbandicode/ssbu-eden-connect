@@ -132,6 +132,9 @@
 )]
 // https://github.com/rust-lang/rust-clippy/issues/11382
 #![allow(clippy::arc_with_non_send_sync)]
+// SSC patch: a path dependency's lints are not capped as a registry crate's were; these two
+// newer-toolchain lints on the published 0.4.0 code stay quiet as they were from crates.io.
+#![allow(unused_assignments, mismatched_lifetime_syntaxes)]
 
 #[cfg(feature = "std")]
 #[macro_use]

@@ -159,7 +159,8 @@ fn installed_grant(stranded: bool) -> Option<bool> {
 #[test]
 fn a_consent_grant_for_a_stranded_pair_reclaims_the_place() {
     let mut room = super::release::relay_through_c(hub_pair());
-    let now = room.now; of the blocked pair reclaims");
+    let now = room.now;
+    assert!(room.members[C].pairs.take_reclaim(now), "the intermediary of the blocked pair reclaims");
     assert!(!room.members[C].pairs.take_reclaim(now), "read once");
     assert!(!room.members[B].pairs.take_reclaim(now) && !room.members[D].pairs.take_reclaim(now));
 }
