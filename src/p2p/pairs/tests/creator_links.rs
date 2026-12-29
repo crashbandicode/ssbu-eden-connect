@@ -491,14 +491,15 @@ fn a_bare_chair_feedback_frame_leaves_no_hole_in_the_trace() {
     let owed = room.broadcast(D, b"data that B acknowledges");
     room.stream(D, &owed);
     assert_eq!(arrived(&room, B, &owed), 1);
-    // B's own passes, with no game data of its own: its feedback for D goes bare.
+    // B's own turns, with no game data of its own: its feedback for D goes bare.
     // B's stream sequence as D's trace saw it: a bare frame moves it, without game data.
     let top = |room: &Room| room.members[D].pairs.links.iter().find(|link| link.member == room.members[B].id).unwrap().stream.top();
     let before = top(&room);
     let mut bare = false;
     for _ in 0..20 {
+        // B's own turn alone: nothing else (no retransmission of data) reaches D meanwhile.
         room.now += 50;
-        room.pass();
+        room.turn(B);
         if top(&room) > before { bare = true; break; }
     }
     assert!(bare, "B sent its feedback bare through the chair and D's trace took its place");
