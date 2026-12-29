@@ -1467,6 +1467,9 @@ impl Attempt {
         // Ruling 1250 Goal A: offered with room routing, by a new room only (a room taken
         // over by a successor keeps today's paths).
         room.enable_creator_links(true);
+        // 0.3.2 admission (R1260): joining through a directly joined member, offered by a new
+        // room and by a guest alike; an older peer simply does not agree it.
+        room.enable_member_admission(true);
         // A creator outside the LAN can still broker a pair's two reports.
         if LOCAL_ENDPOINT_REPORTS && (self.host || (self.lan.is_some() && report_interface(&self.socket).is_some())) {
             room.enable_local_endpoint_reports();
