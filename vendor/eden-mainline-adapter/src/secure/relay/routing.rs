@@ -201,6 +201,32 @@ struct RankedDetour {
 }
 
 impl AllocationPool {
+    /// The creator supplies these IDs from its committed, still-live carried
+    /// admissions after checking the pool's sealed roster generation.
+    pub(in crate::secure) fn set_carried_creator_members(
+        &mut self, room: [u8; 16], term: u64, members: &[MemberId],
+    ) -> bool {
+        self.carried_creator_members = 0;
+        if (room, term) != (self.room, self.term) {
+            return false;
+        }
+        let mut mask = 0;
+        for member in members {
+            let Ok(index) = self.roster.members().binary_search(member) else { return false; };
+            let bit = 1 << index;
+            if *member == self.roster.coordinator() || mask & bit != 0 {
+                return false;
+            }
+            mask |= bit;
+        }
+        self.carried_creator_members = mask;
+        true
+    }
+
+    pub(in crate::secure) fn matches_admission_room(&self, room: [u8; 16], term: u64, generation: u64) -> bool {
+        (self.room, self.term, self.roster.generation()) == (room, term, generation)
+    }
+
     pub fn relay_route_evidence_valid(&self, evidence: &RelayRouteEvidence) -> bool {
         evidence.valid(self.roster.members().len(), self.roster.generation())
     }
@@ -306,9 +332,16 @@ impl AllocationPool {
         let sample = direct.then(|| self.direct_cost(left, right, now)).flatten();
         let direct_loss = self.leg_high_loss(left, right, now);
 
-        let creator_pair = endpoints.contains(&self.roster.coordinator());
+        let creator = self.roster.coordinator();
+        let creator_guest = if endpoints[0] == creator {
+            Some(right)
+        } else {
+            (endpoints[1] == creator).then_some(left)
+        };
         let next_route = self.free_room_slot().filter(|_| active_slot.is_none() && !on_relay
-            && (!creator_pair || direct))
+            && creator_guest.is_none_or(|guest| {
+                direct || on_hub && self.carried_creator_members & (1 << guest) != 0
+            }))
             .and_then(|_| self.choose_detour(evidence, left, right, now, on_hub));
         if let Some(best) = next_route.filter(|_| on_hub) {
             // Connectivity fallback is independent of the latency switch interval.
@@ -489,6 +522,91 @@ impl AllocationPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_committed_carried_creator_pair_can_route_without_a_direct_leg() {
+        use super::super::{RelayLegSample, ROUTE_REPORT_V2_BYTES};
+        use crate::secure::{
+            control::Grant,
+            member_control::{ActiveMembers, MemberControl, MemberSide, Roster},
+            seats::SeatId,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let room = [17; 16];
+        let [creator, guest, carrier] = [[1; 16], [2; 16], [3; 16]];
+        let mut members = [[0; 16]; MAX_ROOM_MEMBERS];
+        members[..3].copy_from_slice(&[creator, guest, carrier]);
+        let term = 2;
+        let generation = 8;
+        let roster = Roster::new(generation, creator, members).unwrap();
+        let mut pool = AllocationPool::new(roster, room, term, 4).unwrap();
+        let mut active = ActiveMembers::default();
+        active.seed_coordinator(creator);
+        for member in [guest, carrier] {
+            active.add(SeatId::from_raw(u64::from(member[0])).unwrap(), member, generation);
+        }
+        let active = Arc::new(Mutex::new(active));
+        let now = 2_000;
+        let mut creator_legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+        creator_legs[2].srtt_ms = 14;
+        assert!(pool.observe_creator_pair_report(creator_legs, 0, now, now));
+        for (member, remote_indices) in [(guest, &[2][..]), (carrier, &[0, 1][..])] {
+            let grant = Grant {
+                room, member, coordinator_generation: term, roster_generation: generation - 1,
+                capacity: 4, transfer_policy: Default::default(),
+            };
+            let exporter = [member[0]; 32];
+            let mut hub = MemberControl::new(grant, &exporter, MemberSide::Coordinator)
+                .with_room_routing(true).with_creator_links(true);
+            let mut peer = MemberControl::new(grant, &exporter, MemberSide::Member)
+                .with_room_routing(true).with_creator_links(true);
+            hub.bind(SeatId::from_raw(u64::from(member[0])).unwrap(), &active);
+            let mut roster_frame = [0; 256];
+            let len = hub.seal_roster(roster, &mut roster_frame).unwrap();
+            assert_eq!(peer.open_roster(&roster_frame[..len]), Some(roster));
+
+            let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+            for &remote in remote_indices {
+                legs[remote].srtt_ms = 14;
+            }
+            let mut report = [0; ROUTE_REPORT_V2_BYTES];
+            assert_eq!(peer.seal_route_report_v2(pool.consent(), legs, 2_048, 0, now, now, &mut report),
+                Some(report.len()));
+            assert!(pool.accept_route_report_v2(&mut hub, &report, now));
+        }
+
+        let mut evidence = RelayRouteEvidence {
+            roster_generation: generation, capable: 0b111, ..Default::default()
+        };
+        evidence.proved[..3].copy_from_slice(&[0b100, 0b100, 0b011]);
+        evidence.stranded[..3].copy_from_slice(&[0b010, 0b001, 0]);
+        assert!(evidence.valid(3, generation));
+        assert!(!pool.mutually_reported(0, 1, now));
+        assert_eq!(pool.relay_route_step(&evidence, now), None, "ordinary creator pairs stay on the hub");
+
+        assert!(pool.set_carried_creator_members(room, term, &[guest]));
+        let expected = RelayRouteDecision {
+            action: ROUTE_REQUEST_DETOUR, endpoints: [creator, guest], relay: carrier, serial: 0,
+        };
+        assert_eq!(pool.relay_route_step(&evidence, now), Some(expected));
+        let mut entropy = |output: &mut [u8]| {
+            output.fill(5);
+            Ok(())
+        };
+        let slot = pool.allocate_room_route(&evidence, expected, now, &mut entropy).unwrap();
+        assert!(pool.release(pool.allocation_serial(slot).unwrap()));
+
+        // Old roster evidence and marks that name the wrong occupant cannot
+        // promote a blocked creator pair. The next valid replacement owns no mark.
+        let old = RelayRouteEvidence { roster_generation: generation - 1, ..evidence };
+        assert_eq!(pool.relay_route_step(&old, now), None);
+        assert!(!pool.set_carried_creator_members(room, term, &[guest, [4; 16]]));
+        assert_eq!(pool.relay_route_step(&evidence, now), None);
+        assert!(pool.set_carried_creator_members(room, term, &[guest]));
+        assert!(!pool.set_carried_creator_members(room, term - 1, &[guest]));
+        assert_eq!(pool.relay_route_step(&evidence, now), None);
+    }
 
     #[test]
     fn route_evidence_rejects_an_unilateral_leg_and_a_hub_direct_conflict() {

@@ -1,5 +1,7 @@
 //! One-hop carrier for already authenticated room members.
 
+mod admission;
+
 use std::collections::VecDeque;
 
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag};
@@ -726,6 +728,7 @@ pub struct AllocationPool {
     feedback: Option<Box<Feedback>>,
     routing: Option<Box<routing::RoutePolicy>>,
     chair_stream: Option<Box<[Bytes; 2]>>,
+    carried_creator_members: u8,
 }
 
 impl AllocationPool {
@@ -742,6 +745,7 @@ impl AllocationPool {
             consent: Consent::new(&roster, room, term, 1, 0)?,
             allocations: std::array::from_fn(|_| None), standby: std::array::from_fn(|_| None),
             sequence: 0, feedback: None, routing: None, chair_stream: None,
+            carried_creator_members: 0,
         })
     }
 
@@ -1507,6 +1511,7 @@ impl AdmittedRelayLeg {
 /// submit every returned datagram at most once, after ordinary room work.
 pub struct RelayForwarder {
     local: MemberId,
+    admission: Option<Box<super::admission_carrier::Carrier>>,
     permitted: bool,
     current: Option<Box<RelayCarrier>>,
     room_routes: [Option<Box<RelayCarrier>>; 2],
@@ -1521,7 +1526,7 @@ impl RelayForwarder {
     #[inline(never)]
     pub fn new(local: MemberId) -> Box<Self> {
         Box::new(Self {
-            local, permitted: false, current: None, standby: None,
+            local, admission: None, permitted: false, current: None, standby: None,
             room_routes: std::array::from_fn(|_| None),
             forwarding: Forwarding::default(), last_grant: (0, 0, 0), last_standby: (0, 0, 0), last_admitted_leg: (0, 0, 0),
         })
@@ -1545,7 +1550,7 @@ impl RelayForwarder {
     pub fn install(
         &mut self, control: &mut MemberControl, consent: Consent, frame: &[u8],
     ) -> Option<()> {
-        if !self.permitted {
+        if !self.permitted || self.admission_occupied() {
             return None;
         }
         let own = control.grant();
@@ -1596,6 +1601,15 @@ impl RelayForwarder {
 
     fn install_room_carrier(&mut self, carrier: Box<RelayCarrier>) -> Option<[u8; 16]> {
         let scope = carrier.scope;
+        let admission = self.admission.as_deref().filter(|active| active.occupied());
+        // The tunnel occupies one existing place. Its own guest may need the
+        // remaining place for gameplay when this is also the only proved relay.
+        // Both paths are charged to the same physical stream byte windows.
+        if admission.is_some_and(|active| {
+            active.tunneled_member().is_none_or(|member| !scope.endpoints.contains(&member))
+        }) {
+            return None;
+        }
         if !scope.room_routing() || scope.relay != self.local || scope.stamp() <= self.last_grant {
             return None;
         }
@@ -1606,7 +1620,10 @@ impl RelayForwarder {
         }
         // Replace the old drain for this pair first. If only the shared
         // carrier limit forces a replacement, retire the earliest drain.
-        let full = self.room_routes.iter().flatten().count() + usize::from(self.current.is_some()) >= 2;
+        let full = self.room_routes.iter().flatten().count()
+            + usize::from(self.current.is_some())
+            + usize::from(admission.is_some())
+            >= self.room_routes.len();
         let index = self.room_routes.iter().position(|slot| {
             slot.as_ref().is_some_and(|route| route.drain.is_some() && route.scope.endpoints == scope.endpoints)
         }).or_else(|| {
@@ -1720,7 +1737,7 @@ impl RelayForwarder {
         &mut self, control: &mut MemberControl, consent: Consent,
         frame: &[u8], standby: &Standby,
     ) -> Option<()> {
-        if !self.permitted || control.grant().member != self.local {
+        if !self.permitted || self.admission_occupied() || control.grant().member != self.local {
             return None;
         }
         let (sequence, payload) = control.open_relay_material(frame)?;
@@ -1795,6 +1812,7 @@ impl RelayForwarder {
     }
 
     pub fn clear(&mut self) {
+        self.clear_member_admission();
         if let Some(carrier) = self.current.take() {
             carrier.purge(&mut self.forwarding);
         }

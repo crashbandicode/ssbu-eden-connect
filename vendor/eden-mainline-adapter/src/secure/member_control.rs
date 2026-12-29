@@ -1,5 +1,8 @@
 //! Confidential control carried over an admitted member's room connection.
 
+#[path = "member_control_admission.rs"]
+mod admission;
+
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -427,6 +430,9 @@ pub struct MemberControl {
     room_routing: bool,
     creator_links: bool,
     creator_pair_issued: bool,
+    member_admission: bool,
+    admission_owner: Option<Arc<()>>,
+    admission_peer: Option<SocketAddrV4>,
     tx: u64,
     rx: u64,
     send: Zeroizing<[u8; 32]>,
@@ -486,6 +492,9 @@ impl MemberControl {
             room_routing: false,
             creator_links: false,
             creator_pair_issued: false,
+            member_admission: false,
+            admission_owner: None,
+            admission_peer: None,
             tx: 0,
             rx: 0,
             send,
@@ -1396,6 +1405,16 @@ impl MemberControl {
 
     pub fn creator_links(&self) -> bool {
         self.room_routing && self.creator_links
+    }
+
+    pub(super) fn with_member_admission(mut self, enabled: bool) -> Self {
+        self.member_admission = enabled;
+        self
+    }
+
+    /// An authenticated offer that allows new admission messages on this control.
+    pub fn member_admission(&self) -> bool {
+        self.member_admission
     }
 
     pub(super) fn with_local_endpoint_report(mut self, enabled: bool) -> Self {

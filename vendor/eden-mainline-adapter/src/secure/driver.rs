@@ -20,6 +20,8 @@ use crate::{
     Rendezvous, RendezvousEvent, RendezvousStats,
 };
 
+mod admission_guest;
+mod admission_paths;
 mod lan_words;
 use lan_words::LanWords;
 
@@ -29,7 +31,7 @@ const MAX_READY_SENDS: u8 = 6;
 const READY_TTL_MS: u64 = 4_000;
 const HINT_TTL_MS: u64 = 8_000;
 const AUTH_RECOVERY_MS: u64 = 2_000;
-const JOIN_WINDOW_MS: u64 = 12_000;
+pub(super) const JOIN_WINDOW_MS: u64 = 12_000;
 const READY_MS: u64 = 600;
 pub(super) const DISPLAY_MS: u64 = 300_000;
 const PREVIEW_MS: u64 = 8_000;
@@ -409,6 +411,12 @@ pub struct SecureRendezvous {
     local_endpoint_reports: bool,
     room_routing: bool,
     creator_links: bool,
+    member_admission: bool,
+    admission_hint: Option<(SocketAddrV4, u64)>,
+    admission_visit: Option<Box<admission_guest::Visit>>,
+    admission_creator: Option<Box<super::admission_creator::CreatorAdmission>>,
+    admission_tried: bool,
+    admission_publications: [Option<([u8; 20], u64)>; 2],
     discovered: bool,
     monotonic: u64,
     incompatible_frames: u32,
@@ -796,6 +804,12 @@ impl SecureRendezvous {
             local_endpoint_reports: false,
             room_routing: false,
             creator_links: false,
+            member_admission: false,
+            admission_hint: None,
+            admission_visit: None,
+            admission_creator: None,
+            admission_tried: false,
+            admission_publications: [None; 2],
             discovered: false,
             monotonic: now_ms,
             incompatible_frames: 0,
@@ -1774,11 +1788,23 @@ impl SecureRendezvous {
         true
     }
 
+    /// Enable this optional handshake before the first worker tick.
+    pub fn enable_member_admission(&mut self, enabled: bool) -> bool {
+        if self.ticked { return false; }
+        self.member_admission = enabled;
+        if let Some(host) = &mut self.host {
+            host.enable_member_admission(enabled);
+            self.admission_creator = enabled.then(Box::default);
+        }
+        true
+    }
+
     fn optional_offer(&self) -> u32 {
-        use super::wire::{CREATOR_LINKS, LOCAL_ENDPOINT_REPORT, ROOM_ROUTING};
+        use super::wire::{CREATOR_LINKS, LOCAL_ENDPOINT_REPORT, MEMBER_ADMISSION, ROOM_ROUTING};
         (u32::from(self.local_endpoint_reports) * LOCAL_ENDPOINT_REPORT)
             | (u32::from(self.room_routing) * ROOM_ROUTING)
             | (u32::from(self.room_routing && self.creator_links) * CREATOR_LINKS)
+            | (u32::from(self.member_admission) * MEMBER_ADMISSION)
     }
 
     /// Enable the optional attached-member report before the first tick.
@@ -1856,6 +1882,8 @@ impl SecureRendezvous {
     }
 
     pub fn close(&mut self) {
+        self.withdraw_admission_publications();
+        self.admission_creator = None;
         if let Some(host) = &mut self.host {
             host.close();
         }
@@ -2028,6 +2056,10 @@ impl SecureRendezvous {
             rotation.generation = rotation.generation.max(g);
         }
         self.advertised = true;
+        if self.host.is_none() && self.member_admission {
+            // Optional discovery can share spare target slots only.
+            self.dht.lookup(self.current.member_admission_id(), g);
+        }
         Ok(())
     }
 
@@ -2421,6 +2453,8 @@ impl SecureRendezvous {
             }
         }
         self.lan_solicit = None;
+        self.admission_visit = None;
+        self.admission_hint = None;
         self.code = None;
         self.workspace = None;
         self.queued_derivation = None;
@@ -2484,6 +2518,9 @@ impl SecureRendezvous {
         // lookup per hour. Both symmetric lookups remain sustained.
         self.dht.0.prioritize_lookups([routes.peer], generation);
         self.dht.0.prioritize_lookups([self.routes.peer], self.generation);
+        if self.member_admission {
+            self.dht.lookup(keys.member_admission_id(), generation);
+        }
         self.guest_edge = Some(RegisteredEpoch { keys, routes, generation });
         self.tried_adjacent = true;
         Ok(())
@@ -2655,6 +2692,15 @@ impl SecureRendezvous {
         let Some((routes, keys)) = selected else { return; };
         let epoch = keys.epoch();
         let room_tag = keys.room_tag();
+        if self.member_admission && self.host.is_none() && target == keys.member_admission_id() {
+            if !self.admission_tried && self.admission_hint.is_none() {
+                self.admission_hint = event.values.into_iter().find(|&value| {
+                    value != self.bound() && Some(value) != self.observed
+                        && (public(value) || self.bound().ip().is_loopback() && value.ip().is_loopback())
+                }).map(|value| (value, epoch));
+            }
+            return;
+        }
         let symmetric = target == routes.peer_symmetric;
         if target == routes.peer || symmetric {
             let bound = self.dht.local_addr();
@@ -2832,6 +2878,10 @@ impl SecureRendezvous {
         entropy: &mut impl Entropy,
     ) -> io::Result<()> {
         if !self.admission_dispatch_allowed(now) || self.paused || !self.permits(source) {
+            return Ok(());
+        }
+        if bytes.starts_with(b"EDRA") {
+            self.receive_admission(source, bytes, window, now, entropy);
             return Ok(());
         }
         if bytes.starts_with(b"EDMC") {
@@ -3176,9 +3226,10 @@ impl SecureRendezvous {
         // Reserve one of four active guest slots for one correlated
         // Challenge from a changed endpoint. Never evict a live exchange or
         // restart a Hello budget to admit it. Hosts keep all four slots.
-        let limit = CANDIDATES - usize::from(self.host.is_none() && !self.provisional_used);
+        let limit = CANDIDATES - usize::from(self.host.is_none() && !self.provisional_used)
+            - usize::from(self.admission_visit.is_some());
         let mut demand = self.queued.len().min(limit)
-            .saturating_sub(limit - self.candidates.len());
+            .saturating_sub(limit.saturating_sub(self.candidates.len()));
         if demand > 0 {
             self.candidates.retain(|c| {
                 let Some(guest) = c.guest.as_ref() else { return true; };
@@ -3287,6 +3338,7 @@ impl SecureRendezvous {
                     _ => {}
                 }
             }
+            self.send_member_admission(window, now, entropy)?;
         }
         Ok(())
     }
@@ -4847,6 +4899,9 @@ pub mod witness_fixture;
 
 #[cfg(test)]
 mod planned_fixtures;
+
+#[cfg(test)]
+mod admission_fixtures;
 
 #[cfg(any(test, all(
     feature = "host-test-fixtures",

@@ -3,6 +3,15 @@ pub mod authority;
 pub mod authority_control;
 pub mod certification;
 mod admission;
+mod admission_wire;
+mod admission_tunnel;
+mod admission_creator;
+mod admission_carrier;
+mod admission_endpoint;
+pub use admission_endpoint::{AdmissionEndpoint, ADMISSION_DATAGRAM_MAX, ADMISSION_WIRE_MAX};
+/// Largest sealed EDMI authentication flight carried on a member control.
+pub const ADMISSION_CONTROL_MAX: usize =
+    admission_wire::FLIGHT_BODY_MAX + member_control::CONTROL_OVERHEAD;
 mod control;
 pub(crate) mod clock;
 mod crypto;
@@ -44,7 +53,7 @@ pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostD
 ))]
 pub use driver::witness_fixture;
 pub use guest::Guest;
-pub use host::{Attachment, Authenticated, ConfirmationReplay, Host};
+pub use host::{Attachment, Authenticated, CarriedAttachment, ConfirmationReplay, Host};
 pub use keys::{
     EpochSecret, EpochWindow, Side, Workspace, EPOCH_SECONDS, EPOCH_SKEW_SECONDS,
 };

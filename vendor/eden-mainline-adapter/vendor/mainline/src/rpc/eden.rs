@@ -160,12 +160,29 @@ pub(super) fn edp2_shape(bytes: &[u8]) -> bool {
 /// Length of a version 3 room handshake datagram.
 pub const EDEN_V3_PACKET_LEN: usize = 136;
 
+// Check lengths before the dispatcher copies a datagram. Admission state
+// validates the inner frames, route scope and authentication.
+fn admission_relay_shape(bytes: &[u8]) -> bool {
+    const OVERHEAD: usize = 48 + 16;
+    const TRANSPORT_MAX: usize = 1_024 + 56;
+    let [b'E', b'D', b'R', b'A', 1, kind, 0, 0, ..] = bytes else { return false };
+    let Some(body_len) = bytes.len().checked_sub(OVERHEAD) else { return false };
+    match kind {
+        1 | 3 => body_len == EDEN_V3_PACKET_LEN,
+        2 => body_len == 0,
+        4 => matches!(body_len, 99 | EDEN_V3_PACKET_LEN),
+        5 => (1..=TRANSPORT_MAX).contains(&body_len),
+        _ => false,
+    }
+}
+
 pub(super) fn outbound_room_shape(bytes: &[u8]) -> bool {
     edp2_shape(bytes)
         || matches!(bytes, [b'E', b'D', b'P', b'3', 6, 1..=7, ..]
             if bytes.len() == EDEN_V3_PACKET_LEN)
         || matches!(bytes, [b'E', b'D', b'M', b'C', 6, 1 | 2, 0, 3 | 7, ..]
             if bytes.len() == 99)
+        || admission_relay_shape(bytes)
 }
 
 // The previous guest sees this exact unicast-only marker as a version
@@ -224,6 +241,24 @@ fn only_current_direct_hello_and_ready_can_broadcast() {
         assert!(!outbound_room_shape(&data[..len]));
         assert!(!discovery_shape(&data[..len]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn admission_relay_envelopes_are_bounded_and_unicast_only() {
+    let mut data = [0u8; 1145];
+    data[..5].copy_from_slice(b"EDRA\x01");
+    for (kind, lengths) in [(1, &[200][..]), (2, &[64][..]), (3, &[200][..]), (4, &[163, 200][..]), (5, &[65, 1144][..])] {
+        data[5] = kind;
+        for &len in lengths {
+            assert!(room_packet_shape(&data[..len]) && outbound_room_shape(&data[..len]));
+            assert!(!discovery_shape(&data[..len]));
+        }
+    }
+    assert!(!room_packet_shape(&data[..64]));
+    assert!(!room_packet_shape(&data));
+    data[6] = 1;
+    assert!(!room_packet_shape(&data[..1144]));
 }
 
 /// Outcome of one nonblocking receive on a shared socket.
@@ -300,6 +335,14 @@ impl EdenRpc {
 
     /// Stop DHT I/O and return the original bound native socket, if owned.
     #[cfg(not(target_os = "switch"))]
+    pub fn handoff_native_socket(
+        &mut self, wrap: impl FnOnce(std::net::UdpSocket) -> Box<dyn crate::DatagramSocket>,
+    ) -> std::io::Result<std::net::UdpSocket> {
+        self.rpc.socket.handoff_native(wrap)
+    }
+
+    #[cfg(not(target_os = "switch"))]
+    /// Take ownership of the original native socket and retire this node.
     pub fn into_native_socket(self) -> Option<std::net::UdpSocket> {
         self.rpc.socket.into_native()
     }

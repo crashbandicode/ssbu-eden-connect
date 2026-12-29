@@ -20,7 +20,8 @@ pub(super) const CAPABILITIES: u32 = 1 << 8;
 pub(super) const LOCAL_ENDPOINT_REPORT: u32 = 1;
 pub(super) const ROOM_ROUTING: u32 = 1 << 2;
 pub(super) const CREATOR_LINKS: u32 = 1 << 3;
-pub(super) const OPTIONAL_OFFER: u32 = LOCAL_ENDPOINT_REPORT | ROOM_ROUTING | CREATOR_LINKS;
+pub(super) const MEMBER_ADMISSION: u32 = 1 << 4;
+pub(super) const OPTIONAL_OFFER: u32 = LOCAL_ENDPOINT_REPORT | ROOM_ROUTING | CREATOR_LINKS | MEMBER_ADMISSION;
 
 impl Context {
     pub fn room_routing(self) -> bool {
@@ -29,6 +30,10 @@ impl Context {
 
     pub fn creator_links(self) -> bool {
         self.room_routing() && self.guest_offer & self.host_offer & CREATOR_LINKS != 0
+    }
+
+    pub fn member_admission(self) -> bool {
+        self.guest_offer & self.host_offer & MEMBER_ADMISSION != 0
     }
 
     pub fn local_endpoint_report(self) -> bool {

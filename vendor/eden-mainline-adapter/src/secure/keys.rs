@@ -158,6 +158,12 @@ impl EpochSecret {
         self.route(b"symmetric", side, 0)
     }
 
+    pub(super) fn member_admission_id(&self) -> [u8; 20] {
+        let mut id = [0; 20];
+        self.expand(&[b"DHT route", b"admission member"], &mut id);
+        id
+    }
+
     pub fn lan_ids(&self, side: Side) -> [[u8; 20]; 3] {
         std::array::from_fn(|index| self.route(b"LAN word", side, index as u8))
     }

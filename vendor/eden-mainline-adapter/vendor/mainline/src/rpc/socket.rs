@@ -188,6 +188,20 @@ impl KrpcSocket {
     }
 
     #[cfg(all(feature = "eden", not(target_os = "switch")))]
+    pub(super) fn handoff_native(
+        &mut self, wrap: impl FnOnce(UdpSocket) -> Box<dyn DatagramSocket>,
+    ) -> std::io::Result<UdpSocket> {
+        let Transport::Native(socket) = &self.socket else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        let pushed = Transport::Caller(wrap(socket.try_clone()?));
+        let Transport::Native(reader) = std::mem::replace(&mut self.socket, pushed) else {
+            unreachable!("the native reader was checked before replacement");
+        };
+        Ok(reader)
+    }
+
+    #[cfg(all(feature = "eden", not(target_os = "switch")))]
     pub(super) fn into_native(self) -> Option<UdpSocket> {
         match self.socket {
             Transport::Native(socket) => Some(socket),
@@ -403,11 +417,16 @@ impl KrpcSocket {
                 #[cfg(feature = "eden")]
                 {
                     self.received_datagram = true;
-                    if self.eden && room_packet_shape(bytes) {
-                        if from.port() != 0 {
+                    if self.eden {
+                        let room_packet = room_packet_shape(bytes);
+                        if room_packet && from.port() != 0 {
                             self.eden_packet = Some(EdenPacket::Raw(from, bytes.to_vec()));
                         }
-                        return None;
+                        // Malformed EDRA is still room traffic and must not
+                        // reach the DHT decoder or its invalid-packet trace.
+                        if room_packet || bytes.starts_with(b"EDRA") {
+                            return None;
+                        }
                     }
                 }
 

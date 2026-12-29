@@ -272,6 +272,13 @@ impl Room {
     }
 
     #[cfg(not(target_os = "switch"))]
+    pub(crate) fn handoff_native_socket(
+        &mut self, wrap: impl FnOnce(std::net::UdpSocket) -> Box<dyn mainline::DatagramSocket>,
+    ) -> io::Result<std::net::UdpSocket> {
+        self.rpc.handoff_native_socket(wrap)
+    }
+
+    #[cfg(not(target_os = "switch"))]
     pub(crate) fn into_native_socket(self) -> Option<std::net::UdpSocket> {
         self.rpc.into_native_socket()
     }

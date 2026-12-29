@@ -196,8 +196,8 @@ pub unsafe extern "C" fn eden_room_m3b_relay_consent_stop(consent: *mut Consent)
 
 #[repr(C)]
 pub struct RelayChoice {
-    slot: u32,
-    serial: u64,
+    pub(super) slot: u32,
+    pub(super) serial: u64,
 }
 
 #[unsafe(no_mangle)]

@@ -234,6 +234,36 @@ uint32_t eden_room_m1_take_guest(eden_room_v3_handle*, eden_room_m1_guest*, uint
 uint32_t eden_room_m1_attach_proof(eden_room_v3_handle*, const uint8_t (*challenge)[16],
     const uint8_t* join, size_t len, uint8_t (*proof)[32]);
 
+
+/* In-room admission through an attached member. Enable before the first tick
+   to offer this capability. A legacy or direct guest has no tunnel endpoint. */
+#define EDEN_ROOM_M3B_ADMISSION_DATAGRAM_MAX 1024u
+#define EDEN_ROOM_M3B_ADMISSION_WIRE_MAX 1144u
+typedef struct eden_room_m3b_admission_endpoint eden_room_m3b_admission_endpoint;
+uint32_t eden_room_m3b_member_admission_enable(eden_room_v3_handle*, uint32_t enabled);
+/* Use instead of take_guest when offering member admission. It moves the
+   one socket reader to the caller and retains the DHT worker. Feed discovery
+   packets to m1_ingest and keep ticking the same room handle. Applies to both
+   direct and carried guests. The transferred native socket remains caller-owned. */
+uint32_t eden_room_m3b_take_guest_with_admission(eden_room_v3_handle*,
+    eden_room_m1_guest*, uintptr_t* socket);
+/* Use after take_guest, on the same worker. OK transfers unique ownership.
+   NO_RESULT leaves endpoint NULL. Keep the guest handle for the attach proof. */
+uint32_t eden_room_m3b_guest_admission_take(eden_room_v3_handle*,
+    eden_room_m3b_admission_endpoint** endpoint);
+void eden_room_m3b_admission_endpoint_stop(eden_room_m3b_admission_endpoint*);
+/* Call only after the creator has accepted this endpoint's Join. */
+uint32_t eden_room_m3b_admission_endpoint_attached(eden_room_m3b_admission_endpoint*, uint64_t now_ms);
+/* Use nonoverlapping buffers and the same monotonic clock as room tick.
+   Send only the written span, to the returned physical destination.
+   The input to open comes from the actual UDP receive source. */
+uint32_t eden_room_m3b_admission_endpoint_seal(eden_room_m3b_admission_endpoint*, uint64_t now_ms,
+    const uint8_t* plain, size_t length, uint8_t* wire, size_t capacity,
+    eden_dht_endpoint* target, size_t* written);
+uint32_t eden_room_m3b_admission_endpoint_open(eden_room_m3b_admission_endpoint*, uint64_t now_ms,
+    eden_dht_endpoint source, const uint8_t* wire, size_t length, uint8_t* plain, size_t capacity,
+    size_t* written);
+
 /* On the socket worker, request rotation work (reopen=0) or an explicit
  * expired-invite reopen (reopen=1). NO_RESULT means no pending work.
  * Run once off-worker, then finish once on the originating handle's worker.
@@ -766,6 +796,72 @@ uint32_t eden_room_enable_room_routing(eden_room_v3_handle*);
 /* Enable before ticking. Bit 3 is effective only with room routing (bit 2). */
 uint32_t eden_room_enable_creator_links(eden_room_v3_handle*, uint32_t on);
 uint32_t eden_room_m3b_creator_links_capable(const eden_room_m2_control*);
+uint32_t eden_room_m3b_member_admission_capable(const eden_room_m2_control*);
+
+/* Creator's admission control uses the carrier's existing ordered channel.
+   A submit callback returns zero only after queueing the complete frame.
+   It must not reenter the adapter, and the frame is borrowed for the call. */
+#define EDEN_ROOM_M3B_ADMISSION_NOMINATION_BYTES 84u
+#define EDEN_ROOM_M3B_ADMISSION_CONTROL_MAX 196u
+typedef uint32_t (*eden_room_m3b_admission_submit_control)(void*, const uint8_t*, size_t);
+typedef struct {
+    uint64_t seat, until_ms;
+    eden_dht_endpoint observed;
+} eden_room_m3b_admission_attachment;
+uint32_t eden_room_m3b_admission_nominate(eden_room_v3_handle*, uint64_t carrier_seat,
+    eden_room_m2_control*, uint64_t utc_seconds, uint64_t now_ms,
+    uint8_t out[EDEN_ROOM_M3B_ADMISSION_NOMINATION_BYTES]);
+uint32_t eden_room_m3b_admission_control(eden_room_v3_handle*, uint64_t carrier_seat,
+    eden_room_m2_control*, const uint8_t* frame, size_t length, uint64_t utc_seconds,
+    uint64_t now_ms, eden_room_m3b_admission_submit_control, void* context);
+uint32_t eden_room_m3b_admission_service(eden_room_v3_handle*, uint64_t carrier_seat,
+    eden_room_m2_control*, uint64_t now_ms, eden_room_m3b_admission_submit_control, void* context);
+/* Carried connections are keyed by the seat returned here and by open_carried.
+   The observed tuple is an optional untrusted introduction hint, zero when
+   absent. It is never an ENet peer address or a tunnel destination.
+   Consume the Join proof before committing the seat. */
+uint32_t eden_room_m3b_next_carried_attachment(eden_room_v3_handle*, uint64_t now_ms,
+    eden_room_m3b_admission_attachment*);
+uint32_t eden_room_m3b_verify_carried_attach(eden_room_v3_handle*, uint64_t seat, uint64_t now_ms,
+    const uint8_t challenge[16], const uint8_t* fields, size_t length, const uint8_t proof[32]);
+uint32_t eden_room_m3b_commit_carried(eden_room_v3_handle*, uint64_t seat, uint64_t now_ms);
+uint32_t eden_room_m3b_seal_carried(eden_room_v3_handle*, uint64_t seat, uint64_t now_ms,
+    const uint8_t* plain, size_t length, uint8_t* wire, size_t capacity,
+    eden_dht_endpoint* target, size_t* written);
+uint32_t eden_room_m3b_open_carried(eden_room_v3_handle*, eden_dht_endpoint source, uint64_t now_ms,
+    const uint8_t* wire, size_t length, uint8_t* plain, size_t capacity, uint64_t* seat,
+    size_t* written);
+
+/* Member side. Reuse the same forwarder as ordinary room traffic. UDP
+   callbacks use eden_room_m1_send's status values, and control callbacks
+   borrow the admitted creator control's ordered transport for this call.
+   Feed only the datagram's actual receive source. The selected destination
+   always comes from the core's bound path. */
+uint32_t eden_room_m3b_admission_member_begin(eden_room_m3b_relay_forwarder*,
+    eden_room_m2_control*, uint64_t now_ms, eden_room_v3_entropy, void* context);
+uint32_t eden_room_m3b_admission_member_control(eden_room_m3b_relay_forwarder*,
+    eden_room_m2_control*, uint64_t now_ms, const uint8_t* frame, size_t length,
+    eden_room_m1_send send_udp, void* context);
+uint32_t eden_room_m3b_admission_member_receive(eden_room_m3b_relay_forwarder*,
+    eden_room_m2_control*, uint64_t now_ms, eden_dht_endpoint source,
+    const uint8_t* wire, size_t length, eden_room_m1_send send_udp,
+    eden_room_m3b_admission_submit_control, void* context);
+uint32_t eden_room_m3b_admission_member_forward(eden_room_m3b_relay_forwarder*,
+    eden_room_m2_control*, uint64_t now_ms, eden_dht_endpoint source,
+    const uint8_t* wire, size_t length, eden_room_m1_send send_udp, void* context);
+/* Tear down forwarding and withdraw publication before dropping the control. */
+void eden_room_m3b_admission_member_clear(eden_room_v3_handle*, eden_room_m3b_relay_forwarder*);
+/* Reconcile the carrier's admitted nomination on its original DHT handle
+   before ticking, including after clearing the forwarder or a failed route. */
+uint32_t eden_room_m3b_admission_sync_publications(eden_room_v3_handle*,
+    eden_room_m3b_relay_forwarder*, eden_room_m2_control*, uint64_t now_ms);
+/* Use the admission-aware step and allocation together in a creator room.
+   The handle supplies the live carried seats; callers cannot mark a pair. */
+uint32_t eden_room_m3b_admission_route_step(eden_room_v3_handle*, eden_room_m3b_relay_pool*,
+    const eden_room_m3b_route_evidence*, uint64_t now_ms, eden_room_m3b_route_decision* out);
+uint32_t eden_room_m3b_admission_allocate_route(eden_room_v3_handle*, eden_room_m3b_relay_pool*,
+    const eden_room_m3b_route_evidence*, const eden_room_m3b_route_decision*, uint64_t now_ms,
+    eden_room_v3_entropy, void* entropy_context, eden_room_m3b_relay_choice* out);
 uint32_t eden_room_m3b_relay_control_capable(const eden_room_m2_control*);
 /* proved, stranded and forwarding are mutual graph masks in authenticated
    roster order. A decision does not change any grant or carrier. */
@@ -1202,6 +1298,12 @@ uint32_t eden_room_m3b_open_successor(
 #define EDEN_ROOM_WIRE_AUTHORITY 5u
 #define EDEN_ROOM_WIRE_RELAY 6u
 #define EDEN_ROOM_WIRE_HANDOVER_REACHABILITY 7u
+#define EDEN_ROOM_WIRE_ADMISSION 8u
+#define EDEN_ROOM_WIRE_ADMISSION_HELLO 1u
+#define EDEN_ROOM_WIRE_ADMISSION_COOKIE 2u
+#define EDEN_ROOM_WIRE_ADMISSION_RETURNED_HELLO 3u
+#define EDEN_ROOM_WIRE_ADMISSION_FLIGHT 4u
+#define EDEN_ROOM_WIRE_ADMISSION_SEALED 5u
 #define EDEN_ROOM_WIRE_PROBE_PROBE 1u
 #define EDEN_ROOM_WIRE_PROBE_ANSWER 2u
 #define EDEN_ROOM_WIRE_PROBE_CONFIRM 3u
@@ -1231,6 +1333,10 @@ uint32_t eden_room_m3b_open_successor(
 #define EDEN_ROOM_WIRE_MEMBER_RELAY_GRANT 14u
 #define EDEN_ROOM_WIRE_MEMBER_ROUTE_REPORT 15u
 #define EDEN_ROOM_WIRE_MEMBER_RELAY_RELEASE 16u
+#define EDEN_ROOM_WIRE_MEMBER_RELAY_RETURN 21u
+#define EDEN_ROOM_WIRE_MEMBER_ADMISSION_NOMINATION 22u
+#define EDEN_ROOM_WIRE_MEMBER_ADMISSION_FLIGHT 23u
+#define EDEN_ROOM_WIRE_MEMBER_ADMISSION_ROUTE 24u
 #define EDEN_ROOM_WIRE_AUTHORITY_REQUEST 1u
 #define EDEN_ROOM_WIRE_AUTHORITY_LEASE_VOTE 2u
 #define EDEN_ROOM_WIRE_AUTHORITY_LEASE_CERTIFICATE 3u
@@ -1284,5 +1390,6 @@ uint32_t eden_room_timing_config(uint32_t probe_interval_ms, uint32_t introducti
 static_assert(sizeof(eden_room_v3_display_state) == 16);
 static_assert(sizeof(eden_room_v3_poll) == 40);
 static_assert(sizeof(eden_room_v3_handoff) == 52);
+static_assert(sizeof(eden_room_m3b_admission_attachment) == 24);
 #endif
 #endif

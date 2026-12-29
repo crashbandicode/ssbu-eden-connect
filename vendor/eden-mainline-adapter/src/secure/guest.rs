@@ -8,7 +8,7 @@ use super::host::Authenticated;
 use super::keys::EpochSecret;
 use super::wire::{capacity, join_group, Context, Frame, JoinGroup, Message, Nonce, Packet};
 
-const MAX_STEP_SENDS: u8 = 6;
+pub(super) const MAX_STEP_SENDS: u8 = 6;
 const HELLO_SPACING_MS: u64 = 150;
 
 fn retry_delay(previous_sends: u8) -> u64 {
@@ -301,6 +301,8 @@ impl Guest {
         self.full
     }
 
+    pub(super) fn nonce(&self) -> Nonce { self.context.guest }
+
     pub fn take_admitted(&mut self) -> Option<Authenticated> {
         self.admitted.take()
     }
@@ -432,7 +434,8 @@ impl Guest {
             if let Some(control) = &mut self.control {
                 control.verified = Some(Authenticated::new(peer, key?, self.context.local_endpoint_report())
                     .with_room_routing(self.context.room_routing())
-                    .with_creator_links(self.context.creator_links()));
+                    .with_creator_links(self.context.creator_links())
+                    .with_member_admission(self.context.member_admission()));
                 if let Some((from, bytes)) = control.early.take() {
                     self.receive_control(from, &bytes, now_ms);
                 }

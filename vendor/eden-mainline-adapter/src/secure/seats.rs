@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddrV4;
 use std::num::NonZeroU64;
 
+use super::host::VisitPeer;
 use super::roster_limits::{MAX_ROOM_CAPACITY, MIN_ROOM_CAPACITY};
 use super::wire::{join_group, JoinGroup, Nonce};
 
@@ -39,7 +40,7 @@ enum Phase {
 struct Seat {
     id: SeatId,
     phase: Phase,
-    peer: Option<SocketAddrV4>,
+    peer: Option<VisitPeer>,
     attempt: Option<JoinGroup>,
 }
 
@@ -96,6 +97,7 @@ impl Seats {
     /// Insert a member whose current tuple was proved before the transfer.
     /// No provisional seat or old per-connection credential is copied.
     pub(super) fn restore_active(&mut self, peer: Option<SocketAddrV4>) -> Option<SeatId> {
+        let peer = peer.map(VisitPeer::Direct);
         if self.full() || peer.is_some_and(|peer| self.guests.iter().any(|seat| seat.peer == Some(peer))) {
             return None;
         }
@@ -106,9 +108,10 @@ impl Seats {
     }
 
     pub(super) fn attaching(
-        &mut self, id: SeatId, peer: SocketAddrV4, nonce: Nonce, until: u64, now: u64,
+        &mut self, id: SeatId, peer: impl Into<VisitPeer>, nonce: Nonce, until: u64, now: u64,
     ) -> bool {
         self.expire(now);
+        let peer = peer.into();
         let attempt = join_group(nonce);
         if self.guests.iter().any(|seat| seat.peer == Some(peer) || seat.attempt == Some(attempt)) {
             return false;
@@ -147,6 +150,14 @@ impl Seats {
 
     pub(super) fn active(&self, id: SeatId) -> bool {
         self.guests.iter().any(|seat| seat.id == id && matches!(seat.phase, Phase::Active))
+    }
+
+    pub(super) fn direct_endpoint(&self, id: SeatId) -> Option<SocketAddrV4> {
+        let seat = self.guests.iter().find(|seat| seat.id == id && matches!(seat.phase, Phase::Active))?;
+        match seat.peer? {
+            VisitPeer::Direct(endpoint) => Some(endpoint),
+            VisitPeer::Carried(_) => None,
+        }
     }
 
     pub(super) fn release(&mut self, id: SeatId) -> bool {

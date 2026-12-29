@@ -54,7 +54,7 @@ impl IngressQueue {
     }
 
     pub fn ingest(&self, from: SocketAddrV4, bytes: &[u8]) -> Ingress {
-        let control = [b"EDP2", b"EDP3", b"EDMC"].iter().any(|magic| bytes.starts_with(*magic));
+        let control = [b"EDP2", b"EDP3", b"EDMC", b"EDRA"].iter().any(|magic| bytes.starts_with(*magic));
         if !control && !mainline::is_krpc_datagram(bytes) {
             return Ingress::NotMine;
         }
@@ -149,6 +149,39 @@ impl<S: DatagramSocket> DatagramSocket for PushSocket<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_relay_ingress_retains_full_datagrams_in_the_room_budget() {
+        let queues = IngressQueue::new().unwrap();
+        let from = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1);
+        let mut packet = [0; 1145];
+        packet[..6].copy_from_slice(b"EDRA\x01\x05");
+        packet[8] = 1;
+        packet[31] = 1;
+        packet[39] = 1;
+        packet[1143] = 1;
+
+        assert_eq!(queues.ingest(from, b"EDRA"), Ingress::Consumed);
+        assert_eq!(queues.ingest(from, &packet[..64]), Ingress::Consumed);
+        assert_eq!(queues.ingest(from, &packet), Ingress::Consumed);
+        assert_eq!(queues.ingest(from, b"EDMS game traffic"), Ingress::NotMine);
+        assert_eq!(queues.ingest(from, b"other datagram"), Ingress::NotMine);
+
+        let control = &packet[..1144];
+        for _ in 0..MAX_CONTROL {
+            assert_eq!(queues.ingest(from, control), Ingress::Queued);
+        }
+        assert_eq!(queues.ingest(from, control), Ingress::Consumed);
+        assert_eq!(queues.drops().control_full, 1);
+        assert_eq!(queues.drops().malformed, 3);
+
+        let mut buffer = [0; MAX_BYTES];
+        for _ in 0..MAX_CONTROL {
+            assert_eq!(queues.receive(&mut buffer).unwrap(), Some((from, control.len())));
+            assert_eq!(&buffer[..control.len()], control);
+        }
+        assert!(queues.receive(&mut buffer).unwrap().is_none());
+    }
 
     #[test]
     fn protocol_inboxes_have_independent_budgets_and_alternate() {

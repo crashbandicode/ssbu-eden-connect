@@ -1,0 +1,302 @@
+//! Creator room-worker entry points for carried admission.
+use std::{io, net::SocketAddrV4};
+
+use super::{Entropy, EpochWindow, SecureRendezvous};
+use crate::secure::{admission_tunnel::INNER_MAX, host::CarriedAttachment, member_control::MemberControl, SeatId};
+
+impl SecureRendezvous {
+    pub fn admission_nominate(
+        &mut self,
+        carrier: SeatId,
+        control: &mut MemberControl,
+        (utc, now): (u64, u64),
+        out: &mut [u8],
+    ) -> Option<usize> {
+        if utc == 0 || self.paused || !self.admission_dispatch_allowed(now) {
+            return None;
+        }
+        let invites = Self::host_invites(
+            self.rotation.as_deref(),
+            &self.current,
+            self.current.epoch(),
+            EpochWindow::at(utc),
+            now,
+        );
+        self.admission_creator.as_mut()?.nominate(
+            self.host.as_mut()?,
+            (carrier, control),
+            invites.into_iter().flatten().next()?,
+            now,
+            out,
+        )
+    }
+
+    pub fn admission_control(
+        &mut self,
+        carrier: (SeatId, &mut MemberControl),
+        wire: &[u8],
+        (utc, now): (u64, u64),
+        entropy: &mut impl Entropy,
+        submit: impl FnMut(&[u8]) -> bool,
+    ) -> io::Result<bool> {
+        if utc == 0 || self.paused || !self.admission_dispatch_allowed(now) {
+            return Ok(false);
+        }
+        let (Some(admission), Some(host)) = (&mut self.admission_creator, &mut self.host) else {
+            return Ok(false);
+        };
+        let Some(epoch) = admission.nominated_epoch(carrier.0) else {
+            return Ok(false);
+        };
+        let invites = Self::host_invites(
+            self.rotation.as_deref(),
+            &self.current,
+            epoch,
+            EpochWindow::at(utc),
+            now,
+        );
+        admission
+            .receive(
+                host,
+                carrier,
+                wire,
+                (invites, now),
+                (entropy, || self.clock.now()),
+                submit,
+            )
+            .map_err(super::entropy_error)
+    }
+
+    pub fn admission_service(
+        &mut self,
+        carrier: (SeatId, &mut MemberControl),
+        now: u64,
+        submit: impl FnMut(&[u8]) -> bool,
+    ) {
+        let allowed = !self.paused && self.admission_dispatch_allowed(now);
+        if let (Some(admission), Some(host)) = (&mut self.admission_creator, &mut self.host) {
+            admission.service(host, carrier, (allowed, now), submit);
+        }
+    }
+
+    pub fn next_carried_attachment(&mut self, now: u64) -> Option<CarriedAttachment> {
+        let mut attachment = self
+            .admission_creator
+            .as_mut()?
+            .next_attachment(self.host.as_mut()?, now)?;
+        attachment.observed = attachment
+            .observed
+            .filter(|&candidate| self.permits(candidate));
+        Some(attachment)
+    }
+
+    pub fn verify_carried_attach(
+        &mut self,
+        seat: SeatId,
+        now: u64,
+        proof: (&[u8; 16], &[u8], &[u8; 32]),
+    ) -> bool {
+        if self.paused || !self.admission_dispatch_allowed(now) {
+            return false;
+        }
+        let (Some(admission), Some(host)) = (&mut self.admission_creator, &mut self.host) else {
+            return false;
+        };
+        admission
+            .attachment(seat)
+            .is_some_and(|attachment| admission.verify_attach(host, attachment, now, proof))
+    }
+
+    pub fn commit_carried(&mut self, seat: SeatId, now: u64) -> bool {
+        if self.paused || !self.admission_dispatch_allowed(now) {
+            return false;
+        }
+        let (Some(admission), Some(host)) = (&mut self.admission_creator, &mut self.host) else {
+            return false;
+        };
+        if !admission.commit(host, seat, now) {
+            return false;
+        }
+        self.certification_changed();
+        true
+    }
+
+    pub fn seal_carried(
+        &mut self,
+        seat: SeatId,
+        now: u64,
+        plain: &[u8],
+        out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        if self.authority_retired {
+            return None;
+        }
+        self.admission_creator
+            .as_mut()?
+            .endpoint(self.host.as_mut()?, seat, now)?
+            .seal(now, plain, out)
+    }
+
+    pub fn open_carried(
+        &mut self,
+        source: SocketAddrV4,
+        now: u64,
+        wire: &[u8],
+        scratch: &mut [u8],
+        out: &mut [u8],
+    ) -> Option<(SeatId, usize)> {
+        if self.authority_retired || scratch.len() < INNER_MAX {
+            return None;
+        }
+        let (seat, endpoint) =
+            self.admission_creator
+                .as_mut()?
+                .inbound_endpoint(self.host.as_mut()?, wire, now)?;
+        Some((seat, endpoint.open(now, source, wire, scratch, out)?))
+    }
+}
+
+impl SecureRendezvous {
+    /// Synchronize authenticated nominations on the original DHT worker.
+    /// On leaving the room or closing the control, withdraw these targets
+    /// before servicing any more discovery.
+    pub fn sync_admission_publications(
+        &mut self,
+        forwarding: &mut crate::secure::relay::RelayForwarder,
+        control: &mut MemberControl,
+        now: u64,
+    ) -> bool {
+        if !self.member_admission || self.host.is_some() || self.advertised {
+            return false;
+        }
+        let candidates = forwarding
+            .admission_publications(control, now)
+            .map(|nomination| {
+                nomination.map(|nomination| (nomination.discovery, nomination.serial))
+            });
+        for previous in self.admission_publications.into_iter().flatten() {
+            if !candidates.contains(&Some(previous)) {
+                self.dht.0.stop_target(previous.0.into(), previous.1);
+            }
+        }
+        let mut complete = true;
+        self.admission_publications = candidates.map(|entry| {
+            entry.filter(|&(target, generation)| {
+                if self
+                    .admission_publications
+                    .contains(&Some((target, generation)))
+                {
+                    return true;
+                }
+                let admitted = self.dht.0.stage_publication(target.into(), generation);
+                complete &= admitted;
+                admitted
+            })
+        });
+        complete
+    }
+
+    /// Stop publishing this member's admission targets on the original worker.
+    pub fn withdraw_admission_publications(&mut self) {
+        for (target, generation) in self.admission_publications.iter_mut().filter_map(Option::take) {
+            self.dht.0.stop_target(target.into(), generation);
+        }
+    }
+
+    /// Hand the sole socket read to the caller and keep DHT state and tokens.
+    /// The caller pushes only DHT packets onto the returned ingress.
+    #[cfg(not(target_os = "switch"))]
+    pub(crate) fn admission_native_handoff(
+        &mut self,
+    ) -> io::Result<(std::net::UdpSocket, crate::IngressQueue)> {
+        if !self.member_admission
+            || self.host.is_some()
+            || self
+                .handoff
+                .as_ref()
+                .is_none_or(|handoff| handoff.authenticated.grant().is_none())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let ingress = crate::IngressQueue::new()?;
+        let queued = ingress.clone();
+        let socket = self.dht.0.handoff_native_socket(|socket| {
+            Box::new(crate::ingress::PushSocket {
+                socket: NativeSendSocket(socket),
+                ingress: queued,
+            })
+        })?;
+        Ok((socket, ingress))
+    }
+}
+
+#[cfg(not(target_os = "switch"))]
+#[derive(Debug)]
+struct NativeSendSocket(std::net::UdpSocket);
+
+#[cfg(not(target_os = "switch"))]
+impl crate::DatagramSocket for NativeSendSocket {
+    fn local_addr(&self) -> io::Result<SocketAddrV4> {
+        match self.0.local_addr()? {
+            std::net::SocketAddr::V4(endpoint) => Ok(endpoint),
+            std::net::SocketAddr::V6(_) => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    fn send_to(&mut self, packet: &[u8], peer: SocketAddrV4) -> io::Result<()> {
+        if self.0.send_to(packet, peer)? != packet.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+    fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        Ok(None)
+    }
+}
+
+use crate::secure::relay::{AllocationPool, RelayRouteDecision, RelayRouteEvidence};
+
+struct AdmissionMarks<'a> {
+    pool: &'a mut AllocationPool,
+    room: [u8; 16],
+    term: u64,
+}
+
+impl Drop for AdmissionMarks<'_> {
+    fn drop(&mut self) {
+        let _ = self.pool.set_carried_creator_members(self.room, self.term, &[]);
+    }
+}
+
+impl SecureRendezvous {
+    fn with_admission_routes<T>(
+        &mut self, pool: &mut AllocationPool, now: u64, operation: impl FnOnce(&mut AllocationPool) -> Option<T>,
+    ) -> Option<T> {
+        if self.authority_retired { return None; }
+        let host = self.host.as_mut()?;
+        let room = host.room_id();
+        let term = host.coordinator_generation();
+        if !pool.matches_admission_room(room, term, host.roster_generation()?) { return None; }
+        let mut members = [[0; 16]; crate::secure::roster_limits::MAX_ROOM_PEERS];
+        let count = self.admission_creator.as_ref().map_or(0, |admission| admission.carried_members(host, now, &mut members));
+        if !pool.set_carried_creator_members(room, term, &members[..count]) { return None; }
+        let marked = AdmissionMarks { pool, room, term };
+        operation(marked.pool)
+    }
+
+    /// Apply the normal route selector, allowing blocked fallback for each
+    /// current, authenticated guest whose room transport was carried.
+    pub fn admission_route_step(
+        &mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence, now: u64,
+    ) -> Option<RelayRouteDecision> {
+        self.with_admission_routes(pool, now, |pool| pool.relay_route_step(evidence, now))
+    }
+
+    /// Revalidate carried-seat eligibility at the actual grant allocation.
+    pub fn admission_allocate_route(
+        &mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence,
+        decision: RelayRouteDecision, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<u8> {
+        self.with_admission_routes(pool, now, |pool| pool.allocate_room_route(evidence, decision, now, entropy))
+    }
+}

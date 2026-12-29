@@ -9,6 +9,8 @@ mod local_pair;
 mod multi_relay;
 mod private_transfer;
 mod wire_view;
+#[path = "secure_ffi_admission.rs"]
+mod admission;
 mod timing;
 
 use std::{

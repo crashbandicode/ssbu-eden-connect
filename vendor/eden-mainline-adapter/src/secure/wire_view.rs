@@ -2,7 +2,7 @@
 //! until the corresponding scoped opener authenticates the frame.
 
 use super::{
-    authority_control, member_control as member, pair_session as pair,
+    admission_wire, authority_control, member_control as member, pair_session as pair,
     pairs::{self, Flight},
     relay,
 };
@@ -77,6 +77,9 @@ pub enum MemberKind {
     RouteReport = relay::ROUTE_REPORT_KIND,
     RelayRelease = relay::RELAY_RELEASE_KIND,
     RelayReturn = relay::RELAY_RETURN_KIND,
+    AdmissionNomination = admission_wire::NOMINATION_KIND,
+    AdmissionFlight = admission_wire::FLIGHT_KIND,
+    AdmissionRoute = admission_wire::ROUTE_KIND,
 }
 
 impl MemberKind {
@@ -99,6 +102,9 @@ impl MemberKind {
             relay::ROUTE_REPORT_KIND => Some(Self::RouteReport),
             relay::RELAY_RELEASE_KIND => Some(Self::RelayRelease),
             relay::RELAY_RETURN_KIND => Some(Self::RelayReturn),
+            admission_wire::NOMINATION_KIND => Some(Self::AdmissionNomination),
+            admission_wire::FLIGHT_KIND => Some(Self::AdmissionFlight),
+            admission_wire::ROUTE_KIND => Some(Self::AdmissionRoute),
             _ => None,
         }
     }
@@ -175,6 +181,7 @@ pub enum FrameView<'a> {
     Member(MemberKind),
     Authority(AuthorityKind),
     Relay(relay::FrameClass),
+    Admission(u8),
 }
 
 /// Inspect the existing wire family without allocation. A recognised header
@@ -226,6 +233,9 @@ pub fn classify(wire: &[u8]) -> Option<FrameView<'_>> {
         {
             MemberKind::from_wire(kind).map(FrameView::Member)
         }
+        // This reserves the EDRA prefix even for a malformed body. Only the
+        // dedicated opener may consume a packet or authenticate a scope.
+        admission_wire::EDRA_MAGIC => Some(FrameView::Admission(kind)),
         _ if relay::is_frame(wire) => {
             relay::FrameClass::decode(kind).map(FrameView::Relay)
         }

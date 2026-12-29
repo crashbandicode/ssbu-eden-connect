@@ -1,5 +1,8 @@
+use hmac::{Hmac, KeyInit, Mac};
 use pakery_spake2::Spake2Output;
-use std::{io, net::SocketAddrV4};
+use sha2::Sha256;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -12,13 +15,13 @@ use super::marks::RoomFullCounts;
 use super::member_control::{ActiveMembers, MemberControl, MemberSide};
 use std::sync::{Arc, Mutex};
 use super::seats::{SeatCounts, SeatId, Seats};
-use super::wire::{Context, Frame, Message, Packet, CAPABILITIES};
+use super::wire::{Context, Cookie, Frame, Message, Packet, CAPABILITIES};
 
-const COOKIE_SLOT_MS: u64 = 5_000;
+pub(super) const COOKIE_SLOT_MS: u64 = 5_000;
 // Room burst plus one new trial per second across the two live cookie slots.
 const REPLAY_LIMIT: usize = 22;
-const HELLO_INTERVAL_MS: u64 = 31;
-const HELLO_BURST: u64 = HELLO_INTERVAL_MS * 32;
+pub(super) const HELLO_INTERVAL_MS: u64 = 31;
+pub(super) const HELLO_BURST: u64 = HELLO_INTERVAL_MS * 32;
 
 struct Attempt {
     id: Identity,
@@ -34,9 +37,47 @@ struct Attempt {
     deadline: u64,
 }
 
+/// The forwarding seat and nomination jointly identify a carried handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarriedVisit {
+    pub carrier: SeatId,
+    pub carrier_ip: Ipv4Addr,
+    pub term: u64,
+    pub nomination: u64,
+    pub route: [u8; 16],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VisitPeer {
+    Direct(SocketAddrV4),
+    Carried(CarriedVisit),
+}
+
+impl From<SocketAddrV4> for VisitPeer {
+    fn from(source: SocketAddrV4) -> Self {
+        Self::Direct(source)
+    }
+}
+
+impl VisitPeer {
+    fn source_ip(self) -> Ipv4Addr {
+        match self {
+            Self::Direct(source) => *source.ip(),
+            Self::Carried(visit) => visit.carrier_ip,
+        }
+    }
+
+    fn can_confirm(self, previous: Self) -> bool {
+        match (self, previous) {
+            (Self::Direct(current), Self::Direct(previous)) => current.ip() == previous.ip(),
+            _ => self == previous,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Identity {
-    source: SocketAddrV4,
+    peer: VisitPeer,
     context: Context,
 }
 
@@ -56,6 +97,7 @@ struct Completion {
     attach: Option<AttachProof>,
     proof_used: bool,
     member_control: Option<Box<MemberControl>>,
+    observed: Option<SocketAddrV4>,
 }
 
 /// A verified route allowed to complete an application Join.
@@ -63,6 +105,16 @@ struct Completion {
 pub struct Attachment {
     pub seat: SeatId,
     pub peer: SocketAddrV4,
+    pub until_ms: u64,
+}
+
+/// An attachment on an authenticated datagram tunnel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarriedAttachment {
+    pub seat: SeatId,
+    pub visit: CarriedVisit,
+    /// An untrusted candidate for introductions to guests other than the creator.
+    pub observed: Option<SocketAddrV4>,
     pub until_ms: u64,
 }
 
@@ -75,7 +127,10 @@ pub struct Authenticated {
     local_endpoint_report: bool,
     room_routing: bool,
     creator_links: bool,
+    member_admission: bool,
     pending_control: Option<Box<MemberControl>>,
+    admission_endpoint: Option<Box<super::AdmissionEndpoint>>,
+    admission_tunneled: bool,
 }
 
 impl Authenticated {
@@ -83,8 +138,11 @@ impl Authenticated {
         Self {
             peer, key, grant: None, member_control_taken: false, local_endpoint_report,
             pending_control: None,
+            admission_endpoint: None,
+            admission_tunneled: false,
             room_routing: false,
             creator_links: false,
+            member_admission: false,
         }
     }
 
@@ -96,6 +154,29 @@ impl Authenticated {
     pub(super) fn with_creator_links(mut self, enabled: bool) -> Self {
         self.creator_links = enabled;
         self
+    }
+
+    pub(super) fn with_member_admission(mut self, enabled: bool) -> Self {
+        self.member_admission = enabled;
+        self
+    }
+
+    pub(super) fn install_admission_endpoint(&mut self, endpoint: super::AdmissionEndpoint) {
+        self.admission_tunneled = true;
+        self.admission_endpoint = Some(Box::new(endpoint));
+    }
+
+    /// True when the authenticated peer tuple belongs to the selected carrier.
+    pub fn admission_tunneled(&self) -> bool {
+        self.admission_tunneled
+    }
+
+    pub fn take_admission_endpoint(&mut self) -> Option<Box<super::AdmissionEndpoint>> {
+        self.admission_endpoint.take()
+    }
+
+    pub fn member_admission(&self) -> bool {
+        self.member_admission
     }
 
     pub fn expects_local_endpoint_report(&self) -> bool {
@@ -111,10 +192,12 @@ impl Authenticated {
             return None;
         }
         let grant = *self.grant()?;
+        let peer = (!self.admission_tunneled).then_some(self.peer);
         let control = self.pending_control.get_or_insert_with(|| Box::new(
             MemberControl::new(grant, &self.key, MemberSide::Member)
                 .with_local_endpoint_report(true).with_room_routing(self.room_routing)
-                .with_creator_links(self.creator_links),
+                .with_creator_links(self.creator_links).with_member_admission(self.member_admission)
+                .with_admission_peer(peer),
         ));
         control.seal_local_endpoint(endpoint)
     }
@@ -136,9 +219,11 @@ impl Authenticated {
         if std::mem::replace(&mut self.member_control_taken, true) {
             return None;
         }
+        let peer = (!self.admission_tunneled).then_some(self.peer);
         Some(self.pending_control.take().unwrap_or_else(|| Box::new(
             MemberControl::new(grant, &self.key, MemberSide::Member).with_room_routing(self.room_routing)
-                .with_creator_links(self.creator_links),
+                .with_creator_links(self.creator_links).with_member_admission(self.member_admission)
+                .with_admission_peer(peer),
         )))
     }
 
@@ -154,7 +239,7 @@ impl Authenticated {
 
 /// Bounded recovery after the host socket has been handed to gameplay.
 pub struct ConfirmationReplay {
-    peer: SocketAddrV4,
+    peer: VisitPeer,
     request: Packet,
     response: Packet,
     until_ms: u64,
@@ -163,6 +248,10 @@ pub struct ConfirmationReplay {
 
 impl ConfirmationReplay {
     pub fn reply(&mut self, peer: SocketAddrV4, data: &[u8], now_ms: u64) -> Option<&Packet> {
+        self.reply_to(peer.into(), data, now_ms)
+    }
+
+    fn reply_to(&mut self, peer: VisitPeer, data: &[u8], now_ms: u64) -> Option<&Packet> {
         if now_ms >= self.until_ms
             || peer != self.peer
             || self.remaining == 0
@@ -198,6 +287,7 @@ pub struct Host {
     local_endpoint_reports: bool,
     room_routing: bool,
     creator_links: bool,
+    member_admission: bool,
 }
 
 impl Host {
@@ -254,6 +344,7 @@ impl Host {
             local_endpoint_reports: false,
             room_routing: false,
             creator_links: false,
+            member_admission: false,
         })
     }
 
@@ -388,6 +479,72 @@ impl Host {
         &mut self,
         source: SocketAddrV4,
         bytes: &[u8],
+        invites: [Option<Invite<'_>>; INVITES],
+        now_ms: u64,
+        entropy: &mut impl Entropy,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<Packet>, HandshakeError> {
+        self.receive_from((source.into(), None), bytes, invites, now_ms, entropy, clock)
+    }
+
+    pub(super) fn receive_carried_timed<const INVITES: usize>(
+        &mut self,
+        (visit, observed): (CarriedVisit, Option<SocketAddrV4>),
+        bytes: &[u8],
+        invites: [Option<Invite<'_>>; INVITES],
+        now_ms: u64,
+        entropy: &mut impl Entropy,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<Packet>, HandshakeError> {
+        if self.carrier_endpoint(visit).is_none() {
+            return Ok(None);
+        }
+        self.receive_from((VisitPeer::Carried(visit), observed), bytes, invites, now_ms, entropy, clock)
+    }
+
+    pub(super) fn direct_carrier_endpoint(&self, seat: SeatId) -> Option<SocketAddrV4> {
+        self.member_admission.then_some(())?;
+        self.seats.as_ref()?.direct_endpoint(seat)
+    }
+
+    fn carrier_endpoint(&self, visit: CarriedVisit) -> Option<SocketAddrV4> {
+        if !self.member_admission || visit.term != self.coordinator_generation
+            || visit.nomination == 0 || visit.route == [0; 16]
+        {
+            return None;
+        }
+        self.seats.as_ref()?.direct_endpoint(visit.carrier)
+            .filter(|endpoint| *endpoint.ip() == visit.carrier_ip)
+    }
+
+    fn reachability_cookie(
+        &self, peer: VisitPeer, context: Context, serial: u64, slot: u64,
+    ) -> Option<Cookie> {
+        match peer {
+            VisitPeer::Direct(source) => Some(cookie(&self.cookie_key, source, context, serial, slot)),
+            VisitPeer::Carried(visit) => {
+                let endpoint = self.carrier_endpoint(visit)?;
+                // The existing PAKE context and subsequent grant authenticate
+                // this cookie. Scope it to the admitted carrier's incarnation.
+                let mut mac = Hmac::<Sha256>::new_from_slice(&self.cookie_key[..])
+                    .expect("HMAC permits any key length");
+                mac.update(b"EDP3 carried invite reachability");
+                mac.update(&self.room_id);
+                mac.update(&visit.carrier.get().to_be_bytes());
+                mac.update(&visit.term.to_be_bytes());
+                mac.update(&visit.nomination.to_be_bytes());
+                mac.update(&visit.route);
+                let scoped_key = Zeroizing::new(<[u8; 32]>::from(mac.finalize().into_bytes()));
+                Some(cookie(&scoped_key, endpoint, context, serial, slot))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn receive_from<const INVITES: usize>(
+        &mut self,
+        (peer, observed): (VisitPeer, Option<SocketAddrV4>),
+        bytes: &[u8],
         mut invites: [Option<Invite<'_>>; INVITES],
         now_ms: u64,
         entropy: &mut impl Entropy,
@@ -397,7 +554,7 @@ impl Host {
         let phase = self.tick(now_ms);
         let now = self.monotonic_ms;
         if let Some(reply) = self.completed.iter_mut()
-            .find_map(|done| done.replay.reply(source, bytes, now).copied())
+            .find_map(|done| done.replay.reply_to(peer, bytes, now).copied())
         {
             return Ok(Some(reply));
         }
@@ -407,6 +564,12 @@ impl Host {
         let Some(frame) = Frame::parse(bytes) else {
             return Ok(None);
         };
+        if matches!(peer, VisitPeer::Carried(_))
+            && (frame.context.guest_offer & super::wire::MEMBER_ADMISSION == 0
+                || (observed.is_some() && frame.kind != Message::GuestConfirm))
+        {
+            return Ok(None);
+        }
         if !matches!(phase, Availability::Open | Availability::Full) {
             return Ok(None);
         }
@@ -419,7 +582,7 @@ impl Host {
             });
         }
         let id = Identity {
-            source,
+            peer,
             context: frame.context,
         };
         match frame.kind {
@@ -446,16 +609,19 @@ impl Host {
                         context.host_offer |= context.guest_offer & super::wire::CREATOR_LINKS;
                     }
                 }
-                if capacity != 0 && self.local_endpoint_reports {
+                if capacity != 0 && self.local_endpoint_reports && matches!(peer, VisitPeer::Direct(_)) {
                     context.host_offer |= context.guest_offer & super::wire::LOCAL_ENDPOINT_REPORT;
                 }
-                context.cookie = cookie(
-                    &self.cookie_key, source, context, invite.serial, now / COOKIE_SLOT_MS,
-                );
+                if capacity != 0 && self.member_admission {
+                    context.host_offer |= context.guest_offer & super::wire::MEMBER_ADMISSION;
+                }
+                let Some(tag) = self.reachability_cookie(peer, context, invite.serial, now / COOKIE_SLOT_MS)
+                else { return Ok(None); };
+                context.cookie = tag;
                 Ok(Some(context.packet(Message::Challenge, &invite.keys.room_tag())))
             }
             Message::GuestShare => self.share(id, frame.body, invites, now, entropy),
-            Message::GuestConfirm => self.finish(id, frame.body, invites, now, entropy, clock),
+            Message::GuestConfirm => self.finish((id, observed), frame.body, invites, now, entropy, clock),
             _ => Ok(None),
         }
     }
@@ -483,8 +649,8 @@ impl Host {
         let mut matched = None;
         for invite in invites.into_iter().flatten() {
             for cookie_slot in [slot, slot.saturating_sub(1)] {
-                let expected = cookie(&self.cookie_key, id.source, id.context, invite.serial, cookie_slot);
-                if bool::from(id.context.cookie.ct_eq(&expected)) {
+                let expected = self.reachability_cookie(id.peer, id.context, invite.serial, cookie_slot);
+                if expected.is_some_and(|tag| bool::from(id.context.cookie.ct_eq(&tag))) {
                     matched = Some((invite, cookie_slot));
                 }
             }
@@ -493,7 +659,7 @@ impl Host {
         if self.pending.len() >= PENDING_LIMIT
             || self.seen.len() >= REPLAY_LIMIT
             || self.seen.iter().any(|&(seen, _)| id == seen)
-            || !self.admission.reserve_trial(*id.source.ip(), now)
+            || !self.admission.reserve_trial(id.peer.source_ip(), now)
         {
             return Ok(None);
         }
@@ -535,7 +701,7 @@ impl Host {
 
     fn finish<const INVITES: usize>(
         &mut self,
-        id: Identity,
+        (id, observed): (Identity, Option<SocketAddrV4>),
         confirmation: &[u8],
         invites: [Option<Invite<'_>>; INVITES],
         now: u64,
@@ -543,14 +709,14 @@ impl Host {
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<Packet>, HandshakeError> {
         let Some(index) = self.pending.iter().position(|row| {
-            row.id.context == id.context && row.id.source.ip() == id.source.ip()
+            row.id.context == id.context && id.peer.can_confirm(row.id.peer)
         }) else {
             return Ok(None);
         };
         let pending = &mut self.pending[index];
         let Some(invite) = invites.into_iter().flatten().find(|invite| invite.serial == pending.serial)
         else { return Ok(None); };
-        let alternate = id.source != pending.id.source;
+        let alternate = id.peer != pending.id.peer;
         if alternate && std::mem::replace(&mut pending.alternate_confirmation_checked, true) {
             return Ok(None);
         }
@@ -629,7 +795,7 @@ impl Host {
                     return Err(next_id.err().unwrap_or(HandshakeError::InvalidProof));
                 }
                 member = next_id.expect("checked entropy");
-                if !seats.attaching(seat, id.source, id.context.guest, until_ms, now) {
+                if !seats.attaching(seat, id.peer, id.context.guest, until_ms, now) {
                     seats.release(seat);
                     return Ok(None);
                 }
@@ -658,7 +824,8 @@ impl Host {
                     MemberControl::new(grant, &key, MemberSide::Coordinator)
                         .with_local_endpoint_report(id.context.local_endpoint_report())
                         .with_room_routing(id.context.room_routing())
-                        .with_creator_links(id.context.creator_links()),
+                        .with_creator_links(id.context.creator_links())
+                        .with_member_admission(id.context.member_admission()),
                 ));
             }
             decision = Some(wire);
@@ -672,7 +839,7 @@ impl Host {
             self.cookie_key.zeroize();
         }
         let replay = ConfirmationReplay {
-            peer: id.source,
+            peer: id.peer,
             request: id.context.packet(Message::GuestConfirm, confirmation),
             response,
             until_ms,
@@ -687,6 +854,7 @@ impl Host {
             attach,
             proof_used: false,
             member_control,
+            observed,
         });
         Ok(Some(response))
     }
@@ -704,7 +872,7 @@ impl Host {
             return None;
         }
         let done = self.completed.first()?;
-        if peer != done.id.source || *sent != done.replay.response {
+        if done.id.peer != peer.into() || *sent != done.replay.response {
             return None;
         }
         let mut done = self.completed.swap_remove(0);
@@ -724,15 +892,42 @@ impl Host {
         -> Option<(SeatId, Authenticated)>
     {
         let done = self.completed.iter_mut()
-            .find(|done| done.id.source == peer && done.replay.response == *reply)?;
+            .find(|done| done.id.peer == peer.into() && done.replay.response == *reply)?;
         let seat = done.seat?;
         let key = done.key.take()?;
         Some((seat, Authenticated::new(peer, key, false)))
     }
 
     pub fn control_reply(&self, peer: SocketAddrV4, sent: &Packet) -> Option<&[u8; GRANT_BYTES]> {
-        self.completed.iter().find(|done| done.id.source == peer && done.replay.response == *sent)?
+        self.decision_for(peer.into(), sent)
+    }
+
+    pub(super) fn control_reply_carried(
+        &self, visit: CarriedVisit, sent: &Packet,
+    ) -> Option<&[u8; GRANT_BYTES]> {
+        self.carrier_endpoint(visit)?;
+        self.decision_for(VisitPeer::Carried(visit), sent)
+    }
+
+    fn decision_for(&self, peer: VisitPeer, sent: &Packet) -> Option<&[u8; GRANT_BYTES]> {
+        self.completed.iter().find(|done| done.id.peer == peer && done.replay.response == *sent)?
             .decision.as_ref()
+    }
+
+    pub(super) fn take_carried_attachment(
+        &mut self, visit: CarriedVisit, reply: &Packet,
+    ) -> Option<(CarriedAttachment, Zeroizing<[u8; 32]>)> {
+        self.carrier_endpoint(visit)?;
+        let done = self.completed.iter_mut().find(|done| {
+            done.id.peer == VisitPeer::Carried(visit) && done.replay.response == *reply
+        })?;
+        let attachment = CarriedAttachment {
+            seat: done.seat?,
+            visit,
+            observed: done.observed,
+            until_ms: done.replay.until_ms,
+        };
+        Some((attachment, done.key.take()?))
     }
 
     pub fn verify_attach(
@@ -750,6 +945,10 @@ impl Host {
         self.creator_links = enabled;
     }
 
+    pub(super) fn enable_member_admission(&mut self, enabled: bool) {
+        self.member_admission = enabled;
+    }
+
     pub(super) fn enable_local_endpoint_reports(&mut self) {
         self.local_endpoint_reports = true;
     }
@@ -758,9 +957,26 @@ impl Host {
         &mut self, seat: SeatId, peer: SocketAddrV4, now: u64, challenge: &[u8; 16],
         (join_fields, trailer_len): (&[u8], usize), proof: &[u8; 32],
     ) -> Option<Option<SocketAddrV4>> {
+        self.verify_attach_from(seat, peer.into(), now, challenge, (join_fields, trailer_len), proof)
+    }
+
+    pub(super) fn verify_carried_attach(
+        &mut self, seat: SeatId, visit: CarriedVisit, now: u64, challenge: &[u8; 16],
+        join_fields: &[u8], proof: &[u8; 32],
+    ) -> bool {
+        self.carrier_endpoint(visit).is_some()
+            && self.verify_attach_from(
+                seat, VisitPeer::Carried(visit), now, challenge, (join_fields, 0), proof,
+            ).is_some()
+    }
+
+    fn verify_attach_from(
+        &mut self, seat: SeatId, peer: VisitPeer, now: u64, challenge: &[u8; 16],
+        (join_fields, trailer_len): (&[u8], usize), proof: &[u8; 32],
+    ) -> Option<Option<SocketAddrV4>> {
         self.tick(now);
         let done = self.completed.iter_mut()
-            .find(|done| done.seat == Some(seat) && done.id.source == peer)?;
+            .find(|done| done.seat == Some(seat) && done.id.peer == peer)?;
         if !done.attach.as_ref()?.check(challenge, join_fields, proof) {
             return None;
         }
@@ -782,9 +998,12 @@ impl Host {
     }
 
     pub fn next_attachment(&mut self) -> Option<Attachment> {
-        let done = self.completed.iter_mut().find(|done| done.seat.is_some() && done.key.is_some())?;
+        let done = self.completed.iter_mut().find(|done| {
+            matches!(done.id.peer, VisitPeer::Direct(_)) && done.seat.is_some() && done.key.is_some()
+        })?;
+        let VisitPeer::Direct(peer) = done.id.peer else { return None; };
         done.key.take();
-        Some(Attachment { seat: done.seat?, peer: done.id.source, until_ms: done.replay.until_ms })
+        Some(Attachment { seat: done.seat?, peer, until_ms: done.replay.until_ms })
     }
 
     pub(super) fn reopen(&mut self, now: u64, entropy: &mut impl Entropy) -> io::Result<bool> {
@@ -1037,7 +1256,35 @@ impl Host {
         self.completed.iter_mut().find(|done| done.seat == Some(seat))?.member_control.take()
     }
 
+    pub(super) fn revoke_carried(&mut self, visit: CarriedVisit) {
+        self.cancel_carried(|candidate| candidate == visit);
+    }
+
+    fn cancel_carried(&mut self, matches: impl Fn(CarriedVisit) -> bool) {
+        let Some(seats) = &mut self.seats else { return; };
+        self.pending.retain(|attempt| {
+            if !matches!(attempt.id.peer, VisitPeer::Carried(visit) if matches(visit)) {
+                return true;
+            }
+            if let Some(seat) = attempt.seat {
+                seats.release(seat);
+            }
+            false
+        });
+        self.completed.retain(|done| {
+            if !matches!(done.id.peer, VisitPeer::Carried(visit) if matches(visit)) {
+                return true;
+            }
+            // Active seats leave through the application's disconnect path.
+            if let Some(seat) = done.seat.filter(|seat| !seats.active(*seat)) {
+                seats.release(seat);
+            }
+            false
+        });
+    }
+
     pub fn release_seat(&mut self, seat: SeatId) -> bool {
+        self.cancel_carried(|visit| visit.carrier == seat);
         let Some(seats) = &mut self.seats else { return false; };
         self.pending.retain(|attempt| attempt.seat != Some(seat));
         self.completed.retain(|done| done.seat != Some(seat));
@@ -1057,3 +1304,83 @@ impl Host {
 
 #[cfg(test)]
 mod seat_fixture;
+
+
+#[cfg(test)]
+#[test]
+fn carried_handshake_and_attach_require_the_same_live_route() {
+    use super::wire::{CURRENT, MEMBER_ADMISSION};
+    use super::{Guest, RoomCode, Workspace};
+
+    let code = RoomCode::parse([b'1'; 8]).unwrap();
+    let keys = Workspace::allocate().unwrap().derive(&code, 10).unwrap();
+    let mut seed = 0u8;
+    let mut entropy = |bytes: &mut [u8]| {
+        seed = seed.wrapping_add(1);
+        bytes.fill(seed);
+        Ok(())
+    };
+    let coordinator = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10_000);
+    let carrier_endpoint = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 10_001);
+    let observed = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 10_002);
+    let mut host = Host::with_capacity(0, &mut entropy, 4).unwrap();
+    host.enable_member_admission(true);
+    let carrier = host.seats.as_mut().unwrap().restore_active(Some(carrier_endpoint)).unwrap();
+    let visit = CarriedVisit {
+        carrier,
+        carrier_ip: *carrier_endpoint.ip(),
+        term: host.coordinator_generation(),
+        nomination: 1,
+        route: [5; 16],
+    };
+    let other = CarriedVisit { route: [6; 16], ..visit };
+    let invites = [Some(Invite { keys: &keys, serial: 1, until: u64::MAX })];
+    let mut guest = Guest::for_attempt(
+        carrier_endpoint, &keys, CURRENT, 0, [80; 8], &mut entropy, MEMBER_ADMISSION,
+    ).unwrap();
+
+    let hello = *guest.outbound(0).unwrap();
+    guest.note_sent();
+    let challenge = host.receive_carried_timed((visit, None), &hello, invites, 0, &mut entropy, || 0)
+        .unwrap().unwrap();
+    assert!(Frame::parse(&challenge).unwrap().context.member_admission());
+    guest.receive(carrier_endpoint, &challenge, &keys, 0, &mut entropy).unwrap();
+    let share = *guest.outbound(0).unwrap();
+    guest.note_sent();
+    assert!(host.receive_carried_timed((other, None), &share, invites, 0, &mut entropy, || 0)
+        .unwrap().is_none());
+    assert!(host.receive(carrier_endpoint, &share, &keys, 0, &mut entropy).unwrap().is_none());
+    let host_share = host.receive_carried_timed((visit, None), &share, invites, 0, &mut entropy, || 0)
+        .unwrap().unwrap();
+    guest.receive(carrier_endpoint, &host_share, &keys, 0, &mut entropy).unwrap();
+    let confirm = *guest.outbound(0).unwrap();
+    guest.note_sent();
+    assert!(host.receive_carried_timed((other, Some(coordinator)), &confirm, invites, 0, &mut entropy, || 0)
+        .unwrap().is_none());
+    let response = host.receive_carried_timed((visit, Some(observed)), &confirm, invites, 0, &mut entropy, || 0)
+        .unwrap().unwrap();
+    let replay = host.receive_carried_timed((visit, Some(coordinator)), &confirm, invites, 0, &mut entropy, || 0)
+        .unwrap().unwrap();
+    assert_eq!(response, replay);
+    assert!(host.control_reply(carrier_endpoint, &response).is_none());
+    assert!(host.control_reply_carried(other, &response).is_none());
+    assert!(host.next_attachment().is_none());
+
+    guest.receive(carrier_endpoint, &response, &keys, 0, &mut entropy).unwrap();
+    let decision = host.control_reply_carried(visit, &response).unwrap();
+    guest.receive(carrier_endpoint, decision, &keys, 0, &mut entropy).unwrap();
+    let guest = guest.take_admitted().unwrap();
+    let (attachment, _) = host.take_carried_attachment(visit, &response).unwrap();
+    assert_eq!(attachment.observed, Some(observed));
+    assert!(host.take_carried_attachment(visit, &response).is_none());
+    let challenge = [1; 16];
+    let fields = b"authenticated carried attachment";
+    let proof = guest.attach_proof(&challenge, fields).unwrap();
+    assert!(!host.verify_attach(attachment.seat, carrier_endpoint, 0, &challenge, fields, &proof));
+    assert!(!host.verify_carried_attach(attachment.seat, other, 0, &challenge, fields, &proof));
+    assert!(host.verify_carried_attach(attachment.seat, visit, 0, &challenge, fields, &proof));
+
+    host.revoke_carried(visit);
+    assert!(!host.commit_seat(attachment.seat, 0));
+    assert_eq!(host.occupancy(0), Some(SeatCounts { capacity: 4, members: 2, reserved: 0, attaching: 0 }));
+}

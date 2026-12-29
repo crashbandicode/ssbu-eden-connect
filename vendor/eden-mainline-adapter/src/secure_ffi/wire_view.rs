@@ -47,6 +47,7 @@ pub unsafe extern "C" fn eden_room_wire_view(
                 FrameView::Member(kind) => (4, kind as u8),
                 FrameView::Authority(kind) => (5, kind as u8),
                 FrameView::Relay(kind) => (6, kind as u8),
+                FrameView::Admission(kind) => (8, kind),
             };
             OK
         } else {
