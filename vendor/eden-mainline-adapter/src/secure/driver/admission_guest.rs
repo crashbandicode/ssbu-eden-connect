@@ -92,6 +92,36 @@ impl Visit {
         }
     }
 
+    /// R1363: a visit that ended without a Challenge (its members silent, or the one whose cookie answered could no
+    /// longer carry it) hands the named members it never sent a Hello to on to one new visit, with the same schedule.
+    /// None when it reached a Challenge or every named member had its try.
+    pub(super) fn successor(
+        &self,
+        keys: &EpochSecret,
+        group: [u8; 8],
+        now: u64,
+        entropy: &mut impl Entropy,
+        offer: u32,
+    ) -> io::Result<Option<Self>> {
+        if !self.guest.waiting_for_challenge() {
+            return Ok(None);
+        }
+        let mut untried = self
+            .peers
+            .iter()
+            .filter(|&&(peer, tried)| !tried && peer != self.peer)
+            .map(|&(peer, _)| peer)
+            .chain(self.waiting.iter().copied());
+        let Some(first) = untried.next() else {
+            return Ok(None);
+        };
+        let mut next = Self::new(first, keys, group, now, entropy, offer)?;
+        for peer in untried {
+            next.offer(peer);
+        }
+        Ok(Some(next))
+    }
+
     pub(super) fn quiet_hello_schedule_ended(&self) -> bool {
         self.guest.quiet_hello_schedule_ended()
     }
@@ -275,7 +305,15 @@ impl super::SecureRendezvous {
             .as_ref()
             .is_some_and(|visit| visit.expired(now) || !window.accepts(visit.epoch))
         {
-            self.admission_visit = None;
+            let ended = self.admission_visit.take().expect("checked visit");
+            // R1363 (rig rc-m8x2b): its cookie came from a member whose place was then taken, so the rest of the
+            // schedule went to that member alone. The named members it never reached get one visit of their own.
+            let offer = self.optional_offer();
+            let next = match self.keys_for(ended.epoch, window) {
+                Some(keys) => ended.successor(keys, self.join_group, now, entropy, offer)?,
+                None => None,
+            };
+            self.admission_visit = next.map(Box::new);
         }
         if !self.admission_tried
             && self.selected.is_none()

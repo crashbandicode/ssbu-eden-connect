@@ -71,6 +71,10 @@ struct Fabric {
     member_drops: usize,
     silent: BTreeSet<usize>,
     first_volunteer_hello: Option<u64>,
+    /// The creator's seats; 0 means the default of four.
+    room_capacity: u8,
+    /// Actors the guest cannot reach (they reach everyone else).
+    guest_blocked: BTreeSet<usize>,
     last_direct_hello: Option<Vec<u8>>,
     hold_outside_confirm: bool,
     outside_confirm: Option<Vec<u8>>,
@@ -102,7 +106,9 @@ impl Fabric {
                 return; // No local mapping-probe hairpin.
             }
             let seats = (seat.min(destination), seat.max(destination));
-            if self.silent.contains(&destination) {
+            if self.silent.contains(&destination)
+                || (seat == GUEST && self.guest_blocked.contains(&destination))
+            {
                 return;
             }
             if seat == GUEST && destination == VOLUNTEER {
@@ -274,7 +280,8 @@ fn worker_with_code(
     } else {
         Side::Guest
     };
-    let capacity = (seat == HOST).then_some(4);
+    let seats = fabric.lock().unwrap().room_capacity;
+    let capacity = (seat == HOST).then_some(if seats == 0 { 4 } else { seats });
     let mut clock = WorkerClock::new(now);
     clock.fixed = Some(now);
     if seat == VOLUNTEER {
@@ -757,6 +764,118 @@ fn join_past_silent_routes_and_members(routes: usize) {
     let wire = fabric.lock().unwrap();
     assert!(wire.direct_drops != 0);
     assert!(readiness.is_some_and(|at| at <= 6_000 + STEP));
+}
+
+/// Rig rc-v8 (Ruling 1363): the newcomer whose join takes the room's LAST free seat comes in through the
+/// volunteer. Taking that seat closes the creator's invitation while the join is still completing; the volunteer's
+/// ticket must carry the visit to its end all the same.
+#[test]
+fn a_newcomer_takes_the_last_of_eight_seats_through_the_volunteer() {
+    join_through_the_volunteer_with_free_seats(8, 1);
+}
+
+#[test]
+fn a_newcomer_takes_the_last_of_four_seats_through_the_volunteer() {
+    join_through_the_volunteer_with_free_seats(4, 1);
+}
+
+#[test]
+fn a_newcomer_takes_one_of_two_free_seats_through_the_volunteer() {
+    join_through_the_volunteer_with_free_seats(4, 2);
+}
+
+fn join_through_the_volunteer_with_free_seats(capacity: u8, free: u8) {
+    let began = Instant::now();
+    let _restore = RestoreClock;
+    let fabric = new_fabric(false, false);
+    fabric.lock().unwrap().room_capacity = capacity;
+    let (mut host_rng, mut guest_rng, mut volunteer_rng) = (entropy(11), entropy(81), entropy(151));
+    let (mut host, mut volunteer, mut start) =
+        ready_room(&fabric, began, &mut host_rng, &mut volunteer_rng);
+
+    // Seat members by real direct admission until `free` seats are left. The newcomer reaches none of them.
+    let fillers = usize::from(capacity - 1 - free);
+    for actor_index in (VOLUNTEER + 1..ACTORS).take(fillers) {
+        let mut fill_rng = entropy(101 + actor_index as u8 * 10);
+        advance(&fabric, began, start);
+        let mut filler = worker(&fabric, actor_index, start, &mut fill_rng);
+        let (now, handoff) = (start..start + JOIN_WINDOW_MS)
+            .step_by(STEP as usize)
+            .find_map(|now| {
+                advance(&fabric, began, now);
+                turn(&mut host, now, &mut host_rng);
+                turn(&mut volunteer, now, &mut volunteer_rng);
+                turn(&mut filler, now, &mut fill_rng);
+                filler.take_handoff().map(|handoff| (now, handoff))
+            })
+            .expect("a real direct join fills one seat");
+        let proof = handoff.authenticated.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+        let attach = host.next_attachment().expect("authenticated filler attachment");
+        assert!(host.verify_attach(attach.seat, attach.peer, now, &ATTACH_CHALLENGE, ATTACH_FIELDS, &proof));
+        assert!(host.attached(attach.seat, now));
+        fabric.lock().unwrap().guest_blocked.insert(actor_index);
+        start = now + STEP;
+    }
+    assert_eq!(usize::from(host.occupancy(start).unwrap().members), 1 + fillers);
+
+    // The volunteer's readiness for this room is still published before the newcomer starts.
+    let readiness_at = (start..start + 30_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            advance(&fabric, began, now);
+            turn(&mut host, now, &mut host_rng);
+            turn(&mut volunteer, now, &mut volunteer_rng);
+            let wire = fabric.lock().unwrap();
+            wire.record_exists(wire.readiness.unwrap(), VOLUNTEER)
+        })
+        .expect("the volunteer keeps the room's readiness while seats are free");
+    let join_start = readiness_at + STEP;
+    advance(&fabric, began, join_start);
+    let mut guest = worker(&fabric, GUEST, join_start, &mut guest_rng);
+    let admitted = (join_start..join_start + JOIN_WINDOW_MS)
+        .step_by(STEP as usize)
+        .find_map(|now| {
+            advance(&fabric, began, now);
+            turn(&mut host, now, &mut host_rng);
+            turn(&mut guest, now, &mut guest_rng);
+            turn(&mut volunteer, now, &mut volunteer_rng);
+            guest.take_handoff().map(|handoff| (now, handoff.authenticated))
+        });
+    let packets = fabric.lock().unwrap().volunteer_join_packets;
+    let Some((now, mut admitted)) = admitted else {
+        panic!(
+            "{capacity} seats, {free} free: the newcomer never joined through the volunteer \
+             ({packets} join packets between them)"
+        );
+    };
+    assert!(admitted.admission_tunneled(), "{capacity} seats, {free} free: not through the volunteer");
+    let attach = host.next_outside_attachment(now).expect("typed volunteer attachment");
+    let proof = admitted.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+    assert!(host.verify_outside_attach(attach.seat, now, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+    assert!(host.commit_outside(attach.seat, now));
+    assert_eq!(usize::from(host.occupancy(now).unwrap().members), usize::from(capacity + 1 - free));
+
+    // The volunteer forwards the newcomer's data to the creator.
+    let mut endpoint = admitted.take_admission_endpoint().unwrap();
+    assert!(endpoint.attached(now));
+    let mut relay = RelayForwarder::new([3; 16]);
+    let (mut sealed, mut egress) = ([0; ADMISSION_WIRE_MAX], [0; ADMISSION_WIRE_MAX]);
+    let mut scratch = [0; INNER_MAX];
+    let payload = [0x3C; ADMISSION_DATAGRAM_MAX];
+    let mut plain = [0; ADMISSION_DATAGRAM_MAX];
+    let (_, len) = endpoint.seal(now, &payload, &mut sealed).unwrap();
+    let mut delivery = None;
+    assert!(volunteer
+        .volunteer_forward(&mut relay, now, (actor(GUEST), &sealed[..len]), &mut egress, |to, packet| {
+            assert!(to == actor(HOST));
+            delivery = Some(packet.to_vec());
+            true
+        })
+        .is_some());
+    assert_eq!(
+        host.open_outside(actor(VOLUNTEER), now, &delivery.unwrap(), &mut scratch, &mut plain),
+        Some((attach.seat, payload.len())),
+    );
 }
 
 #[test]

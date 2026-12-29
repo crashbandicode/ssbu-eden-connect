@@ -174,7 +174,7 @@ impl CreatorDiscovery {
         &mut self,
         dht: &mut Rendezvous,
         now: u64,
-        invitation: Option<Invitation>,
+        (invitation, hold): (Option<Invitation>, bool),
         has_route: bool,
         opportunity: bool,
         entropy: &mut impl Entropy,
@@ -183,6 +183,14 @@ impl CreatorDiscovery {
             self.ticket = None;
             self.nomination = None;
             self.requested = None;
+        }
+        // `hold`: the invitation closed while a visit through this ticket is completing. Neither withdraw nor
+        // publish; only an outstanding request keeps its retries.
+        if hold && self.invitation.is_some() {
+            if let (Some(ticket), Some(request)) = (self.ticket.as_mut(), self.requested.as_mut()) {
+                let _ = request.retry(now, |wire| dht.send_raw(ticket.peer(), wire).is_ok());
+            }
+            return Ok(());
         }
         if let Some(old) = self
             .invitation

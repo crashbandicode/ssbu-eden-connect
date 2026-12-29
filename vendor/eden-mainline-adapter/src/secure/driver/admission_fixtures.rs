@@ -840,6 +840,69 @@ fn a_member_replaced_while_its_cookie_is_on_the_way_still_carries_the_join() {
     fixture.finish(&mut guest, NEXT_JOIN + 20, 0x57);
 }
 
+/// Rig rc-m8x2b (Ruling 1363): two newcomers at once. Member R answered the second newcomer's Hello with a cookie,
+/// then the first newcomer's visit took R's one place, so R refuses everything else from it. Member B is free and
+/// reachable, the others are silent. The second newcomer must still join through B inside its Join window.
+#[test]
+fn a_newcomer_whose_cookie_member_was_taken_joins_through_a_free_member() {
+    use super::super::{
+        admission_carrier::encode_datagram,
+        admission_wire::{Datagram, Header, Kind, EDRA_TAIL_BYTES},
+    };
+    let mut fixture = CarriedFixture::new();
+    let taken = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    taken.set_nonblocking(true).unwrap();
+    let std::net::SocketAddr::V4(taken_at) = taken.local_addr().unwrap() else { unreachable!() };
+    let silent: Vec<std::net::UdpSocket> = (0..3)
+        .map(|_| std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    let mut values = vec![taken_at, fixture.member.bound()];
+    values.extend(silent.iter().map(|socket| match socket.local_addr().unwrap() {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => unreachable!(),
+    }));
+    let mut guest = worker_with_code(Side::Guest, NEXT_JOIN, 0x58, true, [b'1'; 8]);
+    turn(&mut guest, NEXT_JOIN, 0x58);
+    guest.offer_values(
+        RendezvousEvent {
+            target: Some(guest.current.member_admission_id().into()),
+            generation: guest.generation,
+            values,
+            ..RendezvousEvent::default()
+        },
+        NEXT_JOIN,
+    );
+    let (mut cookies, mut refused) = (0, 0);
+    let mut buffer = [0; 2_048];
+    for now in (NEXT_JOIN + 10..NEXT_JOIN + JOIN_WINDOW_MS).step_by(10) {
+        fixture.pump(&mut guest, now, 0x58);
+        // R: a cookie for the first Hello only; its place is taken before anything returns, so it refuses the rest.
+        while let Ok((len, std::net::SocketAddr::V4(from))) = taken.recv_from(&mut buffer) {
+            let Some(datagram) = Datagram::decode(&buffer[..len]) else { continue };
+            if datagram.header.kind == Kind::Hello && cookies == 0 {
+                let header = Header { kind: Kind::Cookie, nomination: 7, cookie: now.to_be_bytes(), ..datagram.header };
+                let mut reply = [0; 128];
+                let len = encode_datagram(header, &[], &[0x6B; EDRA_TAIL_BYTES], &mut reply).unwrap();
+                taken.send_to(&reply[..len], from).unwrap();
+                cookies += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        if let Some(handoff) = guest.take_handoff() {
+            let attachment = fixture.creator.next_carried_attachment(now).unwrap();
+            let proof = handoff.authenticated.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+            assert!(fixture.creator.verify_carried_attach(
+                attachment.seat, now, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof),
+            ));
+            assert!(fixture.creator.commit_carried(attachment.seat, now));
+            assert_eq!(cookies, 1, "the taken member's cookie was in play");
+            return;
+        }
+    }
+    panic!("the free member never carried the join; the taken member gave {cookies} cookie and refused {refused}");
+}
+
 #[test]
 fn carried_wrong_room_tag_closes_only_that_visit() {
     let mut fixture = CarriedFixture::new();

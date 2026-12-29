@@ -487,11 +487,13 @@ impl SecureRendezvous {
         });
         let active = state.tunnel.carried_member(host, now).is_some();
         let allowed = dispatch && !self.paused && self.waiting_eligible && self.advertised;
-        let invite = if !active
-            && !member_tunnel
-            && allowed
-            && host.tick(now) == super::Availability::Open
-        {
+        let invitable = !active && !member_tunnel && allowed;
+        let open = invitable && host.tick(now) == super::Availability::Open;
+        // R1363 (rig rc-v8): a join through the volunteer that takes the room's last seat closes the invitation
+        // before its own visit has completed. Like the member way, that visit keeps its nomination until it ends or
+        // its route attaches; nothing new is published meanwhile. A pause or close still withdraws at once.
+        let hold = invitable && !open && state.tunnel.control_deadline(host, now).is_some();
+        let invite = if open {
             Self::host_invites(
                 self.rotation.as_deref(),
                 &self.current,
@@ -529,7 +531,7 @@ impl SecureRendezvous {
         state.discovery.service(
             &mut self.dht,
             now,
-            invite,
+            (invite, hold),
             active || keep_ticket,
             opportunity,
             entropy,
