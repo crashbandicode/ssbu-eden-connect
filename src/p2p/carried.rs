@@ -34,28 +34,90 @@ struct Queues {
 pub(crate) struct Carried(Arc<Mutex<Queues>>);
 
 impl Carried {
-    /// A carried seat the creator committed: its local address.
-    pub(crate) fn add(&self, _seat: u64) -> Option<SocketAddrV4> { None }
+    /// Only the room worker locks, and never while it already holds the lock.
+    fn queues(&self) -> Option<std::sync::MutexGuard<'_, Queues>> { self.0.try_lock().ok() }
 
-    /// The seat left: its local address is free again.
-    pub(crate) fn remove(&self, _seat: u64) {}
+    fn slot_of(address: SocketAddrV4) -> Option<usize> {
+        let [a, b, c, d] = address.ip().octets();
+        ((a, b, c) == (127, 77, 0) && address.port() == 0 && d >= 1).then(|| usize::from(d - 1)).filter(|slot| *slot < SEATS)
+    }
+
+    /// A carried seat the creator committed: its local address.
+    pub(crate) fn add(&self, seat: u64) -> Option<SocketAddrV4> {
+        let mut queues = self.queues()?;
+        let slot = queues.seats.iter().position(|held| *held == Some(seat))
+            .or_else(|| queues.seats.iter().position(Option::is_none))?;
+        queues.seats[slot] = Some(seat);
+        Some(local_address(slot))
+    }
+
+    /// The seat left: its local address is free again, and nothing queued for it stays.
+    pub(crate) fn remove(&self, seat: u64) {
+        let Some(mut queues) = self.queues() else { return };
+        let Some(slot) = queues.seats.iter().position(|held| *held == Some(seat)) else { return };
+        queues.seats[slot] = None;
+        let gone = local_address(slot);
+        queues.to_enet.retain(|(at, _)| *at != gone);
+        queues.from_enet.retain(|(at, _)| *at != gone);
+    }
 
     /// The seat of a local address.
-    pub(crate) fn seat_of(&self, _address: SocketAddrV4) -> Option<u64> { None }
+    pub(crate) fn seat_of(&self, address: SocketAddrV4) -> Option<u64> {
+        let slot = Self::slot_of(address)?;
+        self.queues()?.seats[slot]
+    }
 
     /// The gate: a tunnel datagram from an admitted member, for the worker. Whether it was kept.
-    pub(crate) fn offer(&self, _from: SocketAddrV4, _datagram: &[u8]) -> bool { false }
+    pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        if !datagram.starts_with(b"EDRA") || datagram.len() > ADMISSION_WIRE_MAX { return false; }
+        let Some(mut queues) = self.queues() else { return false };
+        if queues.inbound.len() >= HELD { queues.inbound.pop_front(); }
+        queues.inbound.push_back((from, datagram.into()));
+        true
+    }
 
     /// The room socket: the next opened datagram for ENet, into `out`.
-    pub(crate) fn take_for_enet(&self, _out: &mut [u8]) -> Option<(SocketAddrV4, usize)> { None }
+    pub(crate) fn take_for_enet(&self, out: &mut [u8]) -> Option<(SocketAddrV4, usize)> {
+        let (at, datagram) = self.queues()?.to_enet.pop_front()?;
+        let n = datagram.len();
+        out.get_mut(..n)?.copy_from_slice(&datagram);
+        Some((at, n))
+    }
 
     /// The room socket: ENet sends `datagram` to a carried seat's local address. Whether it was
     /// taken (over the tunnel's size it is refused before anything is copied).
-    pub(crate) fn send_from_enet(&self, _to: SocketAddrV4, _datagram: &[u8]) -> bool { false }
+    pub(crate) fn send_from_enet(&self, to: SocketAddrV4, datagram: &[u8]) -> bool {
+        if datagram.len() > ADMISSION_DATAGRAM_MAX { return false; }
+        let Some(slot) = Self::slot_of(to) else { return false };
+        let Some(mut queues) = self.queues() else { return false };
+        if queues.seats[slot].is_none() { return false; }
+        if queues.from_enet.len() >= HELD { queues.from_enet.pop_front(); }
+        queues.from_enet.push_back((to, datagram.into()));
+        true
+    }
 
     /// The room worker's pass: open what the carriers sent, seal what ENet sent, each written
     /// to its carrier by `write`. How many datagrams went each way.
-    pub(crate) fn pump(&self, _room: &mut SecureRendezvous, _now: u64, _write: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> (usize, usize) { (0, 0) }
+    pub(crate) fn pump(&self, room: &mut SecureRendezvous, now: u64, write: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> (usize, usize) {
+        let Some(mut queues) = self.queues() else { return (0, 0) };
+        let (mut opened, mut sealed) = (0, 0);
+        let mut scratch = vec![0u8; ADMISSION_WIRE_MAX];
+        let mut plain = [0u8; ADMISSION_DATAGRAM_MAX];
+        while let Some((from, datagram)) = queues.inbound.pop_front() {
+            let Some((seat, n)) = room.open_carried(from, now, &datagram, &mut scratch, &mut plain) else { continue };
+            let Some(slot) = queues.seats.iter().position(|held| *held == Some(seat.get())) else { continue };
+            if queues.to_enet.len() >= HELD { queues.to_enet.pop_front(); }
+            queues.to_enet.push_back((local_address(slot), plain[..n].into()));
+            opened += 1;
+        }
+        let mut wire = vec![0u8; ADMISSION_WIRE_MAX];
+        while let Some((to, datagram)) = queues.from_enet.pop_front() {
+            let Some(seat) = Self::slot_of(to).and_then(|slot| queues.seats[slot]).and_then(SeatId::from_raw) else { continue };
+            let Some((carrier, n)) = room.seal_carried(seat, now, &datagram, &mut wire) else { continue };
+            if write(carrier, &wire[..n]) { sealed += 1; }
+        }
+        (opened, sealed)
+    }
 }
 
 const _: () = assert!(ADMISSION_WIRE_MAX > ADMISSION_DATAGRAM_MAX);
