@@ -368,3 +368,19 @@ fn status_dots_are_green_red_gray_with_words() {
     name.clear();
     assert_eq!(name.as_str(), "");
 }
+
+/// The picker's input on a frame that finds no published view (the editor holds the labels for
+/// its publication): the cursor is not moved and nothing is chosen; only B closes. A default
+/// view has no entries and would put the cursor on the first one.
+#[test]
+fn a_frame_without_the_view_keeps_the_pickers_cursor() {
+    let frame = include_str!("../runtime/dashboard.rs");
+    let input = &frame[frame.find("fn picker_input(").unwrap()..];
+    let input = &input[..input.find("\n}\n").unwrap()];
+    assert!(!input.contains("unwrap_or_default()"));
+    let none = &input[input.find("let Some(view) = editor::labels().map(|l| l.view) else {").expect("no view")..];
+    let none = &none[..none.find("};").unwrap()];
+    assert!(none.contains("if edge & B != 0 { PICK.store(0, Ordering::Release); return true; }"));
+    assert!(none.contains("return false;") && !none.contains("PICK_CURSOR.store") && !none.contains("choose("));
+    assert!(input.find("};").unwrap() < input.find("PICK_CURSOR.store(").unwrap());
+}

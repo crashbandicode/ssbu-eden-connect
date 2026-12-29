@@ -53,7 +53,12 @@ fn open_picker(from: u8) {
 
 /// One picker input edge. True when the picker closed (A chose, B cancelled).
 fn picker_input(edge: u64) -> bool {
-    let view = editor::labels().map(|l| l.view).unwrap_or_default();
+    // A frame that finds the editor publishing (or nothing published yet) has no list: it keeps
+    // the cursor where it is and takes only B. An empty list would put the cursor on entry 1.
+    let Some(view) = editor::labels().map(|l| l.view) else {
+        if edge & B != 0 { PICK.store(0, Ordering::Release); return true; }
+        return false;
+    };
     let count = view.entries().len();
     let cursor = usize::from(PICK_CURSOR.load(Ordering::Relaxed)).min(count.saturating_sub(1));
     let mut next = cursor;
