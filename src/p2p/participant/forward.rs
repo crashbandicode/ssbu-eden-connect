@@ -298,6 +298,9 @@ impl Forward {
         taken
     }
 
+    /// The core forwarder, for the member's own worker to sync the place's publication.
+    pub(crate) fn relay_mut(&mut self) -> &mut RelayForwarder { &mut self.relay }
+
     /// R1265 D: what the admission place carried and refused so far.
     pub(crate) fn admission_counts(&self) -> AdmissionCounts { self.admission }
 

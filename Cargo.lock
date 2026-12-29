@@ -839,6 +839,7 @@ version = "0.3.1"
 dependencies = [
  "ed25519-dalek",
  "eden-mainline-adapter",
+ "mainline",
  "rusty_enet",
  "ruzstd",
  "skyline",

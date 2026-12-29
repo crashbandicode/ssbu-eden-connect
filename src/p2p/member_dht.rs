@@ -34,6 +34,8 @@ struct Held {
     queue: VecDeque<(SocketAddrV4, Box<[u8]>)>,
     /// DHT datagrams left out for a full queue.
     full: u32,
+    /// The worker's socket reads only from this queue (after the member's join).
+    kept: bool,
 }
 
 /// The gate's side of the kept worker: shared by the room socket's gate (`offer`) and the
@@ -64,6 +66,15 @@ impl DhtGate {
         into.copy_from_slice(&datagram);
         Some((from, datagram.len()))
     }
+
+    /// From the member's join on: the worker's socket reads only from this queue, never the
+    /// room socket, which the room transport reads alone.
+    pub(crate) fn keep(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kept = true;
+    }
+
+    /// Whether the worker's socket reads from this queue.
+    pub(crate) fn kept(&self) -> bool { self.0.try_lock().is_ok_and(|held| held.kept) }
 
     /// Whether the gate is open to unknown DHT nodes now.
     pub(crate) fn is_open(&self) -> bool { self.0.try_lock().is_ok_and(|held| held.open) }

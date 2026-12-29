@@ -1012,7 +1012,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             // is the only reader, and it hears only that host.
             let (socket, visit) = (search.socket(), search.visit());
             *attempt = None;
-            let p2p::Connected { peer, mut seat, tunnel } = *done;
+            let p2p::Connected { peer, mut seat, tunnel, kept } = *done;
             let Some((report, local)) = p2p::local_report(&mut seat, &socket) else {
                 crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
                 room_error("p2p_socket"); local_scene::clear();
@@ -1032,7 +1032,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
                     Ok(mut guest) => {
                         guest.profile = Profile::Eden;
                         let tunneled = guest.socket_mut().6.is_some();
-                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer, tunneled)); }
+                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer, tunneled, kept)); }
                         *session = Some(Session::Guest(guest, peer));
                     }
                     Err(reason) => {

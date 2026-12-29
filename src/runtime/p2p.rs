@@ -37,6 +37,7 @@ use crate::model::MEMBER_ID;
 use crate::p2p::pairs::{standby::StandbyHost, Announced, Chair, Departure, Handover, Hub, Inbox, Installed, Pairs, Path as LinkPath, Prepared as SignedPrepare, Role, PAIR_FRAME};
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
 use crate::p2p::admission::{self, AdmissionScene};
+use crate::p2p::member_dht::{DhtGate, MemberDht};
 use super::dashboard::Scene;
 use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Ballot, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors, RoomFullObservation};
 
@@ -246,6 +247,8 @@ struct GuestLinks {
     forwarded: (u64, u64, u64),
     /// R1265 D: the admission place's counts last logged.
     admission: crate::p2p::participant::forward::AdmissionCounts,
+    /// 0.3.2 admission (R1270 A): the kept worker, idle until nominated.
+    dht: Option<MemberDht<KeptWorker>>,
 }
 
 /// Eden test seats only: the seat's file names the member whose direct path it drops. One
@@ -259,7 +262,7 @@ fn block_direct(mut pairs: Pairs) -> Pairs {
 }
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
-pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, tunneled: bool) -> Box<dyn crate::client::Links> {
+pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, tunneled: bool, kept: Option<(KeptWorker, DhtGate)>) -> Box<dyn crate::client::Links> {
     let mut pairs = Pairs::new(control);
     // Ruling 1250 Goal A: a link to the creator uses this room connection's address only.
     // 0.3.2 (R1260 A): through a carrier that address is the carrier's: no direct leg at all.
@@ -271,7 +274,10 @@ pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: N
     #[cfg(feature = "test-block-direct")]
     let pairs = block_direct(pairs);
     gate.link(pairs.inbox());
-    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0), admission: Default::default() })
+    // R1270 A3: DHT datagrams from unknown nodes reach the kept worker only through its gate.
+    if let Some((_, queue)) = &kept { pairs.inbox().keep_dht(queue.clone(), mainline::is_krpc_datagram); }
+    let dht = kept.map(|(worker, queue)| MemberDht::new(worker, queue));
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0), admission: Default::default(), dht })
 }
 
 impl GuestLinks {
@@ -380,6 +386,12 @@ impl crate::client::Links for GuestLinks {
         // Endpoint work only. Transit traffic waits for the gameplay drain.
         pairs.participate(now, &mut carry);
         drop(carry);
+        // R1270 A2/A4: after the member's own work, the kept worker: synced, and ticked only
+        // while a nomination is published.
+        if let (Some(dht), Some(utc)) = (self.dht.as_mut(), self.utc.at(now)) {
+            let pairs = &mut self.pairs;
+            dht.turn(|worker| pairs.admission_sync(|forwarder, control| { worker.room.sync_admission_publications(forwarder, control, now); }), utc, now);
+        }
         self.note();
     }
 
@@ -465,7 +477,11 @@ impl crate::client::Links for GuestLinks {
         pairs.report(&mut carry)
     }
 
-    fn leave(&mut self) -> bool { self.pairs.leave() }
+    fn leave(&mut self) -> bool {
+        // R1270 A5: nothing left published, the worker's gate shut.
+        if let Some(dht) = self.dht.as_mut() { dht.leave(); }
+        self.pairs.leave()
+    }
 
     fn voted(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> bool {
         let Self { pairs, socket, visit, message, .. } = self;
@@ -495,7 +511,8 @@ pub(super) struct Taking {
 
 /// The adapter's view of the room socket. It holds the socket only while the DHT node lives.
 /// The room socket of one visit, and the broadcast that tells LAN Online apart (p2p::lan_online).
-struct Shim(Arc<BoundUdp>, NonZeroU64, Option<Ipv4Addr>);
+/// `.3`: 0.3.2 admission, the kept worker's queue; once kept, the only thing the worker reads.
+struct Shim(Arc<BoundUdp>, NonZeroU64, Option<Ipv4Addr>, DhtGate);
 
 impl std::fmt::Debug for Shim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("room socket") }
@@ -527,6 +544,8 @@ impl DatagramSocket for Shim {
 
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         self.permitted()?;
+        // R1270 A: after the join the room transport is the socket's only reader.
+        if self.3.kept() { return Ok(self.3.take(bytes)); }
         self.0.read_unlogged(bytes)
     }
 }
@@ -775,6 +794,22 @@ fn end_of(error: &io::Error) -> End {
     if error.kind() == io::ErrorKind::OutOfMemory { End::Memory } else { End::Stopped }
 }
 
+/// 0.3.2 admission (R1270 A): a carrying member's kept worker. The DHT work it does after the
+/// join is this one function's: a tick, its marks and FULL decisions drained unread.
+pub(super) struct KeptWorker { room: Box<SecureRendezvous> }
+
+impl crate::p2p::member_dht::Worker for KeptWorker {
+    fn publishing(&self) -> bool { self.room.admission_publishing() }
+    #[inline(never)]
+    fn tick(&mut self, utc: u64, now: u64) {
+        let mut fill = entropy;
+        let _ = self.room.tick(utc, now, &mut fill);
+        while self.room.next_mark().is_some() {}
+        while self.room.next_room_full().is_some() {}
+    }
+    fn withdraw(&mut self) { self.room.withdraw_admission_publications(); }
+}
+
 /// A guest verified its host: the host's address and what proves this guest's seat to the
 /// host's room.
 pub(super) struct Connected {
@@ -783,6 +818,9 @@ pub(super) struct Connected {
     /// 0.3.2 admission: the join went through a carrying member; `peer` is the carrier's
     /// proved tuple, and the room connection runs in this tunnel for its lifetime.
     pub(super) tunnel: Option<Box<crate::p2p::tunnel::GuestTunnel>>,
+    /// 0.3.2 admission (R1270 A1): a direct guest whose control agreed member admission keeps
+    /// its worker, idle until nominated, with the worker's queue.
+    pub(super) kept: Option<(KeptWorker, DhtGate)>,
 }
 
 /// What the helper thread prepared for a host's admission.
@@ -907,6 +945,8 @@ pub(super) struct Attempt {
     carried_hints: Vec<(u64, Option<SocketAddrV4>)>,
     /// R1265 D: the creator's tunnel counts last logged.
     tunnel_logged: crate::p2p::carried::TunnelCounts,
+    /// 0.3.2 admission: a guest's worker queue, kept after its join with member admission.
+    dht: DhtGate,
     /// The coordinator's permit to admit, from the frame hook's positive observations.
     permit: crate::p2p::admission::Permit<super::dashboard::Scene>,
     /// What the adapter was last told of that permit (its own starting value is true).
@@ -959,7 +999,7 @@ impl Attempt {
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
-            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(), tunnel_logged: Default::default(),
+            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(), tunnel_logged: Default::default(), dht: DhtGate::default(),
             permit: Default::default(), eligible: true, hosted: false,
         }))
     }
@@ -1015,7 +1055,7 @@ impl Attempt {
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
-            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(), tunnel_logged: Default::default(),
+            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(), tunnel_logged: Default::default(), dht: DhtGate::default(),
             permit, eligible, hosted: true,
         }))
     }
@@ -1391,7 +1431,7 @@ impl Attempt {
     #[inline(never)]
     fn open(&mut self, now: u64) -> Result<(), End> {
         let utc = self.utc.at(now).ok_or(End::Stopped)?;
-        let shim = Shim(self.socket.clone(), self.visit, self.watch);
+        let shim = Shim(self.socket.clone(), self.visit, self.watch, self.dht.clone());
         // A host's room transport is the socket's only reader and feeds the adapter's queue;
         // a guest's adapter reads the socket itself until it hands it on.
         let dht = if self.host {
@@ -1823,11 +1863,16 @@ impl Attempt {
             let peer = handoff.authenticated.peer;
             // The adapter has retired its DHT work; dropping it here leaves the socket to the
             // room transport alone and frees the workspace now.
-            self.room = None;
-            connected(peer);
             let mut seat = handoff.authenticated;
             let tunnel = seat.take_admission_endpoint().map(|endpoint| crate::p2p::tunnel::GuestTunnel::new(endpoint, peer));
-            return Ok(Some(Box::new(Connected { peer, seat, tunnel })));
+            // R1270 A1: kept only by a direct guest whose control agreed member admission; from
+            // here its socket reads only its queue. Any other guest drops it as before.
+            let kept = self.room.take().filter(|_| tunnel.is_none() && seat.member_admission()).map(|room| {
+                self.dht.keep();
+                (KeptWorker { room }, self.dht.clone())
+            });
+            connected(peer);
+            return Ok(Some(Box::new(Connected { peer, seat, tunnel, kept })));
         }
         if let Some(end) = state::ended(false, availability, false, progress.peer_record_seen, self.answered, self.worked) {
             return Err(crate::p2p::lan_online::ending(state::guest_end(end, room.guest_full(), room.incompatible_frames()), self.visit));

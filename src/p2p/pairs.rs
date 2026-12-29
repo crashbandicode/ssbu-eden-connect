@@ -1824,6 +1824,9 @@ struct Queue {
     /// 0.3.2 admission: this member holds an admission place, so a joiner's admission
     /// datagrams (EDRA) are kept for it, from any address, within the same bound.
     admission: bool,
+    /// 0.3.2 admission (R1270 A3): the kept DHT worker's gate and the DHT classifier; DHT
+    /// datagrams from unknown nodes go there, only while the gate is open.
+    dht: Option<(crate::p2p::member_dht::DhtGate, fn(&[u8]) -> bool)>,
 }
 
 /// Per forwarding grant slot (current, standby): its nonce and its endpoints' proved addresses.
@@ -1856,7 +1859,7 @@ const ADMISSION_CONTROLS: [[u8; 6]; 3] = [
 
 impl Inbox {
     fn new() -> Self {
-        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; FORWARD_SLOTS], transit: VecDeque::new(), room_routing: false, held: VecDeque::new(), admission: false };
+        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; FORWARD_SLOTS], transit: VecDeque::new(), room_routing: false, held: VecDeque::new(), admission: false, dht: None };
         Self(Arc::new(Shared { queue: Mutex::new(queue), dropped: AtomicU32::new(0), busy: AtomicU32::new(0), full: AtomicU32::new(0) }))
     }
 
@@ -1964,7 +1967,8 @@ impl Inbox {
             self.offer_admission(from, datagram);
             return true;
         } else {
-            return false;
+            // R1270 A3: a DHT datagram for the kept worker while a nomination is published.
+            return self.offer_dht(from, datagram);
         };
         // Only the room worker uses the queue; a lock it cannot take drops the datagram.
         let lock = self.0.queue.try_lock();
@@ -1988,6 +1992,17 @@ impl Inbox {
         }
         queue.held.push_back((from, datagram.into()));
         true
+    }
+
+    /// R1270 A3: whether `datagram` was a DHT datagram the kept worker's open gate took.
+    fn offer_dht(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        let Some((gate, dht)) = self.0.queue.try_lock().ok().and_then(|queue| queue.dht.clone()) else { return false };
+        gate.offer(from, datagram, dht)
+    }
+
+    /// 0.3.2 admission: the kept DHT worker's gate, and what classifies a DHT datagram.
+    pub(crate) fn keep_dht(&self, gate: crate::p2p::member_dht::DhtGate, dht: fn(&[u8]) -> bool) {
+        if let Ok(mut queue) = self.0.queue.try_lock() { queue.dht = Some((gate, dht)); }
     }
 
     /// 0.3.2 admission: this member holds an admission place (true) or no longer does.
@@ -3417,6 +3432,14 @@ impl Pairs {
         let held = forward.admission_begin(control, now, entropy);
         inbox.admit(held);
         if held { forward.admission_control(control, now, frame, send); }
+    }
+
+    /// R1270 A: the member's kept worker syncs its place's publication: `sync` gets the
+    /// forwarder and this member's control; nothing without a forwarder or after leaving.
+    pub(crate) fn admission_sync(&mut self, sync: impl FnOnce(&mut eden_mainline_adapter::secure::relay::RelayForwarder, &mut MemberControl)) {
+        if self.leaving || self.tunneled { return; }
+        let Self { participant, control, .. } = self;
+        if let Some(forward) = participant.as_deref_mut().and_then(Participant::forwarder) { sync(forward.relay_mut(), control); }
     }
 
     /// R1265 D: what this member's admission place carried and refused so far.
