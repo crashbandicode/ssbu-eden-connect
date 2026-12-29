@@ -24,11 +24,14 @@ pub(crate) struct GuestTunnel {
     wire: Box<[u8; ADMISSION_WIRE_MAX]>,
     /// The core was told of the Join once.
     joined: bool,
+    /// R1265 D: this end's counts.
+    counts: crate::p2p::carried::TunnelCounts,
+    logged: crate::p2p::carried::TunnelCounts,
 }
 
 impl GuestTunnel {
     pub(crate) fn new(endpoint: Box<AdmissionEndpoint>, carrier: SocketAddrV4) -> Box<Self> {
-        Box::new(Self { endpoint, carrier, wire: Box::new([0; ADMISSION_WIRE_MAX]), joined: false })
+        Box::new(Self { endpoint, carrier, wire: Box::new([0; ADMISSION_WIRE_MAX]), joined: false, counts: Default::default(), logged: Default::default() })
     }
 
     /// The carrier's proved tuple: the room connection's only peer. Never a pair candidate.
@@ -38,9 +41,9 @@ impl GuestTunnel {
     /// count as sent (all of them, or 0 when refused: over the tunnel's size, before anything is
     /// copied, or the core seals nothing).
     pub(crate) fn send(&mut self, now: u64, datagram: &[u8], write: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> usize {
-        if datagram.len() > ADMISSION_DATAGRAM_MAX { return 0; }
-        let Some((to, n)) = self.endpoint.seal(now, datagram, &mut self.wire[..]) else { return 0 };
-        if write(to, &self.wire[..n]) { datagram.len() } else { 0 }
+        if datagram.len() > ADMISSION_DATAGRAM_MAX { self.counts.oversize += 1; return 0; }
+        let Some((to, n)) = self.endpoint.seal(now, datagram, &mut self.wire[..]) else { self.counts.unsealed += 1; return 0 };
+        if write(to, &self.wire[..n]) { self.counts.sealed += 1; datagram.len() } else { self.counts.unsent += 1; 0 }
     }
 
     /// A datagram the room socket read from `from`. `out` is ENet's receive buffer.
@@ -49,11 +52,19 @@ impl GuestTunnel {
         // The carrier is also a member: its own pair datagrams are its links', not ENet's.
         if datagram.starts_with(b"EDM") { return TunnelRead::NotMine; }
         if !datagram.starts_with(b"EDRA") { return TunnelRead::Skip; }
+        self.counts.read += 1;
         match self.endpoint.open(now, from, datagram, out) {
-            Some(n) => TunnelRead::Deliver(n),
-            None => TunnelRead::Skip,
+            Some(n) => { self.counts.opened += 1; TunnelRead::Deliver(n) }
+            None => { self.counts.unopened += 1; TunnelRead::Skip }
         }
     }
+
+    /// R1265 D: this end's trace line, when one is due.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn trace(&mut self) -> Option<String> { self.counts.line("guest", &mut self.logged) }
+
+    /// R1265 D: this end's counts so far.
+    pub(crate) fn counts(&self) -> crate::p2p::carried::TunnelCounts { self.counts }
 
     /// The ordinary application Join completed on this connection: the core is told once.
     /// Whether this call told it.
@@ -114,6 +125,12 @@ mod tests {
         let mut written = 0;
         assert_eq!(guest.send(now, &[0x33; ADMISSION_DATAGRAM_MAX + 1], &mut |_, _| { written += 1; true }), 0);
         assert_eq!(written, 0);
+        // R1265 D: one sealed and written, one over the size, one read and opened.
+        let counts = guest.counts();
+        assert_eq!((counts.sealed, counts.oversize, counts.read, counts.opened, counts.unopened, counts.unsent), (1, 1, 1, 1, 0, 0));
+        // A datagram the socket does not write is counted and reported as unsent to ENet.
+        assert_eq!(guest.send(now, &[0x34; 10], &mut |_, _| false), 0);
+        assert_eq!(guest.counts().unsent, 1);
     }
 
     /// From the carrier only tunnel datagrams reach ENet: anything else from that tuple is dropped
@@ -139,6 +156,9 @@ mod tests {
         // The same from the carrier opens once; the replay is dropped.
         assert_eq!(guest.receive(now, carrier, &packet, &mut enet), TunnelRead::Deliver(32));
         assert_eq!(guest.receive(now, carrier, &packet, &mut enet), TunnelRead::Skip);
+        // R1265 D: both tries were read from the carrier; the replay is the one not opened.
+        assert_eq!(guest.counts().read, 2);
+        assert_eq!((guest.counts().opened, guest.counts().unopened), (1, 1));
         // The core is told of the Join once, however often the room socket sees it Joined.
         guest.joined(now);
         assert!(!guest.joined(now));

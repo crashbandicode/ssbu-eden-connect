@@ -27,6 +27,38 @@ struct Queues {
     to_enet: VecDeque<(SocketAddrV4, Box<[u8]>)>,
     /// ENet's datagrams to a carried seat: local address and bytes.
     from_enet: VecDeque<(SocketAddrV4, Box<[u8]>)>,
+    counts: TunnelCounts,
+}
+
+/// R1265 D: one end of the admission tunnel, counts only (no address, no identity), for the
+/// existing trace path. The creator's for all its carried seats, or a joined guest's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TunnelCounts {
+    /// Tunnel datagrams read; opened for ENet; not opened (scope, replay, window, late).
+    pub(crate) read: u32,
+    pub(crate) opened: u32,
+    pub(crate) unopened: u32,
+    /// ENet datagrams sealed and written; over the tunnel's 1,024 B (before any copy); not
+    /// sealed; sealed but not written by the socket.
+    pub(crate) sealed: u32,
+    pub(crate) oversize: u32,
+    pub(crate) unsealed: u32,
+    pub(crate) unsent: u32,
+    /// Datagrams a full queue dropped, as a lost datagram would be.
+    pub(crate) dropped: u32,
+}
+
+impl TunnelCounts {
+    /// R1265 D: one count-only trace line for side when a count other than the throughput
+    /// changed, or at most every 256 datagrams carried each way; was is the last one logged.
+    pub(crate) fn line(self, side: &str, was: &mut Self) -> Option<String> {
+        let quiet = |c: Self| (c.unopened, c.oversize, c.unsealed, c.unsent, c.dropped);
+        let moved = self.opened >= was.opened.saturating_add(256) || self.sealed >= was.sealed.saturating_add(256);
+        if quiet(self) == quiet(*was) && !moved { return None; }
+        *was = self;
+        Some(format!("p2p admission tunnel side={side} read={} opened={} unopened={} sealed={} oversize={} unsealed={} unsent={} dropped={}",
+            self.read, self.opened, self.unopened, self.sealed, self.oversize, self.unsealed, self.unsent, self.dropped))
+    }
 }
 
 /// Shared by the room socket and the room worker.
@@ -61,6 +93,10 @@ impl Carried {
         queues.from_enet.retain(|(at, _)| *at != gone);
     }
 
+    /// R1265 D: the creator's tunnel counts so far.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn counts(&self) -> Option<TunnelCounts> { Some(self.queues()?.counts) }
+
     /// The seat of a local address.
     pub(crate) fn seat_of(&self, address: SocketAddrV4) -> Option<u64> {
         let slot = Self::slot_of(address)?;
@@ -71,7 +107,8 @@ impl Carried {
     pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         if !datagram.starts_with(b"EDRA") || datagram.len() > ADMISSION_WIRE_MAX { return false; }
         let Some(mut queues) = self.queues() else { return false };
-        if queues.inbound.len() >= HELD { queues.inbound.pop_front(); }
+        queues.counts.read += 1;
+        if queues.inbound.len() >= HELD { queues.inbound.pop_front(); queues.counts.dropped += 1; }
         queues.inbound.push_back((from, datagram.into()));
         true
     }
@@ -87,11 +124,11 @@ impl Carried {
     /// The room socket: ENet sends `datagram` to a carried seat's local address. Whether it was
     /// taken (over the tunnel's size it is refused before anything is copied).
     pub(crate) fn send_from_enet(&self, to: SocketAddrV4, datagram: &[u8]) -> bool {
-        if datagram.len() > ADMISSION_DATAGRAM_MAX { return false; }
         let Some(slot) = Self::slot_of(to) else { return false };
         let Some(mut queues) = self.queues() else { return false };
+        if datagram.len() > ADMISSION_DATAGRAM_MAX { queues.counts.oversize += 1; return false; }
         if queues.seats[slot].is_none() { return false; }
-        if queues.from_enet.len() >= HELD { queues.from_enet.pop_front(); }
+        if queues.from_enet.len() >= HELD { queues.from_enet.pop_front(); queues.counts.dropped += 1; }
         queues.from_enet.push_back((to, datagram.into()));
         true
     }
@@ -104,17 +141,18 @@ impl Carried {
         let mut scratch = vec![0u8; ADMISSION_WIRE_MAX];
         let mut plain = [0u8; ADMISSION_DATAGRAM_MAX];
         while let Some((from, datagram)) = queues.inbound.pop_front() {
-            let Some((seat, n)) = room.open_carried(from, now, &datagram, &mut scratch, &mut plain) else { continue };
-            let Some(slot) = queues.seats.iter().position(|held| *held == Some(seat.get())) else { continue };
-            if queues.to_enet.len() >= HELD { queues.to_enet.pop_front(); }
+            let Some((seat, n)) = room.open_carried(from, now, &datagram, &mut scratch, &mut plain) else { queues.counts.unopened += 1; continue };
+            let Some(slot) = queues.seats.iter().position(|held| *held == Some(seat.get())) else { queues.counts.unopened += 1; continue };
+            queues.counts.opened += 1;
+            if queues.to_enet.len() >= HELD { queues.to_enet.pop_front(); queues.counts.dropped += 1; }
             queues.to_enet.push_back((local_address(slot), plain[..n].into()));
             opened += 1;
         }
         let mut wire = vec![0u8; ADMISSION_WIRE_MAX];
         while let Some((to, datagram)) = queues.from_enet.pop_front() {
             let Some(seat) = Self::slot_of(to).and_then(|slot| queues.seats[slot]).and_then(SeatId::from_raw) else { continue };
-            let Some((carrier, n)) = room.seal_carried(seat, now, &datagram, &mut wire) else { continue };
-            if write(carrier, &wire[..n]) { sealed += 1; }
+            let Some((carrier, n)) = room.seal_carried(seat, now, &datagram, &mut wire) else { queues.counts.unsealed += 1; continue };
+            if write(carrier, &wire[..n]) { sealed += 1; queues.counts.sealed += 1; } else { queues.counts.unsent += 1; }
         }
         (opened, sealed)
     }
@@ -168,6 +206,20 @@ mod tests {
         let (from, packet) = join.next_raw(Side3::Guest).unwrap();
         let mut plain = [0; ADMISSION_DATAGRAM_MAX];
         assert_eq!(join.endpoint.open(now, from, &packet, &mut plain), Some(200));
+        // R1265 D: one read and opened, one sealed and written, one over the tunnel's size;
+        // a datagram the core does not open is counted as such and reaches nothing.
+        let counts = carried.counts().unwrap();
+        assert_eq!((counts.read, counts.opened, counts.unopened, counts.sealed, counts.oversize, counts.unsealed, counts.unsent, counts.dropped), (1, 1, 0, 1, 1, 0, 0, 0));
+        let mut forged = packet.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        assert!(carried.offer(join.creator_addr, &forged));
+        assert_eq!(carried.pump(&mut join.creator, now, &mut |_, _| true), (0, 0));
+        assert_eq!(carried.counts().map(|counts| (counts.read, counts.unopened)), Some((2, 1)));
+        // An ENet datagram the socket does not write is counted, not retried.
+        assert!(carried.send_from_enet(local, &[0x65; 20]));
+        assert_eq!(carried.pump(&mut join.creator, now, &mut |_, _| false), (0, 0));
+        assert_eq!(carried.counts().map(|counts| (counts.sealed, counts.unsent)), Some((1, 1)));
         // The seat leaves: its address is not a seat any more and takes nothing.
         carried.remove(join.seat.get());
         assert_eq!(carried.seat_of(local), None);

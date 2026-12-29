@@ -1383,6 +1383,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     if matches!(client.state, State::Joined(_)) {
                         if let Some(tunnel) = client.socket_mut().6.as_deref_mut() { tunnel.joined(mode_provider::now_ms()); }
                     }
+                    // R1265 D: the guest's tunnel counts, one line when due.
+                    if let Some(line) = client.socket_mut().6.as_deref_mut().and_then(crate::p2p::tunnel::GuestTunnel::trace) { event(&line); }
                     let ending = match client.state { State::End(reason) => Some(reason), _ => None };
                     let permitted = local_scene::MODE.permits(Some(client.socket_mut().1));
                     // As for the host below: the next pass runs end_visit.

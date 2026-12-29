@@ -44,13 +44,25 @@ pub(crate) struct DhtGate(Arc<Mutex<Held>>);
 impl DhtGate {
     /// Whether the DHT datagram `datagram` from `from` was kept for the worker: only while the
     /// gate is open, only what `dht` classifies as DHT, within the bounds.
-    pub(crate) fn offer(&self, _from: SocketAddrV4, _datagram: &[u8], _dht: impl Fn(&[u8]) -> bool) -> bool {
-        false
+    pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8], dht: impl Fn(&[u8]) -> bool) -> bool {
+        // Only the room worker uses the queue; a lock it cannot take keeps nothing.
+        let Ok(mut held) = self.0.try_lock() else { return false };
+        if !held.open || datagram.len() > DHT_BYTES || !dht(datagram) { return false; }
+        if held.queue.len() >= DHT_HELD {
+            held.full = held.full.saturating_add(1);
+            return false;
+        }
+        held.queue.push_back((from, datagram.into()));
+        true
     }
 
     /// The worker's next datagram, copied into `out`.
-    pub(crate) fn take(&self, _out: &mut [u8]) -> Option<(SocketAddrV4, usize)> {
-        None
+    pub(crate) fn take(&self, out: &mut [u8]) -> Option<(SocketAddrV4, usize)> {
+        let mut held = self.0.try_lock().ok()?;
+        let (from, datagram) = held.queue.pop_front()?;
+        let into = out.get_mut(..datagram.len())?;
+        into.copy_from_slice(&datagram);
+        Some((from, datagram.len()))
     }
 
     /// Whether the gate is open to unknown DHT nodes now.
@@ -59,7 +71,13 @@ impl DhtGate {
     /// DHT datagrams left out for a full queue so far.
     pub(crate) fn full(&self) -> u32 { self.0.try_lock().map_or(0, |held| held.full) }
 
-    fn set(&self, _open: bool) {}
+    /// Open while a nomination is published; shut drops what was queued.
+    fn set(&self, open: bool) {
+        // The worker alone locks this; a poisoned lock still shuts the gate.
+        let mut held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.open = open;
+        if !open { held.queue.clear(); }
+    }
 }
 
 /// A member's kept DHT worker and its gate.
@@ -74,13 +92,20 @@ impl<W: Worker> MemberDht<W> {
     /// One pass, after the member's own game traffic: `sync` brings the place's publication up
     /// to date on the worker; the worker ticks only while it publishes, and the gate is open
     /// exactly then. Whether it ticked.
-    pub(crate) fn turn(&mut self, _sync: impl FnOnce(&mut W), _utc: u64, _now: u64) -> bool {
-        false
+    pub(crate) fn turn(&mut self, sync: impl FnOnce(&mut W), utc: u64, now: u64) -> bool {
+        sync(&mut self.worker);
+        let live = self.worker.publishing();
+        self.gate.set(live);
+        if live { self.worker.tick(utc, now); }
+        live
     }
 
     /// The member leaves, its room closes or the program exits: nothing is left published and
     /// the gate is closed.
-    pub(crate) fn leave(&mut self) {}
+    pub(crate) fn leave(&mut self) {
+        self.worker.withdraw();
+        self.gate.set(false);
+    }
 
     #[cfg(test)]
     fn worker(&self) -> &W { &self.worker }

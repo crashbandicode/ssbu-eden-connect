@@ -905,6 +905,8 @@ pub(super) struct Attempt {
     /// shared with the room socket's gate, and the observed address each carrier reported.
     carried: crate::p2p::carried::Carried,
     carried_hints: Vec<(u64, Option<SocketAddrV4>)>,
+    /// R1265 D: the creator's tunnel counts last logged.
+    tunnel_logged: crate::p2p::carried::TunnelCounts,
     /// The coordinator's permit to admit, from the frame hook's positive observations.
     permit: crate::p2p::admission::Permit<super::dashboard::Scene>,
     /// What the adapter was last told of that permit (its own starting value is true).
@@ -957,7 +959,7 @@ impl Attempt {
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
-            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(),
+            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(), tunnel_logged: Default::default(),
             permit: Default::default(), eligible: true, hosted: false,
         }))
     }
@@ -1013,7 +1015,7 @@ impl Attempt {
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
-            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(),
+            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::Carried::default(), carried_hints: Vec::new(), tunnel_logged: Default::default(),
             permit, eligible, hosted: true,
         }))
     }
@@ -1108,7 +1110,7 @@ impl Attempt {
     pub(super) fn admission_turn(&mut self, server: &mut crate::server::Server<super::Udp>) {
         let now = now_ms();
         let Some(utc) = self.utc.at(now) else { return };
-        let Self { room, hub, carried, carried_hints, held, socket, visit, .. } = self;
+        let Self { room, hub, carried, carried_hints, held, socket, visit, tunnel_logged, .. } = self;
         let Some(room) = room.as_deref_mut() else { return };
         let budget = server.budget.clone();
         let mut message = [0u8; 1 + eden_mainline_adapter::secure::ADMISSION_CONTROL_MAX];
@@ -1134,6 +1136,7 @@ impl Attempt {
         }
         let (socket, visit) = (socket.clone(), *visit);
         carried.pump(room, now, &mut |to, wire| normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, wire).is_ok_and(|n| n == wire.len()));
+        if let Some(line) = carried.counts().and_then(|counts| counts.line("creator", tunnel_logged)) { event(&line); }
     }
 
     /// One frame of the creator's own links, sent at once: a pair message to a member on the
