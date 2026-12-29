@@ -159,10 +159,7 @@ impl Participant {
     /// R1263 C2: keep a route note for the log. A full ring keeps its four; the count lines
     /// (`p2p via released`) still show every change.
     pub(crate) fn note(&mut self, note: RouteNote) {
-        match self.notes.iter_mut().find(|place| place.is_none()) {
-            Some(place) => *place = Some(note),
-            None => (),
-        }
+        if let Some(place) = self.notes.iter_mut().find(|place| place.is_none()) { *place = Some(note); }
     }
 
     /// The oldest route note, for one log line.

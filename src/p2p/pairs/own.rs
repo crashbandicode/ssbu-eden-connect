@@ -48,7 +48,7 @@ impl Own {
 
 impl Hub {
     /// R1263 C2: the oldest note of the creator's own route over a member.
-    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn take_route_note(&mut self) -> Option<participant::RouteNote> { self.participant.as_deref_mut()?.take_note() }
 
     /// The creator's identity in the roster, once drawn.
