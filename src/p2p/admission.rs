@@ -112,11 +112,13 @@ pub struct Permit<C> {
     floor: u64,
     /// The tick of the previous sample.
     last: u64,
+    /// Last positive frame that granted admission. Only the room lifetime uses its linger.
+    last_grant: u64,
     clock: PhantomData<fn() -> C>,
 }
 
 impl<C> Default for Permit<C> {
-    fn default() -> Self { Self { floor: 0, last: 0, clock: PhantomData } }
+    fn default() -> Self { Self { floor: 0, last: 0, last_grant: 0, clock: PhantomData } }
 }
 
 impl<C: AdmissionClock> Permit<C> {
@@ -132,10 +134,12 @@ impl<C: AdmissionClock> Permit<C> {
     pub fn sample(&mut self, word: u64, visit: u64, now: u64) -> bool {
         if self.last != 0 && (now < self.last || now - self.last > C::DISCONTINUITY) {
             // Forward: nothing before the resume. Backward: nothing up to the latest time seen.
-            self.floor = self.floor.max(now).max(self.last);
+            self.revoke(now.max(self.last));
         }
         self.last = self.last.max(now);
-        Self::observation(word, visit, now).is_some_and(|at| at > self.floor)
+        let Some(at) = Self::observation(word, visit, now).filter(|&at| at > self.floor) else { return false };
+        self.last_grant = at;
+        true
     }
 
     fn observation(word: u64, visit: u64, now: u64) -> Option<u64> {
@@ -143,6 +147,12 @@ impl<C: AdmissionClock> Permit<C> {
         let at = (word & STAMP) << UNIT;
         let now_unit = (now >> UNIT) << UNIT;
         (at <= now_unit && now_unit - at <= C::FRESH).then_some(at)
+    }
+
+    /// An expired lobby can wait through a missed permit until the normal screen linger ends.
+    /// Publication, admission and key work still require a fresh permit.
+    pub fn renewal_can_wait(&self, screen: bool, admitting: bool) -> bool {
+        screen && (admitting || (self.last_grant != 0 && self.last - self.last_grant <= C::LINGER))
     }
 
     /// A freeze revokes admission, not the scene the player is still in.
@@ -153,7 +163,10 @@ impl<C: AdmissionClock> Permit<C> {
     }
 
     /// Forget every observation up to `now`: only a fresh one grants again.
-    pub fn revoke(&mut self, now: u64) { self.floor = self.floor.max(now); }
+    pub fn revoke(&mut self, now: u64) {
+        self.floor = self.floor.max(now);
+        self.last_grant = 0;
+    }
 }
 
 /// Every exit invalidates pending work, even if a previous pause is still in force.
@@ -247,6 +260,39 @@ mod tests {
         assert!(keep_expired(false, false, true));
         assert!(!keep_expired(false, false, false));
         assert!(key_work_due(vacant_code_screen(true, true), 600_001, 0), "back in the lobby it renews at once");
+    }
+
+    #[test]
+    fn an_empty_lobby_survives_a_missed_permit_during_renewal() {
+        let scene = Observation::new();
+        let mut permit = Permit::default();
+        let start = 3 * SECOND;
+        scene.seen(VISIT, start);
+        let allowed = permit.sample(scene.read(), VISIT, start);
+        assert!(key_work_due(allowed, 600_000, 0));
+
+        // The renewal is already running when a list refresh loses one safe observation.
+        scene.revoked();
+        let allowed = permit.sample(scene.read(), VISIT, start + FRAME);
+        assert!(!allowed);
+        let keeps_lobby = permit.renewal_can_wait(true, allowed);
+        assert!(keep_expired(keeps_lobby, false, false));
+        assert!(!key_work_due(allowed, 600_017, 0));
+        assert!(!permit.renewal_can_wait(false, allowed));
+
+        // Even if the helper reply was discarded, the next safe frame can retry.
+        let resumed = start + 2 * FRAME;
+        scene.seen(VISIT, resumed);
+        let allowed = permit.sample(scene.read(), VISIT, resumed);
+        assert!(key_work_due(allowed, 600_034, 0));
+
+        scene.revoked();
+        for elapsed in [SECOND / 2, SECOND, 3 * SECOND / 2, 2 * SECOND] {
+            assert!(!permit.sample(scene.read(), VISIT, resumed + elapsed));
+        }
+        let late = resumed + 2 * SECOND + FRAME;
+        let allowed = permit.sample(scene.read(), VISIT, late);
+        assert!(!permit.renewal_can_wait(true, allowed));
     }
 
     #[test]
