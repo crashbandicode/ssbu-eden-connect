@@ -6,7 +6,7 @@
 //! [`Published`], tied to the provider generation it was made for. A hook reads it with bounded
 //! atomic operations and no wait: a stale generation, an expired proof, a cleared cell or a
 //! publication racing the read all fail closed.
-use super::{envelope, game_token_answer, me_answer, online_status_answer, renew_after, Answer, Barred, Session};
+use super::{envelope, game_token_answer, me_answer, me_username, online_status_answer, renew_after, Answer, Barred, Session};
 use crate::https::{Response, Scratch};
 use std::{
     cell::UnsafeCell,
@@ -36,6 +36,8 @@ pub(crate) struct Fresh {
     pub requested_at: u64,
     /// The proof's lifetime in seconds, as issued.
     pub lifetime: u64,
+    /// The account's name from `/api/me`, for the menu only (RAM, never logged).
+    pub username: Option<Scratch>,
 }
 
 impl Fresh {
@@ -52,6 +54,7 @@ impl PartialEq for Fresh {
     fn eq(&self, other: &Self) -> bool {
         self.account == other.account && self.country == other.country && self.lifetime == other.lifetime
             && self.requested_at == other.requested_at && self.envelope.bytes() == other.envelope.bytes()
+            && self.username.as_ref().map(Scratch::bytes) == other.username.as_ref().map(Scratch::bytes)
     }
 }
 impl Eq for Fresh {}
@@ -80,7 +83,9 @@ pub(crate) fn refresh(
 ) -> Outcome {
     let mut run = || -> Result<Fresh, Outcome> {
         let request = |r: io::Result<Scratch>| r.map_err(|_| Outcome::Failed);
-        let (account, country) = step(me_answer(&send(&request(super::me_request(session))?)))?;
+        let me = send(&request(super::me_request(session))?);
+        let (account, country) = step(me_answer(&me))?;
+        let username = me_username(&me);
         // No country, no visit: a default would publish a region the account never had.
         let country = country.ok_or(Outcome::Failed)?;
         if let Some(class) = step(online_status_answer(&send(&request(super::online_status_request(session))?)))? {
@@ -89,7 +94,7 @@ pub(crate) fn refresh(
         let requested_at = proof_clock();
         let proof = step(game_token_answer(&send(&request(super::game_token_request(session))?)))?;
         let envelope = envelope::build(proof.token.bytes(), now_unix, version, random).map_err(|_| Outcome::Failed)?;
-        Ok(Fresh { account, country, envelope, requested_at, lifetime: proof.lifetime })
+        Ok(Fresh { account, country, envelope, requested_at, lifetime: proof.lifetime, username })
     };
     run().map_or_else(|outcome| outcome, Outcome::Fresh)
 }

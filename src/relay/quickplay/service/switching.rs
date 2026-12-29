@@ -348,21 +348,15 @@ pub(crate) struct Request {
     pub(crate) phase: Phase,
     // The open whose limit ran out last; cleared by the next request.
     expired_open: u32,
-    // An automatic return puts Nintendo back in charge, but the next L3
-    // continues past the failed row. Never use this for transport ownership.
-    pub(crate) after_fallback: Option<super::ServiceId>,
-    // A private row passed through for want of a session: its notice is shown for
-    // `CAUSE_SHOWN`, then the cycle moves on by itself at this tick (no press).
-    auto_at: Option<u64>,
-    // `after_fallback` names a passed-through row: the next switch (automatic or a press)
-    // continues after it from any row, and ends on Nintendo after the last one.
-    passed: bool,
 }
 
 impl Request {
     pub(crate) const fn new() -> Self {
-        Self { id: 0, form: 0, phase: Phase::Idle, expired_open: 0, after_fallback: None, auto_at: None, passed: false }
+        Self { id: 0, form: 0, phase: Phase::Idle, expired_open: 0 }
     }
+
+    /// No switch is running: a new request may start (Rulings 1319, 1321: `select`).
+    pub(crate) fn idle(&self) -> bool { matches!(self.phase, Phase::Idle | Phase::Refused) }
 
     pub(crate) fn start(&mut self, form: u32, tick: u64, clock: &Deadline) -> Option<u32> {
         if !matches!(self.phase, Phase::Idle | Phase::Refused) {
@@ -371,8 +365,6 @@ impl Request {
         self.id = self.id.wrapping_add(1).max(1);
         self.form = form;
         self.expired_open = 0;
-        // A press during a pass-through notice moves on at once.
-        self.auto_at = None;
         clock.start(tick);
         self.phase = Phase::Queued;
         Some(self.id)
@@ -384,43 +376,6 @@ impl Request {
         }
         self.phase = Phase::Working;
         true
-    }
-
-    /// Consume the previous attempt once. If that row disappeared or was
-    /// last, start again from Nintendo, which is already selected.
-    pub(crate) fn next_service(&mut self, from: super::ServiceId, enabled: super::EnabledServices) -> super::ServiceId {
-        use super::ServiceId::Nintendo;
-        let passed = std::mem::take(&mut self.passed);
-        if let Some(failed) = self.after_fallback.take().filter(|_| from == Nintendo || passed) {
-            let next = enabled.next(failed);
-            // Moving on after the last passed-through private row ends the cycle on Nintendo.
-            if next != Nintendo || passed { return next; }
-        }
-        enabled.next(from)
-    }
-
-    /// The row the switch reached cannot open (no usable session, or an inconclusive check):
-    /// nothing is armed and Online does not open there. Its notice is shown (the caller
-    /// refuses with that row's usual text) and, `CAUSE_SHOWN` later, the cycle moves on to
-    /// the next row by itself. Ends on Nintendo, which is never passed through.
-    pub(crate) fn pass_through(&mut self, row: super::ServiceId, tick: u64) {
-        if row == super::ServiceId::Nintendo { return; }
-        self.after_fallback = Some(row);
-        self.passed = true;
-        self.auto_at = Some(tick.saturating_add(CAUSE_SHOWN));
-    }
-
-    /// UI pass: true once, when a pass-through notice has been shown long enough and no
-    /// other request has started since. The caller then starts the next switch with
-    /// `start_auto`. Never waits.
-    pub(crate) fn auto_due(&self, tick: u64) -> bool {
-        self.phase == Phase::Refused && self.auto_at.is_some_and(|at| tick >= at)
-    }
-
-    /// The automatic move: the same request a press makes, only once it is due.
-    pub(crate) fn start_auto(&mut self, form: u32, tick: u64, clock: &Deadline) -> Option<u32> {
-        if !self.auto_due(tick) { return None; }
-        self.start(form, tick, clock)
     }
 
     pub(crate) fn working(&self, id: u32) -> bool {
@@ -702,8 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn the_display_time_changes_no_latched_refusal_and_no_cycle_order() {
-        use ServiceId::{Internal, Nintendo, OpenSmash};
+    fn the_display_time_changes_no_latched_refusal() {
         let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
         // The open on the mock row failed and the request came back for the return.
         let (clock, mut request) = (Deadline::new(), Request::new());
@@ -715,7 +669,6 @@ mod tests {
         request.phase = Phase::Opening(7);
         let back = request.fall_back(7, Cause::NoAccount, 200, &clock).unwrap();
         assert!(matches!(clock.banner(201), Some(BannerMode::Pending)));
-        request.after_fallback = Some(Internal);
         assert!(request.working(back) && clock.finish(300));
         request.phase = Phase::Idle;
         assert!(clock.banner(301).is_none());
@@ -724,10 +677,9 @@ mod tests {
         let cause = Some(Cause::NoAccount);
         assert_eq!(Cause::restored_banner(cause, None, &restored, 400).text(&mut buffer), "No OpenSmash account");
         assert!(matches!(Cause::restored_banner(cause, None, &restored, 400 + CAUSE_SHOWN), BannerMode::Nintendo));
-        // The expiry took nothing from the request: the next L3 still goes past the failed row.
-        assert_eq!(request.after_fallback, Some(Internal));
-        let enabled = crate::relay::quickplay::service::EnabledServices::read(&b"opensmash-mock\n"[..]);
-        assert_eq!(request.next_service(Nintendo, enabled), OpenSmash);
+        // Rulings 1319/1321: the cycle that went past the failed row is gone; a new request may
+        // start once the return is over.
+        assert!(request.idle());
         // A latched refusal is not timed: it names its cause until the next L3.
         let (clock, mut request) = (Deadline::new(), Request::new());
         let id = request.start(7, 100, &clock).unwrap();
@@ -980,17 +932,20 @@ mod tests {
         assert!(!s.admit(2, 100, &clock));
     }
 
+    /// Was `after_pando_was_not_admitted_the_next_press_continues_to_opensmash`: the cycle went on
+    /// past a row that was not admitted. Rulings 1319/1321: no cycle; the request ends refused and
+    /// the next request (a press of Online, a sign-in, the picker) starts again.
     #[test]
-    fn after_pando_was_not_admitted_the_next_press_continues_to_opensmash() {
-        use crate::relay::quickplay::service::EnabledServices;
-        let enabled = EnabledServices::default();
-        let mut s = Request::new();
-        assert_eq!(s.next_service(ServiceId::Nintendo, enabled), ServiceId::Pando);
-        s.after_fallback = Some(ServiceId::Pando);
-        assert_eq!(s.next_service(ServiceId::Nintendo, enabled), ServiceId::OpenSmash);
-        // Consumed once: the press after that starts the cycle again.
-        assert_eq!(s.next_service(ServiceId::Nintendo, enabled), ServiceId::Pando);
-        assert_eq!(s.next_service(ServiceId::Pando, enabled), ServiceId::OpenSmash);
+    fn a_refused_request_leaves_the_switch_free_for_the_next_one() {
+        let (clock, mut s) = (Deadline::new(), Request::new());
+        assert!(s.idle());
+        let id = s.start(1, 10, &clock).unwrap();
+        assert!(!s.idle());
+        assert!(s.claim(id, 1));
+        assert!(s.refuse(id, &clock));
+        assert!(s.idle());
+        let next = s.start(1, 11, &clock).unwrap();
+        assert!(s.claim(next, 1) && next != id);
     }
 
     #[test]
@@ -1042,84 +997,25 @@ mod tests {
         assert!(matches!(Cause::PandoNoAccount.banner(Some("Row")), BannerMode::Cause(l) if l == text::NO_ACCOUNT));
     }
 
-    /// One L3 and every automatic move after it, on a seat where Pando's and OpenSmash's
-    /// sessions are as given. Returns the rows reached ((row, opened)) and the row it ends on.
-    fn l3(s: &mut Request, clock: &Deadline, row: &mut ServiceId, tick: &mut u64, pando: bool, opensmash: bool)
-        -> Vec<(ServiceId, bool)> {
-        use crate::relay::quickplay::service::EnabledServices;
-        let enabled = EnabledServices::default();
-        let mut seen = Vec::new();
-        let mut id = s.start(1, *tick, clock).expect("a press starts a switch");
-        loop {
-            assert!(s.claim(id, 1));
-            let target = s.next_service(*row, enabled);
-            let usable = match target { ServiceId::Pando => pando, ServiceId::OpenSmash => opensmash, _ => true };
-            seen.push((target, usable));
-            if usable {
-                assert!(clock.finish(*tick));
-                s.phase = Phase::Idle;
-                *row = target;
-            } else {
-                s.pass_through(target, *tick);
-                assert!(s.refuse(id, clock));
-            }
-            // The notice stays for CAUSE_SHOWN; nothing moves before that, without a press.
-            *tick += CAUSE_SHOWN - 1;
-            assert!(!s.auto_due(*tick) && s.start_auto(1, *tick, clock).is_none());
-            *tick += 1;
-            match s.start_auto(1, *tick, clock) {
-                Some(next) => { assert!(!usable, "only a passed-through row moves on by itself"); id = next; }
-                None => { assert!(usable || target == ServiceId::Nintendo); return seen; }
-            }
-            assert!(seen.len() < 8, "the cycle ends");
-        }
-    }
-
+    /// Were `l3`, `rows_without_a_session_show_their_notice_and_move_on_by_themselves_to_nintendo` and
+    /// `a_press_during_a_pass_through_notice_moves_on_at_once`: a row without a session was passed
+    /// through and the cycle moved on by itself to Nintendo. Rulings 1319/1321 replace that: the
+    /// chosen row stays chosen, nothing moves by itself, and the request ends refused with the
+    /// row's existing text. Its causes are unchanged.
     #[test]
-    fn rows_without_a_session_show_their_notice_and_move_on_by_themselves_to_nintendo() {
-        use ServiceId::{Nintendo, OpenSmash, Pando};
-        let clock = Deadline::new();
-        let mut tick = 1000;
-        // None signed in: one press shows Pando's notice, then OpenSmash's, then lands on Nintendo.
-        let (mut s, mut row) = (Request::new(), Nintendo);
-        assert_eq!(l3(&mut s, &clock, &mut row, &mut tick, false, false), [(Pando, false), (OpenSmash, false), (Nintendo, true)]);
-        assert_eq!(row, Nintendo);
-        assert_eq!(l3(&mut s, &clock, &mut row, &mut tick, false, false), [(Pando, false), (OpenSmash, false), (Nintendo, true)]);
-        // Only Pando: Pando opens; the next press passes OpenSmash and ends on Nintendo.
-        let (mut s, mut row) = (Request::new(), Nintendo);
-        assert_eq!(l3(&mut s, &clock, &mut row, &mut tick, true, false), [(Pando, true)]);
-        assert_eq!(l3(&mut s, &clock, &mut row, &mut tick, true, false), [(OpenSmash, false), (Nintendo, true)]);
-        assert_eq!(row, Nintendo);
-        // Only OpenSmash: Pando's notice, then OpenSmash opens; the next press goes to Nintendo.
-        let (mut s, mut row) = (Request::new(), Nintendo);
-        assert_eq!(l3(&mut s, &clock, &mut row, &mut tick, false, true), [(Pando, false), (OpenSmash, true)]);
-        assert_eq!(l3(&mut s, &clock, &mut row, &mut tick, false, true), [(Nintendo, true)]);
-        // Both: one row per press, as before.
-        let (mut s, mut row) = (Request::new(), Nintendo);
-        for expected in [Pando, OpenSmash, Nintendo] {
-            assert_eq!(l3(&mut s, &clock, &mut row, &mut tick, true, true), [(expected, true)]);
+    fn a_choice_without_a_session_is_refused_with_its_text_and_nothing_moves_by_itself() {
+        use crate::relay::quickplay::pando::text;
+        for (status, cause) in [(text::SIGN_IN_FIRST, Cause::PandoNoAccount), ("Sign in from Account first", Cause::NoAccount)] {
+            assert_eq!(Cause::of(status), Some(cause));
         }
-    }
-
-    #[test]
-    fn a_press_during_a_pass_through_notice_moves_on_at_once() {
-        use crate::relay::quickplay::service::EnabledServices;
-        let (clock, enabled) = (Deadline::new(), EnabledServices::default());
-        let mut s = Request::new();
+        let (clock, mut s) = (Deadline::new(), Request::new());
         let id = s.start(1, 10, &clock).unwrap();
         assert!(s.claim(id, 1));
-        assert_eq!(s.next_service(ServiceId::Nintendo, enabled), ServiceId::Pando);
-        s.pass_through(ServiceId::Pando, 10);
         assert!(s.refuse(id, &clock));
-        // The press comes before the notice ran out: the automatic move is dropped and the
-        // press itself continues after Pando, not to Pando again.
-        let id = s.start(1, 11, &clock).unwrap();
-        assert!(!s.auto_due(10 + CAUSE_SHOWN));
-        assert!(s.claim(id, 1));
-        assert_eq!(s.next_service(ServiceId::Nintendo, enabled), ServiceId::OpenSmash);
-        // Nintendo is never passed through.
-        let mut n = Request::new();
-        n.pass_through(ServiceId::Nintendo, 0);
-        assert_eq!(n.after_fallback, None);
+        // The refusal stays latched: no automatic request follows, however long it shows.
+        for now in [11, 11 + CAUSE_SHOWN, 11 + 100 * CAUSE_SHOWN] {
+            assert!(matches!(clock.banner(now), Some(BannerMode::Refused)));
+            assert!(s.expire(now, &clock).is_none());
+        }
     }
 }

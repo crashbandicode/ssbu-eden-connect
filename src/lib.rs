@@ -56,6 +56,8 @@ mod signin_page;
 mod stun;
 #[cfg(any(test, target_os = "switch"))]
 mod form_input;
+#[cfg(any(test, target_os = "switch"))]
+mod menu_model;
 pub mod relay;
 #[cfg(any(test, target_os = "switch"))]
 mod p2p;

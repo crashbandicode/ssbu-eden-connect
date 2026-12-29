@@ -1,5 +1,6 @@
 //! last-host.txt originally contained just the last joined IPv4 endpoint.
 use crate::{model::RoomSeats, proxy::Profile};
+use crate::menu_model::{ConnectBy, RoomType, Service, SignInVia};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -16,13 +17,23 @@ pub(crate) struct LastSession {
     pub private_port: u16,
     pub host_profile: Profile,
     pub join_profile: Profile,
+    /// 0.3.2 menu (Ruling 1315). Files before it have none of these keys: Connect by is Room
+    /// Code, the room type follows the last joined room's players (OpenSmash: the Yuzu room),
+    /// volunteering stays off, Online Settings shows OpenSmash signing in by QR code.
+    pub connect_by: ConnectBy,
+    pub room_type: RoomType,
+    pub volunteering: bool,
+    pub settings_service: Service,
+    pub sign_in_via: SignInVia,
 }
 
 impl LastSession {
     pub fn parse(text: &str) -> Self {
         let mut lines = text.lines();
         let join = lines.next().and_then(|line| line.trim().parse().ok());
-        let mut last = Self { join, private_join:None, private_port:crate::relay::PORT, host_port: DEFAULT_PORT, host_seats: RoomSeats::MAX, join_profile: Profile::Eden, host_profile: Profile::Eden };
+        let mut last = Self { join, private_join:None, private_port:crate::relay::PORT, host_port: DEFAULT_PORT, host_seats: RoomSeats::MAX, join_profile: Profile::Eden, host_profile: Profile::Eden,
+            connect_by: ConnectBy::Code, room_type: RoomType::Eden, volunteering: false, settings_service: Service::OpenSmash, sign_in_via: SignInVia::Qr };
+        let mut room_type = None;
         for line in lines {
             match line.split_once('=') {
                 Some(("private_join",v)) => last.private_join=v.parse::<SocketAddrV4>().ok().filter(|to|to.port()!=0),
@@ -31,15 +42,26 @@ impl LastSession {
                 Some(("host_port", v)) => last.host_port = v.parse::<NonZeroU16>().map_or(DEFAULT_PORT, NonZeroU16::get),
                 Some(("join_players", "OpenSmash")) => last.join_profile = Profile::OpenSmash,
                 Some(("host_players", "OpenSmash")) => last.host_profile = Profile::OpenSmash,
+                Some(("connect_by", "ip")) => last.connect_by = ConnectBy::Ip,
+                Some(("room_type", v)) => room_type = RoomType::from_key(v),
+                Some(("volunteering", "on")) => last.volunteering = true,
+                Some(("settings_service", "pando")) => last.settings_service = Service::Pando,
+                Some(("sign_in_via", "email")) => last.sign_in_via = SignInVia::Email,
                 _ => (),
             }
         }
+        last.room_type = room_type.unwrap_or(if last.join_profile == Profile::OpenSmash { RoomType::YuzuRoom } else { RoomType::Eden });
         last
     }
 
     pub fn encode(&self) -> String {
         let join = self.join.map(|to| to.to_string()).unwrap_or_default();
-        format!("{join}\nhost_port={}\njoin_players={}\nhost_players={}\nprivate_join={}\nprivate_port={}\nhost_seats={}\n", self.host_port, self.join_profile.name(), self.host_profile.name(), self.private_join.map(|to|to.to_string()).unwrap_or_default(),self.private_port,self.host_seats.get())
+        format!("{join}\nhost_port={}\njoin_players={}\nhost_players={}\nprivate_join={}\nprivate_port={}\nhost_seats={}\nconnect_by={}\nroom_type={}\nvolunteering={}\nsettings_service={}\nsign_in_via={}\n",
+            self.host_port, self.join_profile.name(), self.host_profile.name(), self.private_join.map(|to|to.to_string()).unwrap_or_default(),self.private_port,self.host_seats.get(),
+            match self.connect_by { ConnectBy::Code => "code", ConnectBy::Ip => "ip" }, self.room_type.key(),
+            if self.volunteering { "on" } else { "off" },
+            match self.settings_service { Service::OpenSmash => "opensmash", Service::Pando => "pando" },
+            match self.sign_in_via { SignInVia::Qr => "qr", SignInVia::Email => "email" })
     }
 }
 
@@ -217,6 +239,30 @@ mod tests {
         let read=LastSession::parse(&last.encode());
         assert_eq!((read.join,read.host_port,read.private_join,read.private_port),(last.join,31001,last.private_join,41001));
     }
+    /// 0.3.2: the menu's values round-trip; a file without them (every earlier release) maps to
+    /// the defaults, its last joined players giving the room type; unknown words are defaults.
+    #[test]
+    fn menu_settings_carry_over_and_round_trip() {
+        let old = LastSession::parse("192.0.2.1:24872\nhost_port=24874\njoin_players=OpenSmash\nhost_seats=4\n");
+        assert_eq!((old.connect_by, old.room_type, old.volunteering, old.settings_service, old.sign_in_via),
+                   (ConnectBy::Code, RoomType::YuzuRoom, false, Service::OpenSmash, SignInVia::Qr));
+        assert_eq!(LastSession::parse("").room_type, RoomType::Eden);
+        let mut last = LastSession::parse("192.0.2.1:24872\n");
+        last.connect_by = ConnectBy::Ip;
+        last.room_type = RoomType::OpenSmash;
+        last.volunteering = true;
+        last.settings_service = Service::Pando;
+        last.sign_in_via = SignInVia::Email;
+        let read = LastSession::parse(&last.encode());
+        assert_eq!((read.connect_by, read.room_type, read.volunteering, read.settings_service, read.sign_in_via),
+                   (ConnectBy::Ip, RoomType::OpenSmash, true, Service::Pando, SignInVia::Email));
+        assert_eq!((read.join, read.host_port), (last.join, last.host_port));
+        let odd = LastSession::parse("\nconnect_by=x\nroom_type=wii\nvolunteering=yes\nsettings_service=nintendo\nsign_in_via=fax\n");
+        assert_eq!((odd.connect_by, odd.room_type, odd.volunteering, odd.settings_service, odd.sign_in_via),
+                   (ConnectBy::Code, RoomType::Eden, false, Service::OpenSmash, SignInVia::Qr));
+        assert!(last.encode().len() < 400);
+    }
+
     #[test]
     fn old_file_preserves_join_and_defaults_host() {
         let last = LastSession::parse("192.0.2.12:34567\n");

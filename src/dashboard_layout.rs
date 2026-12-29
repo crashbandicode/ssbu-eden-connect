@@ -10,21 +10,80 @@ const WIRELESS: usize = 4672;
 const ROW_SIZE: usize = 700;
 // Sibling of the native clipping pane, in the same animated dashboard panel.
 const INSERT: usize = 7528;
+/// The RootPane's own closing `pae1`: the service picker's panes are its last children, drawn
+/// over the main menu whether the side panel is open or not.
+const ROOT_END: usize = 8128;
 const CLOCK_LABEL: usize = 3172;
-// 96 UTF-16 units: a sign-in's two lines and the longest approved message fit whole.
+// 96 UTF-16 units: a sign-in's lines and the longest approved message fit whole.
 const LABEL_SIZE: usize = 168 + 192;
-const LABEL_NAMES: [&[u8]; 7] = [b"eden_label0", b"eden_label1", b"eden_label2", b"eden_label3", b"eden_label4", b"eden_label5", b"eden_label6"];
-// Seven sibling rows, each with room for a worker-formatted address or prompt.
-const ROW_NAMES: [&[u8];7] = [b"eden_btn",b"eden_title",b"eden_field_1",b"eden_field_2",b"eden_field_3",b"eden_field_4",b"eden_field_5"];
+/// A one-glyph pane (the status dot, the picker's mark): eight UTF-16 units.
+const SMALL_SIZE: usize = 168 + 16;
+/// The button, the title and the eight rows of the longest page (Online Settings, signed in,
+/// private room: Ruling 1319).
+const LABEL_NAMES: [&[u8]; 10] = [b"eden_label0", b"eden_label1", b"eden_label2", b"eden_label3", b"eden_label4", b"eden_label5", b"eden_label6", b"eden_label7", b"eden_label8", b"eden_label9"];
+/// Rows under the title (the button and the title are the first two panes).
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const PANEL_ROWS: usize = ROW_NAMES.len() - 2;
+const ROW_NAMES: [&[u8]; 10] = [b"eden_btn", b"eden_title", b"eden_field_1", b"eden_field_2", b"eden_field_3", b"eden_field_4", b"eden_field_5", b"eden_field_6", b"eden_field_7", b"eden_field_8"];
 const BACKGROUND:usize = 2892;
 const BACKGROUND_SIZE:usize = 136;
-const FORM_STATUS_SIZE:usize=LABEL_SIZE;
+/// The message box: 256 UTF-16 units, so the approved volunteering text fits whole.
+pub(crate) const MESSAGE_UNITS: usize = 256;
+const FORM_STATUS_SIZE:usize=168 + 2 * MESSAGE_UNITS;
 const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
+
+/// The panel's rows (layout units, the side panel's own space; y grows upwards). The game's help
+/// bar starts at y -425 (the 13.0.5 main menu still, 1080 rows: its top at row 965) and the stock
+/// panel's own lowest row ends at -447; the side menu starts at x -167. The rows are 600 wide to
+/// the left of it, the longest row ("Room Type: ◀ OpenSmash (Yuzu Room) ▶", 570 units at font 26)
+/// fits, and title + 8 rows + the status line stay above -425 at 720p and 1080p alike (the
+/// layout is 1920 x 1080 units at either resolution).
+pub(crate) const ROW_X: f32 = -467.0;
+pub(crate) const ROW_WIDTH: f32 = 600.0;
+pub(crate) const ROW_HEIGHT: f32 = 78.0;
+pub(crate) const ROW_STEP: f32 = 82.0;
+pub(crate) const TITLE_Y: f32 = 365.5;
+pub(crate) const ROW_FONT: (f32, f32) = (26.0, 30.0);
+/// The status line under the rows: three lines at 17 x 24 (`menu_model::STATUS_LINES`).
+pub(crate) const STATUS_Y: f32 = -377.0;
+pub(crate) const STATUS_SIZE: (f32, f32) = (580.0, 88.0);
+pub(crate) const STATUS_FONT: (f32, f32) = (17.0, 24.0);
+#[cfg(any(test, target_os = "switch"))]
+/// The message box of a page with `rows` rows under its title: all the height between its last
+/// row and the help bar (top, bottom). The longest page leaves the status line's own box.
+pub(crate) fn message_box(rows: usize) -> (f32, f32) {
+    (row_y(rows.max(1) + 1) - ROW_HEIGHT / 2.0 - 4.0, HELP_BAR_TOP + 4.0)
+}
+
+/// The help bar's top and the side menu's left edge.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const HELP_BAR_TOP: f32 = -425.0;
+#[cfg(test)]
+const SIDE_MENU_LEFT: f32 = -167.0;
+/// The Selected Service row's dot, at the left end of the first row under the title.
+const PANEL_DOT: (f32, f32) = (ROW_X - ROW_WIDTH / 2.0 + 30.0, TITLE_Y - ROW_STEP);
+
+/// The service picker (RootPane space: the screen's centre is 0, 0): a backdrop, its title and
+/// nine entries, each with its mark (√) and its status dot.
+pub(crate) const PICK_ENTRIES: usize = 9;
+pub(crate) const PICK_TITLE_Y: f32 = 390.0;
+const PICK_ROW_NAMES: [&[u8]; 10] = [b"ssc_pick_0", b"ssc_pick_1", b"ssc_pick_2", b"ssc_pick_3", b"ssc_pick_4", b"ssc_pick_5", b"ssc_pick_6", b"ssc_pick_7", b"ssc_pick_8", b"ssc_pick_9"];
+const PICK_LABEL_NAMES: [&[u8]; 10] = [b"ssc_pick_text0", b"ssc_pick_text1", b"ssc_pick_text2", b"ssc_pick_text3", b"ssc_pick_text4", b"ssc_pick_text5", b"ssc_pick_text6", b"ssc_pick_text7", b"ssc_pick_text8", b"ssc_pick_text9"];
+const PICK_MARK_NAMES: [&[u8]; 9] = [b"ssc_pick_mark1", b"ssc_pick_mark2", b"ssc_pick_mark3", b"ssc_pick_mark4", b"ssc_pick_mark5", b"ssc_pick_mark6", b"ssc_pick_mark7", b"ssc_pick_mark8", b"ssc_pick_mark9"];
+const PICK_DOT_NAMES: [&[u8]; 9] = [b"ssc_pick_dot1", b"ssc_pick_dot2", b"ssc_pick_dot3", b"ssc_pick_dot4", b"ssc_pick_dot5", b"ssc_pick_dot6", b"ssc_pick_dot7", b"ssc_pick_dot8", b"ssc_pick_dot9"];
+const PICK_ADDED: usize = BACKGROUND_SIZE + CUSTOM_SIZE * PICK_ROW_NAMES.len() + 2 * SMALL_SIZE * PICK_ENTRIES;
+const PICK_SECTIONS: usize = 1 + 2 * PICK_ROW_NAMES.len() + 2 * PICK_ENTRIES;
+/// The picker's columns: its mark, its dot, then its text from the left.
+const PICK_MARK_X: f32 = -270.0;
+const PICK_DOT_X: f32 = -232.0;
+const PICK_TEXT: (f32, f32) = (45.0, 490.0);
+
+const PANEL_ADDED: usize = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE;
 // Ruling 1307 B2: the QR code of a main-menu sign-in follows the form status line.
-pub const CAPACITY: usize = REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE;
+pub const CAPACITY: usize = REPLACEMENT + BFLYT_SIZE + PANEL_ADDED + PICK_ADDED;
 /// Where the panel's QR code sits: under the title row, centred on the rows.
-const PANEL_QR: (f32, f32) = (-367.0, 40.0);
+pub(crate) const PANEL_QR: (f32, f32) = (ROW_X, 40.0);
 /// The panel rows' material: untextured, so the vertex colours give white and black.
 const PANEL_MATERIAL: u16 = 3;
 pub const HASH40: u64 = 0x313cbe0d89;
@@ -36,6 +95,8 @@ fn signature(bytes: &[u8]) -> u32 {
 fn put32(bytes: &mut [u8], at: usize, value: usize) {
     bytes[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
 }
+
+fn putf(bytes: &mut [u8], at: usize, value: f32) { bytes[at..at + 4].copy_from_slice(&value.to_le_bytes()); }
 
 // Use the same ForceAssignTextLength recipe as TrainingRooms' layout builder.
 fn reserve_text(text: &mut [u8]) {
@@ -49,6 +110,55 @@ fn reserve_text(text: &mut [u8]) {
     text[168..].fill(0);
 }
 
+/// A hidden row picture `name` at (x, y), `w` x `h`, from the stock panel background.
+fn row_picture(buffer: &mut [u8], at: usize, name: &[u8], (x, y): (f32, f32), (w, h): (f32, f32)) {
+    buffer.copy_within(LAYOUT + BACKGROUND..LAYOUT + BACKGROUND + BACKGROUND_SIZE, at);
+    let row = &mut buffer[at..at + BACKGROUND_SIZE];
+    row[8] &= !1;
+    row[9] = 0;
+    row[12..36].fill(0);
+    row[12..12 + name.len()].copy_from_slice(name);
+    putf(row, 44, x);
+    putf(row, 48, y);
+    // Stock dashboard title material, untextured with a white endpoint.
+    row[100..102].copy_from_slice(&PANEL_MATERIAL.to_le_bytes());
+    putf(row, 76, w);
+    putf(row, 80, h);
+}
+
+/// A hidden text pane `name` of `size` bytes at (x, y), `w` x `h`, from the stock clock label.
+/// `left` aligns its text to the box's left edge, else it is centred.
+fn text_pane(buffer: &mut [u8], (at, size): (usize, usize), name: &[u8], (x, y): (f32, f32), (w, h): (f32, f32), font: (f32, f32), left: bool) {
+    buffer.copy_within(LAYOUT + CLOCK_LABEL..LAYOUT + CLOCK_LABEL + 168, at);
+    let label = &mut buffer[at..at + size];
+    put32(label, 4, size);
+    label[8] &= !1;
+    label[12..36].fill(0);
+    label[12..12 + name.len()].copy_from_slice(name);
+    putf(label, 44, x);
+    putf(label, 48, y);
+    putf(label, 76, w);
+    putf(label, 80, h);
+    putf(label, 112, font.0);
+    putf(label, 116, font.1);
+    label[88..90].copy_from_slice(&3u16.to_le_bytes());
+    label[90..92].copy_from_slice(&0u16.to_le_bytes());
+    if left {
+        // ui2d text position (horizontal left, vertical centre) and line alignment left.
+        label[92] = 1;
+        label[93] = 1;
+    }
+    reserve_text(label);
+}
+
+/// The y of the panel's `index`-th row pane: the button, the title, then the rows.
+pub(crate) fn row_y(index: usize) -> f32 {
+    if index == 0 { 65.5 } else { TITLE_Y - (index - 1) as f32 * ROW_STEP }
+}
+
+/// The y of the picker's `index`-th row: its title, then its entries.
+pub(crate) fn pick_y(index: usize) -> f32 { PICK_TITLE_Y - index as f32 * ROW_STEP }
+
 /// Returns the new archive length. A different layout remains byte-for-byte intact.
 pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     if actual != ARCHIVE_SIZE || buffer.len() < CAPACITY
@@ -57,74 +167,74 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         return None;
     }
     buffer[actual..REPLACEMENT].fill(0);
-    let added = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE;
+    // The stock layout in three parts around the two insertions, from the back.
+    buffer.copy_within(LAYOUT + ROOT_END..LAYOUT + BFLYT_SIZE, REPLACEMENT + ROOT_END + PANEL_ADDED + PICK_ADDED);
+    buffer.copy_within(LAYOUT + INSERT..LAYOUT + ROOT_END, REPLACEMENT + INSERT + PANEL_ADDED);
     buffer.copy_within(LAYOUT..LAYOUT + INSERT, REPLACEMENT);
-    buffer.copy_within(LAYOUT + INSERT..LAYOUT + BFLYT_SIZE, REPLACEMENT + INSERT + added);
+    let mut at = REPLACEMENT + INSERT;
     for (index, name) in ROW_NAMES.iter().enumerate() {
-        let start = REPLACEMENT + INSERT + index * CUSTOM_SIZE + usize::from(index != 0)*ROW_SIZE;
-        buffer.copy_within(LAYOUT + BACKGROUND..LAYOUT + BACKGROUND + BACKGROUND_SIZE, start);
-        let icon_size = if index == 0 { ROW_SIZE } else { 0 };
-        if icon_size != 0 {
-            let at=start+BACKGROUND_SIZE;
-            buffer.copy_within(LAYOUT+WIRELESS..LAYOUT+WIRELESS+ROW_SIZE,at);
+        let y = row_y(index);
+        if index == 0 {
+            // The button keeps its place beside the stock rows, with its icon.
+            row_picture(buffer, at, name, (-367.0, y), (400.0, 143.0));
+            at += BACKGROUND_SIZE;
+            buffer.copy_within(LAYOUT+WIRELESS..LAYOUT+WIRELESS+ROW_SIZE, at);
             let icon=&mut buffer[at..at+ROW_SIZE];
             icon[12..36].fill(0);
             icon[12..21].copy_from_slice(b"eden_icon");
             icon[8]&=!1;
-            icon[44..48].copy_from_slice(&(-525f32).to_le_bytes());
-            icon[68..72].copy_from_slice(&0.70f32.to_le_bytes());
-            icon[72..76].copy_from_slice(&0.70f32.to_le_bytes());
+            putf(icon, 44, -525.0);
+            putf(icon, 68, 0.70);
+            putf(icon, 72, 0.70);
+            at += ROW_SIZE;
+            text_pane(buffer, (at, LABEL_SIZE), LABEL_NAMES[index], (-327.0, y), (310.0, 60.0), (32.0, 38.0), false);
+        } else {
+            row_picture(buffer, at, name, (ROW_X, y), (ROW_WIDTH, ROW_HEIGHT));
+            at += BACKGROUND_SIZE;
+            text_pane(buffer, (at, LABEL_SIZE), LABEL_NAMES[index], (ROW_X, y), (ROW_WIDTH - 20.0, ROW_HEIGHT - 2.0), ROW_FONT, false);
         }
-        let label_start=start+BACKGROUND_SIZE+icon_size;
-        buffer.copy_within(LAYOUT + CLOCK_LABEL..LAYOUT + CLOCK_LABEL + 168, label_start);
-        let (prefix, tail)=buffer.split_at_mut(label_start);
-        let row=&mut prefix[start..start+BACKGROUND_SIZE];
-        let label=&mut tail[..LABEL_SIZE];
-        let y = if index == 0 { 65.5 } else { 365.5 - (index - 1) as f32 * 110.0 };
-        for (pane, name) in [(&mut *row, *name), (&mut *label, LABEL_NAMES[index])] {
-            pane[8] &= !1;
-            pane[12..36].fill(0);
-            pane[12..12 + name.len()].copy_from_slice(name);
-            pane[44..48].copy_from_slice(&(-367f32).to_le_bytes());
-            pane[48..52].copy_from_slice(&y.to_le_bytes());
-        }
-        row[9]=0;
-        // Stock dashboard title material, untextured with a white endpoint.
-        row[100..102].copy_from_slice(&3u16.to_le_bytes());
-        row[76..80].copy_from_slice(&400f32.to_le_bytes());
-        let height = if index==0 {143f32} else {108f32};
-        row[80..84].copy_from_slice(&height.to_le_bytes());
-        put32(label, 4, LABEL_SIZE);
-        let center=if index==0 {-327f32} else {-367f32};
-        label[44..48].copy_from_slice(&center.to_le_bytes());
-        label[76..80].copy_from_slice(&310f32.to_le_bytes());
-        label[112..116].copy_from_slice(&32f32.to_le_bytes());
-        label[116..120].copy_from_slice(&38f32.to_le_bytes());
-        label[88..90].copy_from_slice(&3u16.to_le_bytes());
-        label[90..92].copy_from_slice(&0u16.to_le_bytes());
-        reserve_text(label);
+        at += LABEL_SIZE;
     }
-    let status=REPLACEMENT+INSERT+added-FORM_STATUS_SIZE-QR_SIZE;
-    let title=REPLACEMENT+INSERT+CUSTOM_SIZE+ROW_SIZE+BACKGROUND_SIZE;
-    buffer.copy_within(title..title+LABEL_SIZE,status);
-    let pane=&mut buffer[status..status+LABEL_SIZE];
-    pane[12..36].fill(0);
-    pane[12..28].copy_from_slice(b"eden_form_status");
-    pane[48..52].copy_from_slice(&318f32.to_le_bytes());
-    pane[112..116].copy_from_slice(&22f32.to_le_bytes());
-    pane[116..120].copy_from_slice(&31f32.to_le_bytes());
+    text_pane(buffer, (at, FORM_STATUS_SIZE), b"eden_form_status", (ROW_X, STATUS_Y), STATUS_SIZE, STATUS_FONT, false);
+    at += FORM_STATUS_SIZE;
     // The QR tree right after the status line: `ssc_qr` is its next sibling, as on the Rooms List.
-    qr_tree(&mut buffer[status+FORM_STATUS_SIZE..status+FORM_STATUS_SIZE+QR_SIZE], PANEL_MATERIAL, PANEL_QR);
+    qr_tree(&mut buffer[at..at + QR_SIZE], PANEL_MATERIAL, PANEL_QR);
+    at += QR_SIZE;
+    text_pane(buffer, (at, SMALL_SIZE), b"eden_dot", PANEL_DOT, (40.0, 40.0), ROW_FONT, false);
+    at += SMALL_SIZE;
+    debug_assert_eq!(at, REPLACEMENT + INSERT + PANEL_ADDED);
+    // The picker, the RootPane's last children.
+    let mut at = REPLACEMENT + ROOT_END + PANEL_ADDED;
+    let top = pick_y(0) + ROW_HEIGHT / 2.0 + 6.0;
+    let bottom = pick_y(PICK_ENTRIES) - ROW_HEIGHT / 2.0 - 6.0;
+    row_picture(buffer, at, b"ssc_pick_bg", (0.0, (top + bottom) / 2.0), (ROW_WIDTH + 24.0, top - bottom));
+    at += BACKGROUND_SIZE;
+    for (index, (row, label)) in PICK_ROW_NAMES.iter().zip(PICK_LABEL_NAMES).enumerate() {
+        let y = pick_y(index);
+        row_picture(buffer, at, row, (0.0, y), (ROW_WIDTH, ROW_HEIGHT));
+        at += BACKGROUND_SIZE;
+        let (x, w, left) = if index == 0 { (0.0, ROW_WIDTH - 20.0, false) } else { (PICK_TEXT.0, PICK_TEXT.1, true) };
+        text_pane(buffer, (at, LABEL_SIZE), label, (x, y), (w, ROW_HEIGHT - 2.0), ROW_FONT, left);
+        at += LABEL_SIZE;
+    }
+    for (index, (mark, dot)) in PICK_MARK_NAMES.iter().zip(PICK_DOT_NAMES).enumerate() {
+        let y = pick_y(index + 1);
+        text_pane(buffer, (at, SMALL_SIZE), mark, (PICK_MARK_X, y), (36.0, 40.0), ROW_FONT, false);
+        at += SMALL_SIZE;
+        text_pane(buffer, (at, SMALL_SIZE), dot, (PICK_DOT_X, y), (36.0, 40.0), ROW_FONT, false);
+        at += SMALL_SIZE;
+    }
+    debug_assert_eq!(at, REPLACEMENT + ROOT_END + PANEL_ADDED + PICK_ADDED);
     let layout=&mut buffer[REPLACEMENT..CAPACITY];
-    put32(layout,12,BFLYT_SIZE+added);
-    layout[16..18].copy_from_slice(&(45+2*ROW_NAMES.len() as u16 + QR_RUNS as u16 + 3).to_le_bytes());
+    put32(layout,12,BFLYT_SIZE+PANEL_ADDED+PICK_ADDED);
+    let sections = 45 + 2 * ROW_NAMES.len() + QR_RUNS + 3 + 1 + PICK_SECTIONS;
+    layout[16..18].copy_from_slice(&(sections as u16).to_le_bytes());
     // All other SARC members stay in place with their original alignment.
     put32(buffer, NODE+8, REPLACEMENT - DATA);
     put32(buffer, NODE+12, CAPACITY - DATA);
     put32(buffer, 8, CAPACITY);
     Some(CAPACITY)
 }
-
 // local_top.bflyt, from the stock room-list SARC. Give its RootPane an
 // independent textbox. The Deluxe-native device counter remains in its own tree.
 pub const LOCAL_HASH:u64=0x2db57f2c97;
@@ -415,9 +525,47 @@ mod qr_tests {
 
     #[test]
     fn the_panel_archive_has_room_for_its_qr_and_96_unit_lines() {
-        const { assert!(CAPACITY == REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE) };
+        const { assert!(CAPACITY == REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE + PICK_ADDED) };
         const { assert!((LABEL_SIZE - 168) / 2 == 96) };
         const { assert!(crate::signin_page::LINE_BYTES <= 96) };
         assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
+        const { assert!((FORM_STATUS_SIZE - 168) / 2 == crate::menu_model::MESSAGE_UNITS) };
+        const { assert!((LABEL_SIZE - 168) / 2 == crate::menu_model::TEXT_UNITS) };
+    }
+
+    /// Every page's title and eight rows, the status line and the picker stay above the game's
+    /// help bar and left of its side menu, with the same row height on every page; the longest
+    /// page fits (Rulings 1315, 1319).
+    #[test]
+    fn rows_status_and_picker_stay_clear_of_the_help_bar_and_side_menu() {
+        assert_eq!(ROW_NAMES.len() - 2, crate::menu_model::MAX_ROWS, "title + the longest page");
+        const { assert!(ROW_HEIGHT < ROW_STEP, "rows never overlap") };
+        for index in 1..ROW_NAMES.len() {
+            let y = row_y(index);
+            assert!(y - ROW_HEIGHT / 2.0 > STATUS_Y + STATUS_SIZE.1 / 2.0, "row {index} above the status line");
+        }
+        const {
+            assert!(STATUS_Y - STATUS_SIZE.1 / 2.0 >= HELP_BAR_TOP, "status line above the help bar");
+            assert!(ROW_X + ROW_WIDTH / 2.0 <= SIDE_MENU_LEFT && ROW_X - ROW_WIDTH / 2.0 >= -960.0);
+            assert!(STATUS_SIZE.0 <= ROW_WIDTH);
+            // Three status lines at 24 fit the box.
+            assert!(crate::menu_model::STATUS_LINES as f32 * STATUS_FONT.1 <= STATUS_SIZE.1);
+            // The status box takes `STATUS_EM` hundredths of an em per line at font 17 (0.97 units per
+            // em-unit, measured on the still).
+            assert!(crate::menu_model::STATUS_EM as f32 / 100.0 * STATUS_FONT.0 * 0.97 <= STATUS_SIZE.0);
+            assert!(PICK_ENTRIES == crate::menu_model::MAX_ENTRIES);
+            assert!(PICK_MARK_X > -ROW_WIDTH / 2.0 && PICK_TEXT.0 - PICK_TEXT.1 / 2.0 > PICK_DOT_X && PICK_TEXT.0 + PICK_TEXT.1 / 2.0 <= ROW_WIDTH / 2.0);
+            assert!(PANEL_DOT.0 > ROW_X - ROW_WIDTH / 2.0);
+        }
+        // The picker: title and nine entries between the top ticker (y 440) and the help bar.
+        assert!(pick_y(0) + ROW_HEIGHT / 2.0 + 6.0 < 440.0);
+        assert!(pick_y(PICK_ENTRIES) - ROW_HEIGHT / 2.0 - 6.0 > HELP_BAR_TOP);
+        // The panel's dot sits in the first row under the title.
+        assert_eq!(PANEL_DOT.1.to_bits(), row_y(2).to_bits());
+        // The message box of the longest page is the status line's box; every page's stays above the help bar.
+        let (top, bottom) = message_box(crate::menu_model::MAX_ROWS);
+        assert!(top <= STATUS_Y + STATUS_SIZE.1 / 2.0 && bottom >= HELP_BAR_TOP && top - bottom >= crate::menu_model::STATUS_LINES as f32 * STATUS_FONT.1);
+        // The QR code (296 units) stays inside the rows and above the status line.
+        assert!(PANEL_QR.1 - 148.0 > STATUS_Y + STATUS_SIZE.1 / 2.0 + 24.0 * 3.0);
     }
 }

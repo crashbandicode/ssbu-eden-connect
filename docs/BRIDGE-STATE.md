@@ -58,8 +58,8 @@ request (L3, or X and Y held: see below).
 
 What SSC decided about the network path (Operator Ruling 168). Published
 when any value differs from the last published block, at most every 250 ms.
-The longest possible block is 1874 bytes (every counter at the largest u64, the
-longest names), so this block has its own cap of 1880 bytes; `ssc.mode/1` keeps
+The longest possible block is 1908 bytes (every counter at the largest u64, the
+longest names), so this block has its own cap of 1920 bytes; `ssc.mode/1` keeps
 512. A block that would not fit is not published (never cut); the room worker
 counts it and logs the first one.
 
@@ -71,6 +71,13 @@ token. No account data, address, port, code, id or name is ever published.
 - `focus`: the same as `visit`.
 - `service`: the token of the service the route names (`ServiceId::token`,
   built-in or file row), or `none`.
+  This is the service IN CHARGE.
+- `selected`: the token of the service the player SELECTED in the picker
+  (Rulings 1319, 1321), kept across starts. It differs from `service` while a
+  switch runs, before the start-up take-up, and while the chosen service
+  cannot open (signed out, unreachable); Nintendo's row is closed then. `none`
+  while a stored private choice that is no row this start is held (Ruling
+  1330 C): still private, Nintendo's row closed.
 - `route`: how that service's traffic leaves: `native` is the title's own
   stack (Nintendo), `relay` is SSC's relay and forwarder, `none` when no
   service holds the route.
@@ -178,8 +185,8 @@ Keys:
 - `focus` and `form.page`: the dashboard page (list below). `unknown` before
   the first dashboard frame; `none` while the stock menu owns input.
 - `form.visible`: `1` while SSC's dashboard panel is drawn.
-- `form.focus`: the focused row of that page (list below). `other` is a row
-  this list does not name.
+- `form.focus`: the focused row of that page (list below), named by the menu
+  model (`src/menu_model.rs`); `entry_N` is the picker's N-th service.
 - Per field `host`, `port` and `password`, three keys each:
   - `form.<field>.set`: `1` when the editor holds a value.
   - `form.<field>.len`: its length in bytes. The host's is the length of its
@@ -278,8 +285,8 @@ park: none requested running drained left failed recovering
 worker: present removed
 cause: none unknown no_account login_failed unreachable sign_in_busy account_storage sign_in_unavailable no_ticket not_set_up save_missing save_invalid open_failed save_restoring eden_nso records service_closed online_closing unavailable ownership busy left_main still_open timed_out park_timed_out open_timed_out resume mods_differ pando_not_set_up redirected pando_unreachable pando_open_failed pando_no_account
 kind: none other interrupted invalid_input invalid_data timed_out would_block write_zero connection_reset connection_aborted not_connected broken_pipe unexpected_eof permission_denied not_found connection_refused addr_not_available already_exists unsupported
-form.page: unknown none button menu join host private private_host private_join official account returning departing solo code
-form.focus: none other button join_room host_room opensmash account room_by_code host seats port password players submit private_join private_host official solo region browser create code
+form.page: unknown none button main ip settings picker returning departing
+form.focus: none button connect_by room_type create_room join_room volunteering online_settings your_ip host_ip port password create join selected_service service sign_in_via sign_in email account_password account sign_out region room room_code browse_rooms entry_1 entry_2 entry_3 entry_4 entry_5 entry_6 entry_7 entry_8 entry_9
 form.state: idle pending connecting joined hosting online account left declined failed
 form.declined.class: none auth full version host name unreachable timeout closed scope other
 form.kbd.field: none host port password email account_password code

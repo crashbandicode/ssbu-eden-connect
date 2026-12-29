@@ -35,6 +35,14 @@ type Saved = Arc<Mutex<Store<Pando>>>;
 // unchanged. Plugin threads only (editor pass, account visit); never a game hook.
 static ACCOUNT: std::sync::LazyLock<Mutex<PandoAccount>> = std::sync::LazyLock::new(Default::default);
 static PAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The account's name from the last `/api/me`, for the menu's Account row: RAM only, plugin
+/// threads only, never logged.
+static NAME: Mutex<Option<crate::menu_model::Name>> = Mutex::new(None);
+
+fn keep_name(username: Option<&Scratch>) {
+    let name = username.and_then(|n| std::str::from_utf8(n.bytes()).ok()).map(crate::menu_model::Name::new);
+    if let Some(name) = name { *NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name); }
+}
 
 /// The Pando account. Editor/worker threads only.
 pub(in crate::runtime) fn account() -> std::sync::MutexGuard<'static, PandoAccount> {
@@ -114,14 +122,21 @@ impl PandoAccount {
         matches!(self.saved.lock().unwrap().load(Path::new(ROOT)), Ok(Some(_)))
     }
 
+    /// The account's name for the menu; empty until `/api/me` gave one.
+    pub(in crate::runtime) fn name(&self) -> crate::menu_model::Name {
+        NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or_default()
+    }
+
     // Out of line: the worker loop's frame stays as it was.
     #[inline(never)]
     pub(in crate::runtime) fn sign_out(&mut self) -> &'static str {
+        *NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         trial::cancel_and_is_busy();
         // The seat's device id stays: only the session goes.
         let erased = self.saved.lock().unwrap().clear(Path::new(ROOT));
         let message = if erased.and(clear_files()).is_ok() { text::SIGNED_OUT } else { text::STATUS_STORAGE };
         self.message = Some(message);
+        crate::runtime::quickplay::selection::signed_out(crate::relay::quickplay::service::ServiceId::Pando);
         message
     }
 
@@ -129,6 +144,10 @@ impl PandoAccount {
     // Out of line: the worker loop's frame stays as it was.
     #[inline(never)]
     pub(in crate::runtime) fn service(&mut self) {
+        // R1321 f: the picker's Pando status, from this account only.
+        let running = self.job.is_some();
+        crate::runtime::quickplay::selection::account_pass(
+            crate::relay::quickplay::service::ServiceId::Pando, running, || self.has_session());
         if !self.job.is_finished() { return; }
         let result = self.job.join();
         // Sign-out owns the status even if the helper finished just before it.
@@ -269,7 +288,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
     let outcome = refresh(&session, visit, serial)?;
     use pando::live::Outcome;
     let (line, result) = match outcome {
-        Outcome::Fresh(_) => ("pando account jobs ok", Ok(())),
+        Outcome::Fresh(fresh) => { keep_name(fresh.username.as_ref()); ("pando account jobs ok", Ok(())) }
         Outcome::SignedOut => {
             let mut saved = saved.lock().unwrap();
             saved.refused(Path::new(ROOT), generation)?;
@@ -313,6 +332,7 @@ pub(in crate::runtime) fn visit_refresh(visit: https::Visit, serial: u64) -> pan
     };
     let Ok(session) = pando::Session::parse(value.bytes()) else { return pando::live::Outcome::Failed };
     let outcome = refresh(&session, visit, serial).unwrap_or(pando::live::Outcome::Failed);
+    if let pando::live::Outcome::Fresh(fresh) = &outcome { keep_name(fresh.username.as_ref()); }
     if matches!(outcome, pando::live::Outcome::SignedOut) {
         let _ = saved.lock().unwrap().refused(Path::new(ROOT), generation);
     }

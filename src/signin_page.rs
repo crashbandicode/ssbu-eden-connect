@@ -101,10 +101,99 @@ impl MenuSignIn {
     }
 }
 
+/// An estimate of a character's width in hundredths of an em, never below the panel font's own
+/// (Rodin NTLG EB in the 13.0.5 data: space 0.35, digits 0.69, lowercase up to 0.68 but m 0.93
+/// and w 0.84, capitals up to 0.82 but M 0.95 and W 0.97, punctuation up to 0.76 but @ 0.90 and
+/// % 1.0). Anything else counts a full em.
+pub(crate) const fn em_hundredths(c: char) -> u32 {
+    match c {
+        ' ' => 35,
+        '0'..='9' => 69,
+        'm' | 'w' => 94,
+        'a'..='z' => 68,
+        'M' | 'W' => 98,
+        'A'..='Z' => 82,
+        '%' | '@' => 100,
+        '!'..='~' => 76,
+        _ => 100,
+    }
+}
+
+pub(crate) fn width(text: &str) -> u32 { text.chars().map(em_hundredths).sum() }
+
+/// The sign-in's text wrapped to `max` hundredths of an em per line (ssc-menu's 13:16Z finding,
+/// the coordinator's answer): a message breaks at spaces; the page's address stays whole on its
+/// own line when it fits, otherwise it breaks after a "/". Returns the text and its line count;
+/// the text is unchanged when nothing needs to break or the result would not fit `out`. Breaks
+/// replace spaces or add one byte each, so `out` of twice the pane's units is always enough.
+pub(crate) fn wrap<'a, const N: usize>(text: &'a str, max: u32, out: &'a mut [u8; N]) -> (&'a str, usize) {
+    fn push(out: &mut [u8], len: &mut usize, part: &str) -> bool {
+        let Some(room) = out.get_mut(*len..*len + part.len()) else { return false };
+        room.copy_from_slice(part.as_bytes());
+        *len += part.len();
+        true
+    }
+    let mut len = 0;
+    let mut lines = 0;
+    let mut fits = true;
+    for (n, source) in text.split('\n').enumerate() {
+        if n > 0 { fits &= push(out, &mut len, "\n"); }
+        let address = source.starts_with("http://");
+        let mut line_width = 0;
+        let mut first = true;
+        // Words: a message's at its spaces, an address's after each "/".
+        let mut rest = source;
+        while !rest.is_empty() {
+            let cut = rest.find(if address { '/' } else { ' ' }).map_or(rest.len(), |i| i + 1);
+            let (word, tail) = rest.split_at(cut);
+            rest = tail;
+            let shown = word.trim_end_matches(' ');
+            if !first && line_width + width(shown) > max {
+                // The space before this word becomes the break; an address gets one after its "/".
+                if !address && len > 0 && out[len - 1] == b' ' { out[len - 1] = b'\n'; } else { fits &= push(out, &mut len, "\n"); }
+                lines += 1;
+                line_width = 0;
+            }
+            fits &= push(out, &mut len, word);
+            line_width += width(word);
+            first = false;
+        }
+        lines += 1;
+    }
+    // A result that does not fit `out` is not used.
+    if !fits || len >= N { return (text, text.split('\n').count()); }
+    (core::str::from_utf8(&out[..len]).unwrap_or(text), lines)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The approved first line and the longest address within the panel's width at 17 x 24:
+    /// the message breaks at a space, the address stays whole when it fits, else after a "/".
+    #[test]
+    fn the_sign_in_text_wraps_inside_the_panel() {
+        const LINE: &str = "Trusted Wi-Fi only. Others can swap the link or account.";
+        let text = format!("{LINE}\nhttp://255.255.255.255:65535/abcdefghi");
+        let mut out = [0; 2 * LINE_BYTES];
+        // Wide enough for both: unchanged.
+        let (same, lines) = wrap(&text, 10_000, &mut out);
+        assert_eq!((same, lines), (text.as_str(), 2));
+        // 27 em per line: the message on two lines, the address whole.
+        let mut out = [0; 2 * LINE_BYTES];
+        let (wrapped, lines) = wrap(&text, 2_700, &mut out);
+        assert_eq!(wrapped, "Trusted Wi-Fi only. Others can swap the\nlink or account.\nhttp://255.255.255.255:65535/abcdefghi");
+        assert_eq!(lines, 3);
+        for line in wrapped.lines() { assert!(width(line.trim_end()) <= 2_700, "{line}"); }
+        // Narrower than the address: it breaks after a "/".
+        let mut out = [0; 2 * LINE_BYTES];
+        let (wrapped, _) = wrap(&text, 1_800, &mut out);
+        assert!(wrapped.ends_with("http://\n255.255.255.255:65535/\nabcdefghi") || wrapped.contains("65535/\nabcdefghi"), "{wrapped}");
+        assert_eq!(wrapped.replace('\n', " ").replace("/ ", "/"), text.replace('\n', " "));
+        // The estimate never undercounts the font: every class at or above its widest glyph.
+        for (c, font) in [(' ', 35), ('9', 69), ('q', 68), ('m', 94), ('O', 82), ('W', 98), ('&', 76), ('%', 100), ('é', 100)] {
+            assert!(em_hundredths(c) >= font, "{c}");
+        }
+    }
     #[test]
     fn a_menu_sign_in_lives_until_its_page_is_really_gone() {
         let page = MenuSignIn::new();
@@ -153,7 +242,7 @@ mod tests {
         assert!(inactive.find("MENU.gone();").unwrap() < inactive.find("return original!()(ctx)").unwrap(), "before either return");
         // Any frame that ends on another page.
         let end = &hook[hook.find("MAIN_ROW.store(").unwrap()..];
-        assert!(end.contains("if nav.page!=Page::Account { super::https_probe::MENU.gone(); }"));
+        assert!(end.contains("if nav.page!=Page::Settings { super::https_probe::MENU.gone(); }"));
     }
 
     #[test]
@@ -200,7 +289,7 @@ mod tests {
     fn closing_the_page_leaves_the_shared_sign_in_serial() {
         let frame = include_str!("runtime/dashboard.rs");
         let hook = &frame[frame.find("unsafe fn eden_connect_dashboard_frame(").unwrap()..];
-        let branch = &hook[hook.find("nav.page==Page::Account && super::https_probe::MENU.is_open()").unwrap()..];
+        let branch = &hook[hook.find("nav.page==Page::Settings && super::https_probe::MENU.is_open()").unwrap()..];
         let branch = &branch[..branch.find("} else if").unwrap()];
         assert!(branch.contains("if edge&B!=0 { super::https_probe::MENU.cancel(); }"));
         assert!(!branch.contains("cancel_and_is_busy"));

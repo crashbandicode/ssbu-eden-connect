@@ -926,12 +926,14 @@ mod tests {
         let begin = &switch[switch.find("fn begin(").unwrap()..switch.find("fn pando_admitted(").unwrap()];
         let check = begin.find("Self::pando_admitted(id)").expect("pre-park check");
         assert!(check < begin.find("s.arm(").unwrap() && check < begin.find("park::owner()").unwrap());
-        // Signed out: the existing pass-through ("No Pando account") comes first, unchanged.
+        // Signed out: the existing text ("No Pando account") comes first, unchanged.
         assert!(begin.find("ServiceId::Pando => pando_session()").unwrap() < check);
         assert!(begin.find("pando::text::SIGN_IN_FIRST").unwrap() < check);
         let admitted = &switch[switch.find("fn pando_admitted(").unwrap()..];
         let admitted = &admitted[..admitted.find("\n    }\n").unwrap()];
-        assert!(admitted.contains("pando::carry(routes,") && admitted.contains("s.pass_through(ServiceId::Pando"));
+        // Rulings 1319/1321: no pass-through any more; Pando not admitted stays chosen and the
+        // request ends with its text (or, with another service in charge, parks that one first).
+        assert!(admitted.contains("pando::carry(routes,") && !admitted.contains("pass_through"));
 
         let runtime = include_str!("../../../runtime/quickplay/pando.rs");
         // Nintendo's row opens only on a finished, not-redirected check; there is no Pando row
@@ -977,7 +979,8 @@ mod tests {
         // A failed selection reuses the existing causes and texts (Ruling 1310 A4): "Pando not set
         // up" for a missing hook, an unfinished check or a redirect elsewhere; "Pando unreachable"
         // for Pando's own name without a public answer on a console.
-        assert!(switch.contains("if let Some(text) = Self::pando_admitted(id)? { return Err(text); }"));
+        assert!(switch.contains("held = Self::pando_admitted(id)?;"));
+        assert!(switch.contains("Some(text) if from == ServiceId::Nintendo => return Err(text),"));
         assert!(admitted.contains("checked.map_or(rules::text::NOT_ACTIVE, |c| rules::refused_text(c.own, c.console))"));
     }
 

@@ -21,8 +21,9 @@ static LINE: Mutex<(u64, [u8; 96])> = Mutex::new((0, [0; 96]));
 pub(super) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
-pub(super) fn toggle() {
-    ENABLED.fetch_xor(true, Ordering::Relaxed);
+/// Browse Rooms: the public list (the browser) for a public room, the code's lobby otherwise.
+pub(super) fn set(public: bool) {
+    ENABLED.store(public, Ordering::Relaxed);
 }
 pub(super) fn prepare() {
     drop(LINE.lock().unwrap());

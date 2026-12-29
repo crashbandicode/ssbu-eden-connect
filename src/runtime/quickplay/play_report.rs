@@ -22,7 +22,8 @@ fn defer_flush(private_owner: bool, set_elapsed: impl FnOnce(u64)) {
 #[cfg(target_os = "switch")]
 mod hooks {
     use super::{defer_flush, fence_event_id};
-    use crate::runtime::quickplay::{private_owner_present, save_native};
+    // R1321 b: also while a private service is chosen but not in charge yet.
+    use crate::runtime::quickplay::{nintendo_fenced, save_native};
     use skyline::hooks::InlineCtx;
 
     // In all 30 title producers the shared factory constructs the report and
@@ -31,7 +32,7 @@ mod hooks {
     #[skyline::hook(offset = 0x375abac, inline)]
     unsafe fn ssc_bind_play_report(ctx: &InlineCtx) {
         if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-        unsafe { fence_event_id(ctx.registers[0].x() as *mut u8, private_owner_present()) };
+        unsafe { fence_event_id(ctx.registers[0].x() as *mut u8, nintendo_fenced()) };
     }
 
     // X0 is the same PlayReport at the one title Save(Uid) import. Also fence
@@ -40,7 +41,7 @@ mod hooks {
     #[skyline::hook(offset = 0x39c5fb0, inline)]
     unsafe fn ssc_submit_play_report(ctx: &InlineCtx) {
         if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-        unsafe { fence_event_id(ctx.registers[0].x() as *mut u8, private_owner_present()) };
+        unsafe { fence_event_id(ctx.registers[0].x() as *mut u8, nintendo_fenced()) };
     }
 
     // CMP X8 (elapsed), X9 (positive retail interval); the following B.LT
@@ -48,7 +49,7 @@ mod hooks {
     #[skyline::hook(offset = 0x173f6f8, inline)]
     unsafe fn ssc_defer_play_report_flush(ctx: &mut InlineCtx) {
         if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-        defer_flush(private_owner_present(), |elapsed| ctx.registers[8].set_x(elapsed));
+        defer_flush(nintendo_fenced(), |elapsed| ctx.registers[8].set_x(elapsed));
     }
 
     pub(super) fn install() -> bool {

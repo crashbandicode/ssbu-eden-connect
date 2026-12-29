@@ -197,12 +197,12 @@ impl Taps {
         }
     }
 
-    /// Frame hook: the dashboard page and row, and whether it is drawn.
-    pub fn nav(&self, page: Page, index: usize, visible: bool) {
-        let word = KNOWN | (visible as u32) << 16 | (index.min(255) as u32) << 8 | page_code(page);
+    /// Frame hook: the dashboard page and its focused row, and whether it is drawn.
+    pub fn nav(&self, page: Page, row: Option<crate::menu_model::Row>, visible: bool) {
+        let word = KNOWN | (visible as u32) << 16 | u32::from(row.map_or(0, crate::menu_model::Row::code)) << 8 | page_code(page);
         // Keep the outcome until the menu is drawn again. Never overwrite a
         // newer connection published by the worker or reset the keyboard count.
-        if visible && page == Page::Menu {
+        if visible && page == Page::Main {
             let status = self.status.load(Relaxed);
             let left = KNOWN | State::Left as u32;
             let closed = KNOWN | (Class::Closed as u32) << 8 | State::Failed as u32;
@@ -282,53 +282,29 @@ impl Default for Taps {
     fn default() -> Self { Self::new() }
 }
 
-const PAGE_NAMES: [&str; 15] = [
-    "unknown", "none", "button", "menu", "join", "host", "private", "private_host", "private_join",
-    "official", "account", "returning", "departing", "solo", "code",
-];
+const PAGE_NAMES: [&str; 9] = ["unknown", "none", "button", "main", "ip", "settings", "picker", "returning", "departing"];
 
 const fn page_code(page: Page) -> u32 {
     match page {
         Page::Native => 1,
         Page::Button => 2,
-        Page::Menu => 3,
-        Page::Join => 4,
-        Page::Host => 5,
-        Page::Private => 6,
-        Page::PrivateHost => 7,
-        Page::PrivateJoin => 8,
-        Page::Official => 9,
-        Page::Account => 10,
-        Page::Returning => 11,
-        Page::Departing => 12,
-        Page::SoloSettings => 13,
-        Page::Code => 14,
+        Page::Main => 3,
+        Page::Ip => 4,
+        Page::Settings => 5,
+        Page::Picker => 6,
+        Page::Returning => 7,
+        Page::Departing => 8,
     }
 }
 
-/// The focused row's name for a page code and row index.
-fn focus(page: u8, index: u8) -> &'static str {
-    const ROOM: [&str; 5] = ["host", "port", "password", "players", "submit"];
-    const HOST_ROOM: [&str; 5] = ["seats", "port", "password", "players", "submit"];
-    const PRIVATE_ROOM: [&str; 3] = ["host", "port", "submit"];
-    const MENU: [&str; 5] = ["join_room", "host_room", "opensmash", "account", "room_by_code"];
-    const CODE: [&str; 3] = ["create", "code", "submit"];
-    const PRIVATE: [&str; 4] = ["private_join", "private_host", "official", "solo"];
-    const OFFICIAL: [&str; 4] = ["region", "password", "browser", "submit"];
-    let rows: &[&str] = match page {
-        2 => &["button"],
-        3 => &MENU,
-        4 => &ROOM,
-        5 => &HOST_ROOM,
-        6 => &PRIVATE,
-        7 | 8 => &PRIVATE_ROOM,
-        9 => &OFFICIAL,
-        14 => &CODE,
-        _ => &[],
-    };
-    rows.get(usize::from(index)).copied().unwrap_or(if page <= 1 { "none" } else { "other" })
+/// The focused row's name (`menu_model::Row`) for a page code and row code.
+fn focus(page: u8, row: u8) -> &'static str {
+    match page {
+        0 | 1 => "none",
+        2 => "button",
+        _ => crate::menu_model::Row::name_of(row).unwrap_or("none"),
+    }
 }
-
 /// Every value of one block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
