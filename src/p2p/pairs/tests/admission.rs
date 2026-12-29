@@ -507,7 +507,6 @@ fn carried_room_plays(tunneled: bool, per_step: u32, size: usize) -> (Room, Vec<
     room.settle();
     for at in [B, C, D] { room.members[at].pairs.relay_consent(true); }
     if tunneled { room.tunnel_member(B); }
-    setup(&mut room);
     let senders = [B, C, D, CREATOR];
     let mut sent: Vec<(usize, Vec<u8>)> = Vec::new();
     for step in 0..600u32 {
