@@ -1610,6 +1610,15 @@ impl Hub {
     }
 
     pub(crate) fn announce(&mut self, budget: &crate::reliable::Budget, generation: Option<u64>, own: Ipv4Addr, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Announced {
+        self.announce_routed(budget, (generation, own), &mut allocate::PoolRoutes, entropy, send)
+    }
+
+    /// 0.3.2 admission: whether a member of this room joined through a carrier.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn carried_members(&self) -> bool { self.seats.iter().any(|seat| !seat.direct && !seat.retired) }
+
+    /// `announce`, with the room routes selected through `routes` (0.3.2 step 4).
+    pub(crate) fn announce_routed(&mut self, budget: &crate::reliable::Budget, (generation, own): (Option<u64>, Ipv4Addr), routes: &mut dyn allocate::RouteSelector, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Announced {
         let mut done = Announced::default();
         // The cohort of a hand-over is the room's last roster under this creator.
         if self.transfer.is_some() { return done; }
@@ -1704,7 +1713,7 @@ impl Hub {
             Self::reach(&mut self.seats, coordinator, budget, entropy, send);
         }
         if let Some(party) = self.participant.as_deref_mut().filter(|party| party.coordinator.is_some()) {
-            done.grants = u8::try_from(Self::relay_grants(&mut self.seats, party, budget, entropy, send)).unwrap_or(u8::MAX);
+            done.grants = u8::try_from(Self::relay_grants(&mut self.seats, party, budget, routes, entropy, send)).unwrap_or(u8::MAX);
         }
         done
     }
@@ -1744,7 +1753,7 @@ impl Hub {
     /// scoped to. A grant is charged to the room's reliable allowance like every control and
     /// waits for the next pass when it does not fit. How many grants went out.
     #[inline(never)]
-    fn relay_grants(seats: &mut [Seat], party: &mut Participant, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
+    fn relay_grants(seats: &mut [Seat], party: &mut Participant, budget: &crate::reliable::Budget, routes: &mut dyn allocate::RouteSelector, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
         let Some(coordinator) = party.coordinator.as_deref_mut() else { return 0 };
         let consent = coordinator.pool().consent();
         let current = |seat: &Seat| !seat.retired && !seat.away && seat.consent == Some(consent);
@@ -1764,7 +1773,7 @@ impl Hub {
         }
         // Selection first: a grant it drops that a member holds is released in the pool and
         // leaves a notice for all three of its members (the coordinator's own release).
-        coordinator.select(&seated[..count], &rtt[..count], entropy);
+        coordinator.select(&seated[..count], &rtt[..count], routes, entropy);
         // Ruling 1250 Goal A: a healthy return of a route the creator is an end of. Its own
         // end drains from the receipt now; the other two are told like any return, below.
         if let Some(receipt) = coordinator.take_own_return() {

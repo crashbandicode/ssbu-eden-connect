@@ -57,7 +57,7 @@ use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_GRANT_BYTES},
     pair_session::{PairSession, PAIR_OVERHEAD},
     reachability::{Collection, Reports, CONTEXT_BYTES, REPORT_BYTES},
-    relay::{Consent, EndpointPath, RelayHubRtt, RelayLegSample, RelayRouteEvidence, RelayStreamSample, ReleaseReceipt, RouteOption,
+    relay::{AllocationPool, Consent, EndpointPath, RelayHubRtt, RelayLegSample, RelayRouteDecision, RelayRouteEvidence, RelayStreamSample, ReleaseReceipt, RouteOption,
         RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, ROUTE_REPORT_V2_BYTES, ROUTE_REQUEST_DETOUR, ROUTE_RETURN_DIRECT,
         UNKNOWN_ACK_DELAY_MS},
     wire_view::{self, FrameView, MemberKind, PairKind},
@@ -262,6 +262,26 @@ pub(crate) fn room_report(
     let n = control.seal_route_report_v2(consent?, legs, u16::MAX, delay, sampled_at.unwrap_or(now), now, out)?;
     member.reported_legs = present;
     Some(n)
+}
+
+/// 0.3.2 step 4: how the coordinator selects and allocates a room route. With no member that
+/// joined through a carrier, the pool's own selector (`PoolRoutes`). With one, the creator's
+/// worker marks the carried members for that one decision (the core's
+/// `admission_route_step` / `admission_allocate_route`), so a pair whose only path is blocked
+/// may take the ordinary blocked fallback; everything else is the same selector.
+pub(crate) trait RouteSelector {
+    fn step(&mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence, now: u64) -> Option<RelayRouteDecision>;
+    fn allocate(&mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence, decision: RelayRouteDecision, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>) -> Option<u8>;
+}
+
+/// The pool's own selector, as before 0.3.2.
+pub(crate) struct PoolRoutes;
+
+impl RouteSelector for PoolRoutes {
+    fn step(&mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence, now: u64) -> Option<RelayRouteDecision> { pool.relay_route_step(evidence, now) }
+    fn allocate(&mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence, decision: RelayRouteDecision, now: u64, mut entropy: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>) -> Option<u8> {
+        pool.allocate_room_route(evidence, decision, now, &mut entropy)
+    }
 }
 
 /// The coordinator's S6 state beside its pool (on the heap inside `consent::Coordinator`).
@@ -615,7 +635,7 @@ impl consent::Coordinator {
     /// admitted, current seats) without one. Never an endpoint, never the coordinator, never
     /// a non-consenting or half-proved member. How many allocations it made.
     #[inline(never)]
-    pub(crate) fn select(&mut self, seated: &[Id], hub_rtt: &[(Id, u16)], entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> u32 {
+    pub(crate) fn select(&mut self, seated: &[Id], hub_rtt: &[(Id, u16)], routes: &mut dyn RouteSelector, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> u32 {
         self.routes.hub_rtt = [([0; 16], 0); MEMBERS];
         for (slot, entry) in self.routes.hub_rtt.iter_mut().zip(hub_rtt) { *slot = *entry; }
         let roster = self.roster;
@@ -658,7 +678,7 @@ impl consent::Coordinator {
             }
             *entry = None;
         }
-        let routed = self.select_room(entropy);
+        let routed = self.select_room(routes, entropy);
         if !anyone(&roster, consent) { return routed; }
         let now = self.routes.now();
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
@@ -706,9 +726,10 @@ impl consent::Coordinator {
         made
     }
 
-    /// The core selects one room-route action at a time in authenticated roster order.
+    /// The core selects one room-route action at a time in authenticated roster order, through
+    /// `routes` (0.3.2 step 4: the creator's worker, while the room has carried members).
     #[inline(never)]
-    fn select_room(&mut self, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> u32 {
+    fn select_room(&mut self, routes: &mut dyn RouteSelector, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> u32 {
         let capable = self.routes.capable;
         if capable.count_ones() < 3 { return 0; }
         let roster = self.roster;
@@ -727,7 +748,7 @@ impl consent::Coordinator {
         for (proved, stranded) in evidence.proved.iter_mut().zip(evidence.stranded) {
             *proved &= !stranded;
         }
-        let Some(decision) = self.pool.relay_route_step(&evidence, now) else { return 0; };
+        let Some(decision) = routes.step(&mut self.pool, &evidence, now) else { return 0; };
         if decision.action == ROUTE_RETURN_DIRECT {
             let Some(at) = self.routes.granted.iter().position(|entry| entry.is_some_and(|grant| {
                 grant.room_route && grant.serial == decision.serial
@@ -752,7 +773,7 @@ impl consent::Coordinator {
         if decision.action != ROUTE_REQUEST_DETOUR { return 0; }
         let Some(at) = self.routes.granted.iter().position(Option::is_none) else { return 0; };
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
-        let Some(slot) = self.pool.allocate_room_route(&evidence, decision, now, &mut fill) else { return 0; };
+        let Some(slot) = routes.allocate(&mut self.pool, &evidence, decision, now, &mut fill) else { return 0; };
         let Some(serial) = self.pool.allocation_serial(slot) else { return 0; };
         let issued = (self.routes.room, self.routes.term, roster.generation());
         let told = if decision.relay == roster.coordinator() { RELAY_BIT } else { 0 };

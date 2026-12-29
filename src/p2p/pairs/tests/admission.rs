@@ -278,3 +278,15 @@ fn the_admission_trace_counts_charged_bytes_per_direction_and_window() {
     counts.record(false, false, maximal, 20_000);
     assert_eq!((counts.udp_unsent, counts.bytes[0]), (1, 0));
 }
+
+/// 0.3.2 step 4: the worker's route selector applies only while a member joined through a
+/// carrier; in any other room the pool's own selector runs, as before.
+#[test]
+fn only_a_room_with_a_carried_member_selects_routes_through_the_worker() {
+    let mut carried = Room::secure_tunneled(3, (1 << B) | (1 << C) | (1 << D), 0, 1 << B);
+    carried.settle();
+    assert!(carried.hub.carried_members());
+    let mut direct = Room::secure_admission(3, (1 << B) | (1 << C) | (1 << D), 1 << B);
+    direct.settle();
+    assert!(!direct.hub.carried_members());
+}
