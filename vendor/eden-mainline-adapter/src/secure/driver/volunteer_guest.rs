@@ -67,6 +67,12 @@ impl Visit {
         self.guest.expired(now)
     }
 
+    /// R1366 row 6, read only: the volunteer left this visit's first Hello unanswered for the schedule's third step
+    /// (a volunteer that already carries a route stays silent, row 9).
+    pub(super) fn hello_unanswered(&self, now: u64) -> bool {
+        self.cookie.is_none() && self.guest.hello_unanswered(now)
+    }
+
     pub(super) fn matches(&self, source: SocketAddrV4, wire: &[u8]) -> bool {
         source == self.peer
             && Datagram::decode_volunteer(wire).is_some_and(|frame| {

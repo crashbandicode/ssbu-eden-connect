@@ -354,9 +354,9 @@ impl Carrier {
         self.owner.strong_count() != 0 && self.visit.is_some()
     }
 
-    pub(super) fn tunneled_member(&self) -> Option<[u8; 16]> {
-        let (member, _) = self.visit.as_ref()?.tunnel.as_ref()?;
-        Some(*member)
+    /// Joins this helper holds now, begun or tunneled (each is counted at its peak in `fits`).
+    pub(super) fn joins_held(&self) -> usize {
+        usize::from(self.occupied())
     }
 
     pub(super) fn active_route(&mut self, now: u64) -> Option<(u64, [u8; 16], [u8; 16])> {
@@ -500,7 +500,8 @@ impl Carrier {
             return false;
         };
         match datagram.header.kind {
-            Kind::Hello => self.reply_cookie(now, source, datagram, send_udp),
+            // No cookie that `begin` would refuse: the place is checked here as well.
+            Kind::Hello => claim() && self.reply_cookie(now, source, datagram, send_udp),
             Kind::ReturnedHello | Kind::Flight => {
                 if self.visit.is_none()
                     && (datagram.header.kind != Kind::ReturnedHello
@@ -640,12 +641,18 @@ impl Carrier {
         now: u64,
         (source, input): (SocketAddrV4, &[u8]),
         output: &mut [u8],
-        allowances: (&mut [Bytes; 2], Option<(&mut Bytes, usize)>),
+        allowances: (&mut [Bytes; 2], Option<(&mut Bytes, usize)>, usize),
         send_udp: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> Option<usize> {
         self.live(now).then_some(())?;
         let (_, tunnel) = self.visit.as_mut()?.tunnel.as_mut()?;
         tunnel.forward_with(now, (source, input), output, allowances, send_udp)
+    }
+
+    /// The held tunnel's own stream bytes in the current window (forwarded, asked for), if a tunnel is held.
+    pub(super) fn tunnel_demand(&self, now: u64) -> Option<(usize, usize)> {
+        let (_, tunnel) = self.visit.as_ref()?.tunnel.as_ref()?;
+        Some(tunnel.stream_demand(now))
     }
 }
 

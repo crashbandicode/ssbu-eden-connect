@@ -26,6 +26,8 @@ pub(super) struct Visit {
     /// R37: named members not yet held, in answer order. Each Hello that gives a held member its try makes room
     /// for the next one at once, which then goes first; at most the room's other members.
     waiting: VecDeque<SocketAddrV4>,
+    /// R1366 row 7, read only by `members_unanswered`: when each held member got its first Hello of this visit.
+    asked: Vec<(SocketAddrV4, u64)>,
     pub epoch: u64,
     route: [u8; 16],
     cookie: Option<(u64, [u8; 8], [u8; EDRA_TAIL_BYTES])>,
@@ -60,6 +62,7 @@ impl Visit {
             peers: VecDeque::from([(peer, false)]),
             replaced: Vec::new(),
             waiting: VecDeque::new(),
+            asked: Vec::new(),
             epoch: keys.epoch(),
             route,
             cookie: None,
@@ -122,8 +125,19 @@ impl Visit {
         Ok(Some(next))
     }
 
-    pub(super) fn quiet_hello_schedule_ended(&self) -> bool {
-        self.guest.quiet_hello_schedule_ended()
+    /// R1366 row 7, read only: no nominated member of this visit can still help. No cookie came back, nobody waits
+    /// for a place, and every held member's first Hello is at least `UNANSWERED_AFTER_MS` old (the schedule's third
+    /// send). A member's begin refusal (row 3) will count here as well once it reaches the guest.
+    pub(super) fn members_unanswered(&self, now: u64) -> bool {
+        self.cookie.is_none()
+            && self.guest.waiting_for_challenge()
+            && self.waiting.is_empty()
+            && !self.peers.is_empty()
+            && self.peers.iter().all(|&(peer, _)| {
+                self.asked.iter().any(|&(asked, at)| {
+                    asked == peer && now.saturating_sub(at) >= super::super::guest::UNANSWERED_AFTER_MS
+                })
+            })
     }
 
     pub(super) fn reply_in_progress(&self, now: u64) -> bool {
@@ -152,7 +166,8 @@ impl Visit {
             cookie,
         };
         let cookie_taken = self.cookie;
-        let (peer, peers, waiting, replaced) = (self.peer, &mut self.peers, &mut self.waiting, &mut self.replaced);
+        let (peer, peers, waiting, replaced, asked) =
+            (self.peer, &mut self.peers, &mut self.waiting, &mut self.replaced, &mut self.asked);
         let _ = self.guest.transmit(now, |packet| {
             let hello = Frame::parse(packet).is_some_and(|frame| frame.kind == Message::Hello);
             let zero = [0; EDRA_TAIL_BYTES];
@@ -173,6 +188,9 @@ impl Visit {
             let rotating = hello && cookie_taken.is_none();
             let to = if rotating { peers.front().map_or(peer, |&(next, _)| next) } else { peer };
             dht.send_raw(to, &wire[..len])?;
+            if hello && !asked.iter().any(|&(held, _)| held == to) {
+                asked.push((to, now)); // bounded: the members this visit holds or held
+            }
             if rotating {
                 if let Some(next) = waiting.pop_front() {
                     // R37: it had its try; the next named member takes its place at once and goes first.

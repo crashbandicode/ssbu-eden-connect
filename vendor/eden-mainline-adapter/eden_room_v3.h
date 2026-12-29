@@ -752,8 +752,10 @@ uint16_t eden_room_m3b_relay_leg_rtt_ms(const eden_room_m2_pair*);
 /* RTTs are in authenticated roster order. Own and unused entries are zero.
    Use zero spare immediately on local withdrawal, even before the new consent
    snapshot arrives. Keep sealed frames in control order across backpressure. */
+/* forwarder (nullable): this member's forwarder. With it, a non-zero spare_bytes_per_second means
+   willing and the core reports the forwarder's measured headroom (32 B units, R1366); zero stays zero. */
 uint32_t eden_room_m3b_relay_report_seal(eden_room_m2_control*, const eden_room_m3b_relay_consent*,
-    const uint16_t rtt_ms[8], uint16_t spare_bytes_per_second, uint64_t now,
+    const eden_room_m3b_relay_forwarder* forwarder, const uint16_t rtt_ms[8], uint16_t spare_bytes_per_second, uint64_t now,
     uint8_t out[EDEN_ROOM_M3B_ROUTE_REPORT]);
 /* A report delivered before the receive interval opens returns NO_RESULT.
    The most recent authenticated row is retained until the next ranking slot. */
@@ -959,6 +961,18 @@ uint32_t eden_room_m3b_relay_forwarder_has_room(const eden_room_m3b_relay_forwar
    Never reuse a nonce from an earlier install when processing a refusal. */
 uint32_t eden_room_m3b_relay_forwarder_room_reclaims(const eden_room_m3b_relay_forwarder*,
     const eden_room_m2_control*, const eden_room_m3b_relay_consent*, const uint8_t nonce[16]);
+/* OK when a join of this member's own room found no room beside the outside route it carries, within the
+   last Join window (R1366): give the outside route back through the existing Close path. Else NO_RESULT. */
+uint32_t eden_room_m3b_relay_forwarder_join_reclaims_outside(const eden_room_m3b_relay_forwarder*, uint64_t now);
+/* R1366: stream copies this helper dropped because it holds no route for them (refused, released, never granted). */
+uint64_t eden_room_m3b_relay_forwarder_stream_unrouted(const eden_room_m3b_relay_forwarder*);
+/* R1366: the application's expected busiest-window bytes per 1.071 s window, both directions, of one routed
+   pair and of a join tunnel per other member (the core holds no game figure). 0 = unknown:
+   acceptance is then by the byte budget's drop order alone. Set on each member's forwarder and the creator's pool. */
+uint32_t eden_room_m3b_relay_forwarder_set_peaks(eden_room_m3b_relay_forwarder*, uint32_t pair_bytes,
+    uint32_t tunnel_bytes_per_member);
+uint32_t eden_room_m3b_relay_pool_set_peaks(eden_room_m3b_relay_pool*, uint32_t pair_bytes,
+    uint32_t tunnel_bytes_per_member);
 /* OK for an authenticated room grant, NO_RESULT for a legacy or transfer grant. */
 uint32_t eden_room_m3b_relay_path_is_room_route(const eden_room_m3b_relay_path*);
 /* Pass the two proved legs in grant member order. All grants on a
@@ -975,8 +989,9 @@ uint32_t eden_room_m3b_relay_forwarder_dispatch_room(eden_room_m3b_relay_forward
     uint8_t scratch[EDEN_ROOM_M3B_RELAY_FRAME], eden_room_m3b_relay_submit, void* context);
 /* sampled_at_ms is the local time of the newest gameplay observation. Keep
    already sealed frames in member control order across backpressure. */
+/* forwarder: as for eden_room_m3b_relay_report_seal. */
 uint32_t eden_room_m3b_relay_report_v2_seal(eden_room_m2_control*, const eden_room_m3b_relay_consent*,
-    const eden_room_m3b_relay_leg_sample legs[8], uint16_t spare_bytes_per_second,
+    const eden_room_m3b_relay_forwarder* forwarder, const eden_room_m3b_relay_leg_sample legs[8], uint16_t spare_bytes_per_second,
     uint16_t mean_ack_delay_ms, uint64_t sampled_at_ms, uint64_t now_ms, uint8_t out[EDEN_ROOM_M3B_ROUTE_REPORT_V2]);
 uint32_t eden_room_m3b_relay_observe_local(eden_room_m3b_relay_pool*,
     const eden_room_m3b_relay_leg_sample legs[8], uint16_t spare_bytes_per_second,

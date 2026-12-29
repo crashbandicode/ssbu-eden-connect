@@ -586,6 +586,8 @@ pub(super) struct Carrier {
     life: Lifetime,
     hops: Option<[Direction; 2]>,
     renewal: Option<CarrierRenewal>,
+    used: Bytes,
+    wanted: Bytes,
 }
 
 #[derive(Default)]
@@ -638,7 +640,14 @@ impl Carrier {
                 }),
             ),
             renewal: scope.readiness.map(|_| CarrierRenewal::default()),
+            used: Bytes::default(),
+            wanted: Bytes::default(),
         })
+    }
+
+    /// This tunnel's own stream bytes in the current window, both directions: forwarded, asked for.
+    pub(super) fn stream_demand(&self, now: u64) -> (usize, usize) {
+        (self.used.held(now), self.wanted.held(now))
     }
 
     pub(super) fn attached(&mut self, now: u64) -> bool {
@@ -785,19 +794,20 @@ impl Carrier {
         windows: &mut [Bytes; 2],
         submit: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> Option<usize> {
-        self.forward_with(now, input, output, (windows, None), submit)
+        self.forward_with(now, input, output, (windows, None, 0), submit)
     }
 
     /// `queued`: the member's queued allowance and the bytes its frames
     /// already waiting will spend. A datagram that finds its direction's
     /// stream window full may spend only what is left of that allowance
     /// beyond them, so queued frames keep their bytes and their order.
+    /// `reserved`: what the stream window must leave for the helper's other essential paths.
     pub(super) fn forward_with(
         &mut self,
         now: u64,
         (source, input): (SocketAddrV4, &[u8]),
         output: &mut [u8],
-        (windows, queued): (&mut [Bytes; 2], Option<(&mut Bytes, usize)>),
+        (windows, queued, reserved): (&mut [Bytes; 2], Option<(&mut Bytes, usize)>, usize),
         submit: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> Option<usize> {
         let scope = self.scope;
@@ -814,7 +824,7 @@ impl Carrier {
         // One forwarding opportunity for each authenticated incoming frame,
         // even if the shared allowance or transport declines the send.
         let cost = stream_wire_cost(size);
-        let shared = Bytes::spend_shared(windows, side, now, cost);
+        let shared = Bytes::spend_shared_beside(windows, side, now, cost, reserved);
         let in_window = shared.is_some();
         let spill = if in_window {
             None
@@ -829,14 +839,20 @@ impl Carrier {
         };
         if !in_window && spill.is_none() {
             inner.zeroize();
+            self.wanted.spend(now, cost, u32::MAX);
             return None;
         }
         hops[peer].seal_outer(scope, wire)?;
+        // What this essential path asked of the shared window (relay.rs stream_reserve).
+        self.wanted.spend(now, cost, u32::MAX);
         if !submit(endpoints[peer], wire) {
             return None;
         }
         match (shared, spill, queued) {
-            (Some(budget), _, _) => windows[side] = budget,
+            (Some(budget), _, _) => {
+                windows[side] = budget;
+                self.used.spend(now, cost, u32::MAX);
+            }
             (None, Some(spent), Some((bytes, _))) => *bytes = spent,
             _ => {}
         }

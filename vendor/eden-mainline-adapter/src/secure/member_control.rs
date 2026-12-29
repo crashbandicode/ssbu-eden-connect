@@ -411,6 +411,11 @@ impl MemberControl {
         self.roster
     }
 
+    /// Members of the authenticated relay roster (the room size the peak figures scale with).
+    pub fn relay_members(&self) -> Option<usize> {
+        self.roster.map(|roster| roster.members().len())
+    }
+
     fn is_current_relay_roster(&self, roster: Roster) -> bool {
         let Some((seat, active)) = self.authority.as_ref() else { return false };
         let Some(active) = active.upgrade() else { return false };

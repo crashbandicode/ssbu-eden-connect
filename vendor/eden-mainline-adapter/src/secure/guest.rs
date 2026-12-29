@@ -10,6 +10,9 @@ use super::wire::{capacity, join_group, Context, Frame, JoinGroup, Message, Nonc
 
 pub(super) const MAX_STEP_SENDS: u8 = 6;
 const HELLO_SPACING_MS: u64 = 150;
+/// R1366 row 7: a Hello counts as unanswered once it is as old as the schedule's third send (0, 150, 450 ms), so a
+/// distant member still has time to answer; no timing of its own.
+pub(super) const UNANSWERED_AFTER_MS: u64 = HELLO_SPACING_MS + (HELLO_SPACING_MS << 1);
 
 fn retry_delay(previous_sends: u8) -> u64 {
     HELLO_SPACING_MS << previous_sends.min(3)
@@ -49,6 +52,8 @@ pub struct Guest {
     next_send: u64,
     sends: u8,
     sent_any: bool,
+    /// When this step's first datagram was spent (read only by `hello_unanswered`).
+    first_send: Option<u64>,
     confirmation_sent: bool,
     alternate_confirmation_allowed: bool,
 }
@@ -102,6 +107,7 @@ impl Guest {
             next_send: now_ms,
             sends: 0,
             sent_any: false,
+            first_send: None,
             confirmation_sent: false,
             alternate_confirmation_allowed: true,
         }
@@ -190,6 +196,7 @@ impl Guest {
             next_send: now,
             sends: 0,
             sent_any: false,
+            first_send: None,
             confirmation_sent: false,
             // An exchange opened at a second LAN address proves that exact tuple.
             alternate_confirmation_allowed: peer.ip() == self.peer.ip(),
@@ -222,8 +229,14 @@ impl Guest {
         self.confirmation_sent
     }
 
-    pub(super) fn quiet_hello_schedule_ended(&self) -> bool {
-        self.waiting_for_challenge() && self.sent_any && self.sends == MAX_STEP_SENDS
+    /// R1366 row 7, read only: still waiting for the Challenge and the first Hello is at least `UNANSWERED_AFTER_MS`
+    /// old. A guest that has an answer, or whose first Hello is younger, still counts as able to help.
+    pub(super) fn hello_unanswered(&self, now: u64) -> bool {
+        self.waiting_for_challenge()
+            && self.sent_any
+            && self
+                .first_send
+                .is_some_and(|at| now.saturating_sub(at) >= UNANSWERED_AFTER_MS)
     }
 
     pub(super) fn verified_session_key(&self, now: u64) -> Option<&[u8; 32]> {
@@ -337,6 +350,7 @@ impl Guest {
     }
 
     fn spend_send(&mut self, now: u64) {
+        self.first_send.get_or_insert(now);
         self.next_send = now.saturating_add(retry_delay(self.sends));
         self.sends += 1;
     }

@@ -670,6 +670,7 @@ impl AllocationPool {
         allocation.drain = Some(super::ReturnDrain::new(until, now, Some(self.consent.revision), windows));
         allocation.secret = None;
         let scope = allocation.scope;
+        self.mark_returning(scope.endpoints);
         let mut receipt = ReleaseReceipt::new(self, scope, None);
         receipt.kind = RELAY_RETURN_KIND;
         if scope.endpoints.contains(&self.roster.coordinator()) {
@@ -1579,6 +1580,95 @@ mod tests {
             "a newer message carrying the old allocation did not reinstall");
         assert!(!forwarder.room_grant_reclaims(&sides.guest, snapshot, nonce));
         (digest, reclaims)
+    }
+
+    /// Ruling 1365, essential before optional: C, the blocked pair A-B's only usable helper, already
+    /// carries four latency detours (every pair has a direct leg). The blocked pair returns one of them
+    /// through the loss-free drain at once, and takes the freed place after the drain.
+    #[test]
+    fn a_blocked_pair_displaces_a_latency_detour_at_a_full_helper() {
+        use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR, ROUTE_RETURN_DIRECT, RETURN_DRAIN_MS};
+        let (mut pool, mut controls, _active) = fixture_with_routing(8, true);
+        // Roster indices: CHAIR 0, A 1, B 2, C 3, D 4; controls are A, B, C, D.
+        let report = |pool: &mut AllocationPool, controls: &mut Vec<Controls>, stamp: u64| {
+            // A and B have no leg to each other; D has no spare to carry anything.
+            let path: [[u16; 5]; 4] = [[0, 0, 0, 10, 10], [0, 0, 0, 10, 10], [0, 10, 10, 0, 10], [0, 10, 10, 10, 0]];
+            for (index, sides) in controls.iter_mut().enumerate() {
+                let legs = std::array::from_fn(|other| RelayLegSample {
+                    srtt_ms: path[index].get(other).copied().unwrap_or_default(), ..Default::default()
+                });
+                let spare = if index == 3 { 0 } else { 2_048 };
+                let mut row = [0; ROUTE_REPORT_V2_BYTES];
+                sides.guest.seal_route_report_v2(pool.consent(), legs, spare, 0, stamp, stamp, &mut row).unwrap();
+                assert!(pool.accept_route_report_v2(&mut sides.hub, &row, stamp));
+            }
+        };
+        let mut evidence = RelayRouteEvidence { roster_generation: 4, capable: 0b1_1111, ..Default::default() };
+        evidence.proved = [0b1_0110, 0b1_1001, 0b1_1001, 0b1_0110, 0b0_1111, 0, 0, 0];
+        evidence.stranded[1] = 1 << 2;
+        evidence.stranded[2] = 1 << 1;
+        // C's four places (the hard ceiling) all carry latency detours of pairs with a direct leg.
+        let planted: Vec<(u8, [MemberId; 2])> = [[A, D], [B, D], [CHAIR, A], [CHAIR, B]].into_iter().map(|pair| {
+            (pool.allocate_room_scope(pair, C, false, &mut entropy).expect("a latency detour on C"), pair)
+        }).collect();
+        evidence.forwarding[1] |= 1 << 4;
+        evidence.forwarding[4] |= 1 << 1 | 1 << 2;
+        evidence.forwarding[2] |= 1 << 4;
+
+        let now = MIN_INTERVAL_MS;
+        report(&mut pool, &mut controls, now);
+        let decision = pool.relay_route_step(&evidence, now).expect("the blocked pair asks for a place");
+        assert_eq!((decision.action, decision.relay), (ROUTE_RETURN_DIRECT, C), "a latency detour returns");
+        let ends = planted.iter()
+            .find(|&&(slot, _)| pool.allocation_serial(slot) == Some(decision.serial))
+            .map(|&(_, pair)| pair)
+            .expect("one of the four detours on C");
+        assert_eq!(decision.endpoints, ends);
+        let receipt = pool.return_room_route(ROOM, 1, 4, decision.serial, now).expect("returned");
+        assert_eq!(receipt.kind, super::super::RELAY_RETURN_KIND, "the loss-free return drain, not a release");
+
+        // After the drain the returned pair is direct and the blocked pair takes the place on C.
+        // After the drain, and no sooner than the next report slot.
+        let later = now + (RETURN_DRAIN_MS + 1).max(MIN_INTERVAL_MS);
+        if ends == [A, D] { evidence.forwarding[1] &= !(1 << 4); evidence.forwarding[4] &= !(1 << 1); }
+        if ends == [B, D] { evidence.forwarding[2] &= !(1 << 4); evidence.forwarding[4] &= !(1 << 2); }
+        report(&mut pool, &mut controls, later);
+        let decision = pool.relay_route_step(&evidence, later).expect("the blocked pair's route");
+        assert_eq!((decision.action, decision.endpoints, decision.relay), (ROUTE_REQUEST_DETOUR, [A, B], C));
+    }
+
+    /// Ruling 1366 (rig rc-peak/rc-m8x2b on 3014190): the creator counts the grants it has dealt a helper
+    /// since that helper's last report. C reports headroom for exactly two pairs; three blocked pairs need
+    /// it; C is dealt two, and the third waits for C's next report instead of a grant C would refuse.
+    #[test]
+    fn the_creator_deals_a_helper_no_more_than_its_last_headroom_holds() {
+        use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
+        const PAIR: u16 = (2 * 87_456_u32 / 32) as u16;
+        let (mut pool, mut controls, _active) = fixture_with_routing(8, true);
+        pool.set_peaks(87_456, 26_238);
+        // Roster indices: CHAIR 0, A 1, B 2, C 3, D 4; controls are A, B, C, D. Only C reaches all three.
+        let path: [[u16; 5]; 4] = [[0, 0, 0, 10, 0], [0, 0, 0, 10, 0], [0, 10, 10, 0, 10], [0, 0, 0, 10, 0]];
+        let stamp = MIN_INTERVAL_MS;
+        for (index, sides) in controls.iter_mut().enumerate() {
+            let legs = std::array::from_fn(|other| RelayLegSample {
+                srtt_ms: path[index].get(other).copied().unwrap_or_default(), ..Default::default()
+            });
+            let spare = if index == 2 { PAIR } else { 0 };
+            let mut row = [0; ROUTE_REPORT_V2_BYTES];
+            sides.guest.seal_route_report_v2(pool.consent(), legs, spare, 0, stamp, stamp, &mut row).unwrap();
+            assert!(pool.accept_route_report_v2(&mut sides.hub, &row, stamp));
+        }
+        let mut evidence = RelayRouteEvidence { roster_generation: 4, capable: 0b1_1111, ..Default::default() };
+        evidence.proved = [0, 0b0_1000, 0b0_1000, 0b1_0110, 0b0_1000, 0, 0, 0];
+        evidence.stranded = [0, 0b1_0100, 0b1_0010, 0, 0b0_0110, 0, 0, 0];
+        let now = stamp + 1;
+        for expected in [[A, B], [A, D]] {
+            let decision = pool.relay_route_step(&evidence, now).expect("a blocked pair asks for C");
+            assert_eq!((decision.action, decision.endpoints, decision.relay), (ROUTE_REQUEST_DETOUR, expected, C));
+            pool.allocate_room_route(&evidence, decision, now, &mut entropy).expect("dealt");
+        }
+        assert_eq!(pool.relay_route_step(&evidence, now), None,
+            "C's last headroom holds two pairs: the third is not dealt before C reports again");
     }
 
     #[test]
@@ -2510,6 +2600,13 @@ mod tests {
         let release_at = if healthy { qualify_healthy_return(&mut pool, [a, b], None) + 4 } else { 10 };
         let mut frame = [0; MAX_INNER];
         let mut plain = [0; MAX_INNER];
+        // Ruling 1366: an unproved route carries probes only; gameplay stays on the working path until this
+        // end has heard the far end over the route (so a grant the helper refuses costs no copy).
+        assert!(a_carried.seal(&mut a_pair, &a.guest, b"too early", release_at - 6, &mut frame).is_none());
+        let size = a_carried.seal(&mut a_pair, &a.guest, b"", release_at - 6, &mut frame).expect("a probe");
+        assert_eq!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], release_at - 6, &mut plain), Some(0));
+        let size = b_carried.seal(&mut b_pair, &b.guest, b"", release_at - 6, &mut frame).expect("the far end's probe");
+        assert_eq!(a_carried.open(&mut a_pair, &a.guest, &frame[..size], release_at - 5, &mut plain), Some(0));
         let size = a_carried.seal(&mut a_pair, &a.guest, b"carried", release_at - 4, &mut frame).unwrap();
         assert!(!pool.forward_chair_stream(&other.hub, &b.hub, &frame[..size], release_at - 3, |_| panic!("wrong sender")));
         assert!(pool.forward_chair_stream(&a.hub, &b.hub, &frame[..size], release_at - 3, |bytes| bytes == &frame[..size]));
@@ -2652,8 +2749,9 @@ mod tests {
         let mut wire = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
         let mut notice = [0; RELAY_RELEASE_BYTES];
 
+        // Ruling 1365 row 11: four places (ROUTE_PLACES), so four draining routes fill the helper.
         let mut returned = Vec::new();
-        for (members, t) in [(ENDPOINTS, 1_000), ([A, D], 1_050)] {
+        for (members, t) in [(ENDPOINTS, 1_000), ([A, D], 1_050), ([CHAIR, A], 1_060), ([CHAIR, B], 1_070)] {
             let slot = pool.allocate_room_scope(members, C, false, &mut entropy).unwrap();
             let serial = pool.allocation_serial(slot).unwrap();
             pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
@@ -2672,8 +2770,10 @@ mod tests {
         pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
         let nonce = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire).unwrap();
         assert_eq!(forwarder.room_grant_members(nonce), Some([B, D]));
-        assert_eq!(forwarder.room_grant_members(returned[0]), None);
+        assert_eq!(forwarder.room_grant_members(returned[0]), None, "the earliest drain gives its place");
         assert_eq!(forwarder.room_grant_members(returned[1]), Some([A, D]));
+        assert_eq!(forwarder.room_grant_members(returned[2]), Some([CHAIR, A]));
+        assert_eq!(forwarder.room_grant_members(returned[3]), Some([CHAIR, B]));
     }
 
     #[test]
@@ -3471,6 +3571,10 @@ mod tests {
         };
 
         const NOW: u64 = 1_000;
+        /// The measured busiest-window bytes of one routed pair on 207511a (Ruling 1366), as an application gives it.
+        const PAIR_PEAK: usize = 87_456;
+        /// The same run's join tunnel per other member (Smash's figure, Ruling 1366).
+        const TUNNEL_PER_MEMBER: usize = 26_238;
         const GUEST: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1_101);
         const MEMBER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1_102);
         const CREATOR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1_103);
@@ -3530,6 +3634,8 @@ mod tests {
                 let admission = Admission::new(NOW, &mut controls[CARRIER].guest, CREATOR, &mut entropy)
                     .unwrap().expect("the carrier's admitted control");
                 forwarder.admission = Some(Box::new(admission));
+                // The application's figure for one routed pair (here the measured 207511a peak, R1366).
+                forwarder.set_peaks(PAIR_PEAK as u32, TUNNEL_PER_MEMBER as u32);
                 Self { pool, controls, _active, forwarder, sequences: [[0; 2]; 2] }
             }
 
@@ -3635,19 +3741,25 @@ mod tests {
             assert!(fixture.stands(creator_pair, [CHAIR, NEWCOMER]) && fixture.stands(third_pair, [A, NEWCOMER]));
             assert!(fixture.forwarder.admission_occupied(), "the tunnel stays");
 
-            // Both places are taken: a latency detour and a further needed
-            // pair are refused, and neither ends a live route.
-            assert!(fixture.grant([B, NEWCOMER], false).is_none(), "a latency detour takes no needed route's place");
-            assert!(fixture.grant([B, NEWCOMER], true).is_none(), "two places, not three");
+            // Rule changed (Ruling 1365 row 11): four places, filled by bytes. A latency detour takes a
+            // free place; a further needed pair does too while its peak fits (room of five: tunnel
+            // 104,952 B + 3 x 87,456 B within 374,850 B). The ceiling refuses a fifth; no live route ends.
+            let detour = fixture.grant([B, NEWCOMER], false).expect("a latency detour takes a free place");
+            let fourth = fixture.grant([A, B], true).expect("a further needed pair that fits");
+            assert!(fixture.grant([CHAIR, A], false).is_none(), "four places, not five");
             assert!(fixture.stands(creator_pair, [CHAIR, NEWCOMER]) && fixture.stands(third_pair, [A, NEWCOMER]));
+            assert!(fixture.stands(detour, [B, NEWCOMER]) && fixture.stands(fourth, [A, B]));
         }
 
         #[test]
         fn a_latency_detour_beside_the_tunnel_gives_its_place_only_by_the_healthy_return() {
             let mut fixture = Fixture::new();
             let _tunnel = fixture.tunnel();
+            // Rule changed (row 11): four places; the other three carry latency detours here.
             let needed = fixture.grant([CHAIR, NEWCOMER], true).expect("needed route");
             let detour = fixture.grant([B, NEWCOMER], false).expect("the free place may carry a latency detour");
+            fixture.grant([A, B], false).expect("a second latency detour");
+            fixture.grant([CHAIR, A], false).expect("a third latency detour");
             assert!(fixture.grant([A, NEWCOMER], true).is_none(), "a live route is never ended for another");
             assert!(fixture.stands(detour, [B, NEWCOMER]));
 
@@ -3658,22 +3770,23 @@ mod tests {
         }
 
         #[test]
-        fn when_the_tunnel_ends_its_routes_stand_and_the_places_are_two_again() {
+        /// Rule changed (rows 4 and 11): any pair may stand beside a tunnel; four places by bytes.
+        fn when_the_tunnel_ends_its_routes_stand_and_its_bytes_are_free_again() {
             let mut fixture = Fixture::new();
             let _tunnel = fixture.tunnel();
             let creator_pair = fixture.grant([CHAIR, NEWCOMER], true).expect("first needed route");
             let third_pair = fixture.grant([A, NEWCOMER], true).expect("second needed route");
+            let foreign = fixture.grant([A, B], true).expect("a foreign needed pair that fits beside the tunnel");
+            assert!(fixture.grant([B, NEWCOMER], true).is_none(),
+                "a fourth needed pair does not fit beside the tunnel (104,952 + 4 x 87,456 B)");
 
             fixture.forwarder.clear_member_admission();
             assert!(!fixture.forwarder.admission_occupied());
-            assert!(fixture.stands(creator_pair, [CHAIR, NEWCOMER]) && fixture.stands(third_pair, [A, NEWCOMER]),
-                "the end of the tunnel ends no room route");
-            assert!(fixture.grant([B, NEWCOMER], true).is_none(), "no place is left over from the tunnel");
-            assert!(fixture.grant([A, B], true).is_none());
-
-            assert!(fixture.forwarder.clear_room_grant(third_pair));
-            let other = fixture.grant([A, B], true).expect("without a tunnel any pair may take a free place");
-            assert!(fixture.stands(other, [A, B]) && fixture.stands(creator_pair, [CHAIR, NEWCOMER]));
+            assert!(fixture.stands(creator_pair, [CHAIR, NEWCOMER]) && fixture.stands(third_pair, [A, NEWCOMER])
+                && fixture.stands(foreign, [A, B]), "the end of the tunnel ends no room route");
+            let fourth = fixture.grant([B, NEWCOMER], true).expect("the tunnel's bytes are free again");
+            assert!(fixture.grant([CHAIR, A], true).is_none(), "four places");
+            assert!(fixture.stands(fourth, [B, NEWCOMER]));
         }
 
         /// One cookie-returned Hello at the carrier; true when it opened a visit.
@@ -3693,32 +3806,243 @@ mod tests {
             let header = Edra { kind: Kind::Hello, nomination: 0, route: [7; 16], sequence: 0, cookie: [0; 8] };
             let len = encode_datagram(header, &hello, &[0; 16], &mut wire).unwrap();
             let mut reply = None;
-            assert!(fixture.forwarder.admission_receive(&mut carrier.guest, NOW, (GUEST, &wire[..len]), |to, cookie| {
+            let answered = fixture.forwarder.admission_receive(&mut carrier.guest, NOW, (GUEST, &wire[..len]), |to, cookie| {
                 assert_eq!(to, GUEST);
                 reply = Some(cookie.to_vec());
                 true
-            }, |_| false));
-            let reply = reply.expect("one cookie reply");
+            }, |_| false);
+            // No cookie when begin would refuse (row 3): the Hello itself is not answered.
+            let Some(reply) = reply.filter(|_| answered) else { return false };
             let cookie = Datagram::decode(&reply).unwrap();
             let returned = Edra { kind: Kind::ReturnedHello, ..cookie.header };
             let tail = *cookie.tail;
             let len = encode_datagram(returned, &hello, &tail, &mut wire).unwrap();
-            fixture.forwarder.admission_receive(&mut carrier.guest, NOW + 1, (GUEST, &wire[..len]),
+            returned_hello(fixture, &wire[..len])
+        }
+
+        /// The Hello's cookie-returned copy at the carrier; true when it opened a visit.
+        fn returned_hello(fixture: &mut Fixture, wire: &[u8]) -> bool {
+            let carrier = &mut fixture.controls[CARRIER];
+            fixture.forwarder.admission_receive(&mut carrier.guest, NOW + 1, (GUEST, wire),
                 |_, _| panic!("no cookie for a returned Hello"), |_| true)
         }
 
+        /// A cookie for one Hello, and that Hello's returned copy, not yet sent.
+        fn cookie_returned_hello(fixture: &mut Fixture) -> Vec<u8> {
+            let carrier = &mut fixture.controls[CARRIER];
+            let term = carrier.hub.admission_scope().unwrap().1;
+            let nomination = Nomination {
+                op: NominationOp::Publish, term, serial: 1, epoch: 3, remaining_ms: 10_000, discovery: [4; 20],
+            };
+            let mut wire = [0; 256];
+            let len = carrier.hub.seal_admission_nomination(nomination, &mut wire).unwrap();
+            assert!(fixture.forwarder.admission_control(&mut carrier.guest, NOW, &wire[..len], |_, _| false));
+            let mut context = Context::fresh(3, [9; 16]);
+            context.guest_offer |= MEMBER_ADMISSION;
+            let hello = context.packet(Message::Hello, &[1; 16]);
+            let header = Edra { kind: Kind::Hello, nomination: 0, route: [7; 16], sequence: 0, cookie: [0; 8] };
+            let len = encode_datagram(header, &hello, &[0; 16], &mut wire).unwrap();
+            let mut reply = None;
+            assert!(fixture.forwarder.admission_receive(&mut carrier.guest, NOW, (GUEST, &wire[..len]), |_, cookie| {
+                reply = Some(cookie.to_vec());
+                true
+            }, |_| false), "the Hello gets its cookie while the join fits");
+            let reply = reply.unwrap();
+            let cookie = Datagram::decode(&reply).unwrap();
+            let returned = Edra { kind: Kind::ReturnedHello, ..cookie.header };
+            let tail = *cookie.tail;
+            let len = encode_datagram(returned, &hello, &tail, &mut wire).unwrap();
+            wire[..len].to_vec()
+        }
+
         #[test]
-        fn a_tunnel_does_not_begin_while_room_routes_stand() {
+        fn a_tunnel_begins_on_a_free_forwarder() {
             let mut free = Fixture::new();
             assert!(visit_opens(&mut free), "the fixture's visit opens on a free forwarder");
             assert!(free.forwarder.admission_occupied());
+        }
 
+        /// p23/core-join-beside-routes (a): a helper carrying one latency detour of another pair takes a join.
+        #[test]
+        fn a_join_begins_beside_a_latency_detour_of_another_pair() {
+            let mut fixture = Fixture::new();
+            let detour = fixture.grant([A, B], false).expect("a latency detour");
+            assert!(visit_opens(&mut fixture), "the join takes no room-route place");
+            assert!(fixture.forwarder.admission_occupied());
+            assert!(fixture.stands(detour, [A, B]), "the existing route keeps running");
+        }
+
+        /// (b), rig rc-m8x2b's K at B: a helper carrying a blocked pair's route takes a join.
+        #[test]
+        fn a_join_begins_beside_a_blocked_pairs_route() {
+            let mut fixture = Fixture::new();
+            let blocked = fixture.grant([A, B], true).expect("a blocked pair's route");
+            assert!(visit_opens(&mut fixture), "the join takes no room-route place");
+            assert!(fixture.stands(blocked, [A, B]));
+        }
+
+        /// (c): room routes standing; the join begins too, on the same windows. Rule changed (row 4): a
+        /// foreign pair's route may follow beside the join while its peak fits; one that does not fit is
+        /// refused before it is installed.
+        #[test]
+        fn a_join_begins_beside_room_routes_and_a_foreign_route_follows_only_if_it_fits() {
             let mut fixture = Fixture::new();
             let first = fixture.grant([A, B], true).expect("first room route");
-            let second = fixture.grant([CHAIR, NEWCOMER], true).expect("second room route");
-            assert!(!visit_opens(&mut fixture), "a visit begins only on a free forwarder, as before");
-            assert!(!fixture.forwarder.admission_occupied());
+            let second = fixture.grant([CHAIR, NEWCOMER], false).expect("second room route");
+            assert!(visit_opens(&mut fixture), "the join takes no room-route place");
+            assert!(fixture.forwarder.admission_occupied());
             assert!(fixture.stands(first, [A, B]) && fixture.stands(second, [CHAIR, NEWCOMER]));
+            let third = fixture.grant([CHAIR, A], true).expect("a foreign needed pair that fits beside the join");
+            let fourth = fixture.grant([B, NEWCOMER], true).expect("one more that fits: 104,952 + 3 x 87,456 B");
+            assert!(fixture.forwarder.clear_room_grant(second));
+            assert!(fixture.grant([A, NEWCOMER], true).is_none(), "a fourth needed pair does not fit beside the join");
+            assert!(fixture.stands(first, [A, B]) && fixture.stands(third, [CHAIR, A]) && fixture.stands(fourth, [B, NEWCOMER]));
+        }
+
+        /// Point 3: with the stream window full, a latency detour's copies are refused first; the join's
+        /// tunnel goes on in the queued allowance (the tunnel is granted here beside the standing detour). (A squeezed detour then returns to direct by its loss
+        /// reports and the loss-free drain: `a_lossy_detour_returns_after_three_loss_reports...`,
+        /// `healthy_return_drains_chair_stream_in_flight`.)
+        #[test]
+        fn a_full_window_refuses_a_detours_copies_before_the_joins() {
+            let mut fixture = Fixture::new();
+            fixture.grant([A, B], false).expect("a latency detour");
+            let mut tunnel = fixture.tunnel();
+            let mut detour_refused = false;
+            for _ in 0..10_000 {
+                let (sent, _) = fixture.through_route(0, 0, 400, NOW);
+                within_limits(&fixture, NOW);
+                if !sent {
+                    detour_refused = true;
+                    break;
+                }
+            }
+            assert!(detour_refused, "the detour fills the stream window and is then refused");
+            let control = [0xc1; 64];
+            let (sent, cost) = fixture.through_tunnel(&mut tunnel, true, &control, NOW);
+            assert!(sent && cost.queued > 0, "the join's datagram passes in the queued allowance: {cost:?}");
+            within_limits(&fixture, NOW);
+        }
+
+        /// Install the outside (consent) route the helper carries for another room.
+        fn outside_route(fixture: &mut Fixture) {
+            permit(&mut fixture.pool, &mut fixture.controls[CARRIER], true);
+            fixture.forwarder.set_consent(true);
+            let option = RouteOption { relay: C, leg_rtt_ms: [0; 2], spare_bytes_per_second: 1 };
+            let slot = fixture.pool.allocate([A, NEWCOMER], &[option], &mut entropy).expect("a consent grant");
+            let carrier = &mut fixture.controls[CARRIER];
+            let snapshot = consent(&fixture.pool, carrier);
+            let mut grant = [0; RELAY_GRANT_BYTES];
+            fixture.pool.seal_grant(slot, &mut carrier.hub, &mut grant).unwrap();
+            assert!(fixture.forwarder.install(&mut carrier.guest, snapshot, &grant).is_some(), "the outside route");
+        }
+
+        fn crowd(fixture: &mut Fixture, routes: usize) {
+            for pair in [[A, B], [CHAIR, NEWCOMER], [CHAIR, A], [A, NEWCOMER]].into_iter().take(routes) {
+                fixture.grant(pair, true).expect("a needed route that fits");
+            }
+        }
+
+        /// Ruling 1366 (operator yes): an outside route and a join of the own room share the helper only
+        /// when both fit. When they do not, a NEW join whose returned cookie proved itself is turned away
+        /// and the helper asks the product to give the outside route back (own room first). A junk
+        /// datagram, a Hello and a held join's own traffic never ask that.
+        #[test]
+        fn an_outside_route_and_an_own_join_share_the_helper_only_when_both_fit() {
+            // Both fit: the join begins beside the outside route, and nothing is asked back.
+            let mut fixture = Fixture::new();
+            outside_route(&mut fixture);
+            assert!(visit_opens(&mut fixture));
+            assert!(!fixture.forwarder.admission_reclaims_outside(NOW + 1));
+
+            // Crowded after the cookie: the proven join is turned away, and the outside route is asked back.
+            let mut fixture = Fixture::new();
+            outside_route(&mut fixture);
+            let returned = cookie_returned_hello(&mut fixture);
+            crowd(&mut fixture, 3);
+            assert!(!returned_hello(&mut fixture, &returned), "no room beside the outside route");
+            assert!(fixture.forwarder.admission_reclaims_outside(NOW + 2), "own room first");
+
+            // Crowded: a junk datagram asks nothing back.
+            let mut fixture = Fixture::new();
+            outside_route(&mut fixture);
+            crowd(&mut fixture, 3);
+            let carrier = &mut fixture.controls[CARRIER];
+            assert!(!fixture.forwarder.admission_receive(&mut carrier.guest, NOW, (GUEST, &[0x45; 200]),
+                |_, _| panic!("nothing answers junk"), |_| false));
+            assert!(!fixture.forwarder.admission_reclaims_outside(NOW + 1));
+        }
+
+        /// Reader's standing order (21:59Z): the helper is already full beside its outside route when the
+        /// Hello arrives. The Hello still gets its cookie (the join fits without the outside route), the
+        /// proven returned Hello is turned away once and asks the outside route back; after the product's
+        /// close the guest's next copy of the same returned Hello begins the join.
+        #[test]
+        fn a_helper_full_beside_its_outside_route_gives_it_back_for_its_own_join() {
+            let mut fixture = Fixture::new();
+            outside_route(&mut fixture);
+            crowd(&mut fixture, 3);
+            let returned = cookie_returned_hello(&mut fixture);
+            assert!(!returned_hello(&mut fixture, &returned), "turned away once");
+            assert!(fixture.forwarder.admission_reclaims_outside(NOW + 2), "own room first");
+            // The product's existing close path ends the outside route.
+            fixture.forwarder.current = None;
+            assert!(returned_hello(&mut fixture, &returned), "the guest's next copy begins the join");
+            assert!(fixture.forwarder.admission_occupied());
+        }
+
+        /// Counter-case: full without an outside route, a Hello still gets no cookie and nothing is asked back.
+        #[test]
+        fn a_helper_full_without_an_outside_route_gives_no_cookie() {
+            let mut fixture = Fixture::new();
+            crowd(&mut fixture, 4);
+            assert!(!visit_opens(&mut fixture), "no cookie when the join cannot fit");
+            assert!(!fixture.forwarder.admission_reclaims_outside(NOW + 1));
+        }
+
+        /// A held join's own traffic never asks the outside route back, even when a further join would
+        /// not fit (reader's honest case, rooms of seven or eight).
+        #[test]
+        fn a_held_joins_own_traffic_asks_nothing_back() {
+            let mut fixture = Fixture::new();
+            outside_route(&mut fixture);
+            let returned = cookie_returned_hello(&mut fixture);
+            assert!(returned_hello(&mut fixture, &returned), "the join begins beside the outside route");
+            crowd(&mut fixture, 2);
+            // Its own copy again goes to the held visit, not to begin.
+            let _ = returned_hello(&mut fixture, &returned);
+            assert!(!fixture.forwarder.admission_reclaims_outside(NOW + 2));
+        }
+
+        /// Ruling 1366, room of eight with the caller's figures: a tunnel (26,238 B per other member,
+        /// 183,666 B) and two blocked pairs of 87,456 B fit in 374,850 B; a third pair or a second
+        /// tunnel does not, and is refused before it is accepted. Without the caller's figure, bytes alone.
+        #[test]
+        fn a_full_budget_refuses_a_third_pair_or_a_second_tunnel_before_acceptance() {
+            let mut fixture = Fixture::new();
+            let tunnel = fixture.forwarder.tunnel_peak(8);
+            assert_eq!(tunnel, TUNNEL_PER_MEMBER * 7);
+            let _tunnel = fixture.tunnel();
+            assert!(fixture.forwarder.fits(8, PAIR_PEAK));
+            fixture.grant([A, B], true).expect("first blocked pair");
+            assert!(fixture.forwarder.fits(8, PAIR_PEAK), "the second pair fits");
+            fixture.grant([CHAIR, A], true).expect("second blocked pair");
+            assert_eq!(fixture.forwarder.committed(8), tunnel + 2 * PAIR_PEAK);
+            assert!(!fixture.forwarder.fits(8, PAIR_PEAK), "a third pair is refused");
+            assert!(!fixture.forwarder.fits(8, tunnel), "a second tunnel is refused");
+            // A latency detour needs no reservation: it still takes a free place and gives way first.
+            assert!(fixture.grant([B, NEWCOMER], false).is_some());
+            // Without the caller's figure nothing is reserved: the drop order alone applies.
+            fixture.forwarder.set_peaks(0, 0);
+            assert!(fixture.forwarder.fits(8, 0) && fixture.forwarder.committed(8) == 0);
+        }
+        /// Ruling 1366 (A): the spare a helper reports is its own headroom beyond what it has accepted.
+        #[test]
+        fn the_reported_spare_is_the_helpers_measured_headroom() {
+            let mut fixture = Fixture::new();
+            assert_eq!(fixture.forwarder.spare_units(8, NOW), (374_850 / 32) as u16);
+            let _tunnel = fixture.tunnel();
+            assert_eq!(fixture.forwarder.spare_units(8, NOW), ((374_850 - TUNNEL_PER_MEMBER * 7) / 32) as u16);
         }
 
         #[test]
@@ -3728,10 +4052,14 @@ mod tests {
             // an in-room tunnel and changes no room-route place.
             assert!(fixture.forwarder.volunteer_byte_window()[0].spend(NOW, 1_000, STREAM_FORWARD_LIMIT));
             assert!(!fixture.forwarder.admission_occupied());
+            // Rule changed (row 11): four places, by bytes (4 x 87,456 B fits in 374,850 B).
             let first = fixture.grant([A, B], true).expect("first room route");
             let second = fixture.grant([CHAIR, NEWCOMER], true).expect("second room route");
-            assert!(fixture.grant([A, NEWCOMER], true).is_none(), "two places");
+            let third = fixture.grant([A, NEWCOMER], true).expect("third room route");
+            let fourth = fixture.grant([B, NEWCOMER], true).expect("fourth room route");
+            assert!(fixture.grant([CHAIR, A], false).is_none(), "four places");
             assert!(fixture.stands(first, [A, B]) && fixture.stands(second, [CHAIR, NEWCOMER]));
+            assert!(fixture.stands(third, [A, NEWCOMER]) && fixture.stands(fourth, [B, NEWCOMER]));
         }
 
         const LIMIT: usize = STREAM_FORWARD_LIMIT as usize;

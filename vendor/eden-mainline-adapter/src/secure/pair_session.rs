@@ -1383,6 +1383,9 @@ pub struct ChairStream {
     last_sent: Option<u64>,
     last_probe: Option<u64>,
     return_until: Option<std::ops::Range<u64>>,
+    /// This end has opened one frame from the far end over this route (Ruling 1366, as R34 for room routes):
+    /// until then the route carries only probes, and gameplay stays on the path that works.
+    heard: bool,
 }
 
 impl ChairStream {
@@ -1407,7 +1410,9 @@ impl ChairStream {
         {
             return None;
         }
-        let hold = pair.relay_stream_in_hold(&mut self.lane, now);
+        // An unproved route is held like a stalled one: probes only, no gameplay copy (a refused grant then
+        // costs no copy).
+        let hold = pair.relay_stream_in_hold(&mut self.lane, now) || !self.heard;
         if !packet.is_empty() && hold {
             return None;
         }
@@ -1451,6 +1456,7 @@ impl ChairStream {
             super::relay::route_sample::StreamCarrier::Relay, Some(now),
         )?;
         self.lane.received(sequence, len != 0 || frame[7] == STREAM_PROBE, ack, Some(now));
+        self.heard = true;
         Some(len)
     }
 
@@ -1502,6 +1508,7 @@ impl PairSession {
             scope, identity: self.identity, keys, side: self.side, lane: StreamLane::default(),
             budget: super::relay::Bytes::default(), last_sent: None, last_probe: None,
             return_until: None,
+            heard: false,
         }))
     }
 }

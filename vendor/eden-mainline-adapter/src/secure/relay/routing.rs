@@ -225,7 +225,16 @@ impl Qualification {
 }
 
 const PAIRS: usize = MAX_ROOM_MEMBERS * (MAX_ROOM_MEMBERS - 1) / 2;
-const ROUTES_PER_RELAY: usize = 2;
+const ROUTES_PER_RELAY: usize = super::ROUTE_PLACES;
+
+/// Ruling 1366 (A): among willing helpers (spare != 0, as before) one whose reported headroom holds one
+/// pair's measured peak is preferred. The helper itself refuses a needed route that does not fit when it
+/// installs it (RelayForwarder::fits), so an older member's own spare value (0, a fixed 16,384 or a
+/// queued-allowance figure) never blocks a route or join that works today.
+/// Without the caller's pair peak there is no preference.
+fn spare_fits(spare: u16, pair_peak: usize) -> bool {
+    pair_peak == 0 || usize::from(spare) * super::SPARE_UNIT >= pair_peak
+}
 
 #[derive(Default)]
 pub(super) struct RoutePolicy {
@@ -345,7 +354,26 @@ impl AllocationPool {
         }
         let blocked = evidence.hub_fallback(left, right)
             && self.room_grant_members_support_admission([decision.endpoints[0], decision.endpoints[1], decision.relay]);
-        self.allocate_room_scope(decision.endpoints, decision.relay, blocked, entropy)
+        let slot = self.allocate_room_scope(decision.endpoints, decision.relay, blocked, entropy)?;
+        if let Some(allocation) = self.allocations[usize::from(slot)].as_mut() {
+            allocation.issued_at = now.max(1);
+        }
+        Some(slot)
+    }
+
+    /// Ruling 1366: the helper's last reported headroom must hold one more pair beside the grants this
+    /// creator dealt it since that report (they are not in it yet), so a helper is never offered more
+    /// than it will accept. Without the caller's pair figure there is no such count.
+    fn open_grants_fit(&self, relay: usize, now: u64) -> bool {
+        if self.pair_peak == 0 {
+            return true;
+        }
+        let Some((stamp, row)) = self.sampled_route_row(relay, now) else { return false };
+        let id = self.roster.members()[relay];
+        let open = self.allocations.iter().flatten().filter(|allocation| {
+            allocation.scope.relay == id && allocation.drain.is_none() && allocation.issued_at > stamp
+        }).count();
+        usize::from(row.spare) * super::SPARE_UNIT >= (open + 1) * self.pair_peak
     }
 
     fn pair_endpoints_eligible(&self, [left, right]: [usize; 2]) -> bool {
@@ -410,6 +438,16 @@ impl AllocationPool {
             return Some(RelayRouteDecision {
                 action: ROUTE_REQUEST_DETOUR, endpoints, relay: best.relay, serial: 0,
             });
+        }
+        // Essential before optional (Ruling 1365): a pair without a direct leg that finds no place
+        // returns one latency detour (its pair has a direct leg) to direct through the loss-free drain,
+        // so the place it frees can carry the blocked pair at a later step.
+        if on_hub && next_route.is_none() && active_slot.is_none() && !on_relay
+            && creator_guest.is_none_or(|guest| self.carried_creator_members & (1 << guest) != 0)
+        {
+            if let Some(decision) = self.displace_detour(evidence, [left, right], now) {
+                return Some(decision);
+            }
         }
         let pending = self.routing.as_ref()
             .filter(|_| !on_relay && !on_hub)
@@ -492,6 +530,18 @@ impl AllocationPool {
             }
         }
         decided
+    }
+
+    /// The coordinator returned this pair's detour (loss-free drain): its end is then no route loss.
+    pub(super) fn mark_returning(&mut self, endpoints: [MemberId; 2]) {
+        let members = self.roster.members();
+        let (Ok(left), Ok(right)) = (members.binary_search(&endpoints[0]), members.binary_search(&endpoints[1]))
+            else { return };
+        if left >= right {
+            return;
+        }
+        let state = self.routing.get_or_insert_with(|| Box::new(RoutePolicy::default()));
+        state.pairs[pair_index(left, right)].returning = true;
     }
 
     /// A member released its own room route: at that end the route failed
@@ -599,8 +649,48 @@ impl AllocationPool {
     }
 
     fn detour_eligible(
-        &self, evidence: &RelayRouteEvidence, [left, right]: [usize; 2],
+        &self, evidence: &RelayRouteEvidence, pair: [usize; 2],
         relay: usize, now: u64, on_hub: bool,
+    ) -> bool {
+        self.detour_eligible_without(evidence, pair, relay, now, on_hub, None)
+    }
+
+    /// The latency detour in `freed` returns to direct for a pair without a direct leg when that is the
+    /// only way to a place: through the loss-free drain, at once, independent of the latency thresholds.
+    /// Its place is taken at a later step, after the drain.
+    fn displace_detour(
+        &mut self, evidence: &RelayRouteEvidence, [left, right]: [usize; 2], now: u64,
+    ) -> Option<RelayRouteDecision> {
+        let members = self.roster.members();
+        let (slot, decision, _) = self.allocations.iter().enumerate().filter_map(|(slot, item)| {
+            let item = item.as_ref().filter(|item| item.drain.is_none() && item.scope.room_routing())?;
+            let ends = [members.binary_search(&item.scope.endpoints[0]).ok()?,
+                members.binary_search(&item.scope.endpoints[1]).ok()?];
+            let relay = members.binary_search(&item.scope.relay).ok()?;
+            // Only an optional route: its own pair has a direct leg to return to.
+            if evidence.hub_fallback(ends[0], ends[1]) || !evidence.direct(ends[0], ends[1])
+                || !self.detour_eligible_without(evidence, [left, right], relay, now, true, Some(slot))
+            {
+                return None;
+            }
+            let route = self.detour_cost(left, right, relay, now).filter(|route| route.spare != 0)?;
+            let decision = RelayRouteDecision {
+                action: ROUTE_RETURN_DIRECT, endpoints: item.scope.endpoints, relay: item.scope.relay,
+                serial: item.scope.serial,
+            };
+            Some((slot, decision, route.sum))
+        }).min_by_key(|&(slot, _, sum)| (sum, slot))?;
+        // Its copies drain before the pair goes direct. The return is marked (no route loss) only when the
+        // caller acts on it (return_room_route -> mark_returning), not by this decision alone.
+        if let Some(allocation) = self.allocations[slot].as_mut() {
+            allocation.return_ready_at = Some(now);
+        }
+        Some(decision)
+    }
+
+    fn detour_eligible_without(
+        &self, evidence: &RelayRouteEvidence, [left, right]: [usize; 2],
+        relay: usize, now: u64, on_hub: bool, freed: Option<usize>,
     ) -> bool {
         let id = self.roster.members()[relay];
         let pair = pair_index(left, right);
@@ -614,7 +704,8 @@ impl AllocationPool {
             && !evidence.hub_fallback(left, relay) && !evidence.hub_fallback(right, relay)
             && (!on_hub || (id != self.roster.coordinator()
                 && evidence.direct(left, relay) && evidence.direct(right, relay)))
-            && self.allocations.iter().chain(&self.standby).flatten()
+            && self.allocations.iter().enumerate().filter(|&(slot, _)| Some(slot) != freed)
+                .map(|(_, item)| item).chain(&self.standby).flatten()
                 .filter(|allocation| allocation.scope.relay == id).count() < ROUTES_PER_RELAY
     }
 
@@ -627,14 +718,24 @@ impl AllocationPool {
                 return None;
             }
             let choice = self.detour_cost(left, right, relay, now)?;
-            (choice.spare != 0).then_some(choice)
-        }).min_by_key(|choice| (choice.sum, Reverse(choice.spare), choice.relay))
+            (choice.spare != 0 && self.open_grants_fit(relay, now)).then_some(choice)
+        }).min_by_key(|choice| (!spare_fits(choice.spare, self.pair_peak), choice.sum, Reverse(choice.spare), choice.relay))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1366 (A): an older member still reports 0 (not willing) or a fixed 16,384; the second
+    /// passes as before, so it never blocks a route or join that works today. A measured figure below
+    /// one pair's peak (2,733 units of 32 B) is not chosen.
+    #[test]
+    fn an_older_members_spare_keeps_its_meaning() {
+        assert!(spare_fits(16_384, 87_456) && !spare_fits(0, 87_456));
+        assert!(!spare_fits(2_732, 87_456) && spare_fits(2_733, 87_456));
+        assert!(spare_fits(1, 0), "without the caller's figure there is no preference");
+    }
 
     #[test]
     fn only_a_committed_carried_creator_pair_can_route_without_a_direct_leg() {

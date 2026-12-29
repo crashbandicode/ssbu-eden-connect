@@ -43,6 +43,19 @@ pub(super) const HELPER_BYTES_PER_SECOND: u32 = 350_000;
 /// The same per 17 x 63 ms window: 374,850 B.
 pub(super) const STREAM_FORWARD_LIMIT: u32 = HELPER_BYTES_PER_SECOND * (TICKS as u32 * TICK_MS as u32) / 1_000;
 
+/// A join tunnel's expected busiest-window bytes: the caller's figure per other member times the room's
+/// other members (Ruling 1366; the core holds no game figure).
+pub(in crate::secure) const fn tunnel_peak_of(per_member: usize, members: usize) -> usize {
+    per_member * members.saturating_sub(1)
+}
+
+/// The unit of the route report's spare field when the core fills it (32 B per window).
+pub(super) const SPARE_UNIT: usize = 32;
+
+/// Room-route places on one helper (Ruling 1365 row 11): a hard ceiling for memory and fan-out. What a
+/// helper actually carries is bounded by the one stream allowance and its drop order, not by this count.
+pub(super) const ROUTE_PLACES: usize = 4;
+
 pub(super) const fn stream_wire_cost(inner: usize) -> usize {
     inner + HEADER + TAG + 28
 }
@@ -381,7 +394,7 @@ impl ReturnDrain {
 
 impl Bytes {
     /// The bytes held at `now_ms`, after this window's rotation to it.
-    fn held(&self, now_ms: u64) -> usize {
+    pub(super) fn held(&self, now_ms: u64) -> usize {
         let mut current = self.clone();
         current.spend(now_ms, 0, u32::MAX);
         current.rotations.iter().map(|&bytes| bytes as usize).sum()
@@ -398,8 +411,16 @@ impl Bytes {
     /// or None when both sides together would go over it. The caller commits
     /// the returned window only once the datagram is sent.
     pub(super) fn spend_shared(windows: &[Bytes; 2], side: usize, now_ms: u64, len: usize) -> Option<Bytes> {
+        Self::spend_shared_beside(windows, side, now_ms, len, 0)
+    }
+
+    /// As `spend_shared`, keeping `reserved` bytes of the one allowance for the other essential paths
+    /// on this helper that have not used their share yet (`RelayForwarder::stream_reserve`).
+    pub(super) fn spend_shared_beside(
+        windows: &[Bytes; 2], side: usize, now_ms: u64, len: usize, reserved: usize,
+    ) -> Option<Bytes> {
         let other = windows[side ^ 1].held(now_ms);
-        let limit = (STREAM_FORWARD_LIMIT as usize).checked_sub(other)?;
+        let limit = (STREAM_FORWARD_LIMIT as usize).checked_sub(other)?.checked_sub(reserved)?;
         let mut window = windows[side].clone();
         window.spend(now_ms, len, u32::try_from(limit).ok()?).then_some(window)
     }
@@ -444,6 +465,8 @@ pub struct StreamForwardStats {
 struct StreamForwarding {
     bytes: [Bytes; 2],
     stats: StreamForwardStats,
+    /// What the path being served must leave for the other essential paths (set per call).
+    reserve: usize,
 }
 
 struct Queued {
@@ -469,6 +492,9 @@ pub(super) struct RelayCarrier {
     promoted: Option<u64>,
     drain: Option<ReturnDrain>,
     observed_consent: Option<u64>,
+    /// This route's own stream bytes in the current window, both directions: forwarded, and asked for.
+    used: Bytes,
+    wanted: Bytes,
 }
 
 impl Forwarding {
@@ -541,7 +567,8 @@ impl RelayCarrier {
         // the socket or this direction's allowance declines it.
         self.rx[side].commit(header.sequence);
         let cost = stream_wire_cost(header.size);
-        let budget = Bytes::spend_shared(&state.bytes, side, now_ms, cost)
+        self.wanted.spend(now_ms, cost, u32::MAX);
+        let budget = Bytes::spend_shared_beside(&state.bytes, side, now_ms, cost, state.reserve)
             .filter(|_| self.drain.as_ref().is_none_or(|drain| cost <= drain.remaining[side] as usize));
         let Some(budget) = budget else {
             inner.zeroize();
@@ -557,6 +584,7 @@ impl RelayCarrier {
             return None;
         }
         state.bytes[side] = budget;
+        self.used.spend(now_ms, cost, u32::MAX);
         if let Some(drain) = &mut self.drain { drain.remaining[side] -= cost as u32; }
         state.stats.forwarded = state.stats.forwarded.saturating_add(1);
         Some(len)
@@ -711,7 +739,7 @@ impl Installed {
             Some(Self::Relay(Box::new(RelayCarrier {
                 scope, rx: std::array::from_fn(|_| Replay::default()), tx: [0; 2],
                 send: [key(0)?, key(2)?], receive: [key(1)?, key(3)?], promoted: None,
-                drain: None, observed_consent: Some(consent.revision),
+                drain: None, observed_consent: Some(consent.revision), used: Bytes::default(), wanted: Bytes::default(),
             })))
         } else {
             let side = scope.endpoints.iter().position(|&id| id == member)? as u8;
@@ -753,6 +781,9 @@ struct Allocation {
     chair_life: Option<std::sync::Arc<()>>,
     return_ready_at: Option<u64>,
     drain: Option<ReturnDrain>,
+    /// When the route step dealt this grant (0: not dealt by the step). A helper's report older than this
+    /// does not yet show the grant's bytes (Ruling 1366: the creator counts its own open grants).
+    issued_at: u64,
 }
 
 /// Coordinator-only policy for one sealed roster. Product code keeps one
@@ -771,9 +802,16 @@ pub struct AllocationPool {
     routing: Option<Box<routing::RoutePolicy>>,
     chair_stream: Option<Box<[Bytes; 2]>>,
     carried_creator_members: u8,
+    /// The application's expected busiest-window bytes of one routed pair (Ruling 1366); 0 = unknown.
+    pair_peak: usize,
 }
 
 impl AllocationPool {
+    /// As RelayForwarder::set_peaks, for the creator's helper preference (the pair figure is used).
+    pub fn set_peaks(&mut self, pair: u32, _tunnel_per_member: u32) {
+        self.pair_peak = pair as usize;
+    }
+
     pub fn new(roster: Roster, room: [u8; 16], term: u64, capacity: u8) -> Option<Self> {
         if !(4..=MAX_ROOM_CAPACITY).contains(&capacity)
             || roster.members().len() > usize::from(capacity)
@@ -787,7 +825,7 @@ impl AllocationPool {
             consent: Consent::new(&roster, room, term, 1, 0)?,
             allocations: std::array::from_fn(|_| None), standby: std::array::from_fn(|_| None),
             sequence: 0, feedback: None, routing: None, chair_stream: None,
-            carried_creator_members: 0,
+            carried_creator_members: 0, pair_peak: 0,
         })
     }
 
@@ -934,7 +972,7 @@ impl AllocationPool {
             self.allocations[index].is_none() && self.standby[index].is_none()
         }) else { return false };
         self.sequence = self.sequence.max(scope.serial);
-        self.allocations[slot] = Some(Box::new(Allocation { scope, secret: None, chair_life: None, return_ready_at: None, drain: None }));
+        self.allocations[slot] = Some(Box::new(Allocation { scope, secret: None, chair_life: None, return_ready_at: None, drain: None, issued_at: 0 }));
         true
     }
 
@@ -1018,7 +1056,7 @@ impl AllocationPool {
         } else {
             &mut self.allocations
         };
-        entries[slot] = Some(Box::new(Allocation { scope, secret: Some(random), chair_life: None, return_ready_at: None, drain: None }));
+        entries[slot] = Some(Box::new(Allocation { scope, secret: Some(random), chair_life: None, return_ready_at: None, drain: None, issued_at: 0 }));
         if let Some((_, rtt)) = reported {
             rtt.selected_sum_ms = selected_sum_ms;
         }
@@ -1061,7 +1099,7 @@ impl AllocationPool {
         if !scope.matches(&self.roster, self.consent) {
             return None;
         }
-        self.allocations[slot] = Some(Box::new(Allocation { scope, secret: Some(secret), chair_life: None, return_ready_at: None, drain: None }));
+        self.allocations[slot] = Some(Box::new(Allocation { scope, secret: Some(secret), chair_life: None, return_ready_at: None, drain: None, issued_at: 0 }));
         self.sequence = serial;
         Some(slot as u8)
     }
@@ -1562,7 +1600,7 @@ pub struct RelayForwarder {
     admission: Option<Box<super::admission_carrier::Carrier>>,
     permitted: bool,
     current: Option<Box<RelayCarrier>>,
-    room_routes: [Option<Box<RelayCarrier>>; 2],
+    room_routes: [Option<Box<RelayCarrier>>; ROUTE_PLACES],
     standby: Option<Box<RelayCarrier>>,
     forwarding: Forwarding,
     last_grant: (u64, u64, u64),
@@ -1570,6 +1608,16 @@ pub struct RelayForwarder {
     last_admitted_leg: (u64, u64, u64),
     /// The newest grant this relay refused and released (seal_refusal).
     last_refusal: (u64, u64, u64),
+    /// When a join of this member's own room last found no room beside the outside route it carries
+    /// (`admission_reclaims_outside`).
+    join_waits: Option<u64>,
+    /// The caller's expected busiest-window bytes of one routed pair (both directions), and of a join tunnel
+    /// per other member; 0 when the caller gives none, and then acceptance is by the byte budget's drop
+    /// order alone.
+    pair_peak: usize,
+    tunnel_per_member: usize,
+    /// Stream copies that arrived for a route this helper does not hold.
+    stream_unrouted: u64,
 }
 
 impl RelayForwarder {
@@ -1579,8 +1627,19 @@ impl RelayForwarder {
             local, admission: None, permitted: false, current: None, standby: None,
             room_routes: std::array::from_fn(|_| None),
             forwarding: Forwarding::default(), last_grant: (0, 0, 0), last_standby: (0, 0, 0), last_admitted_leg: (0, 0, 0),
-            last_refusal: (0, 0, 0),
+            last_refusal: (0, 0, 0), join_waits: None, pair_peak: 0, tunnel_per_member: 0, stream_unrouted: 0,
         })
+    }
+
+    /// The application's expected busiest-window bytes (1.071 s, both directions) of one routed pair and of a
+    /// join tunnel per other member (Ruling 1366; the core holds no game figure). 0 = unknown.
+    pub fn set_peaks(&mut self, pair: u32, tunnel_per_member: u32) {
+        self.pair_peak = pair as usize;
+        self.tunnel_per_member = tunnel_per_member as usize;
+    }
+
+    pub(in crate::secure) fn tunnel_peak(&self, members: usize) -> usize {
+        tunnel_peak_of(self.tunnel_per_member, members)
     }
 
     pub(in crate::secure) fn volunteer_byte_window(&mut self) -> &mut [Bytes; 2] {
@@ -1649,6 +1708,13 @@ impl RelayForwarder {
             &control.relay_roster()?, consent, (own.room, own.coordinator_generation, self.local),
             &payload, None, true, control.member_admission(),
         )? else { return None };
+        // Ruling 1366: the helper rechecks the creator's choice (its report can be 2 s old). A route of
+        // a pair without a direct leg is accepted only if its peak fits beside what is already accepted;
+        // a latency detour needs no reservation, it gives way first.
+        let members = control.relay_members()?;
+        if carrier.scope.blocked_room_pair() && !self.fits(members, self.pair_peak) {
+            return None;
+        }
         let nonce = self.install_room_carrier(carrier)?;
         control.commit_relay_material(sequence);
         Some(nonce)
@@ -1656,16 +1722,9 @@ impl RelayForwarder {
 
     fn install_room_carrier(&mut self, carrier: Box<RelayCarrier>) -> Option<[u8; 16]> {
         let scope = carrier.scope;
-        let admission = self.admission.as_deref().filter(|active| active.occupied());
-        // While the tunnel is held, only its own guest's pairs may be granted.
-        // The tunnel takes none of the room-route places, so that guest's
-        // pathless pairs can all leave it. Every path is charged to the same
-        // physical stream byte windows.
-        if admission.is_some_and(|active| {
-            active.tunneled_member().is_none_or(|member| !scope.endpoints.contains(&member))
-        }) {
-            return None;
-        }
+        // A held tunnel takes none of the room-route places, and any pair's route may stand beside it
+        // (Ruling 1365 row 4). Every path is charged to the same stream window, in the drop order of
+        // `stream_reserve`: a latency detour first, then whatever essential path exceeds its share.
         if !scope.room_routing() || scope.relay != self.local || scope.stamp() <= self.last_grant {
             return None;
         }
@@ -1765,6 +1824,62 @@ impl RelayForwarder {
         })
     }
 
+    /// Essential before optional in the one stream allowance (Ruling 1365). Essential paths are a held
+    /// join tunnel and the routes of pairs without a direct leg; each has an equal share of the allowance.
+    /// What an essential path asked for in the window (up to its share) and has not been given is kept
+    /// for it: no essential path starves another, and a latency detour (optional) spends only what the
+    /// essential paths leave. An idle path keeps nothing. `user`: the route's nonce, or None for the tunnel.
+    pub(super) fn stream_reserve(&self, now: u64, user: Option<[u8; 16]>) -> usize {
+        let tunnel = self.admission.as_deref().and_then(|carrier| carrier.tunnel_demand(now));
+        let essential = self.room_routes.iter().flatten()
+            .filter(|route| route.drain.is_none() && route.scope.blocked_room_pair());
+        let count = usize::from(tunnel.is_some()) + essential.clone().count();
+        if count == 0 {
+            return 0;
+        }
+        let share = STREAM_FORWARD_LIMIT as usize / count;
+        let owed = |(used, wanted): (usize, usize)| wanted.min(share).saturating_sub(used);
+        let routes: usize = essential.filter(|route| Some(route.scope.nonce) != user)
+            .map(|route| owed((route.used.held(now), route.wanted.held(now)))).sum();
+        routes + tunnel.filter(|_| user.is_some()).map_or(0, owed)
+    }
+
+    /// The busiest-window bytes this helper has accepted for essential paths: each join it holds (begun
+    /// or tunneled) and each standing route of a pair without a direct leg. Latency detours are not
+    /// counted; they give way (`stream_reserve`, `displace_detour`).
+    pub(in crate::secure) fn committed(&self, members: usize) -> usize {
+        let joins = self.admission.as_deref().map_or(0, |carrier| carrier.joins_held());
+        let blocked = self.room_routes.iter().flatten()
+            .filter(|route| route.drain.is_none() && route.scope.blocked_room_pair()).count();
+        // The outside (consent) route this member carries counts like one pair.
+        let outside = usize::from(self.current.is_some());
+        joins * self.tunnel_peak(members) + (blocked + outside) * self.pair_peak
+    }
+
+    /// Ruling 1366 (B): a join of this member's own room found no room beside the outside route it
+    /// carries, within the last Join window. The product then gives the outside route back through its
+    /// existing close path, and the join gets the place at its next Hello (own room first).
+    pub fn admission_reclaims_outside(&self, now: u64) -> bool {
+        self.current.is_some()
+            && self.join_waits.is_some_and(|at| now.saturating_sub(at) < super::driver::JOIN_WINDOW_MS)
+    }
+
+    /// Ruling 1366: a new essential path whose busiest window is `peak` bytes is accepted only if it fits
+    /// beside everything this helper has already accepted, within the one allowance. An accepted path
+    /// then never loses packets because of a later one.
+    pub(in crate::secure) fn fits(&self, members: usize, peak: usize) -> bool {
+        self.committed(members) + peak <= STREAM_FORWARD_LIMIT as usize
+    }
+
+    /// The route report's spare figure (Ruling 1366 A), in `SPARE_UNIT`s within the report's 16,384
+    /// bound: what is left of the allowance beyond the accepted peaks and beyond what is in use now.
+    pub fn spare_units(&self, members: usize, now: u64) -> u16 {
+        let held = self.forwarding.stream.bytes.iter().map(|bytes| bytes.held(now)).sum::<usize>();
+        let taken = self.committed(members).max(held + self.stream_reserve(now, Some([0; 16])));
+        let free = (STREAM_FORWARD_LIMIT as usize).saturating_sub(taken) / SPARE_UNIT;
+        u16::try_from(free).unwrap_or(u16::MAX).min(FORWARD_LIMIT)
+    }
+
     pub fn forward_room_stream(
         &mut self, state: (&Roster, Consent), legs: [DirectLeg<'_>; 2],
         (source, wire): (SocketAddrV4, &[u8]), now: u64, out: &mut [u8],
@@ -1775,7 +1890,12 @@ impl RelayForwarder {
         }
         let (incoming, outgoing) = Self::routed_legs(legs, source)?;
         let nonce = wire[8..24].try_into().ok()?;
-        let (carrier, budget) = self.room_carrier(nonce, state, legs)?;
+        self.forwarding.stream.reserve = self.stream_reserve(now, Some(nonce));
+        let Some((carrier, budget)) = self.room_carrier(nonce, state, legs) else {
+            // A copy for a route this helper does not hold (refused, released or never granted): counted.
+            self.stream_unrouted = self.stream_unrouted.saturating_add(1);
+            return None;
+        };
         carrier.observed_consent = Some(state.1.revision);
         if carrier.drain.as_ref().is_some_and(|drain| !drain.live(now, state.1.revision)) {
             return None;
@@ -1956,10 +2076,17 @@ impl RelayForwarder {
             (false, true) => (b, a),
             _ => return None,
         };
+        let nonce = self.current.as_ref()?.scope.nonce;
+        self.forwarding.stream.reserve = self.stream_reserve(now, Some(nonce));
         self.current.as_mut()?.forward_stream(
             &mut self.forwarding.stream, incoming.remote, wire, now, out,
             |frame| submit(outgoing.endpoint, frame),
         )
+    }
+
+    /// Stream copies dropped here because no held route matched them (Ruling 1366: no uncounted drop).
+    pub fn stream_unrouted(&self) -> u64 {
+        self.stream_unrouted
     }
 
     pub fn stream_stats(&self) -> StreamForwardStats {

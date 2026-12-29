@@ -79,13 +79,15 @@ pub unsafe extern "C" fn eden_room_m3b_relay_stream_sample(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_report_v2_seal(
-    control: *mut MemberControl, consent: *const Consent, legs: *const [RelayLegSample; MAX_ROOM_MEMBERS],
+    control: *mut MemberControl, consent: *const Consent, forwarder: *const RelayForwarder,
+    legs: *const [RelayLegSample; MAX_ROOM_MEMBERS],
     spare: u16, mean_ack_delay_ms: u16, sampled_at: u64, now: u64, out: *mut [u8; ROUTE_REPORT_V2_BYTES],
 ) -> u32 {
     let (Some(control), Some(consent), Some(legs)) = (
         unsafe { control.as_mut() }, unsafe { consent.as_ref() }, unsafe { legs.as_ref() },
     ) else { return INVALID; };
     if out.is_null() { return INVALID; }
+    let spare = measured_spare(control, unsafe { forwarder.as_ref() }, spare, now);
     let mut frame = [0; ROUTE_REPORT_V2_BYTES];
     if control.seal_route_report_v2(*consent, *legs, spare, mean_ack_delay_ms, sampled_at, now, &mut frame).is_none() {
         return NO_RESULT;
@@ -353,13 +355,14 @@ unsafe fn allocate_reported(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_report_seal(
-    control: *mut MemberControl, consent: *const Consent, rtt_ms: *const [u16; MAX_ROOM_MEMBERS],
-    spare: u16, now: u64, out: *mut [u8; ROUTE_REPORT_BYTES],
+    control: *mut MemberControl, consent: *const Consent, forwarder: *const RelayForwarder,
+    rtt_ms: *const [u16; MAX_ROOM_MEMBERS], spare: u16, now: u64, out: *mut [u8; ROUTE_REPORT_BYTES],
 ) -> u32 {
     let (Some(control), Some(consent), Some(rtt)) = (
         unsafe { control.as_mut() }, unsafe { consent.as_ref() }, unsafe { rtt_ms.as_ref() },
     ) else { return INVALID; };
     if out.is_null() { return INVALID; }
+    let spare = measured_spare(control, unsafe { forwarder.as_ref() }, spare, now);
     let mut frame = [0; ROUTE_REPORT_BYTES];
     if control.seal_route_report(*consent, *rtt, spare, now, &mut frame).is_none() { return NO_RESULT; }
     unsafe { out.write(frame) };
@@ -1087,6 +1090,52 @@ pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_has_room(
     let (Some(relay), Some(nonce)) = (unsafe { relay.as_ref() }, unsafe { nonce.as_ref() })
         else { return INVALID; };
     result(relay.room_grant_members(*nonce).is_some())
+}
+
+/// Ruling 1366 (A): the product's spare is its willing flag; with the forwarder the core reports the
+/// measured headroom instead. Zero stays zero; without a forwarder the product's value is passed as before.
+fn measured_spare(control: &MemberControl, forwarder: Option<&RelayForwarder>, spare: u16, now: u64) -> u16 {
+    match forwarder {
+        Some(forwarder) if spare != 0 => {
+            let members = control.relay_members().unwrap_or(MAX_ROOM_MEMBERS);
+            forwarder.spare_units(members, now)
+        }
+        _ => spare,
+    }
+}
+
+/// Ruling 1366: the application's expected busiest-window bytes per 1.071 s window, both directions, of one
+/// routed pair and of a join tunnel per other member. 0 = unknown (byte budget and drop order alone).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_set_peaks(
+    relay: *mut RelayForwarder, pair: u32, tunnel_per_member: u32,
+) -> u32 {
+    let Some(relay) = (unsafe { relay.as_mut() }) else { return INVALID; };
+    relay.set_peaks(pair, tunnel_per_member);
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_pool_set_peaks(
+    pool: *mut AllocationPool, pair: u32, tunnel_per_member: u32,
+) -> u32 {
+    let Some(pool) = (unsafe { pool.as_mut() }) else { return INVALID; };
+    pool.set_peaks(pair, tunnel_per_member);
+    OK
+}
+
+/// Stream copies this helper dropped because it holds no route for them (refused, released, never granted).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_stream_unrouted(relay: *const RelayForwarder) -> u64 {
+    unsafe { relay.as_ref() }.map_or(0, RelayForwarder::stream_unrouted)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_join_reclaims_outside(
+    relay: *const RelayForwarder, now: u64,
+) -> u32 {
+    let Some(relay) = (unsafe { relay.as_ref() }) else { return INVALID; };
+    result(relay.admission_reclaims_outside(now))
 }
 
 #[unsafe(no_mangle)]

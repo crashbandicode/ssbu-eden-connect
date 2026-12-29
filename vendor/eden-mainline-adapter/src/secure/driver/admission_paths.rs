@@ -278,16 +278,18 @@ impl SecureRendezvous {
         &mut self, pool: &mut AllocationPool, worker_now: u64, operation: impl FnOnce(&mut AllocationPool) -> Option<T>,
     ) -> Option<T> {
         if self.authority_retired { return None; }
-        let outside = self.outside_carried_member(worker_now);
+        let outside = self.outside_carried_members(worker_now);
         let host = self.host.as_mut()?;
         let room = host.room_id();
         let term = host.coordinator_generation();
         if !pool.matches_admission_room(room, term, host.roster_generation()?) { return None; }
         let mut members = [[0; 16]; crate::secure::roster_limits::MAX_ROOM_PEERS];
         let mut count = self.admission_creator.as_ref().map_or(0, |admission| admission.carried_members(host, worker_now, &mut members));
-        if let Some(member) = outside.filter(|member| !members[..count].contains(member)) {
-            *members.get_mut(count)? = member;
-            count += 1;
+        for member in outside {
+            if !members[..count].contains(&member) {
+                *members.get_mut(count)? = member;
+                count += 1;
+            }
         }
         if !pool.set_carried_creator_members(room, term, &members[..count]) { return None; }
         let marked = AdmissionMarks { pool, room, term };
