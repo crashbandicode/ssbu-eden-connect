@@ -6,6 +6,7 @@ pub(crate) struct OrdinaryRatings {
     generation: u64,
     owner: usize,
     table: [u8; TABLE_SIZE],
+    history: [u8; HISTORY_SIZE],
     // The native constructor initializes the version, but leaves the body unspecified
     // before a successful read. Preserve its representation without interpreting it.
     reply: [MaybeUninit<u8>; 20],
@@ -20,6 +21,7 @@ impl OrdinaryRatings {
             generation: 0,
             owner: 0,
             table: [0; TABLE_SIZE],
+            history: [0; HISTORY_SIZE],
             reply: [MaybeUninit::uninit(); 20],
             version: 0,
             context: 0,
@@ -89,21 +91,35 @@ impl OrdinaryRatings {
         Ok(())
     }
 
-    /// Lend the owner's per-service blocks to visit `key`. The caller holds the owner idle.
+    /// Lend the owner's per-service blocks to visit `key`: the rating table cold, the penalty
+    /// history empty with data id 0, so the login loader (.1704db0) fetches the visited
+    /// service's own object. The caller holds the owner idle.
     unsafe fn lend(&mut self, key: u64, owner: usize) -> io::Result<()> {
-        let table = unsafe { owner_table(owner) }?;
-        self.take(key, owner, table)
+        let (table, history) = unsafe { owner_blocks(owner) }?;
+        self.take(key, owner, table)?;
+        self.history.copy_from_slice(history);
+        history.fill(0);
+        Ok(())
     }
 
-    /// Return the home blocks the visit `key` borrowed.
+    /// Return the home blocks the visit `key` borrowed. The visit's records and id are dropped:
+    /// they belong to the visited service, which keeps its own copy.
     unsafe fn return_lent(&mut self, key: u64, owner: usize) -> io::Result<()> {
-        let table = unsafe { owner_table(owner) }?;
-        self.give_back(key, owner, table)
+        let (table, history) = unsafe { owner_blocks(owner) }?;
+        self.give_back(key, owner, table)?;
+        history.copy_from_slice(&self.history);
+        self.history.fill(0);
+        Ok(())
     }
 }
 
 const BUSY_AT: usize = 0x10;
 const TABLE_AT: usize = 0xc0;
+/// 100 penalty records of {u64 time, u8 kind}, 16 bytes apart, then the DataStore data id at
+/// +0x1370. Filled by the load callback .16ff350, appended and uploaded by .1705170 (callback
+/// .16ffe60 stores a new id), read by login state .1682300 for the disconnect notice.
+const HISTORY_AT: usize = 0xd30;
+const HISTORY_SIZE: usize = 0x1378 - HISTORY_AT;
 
 /// The native busy word: set by every DataStore job the owner starts (.1704eec, .1705b94)
 /// and cleared by its callback only after the callback's last write (.16ff524, .16ffe70, .16ffeb8).
@@ -117,9 +133,18 @@ unsafe fn owner_idle(owner: usize) -> io::Result<()> {
     Ok(())
 }
 
-unsafe fn owner_table<'a>(owner: usize) -> io::Result<&'a mut [u8; TABLE_SIZE]> {
+#[allow(clippy::type_complexity)]
+unsafe fn owner_blocks<'a>(
+    owner: usize,
+) -> io::Result<(&'a mut [u8; TABLE_SIZE], &'a mut [u8; HISTORY_SIZE])> {
+    const _: () = assert!(TABLE_AT + TABLE_SIZE <= HISTORY_AT);
     unsafe { owner_idle(owner) }?;
-    Ok(unsafe { &mut *((owner + TABLE_AT) as *mut [u8; TABLE_SIZE]) })
+    Ok(unsafe {
+        (
+            &mut *((owner + TABLE_AT) as *mut [u8; TABLE_SIZE]),
+            &mut *((owner + HISTORY_AT) as *mut [u8; HISTORY_SIZE]),
+        )
+    })
 }
 
 unsafe fn reset_reply(ctx: usize) {

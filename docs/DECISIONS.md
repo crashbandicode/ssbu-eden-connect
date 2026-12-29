@@ -278,3 +278,9 @@ Found on the first hardware test of 0.3.0: Pando worked in Eden, but on a Switch
 - Each step that can fail has its own line in `events.log` (`pando tls ended reason=…`), without addresses, names or certificate data.
 - Known limit: SSC needs an update when Pando replaces that server key or its root. Measured 2026-12-28: the server certificate has about 717 days left, the root about 9.9 years.
 - Pando's default certificate (sent when no name is given) is self-signed and is regenerated, so it is not accepted.
+
+### 2026-12-29 · Each service keeps its own penalty history
+
+The game keeps one penalty history per boot, next to the rating table: 100 records of {time, kind} and the DataStore id of the object they came from. It loads them once, at the first login of the boot. Each new record uploads all 100 to the service that is connected. Login shows "You disconnected in the middle of your last online battle" when the newest record is a disconnect. Before this, 0.3.0 and 0.3.1 lent only the rating table. So in one boot a Nintendo history could show its notice on Pando and be uploaded to Pando, and the other way round (rule: no service's data goes to another).
+
+The history and its id are now lent and returned at the same two points as the rating table. On entry the visit starts with an empty history and id 0, so the game fetches the visited service's own history. On exit the home history and id come back exactly, or empty if none had loaded. A load or upload still running blocks both points: the owner's busy word stays set until the job's callback has written. A late callback therefore can't land in the other service's block. No new hook.
