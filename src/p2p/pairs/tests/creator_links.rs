@@ -178,12 +178,14 @@ fn creator_one_to_one_and_broadcast_follow_the_room_detour_and_return_once() {
     // C carried it; the chair never carries its own pair.
     assert!(room.members[C].pairs.stream_forwarded().0 >= 60);
 
-    // The direct leg heals: a healthy return (EDMI 21 at B and C; the creator's own drain).
-    for round in 0..3 {
+    // The direct leg heals: a healthy return (EDMI 21 at B and C; the creator's own drain),
+    // decided within six report rounds as in `return_drain` (the core's qualification decides
+    // how many; core 387e93e counts only past stamps).
+    for _ in 0..6 {
         room.now += 2_000;
-        let _ = round;
         report_creator_detour(&mut room, 10);
         room.announce();
+        if !room.hub.own_carrying(&b) { break; }
     }
     let mut after = Vec::new();
     for n in 0..20u8 {
