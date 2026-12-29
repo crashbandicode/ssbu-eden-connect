@@ -4,6 +4,7 @@ use crate::{
     proxy::Route,
 };
 use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
+#[cfg(target_os = "switch")]
 use eden_mainline_adapter::secure::{relay::RelayLegSample, wire_view::{self, FrameView, PairKind}};
 use crate::client::{ClientSocket, Leg};
 use std::net::SocketAddrV4;
@@ -156,6 +157,7 @@ pub trait Seats<A> {
     /// A frame that the member with this identity sent the host on its sealed channel.
     fn heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
     /// Authorize a sealed gameplay copy under the pair's current chair grant.
+    #[cfg(target_os = "switch")]
     fn forward_chair(&mut self, _from: &[u8; MEMBER_ID], _to: &[u8; MEMBER_ID], _frame: &[u8], _submit: &mut dyn FnMut() -> bool) -> bool { false }
 
     /// Observe a pair frame that the host forwarded without opening it.
@@ -286,6 +288,7 @@ pub struct Server<S: Socket> {
     unforwarded: u64,
     // At most one receive batch. Each entry reuses the existing carried message
     // allocation. The same pass drains these only after the host's own gameplay.
+    #[cfg(target_os = "switch")]
     chair: Vec<([u8; MEMBER_ID], Vec<u8>)>,
     pub delivery: Delivery,
 }
@@ -551,6 +554,7 @@ impl<S: Socket> Server<S> {
             quarantine: Vec::new(),
             retiring: false,
             unforwarded: 0,
+            #[cfg(target_os = "switch")]
             chair: Vec::new(),
             port, seats, access,
             members: vec![Member {
@@ -976,7 +980,7 @@ impl<S: Socket> Server<S> {
     }
     /// Ruling 1007 4: the transport's round trip to the connected member at `address`, in
     /// milliseconds as ENet keeps it; 0 when there is none.
-    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    #[cfg(target_os = "switch")]
     pub fn round_trip(&mut self, address: &S::Address, room_routing: bool) -> RelayLegSample where S::Address: PartialEq {
         let Some(peer) = self.host.peers_mut().find(|peer| peer.connected() && peer.address().as_ref() == Some(address)) else {
             return RelayLegSample::default();
@@ -1065,6 +1069,7 @@ impl<S: Socket> Server<S> {
         lost: &mut dyn FnMut(Ip),
         seats: &mut dyn Seats<S::Address>,
     ) -> Result<(), S::Error> {
+        #[cfg(target_os = "switch")]
         self.chair.clear();
         self.expire(Instant::now());
         self.challenge_standing(seats);
@@ -1161,6 +1166,7 @@ impl<S: Socket> Server<S> {
                         CONTROL_MESSAGE => self.sealed(id, from.as_ref(), body, seats),
                         PAIR_MESSAGE => match self.relayed(id, body) {
                             Some((to, message)) => {
+                                #[cfg(target_os = "switch")]
                                 if let Some(dest) = body.first_chunk::<MEMBER_ID>() {
                                     let frame = &message[1 + MEMBER_ID..];
                                     if frame.get(5) == Some(&(PairKind::Stream as u8))
@@ -1206,7 +1212,7 @@ impl<S: Socket> Server<S> {
     /// Run after the host's own send batch. A withheld copy is a dropped game
     /// datagram; it cannot consume reliable space or displace a newer own send.
     #[inline(never)]
-    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    #[cfg(target_os = "switch")]
     pub(crate) fn chair_turn(&mut self, spare: bool, seats: &mut dyn Seats<S::Address>) -> bool {
         if !spare || self.retiring {
             self.chair.clear();

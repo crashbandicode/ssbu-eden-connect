@@ -1656,11 +1656,9 @@ impl Hub {
     #[inline(never)]
     fn reach(seats: &mut [Seat], coordinator: &mut consent::Coordinator, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
         let consent = coordinator.pool().consent();
-        let roster = coordinator.roster;
-        let mask = coordinator.collection_mask();
+        let included = coordinator.collection_members();
         let current = |seat: &Seat| {
-            !seat.retired && !seat.away && seat.consent == Some(consent)
-                && roster.members().binary_search(&seat.member).is_ok_and(|at| mask & (1 << at) != 0)
+            !seat.retired && !seat.away && seat.consent == Some(consent) && included(seat.member)
         };
         let (mut seated, mut count) = ([[0; MEMBER_ID]; LINKS], 0);
         for seat in seats.iter().filter(|seat| current(seat)) {

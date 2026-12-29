@@ -512,7 +512,13 @@ impl consent::Coordinator {
 
     /// Legacy volunteer collections reach every live member. With no volunteer,
     /// only members supporting room routing can contribute to the selection.
-    pub(crate) fn collection_mask(&self) -> u8 {
+    pub(crate) fn collection_members(&self) -> impl Fn(Id) -> bool + use<> {
+        let roster = self.roster;
+        let mask = self.collection_mask();
+        move |member| roster.members().binary_search(&member).is_ok_and(|at| mask & (1 << at) != 0)
+    }
+
+    fn collection_mask(&self) -> u8 {
         let consent = self.pool.consent();
         if self.roster.members().iter().any(|id| consent.allows(&self.roster, *id)) {
             return u8::MAX;

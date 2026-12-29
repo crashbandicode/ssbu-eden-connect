@@ -16,6 +16,7 @@ use eden_mainline_adapter::secure::{
     planned_handover::{Preparation, Retirement, PREPARE_MESSAGE_BYTES},
     reachability::{Collection, Reachability},
     relay::Standby,
+    Side,
 };
 
 type Sent = Arc<Mutex<Vec<(SocketAddrV4, Vec<u8>)>>>;
