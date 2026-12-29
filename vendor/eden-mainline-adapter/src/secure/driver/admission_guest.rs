@@ -1,5 +1,5 @@
-//! Guest admission through one nominated member.
-use std::{io, net::SocketAddrV4, sync::Arc};
+//! Guest admission through a nominated member.
+use std::{collections::VecDeque, io, net::SocketAddrV4, sync::Arc};
 
 use super::{
     super::{
@@ -14,7 +14,15 @@ use super::{
 use crate::Rendezvous;
 
 pub(super) struct Visit {
+    /// The member the handshake runs with: the one whose cookie answered (before that, the first nominated).
     pub peer: SocketAddrV4,
+    /// R1316 A / R1320: until a cookie answers, at most CANDIDATES (4) nominated members of the lookup in turn,
+    /// each with whether it had its try. Each Hello of the existing schedule goes to the front one, which then goes
+    /// to the back as tried without an answer.
+    peers: VecDeque<(SocketAddrV4, bool)>,
+    /// Members replaced after their try without an answer: not taken again in this visit (a repeated lookup
+    /// answer names them again).
+    replaced: Vec<SocketAddrV4>,
     pub epoch: u64,
     route: [u8; 16],
     cookie: Option<(u64, [u8; 8], [u8; EDRA_TAIL_BYTES])>,
@@ -46,12 +54,36 @@ impl Visit {
         let route = guest.nonce();
         Ok(Self {
             peer,
+            peers: VecDeque::from([(peer, false)]),
+            replaced: Vec::new(),
             epoch: keys.epoch(),
             route,
             cookie: None,
             guest,
             selected: false,
         })
+    }
+
+    /// Another nominated member from the lookup, taken into the rotation until a cookie answers: while fewer than
+    /// four are held it joins at the back; then it replaces the first one that already had its try without an
+    /// answer and goes first, and never an untried one.
+    pub(super) fn offer(&mut self, peer: SocketAddrV4) {
+        if self.cookie.is_some() || self.replaced.contains(&peer)
+            || self.peers.iter().any(|&(held, _)| held == peer)
+        {
+            return;
+        }
+        if self.peers.len() < super::CANDIDATES {
+            self.peers.push_back((peer, false));
+        } else if let Some(index) = self.peers.iter().position(|&(_, tried)| tried) {
+            if let Some((out, _)) = self.peers.remove(index) {
+                if self.replaced.len() == super::MAX_ROOM_PEERS {
+                    self.replaced.remove(0); // a creator nominates at most this many at once
+                }
+                self.replaced.push(out);
+            }
+            self.peers.push_front((peer, false));
+        }
     }
 
     pub(super) fn quiet_hello_schedule_ended(&self) -> bool {
@@ -75,17 +107,20 @@ impl Visit {
                 self.guest.select(now);
             }
         }
+        let route = self.route;
         let header = |kind, nomination, cookie| Header {
             kind,
-            route: self.route,
+            route,
             sequence: 0,
             nomination,
             cookie,
         };
+        let cookie_taken = self.cookie;
+        let (peer, peers) = (self.peer, &mut self.peers);
         let _ = self.guest.transmit(now, |packet| {
             let hello = Frame::parse(packet).is_some_and(|frame| frame.kind == Message::Hello);
             let zero = [0; EDRA_TAIL_BYTES];
-            let (header, tail) = match (hello, self.cookie.as_ref()) {
+            let (header, tail) = match (hello, cookie_taken.as_ref()) {
                 (true, None) => (header(Kind::Hello, 0, [0; 8]), &zero),
                 (true, Some((nomination, cookie, tail))) => {
                     (header(Kind::ReturnedHello, *nomination, *cookie), tail)
@@ -98,7 +133,17 @@ impl Visit {
             let mut wire = [0; PACKET_LEN + 64];
             let len = encode_datagram(header, packet, tail, &mut wire)
                 .ok_or(io::ErrorKind::InvalidData)?;
-            dht.send_raw(self.peer, &wire[..len])
+            // Before a cookie, the Hello goes to the next nominated member; the same send, no extra packet.
+            let rotating = hello && cookie_taken.is_none();
+            let to = if rotating { peers.front().map_or(peer, |&(next, _)| next) } else { peer };
+            dht.send_raw(to, &wire[..len])?;
+            if rotating {
+                if let Some(front) = peers.front_mut() {
+                    front.1 = true; // had its try; to the back until it answers
+                }
+                peers.rotate_left(1);
+            }
+            Ok(())
         });
     }
 
@@ -113,14 +158,24 @@ impl Visit {
         let Some(frame) = Datagram::decode(bytes) else {
             return Outcome::Pending;
         };
-        if source != self.peer || frame.header.route != self.route || self.expired(now) {
+        if frame.header.route != self.route || self.expired(now) {
             return Outcome::Pending;
         }
         if frame.header.kind == Kind::Cookie {
-            if self.cookie.is_none() && self.guest.waiting_for_challenge() && self.guest.sent_any()
+            // The first nominated member whose cookie answers becomes the visit's peer. A member replaced after its
+            // try had this visit's Hello too: its cookie can still be on its way when a later value takes its place,
+            // so it counts as well (the cookie carries this visit's route, checked above).
+            let asked = self.peers.iter().any(|&(held, _)| held == source) || self.replaced.contains(&source);
+            if self.cookie.is_none() && asked
+                && self.guest.waiting_for_challenge()
+                && self.guest.sent_any() && (source == self.peer || self.guest.retarget(source))
             {
+                self.peer = source;
                 self.cookie = Some((frame.header.nomination, frame.header.cookie, *frame.tail));
             }
+            return Outcome::Pending;
+        }
+        if source != self.peer {
             return Outcome::Pending;
         }
         let Some((nomination, _, _)) = self.cookie else {
@@ -211,9 +266,9 @@ impl super::SecureRendezvous {
             && (self.candidates.is_empty()
                 || now.saturating_sub(self.started) >= super::AUTH_RECOVERY_MS)
         {
-            if let Some((peer, epoch)) = self.admission_hint {
+            if let Some(&(peer, epoch)) = self.admission_hints.first() {
                 if let Some(keys) = self.keys_for(epoch, window) {
-                    let visit = Visit::new(
+                    let mut visit = Visit::new(
                         peer,
                         keys,
                         self.join_group,
@@ -221,11 +276,14 @@ impl super::SecureRendezvous {
                         entropy,
                         self.optional_offer(),
                     )?;
+                    for &(other, _) in self.admission_hints.iter().skip(1).filter(|(_, e)| *e == epoch) {
+                        visit.offer(other);
+                    }
                     self.admission_visit = Some(Box::new(visit));
                     self.admission_tried = true;
                     self.progress.peer_record_seen = true;
                 } else {
-                    self.admission_hint = None;
+                    self.admission_hints.retain(|&(_, e)| e != epoch);
                 }
             }
         }

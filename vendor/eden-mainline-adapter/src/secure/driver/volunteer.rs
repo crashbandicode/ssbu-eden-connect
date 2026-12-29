@@ -292,9 +292,7 @@ impl SecureRendezvous {
                     .map(|visit| visit.quiet_hello_schedule_ended()),
             )
             .chain(
-                self.admission_hint
-                    .filter(|_| !self.admission_tried)
-                    .map(|_| false),
+                (!self.admission_hints.is_empty() && !self.admission_tried).then_some(false),
             )
             .chain(self.queued.front().map(|_| false));
         let complete = outside.saw_silence && schedules.all(|done| done);

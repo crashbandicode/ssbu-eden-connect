@@ -427,7 +427,9 @@ pub struct SecureRendezvous {
     room_routing: bool,
     creator_links: bool,
     member_admission: bool,
-    admission_hint: Option<(SocketAddrV4, u64)>,
+    /// Nominated members from the member lookup before the visit: the first CANDIDATES (4) distinct filtered
+    /// values (R1316 A, R1320).
+    admission_hints: Vec<(SocketAddrV4, u64)>,
     admission_visit: Option<Box<admission_guest::Visit>>,
     admission_creator: Option<Box<super::admission_creator::CreatorAdmission>>,
     admission_tried: bool,
@@ -839,7 +841,7 @@ impl SecureRendezvous {
             room_routing: false,
             creator_links: false,
             member_admission: false,
-            admission_hint: None,
+            admission_hints: Vec::new(),
             admission_visit: None,
             admission_creator: None,
             admission_tried: false,
@@ -2517,7 +2519,7 @@ impl SecureRendezvous {
         }
         self.lan_solicit = None;
         self.admission_visit = None;
-        self.admission_hint = None;
+        self.admission_hints.clear();
         self.code = None;
         self.workspace = None;
         self.queued_derivation = None;
@@ -2756,11 +2758,22 @@ impl SecureRendezvous {
         let epoch = keys.epoch();
         let room_tag = keys.room_tag();
         if self.member_admission && self.host.is_none() && target == keys.member_admission_id() {
-            if !self.admission_tried && self.admission_hint.is_none() {
-                self.admission_hint = event.values.into_iter().find(|&value| {
-                    value != self.bound() && Some(value) != self.observed
-                        && (public(value) || self.bound().ip().is_loopback() && value.ip().is_loopback())
-                }).map(|value| (value, epoch));
+            // R1316 A: every nominated member of the answer, filtered as before, not only the first. Before the
+            // visit they are kept in answer order; a running visit takes them into its rotation until one answers.
+            let bound = self.bound();
+            let observed = self.observed;
+            for value in event.values.into_iter().filter(|&value| {
+                value != bound && Some(value) != observed
+                    && (public(value) || bound.ip().is_loopback() && value.ip().is_loopback())
+            }) {
+                if let Some(visit) = self.admission_visit.as_mut().filter(|visit| visit.epoch == epoch) {
+                    visit.offer(value);
+                } else if !self.admission_tried
+                    && self.admission_hints.len() < CANDIDATES
+                    && !self.admission_hints.contains(&(value, epoch))
+                {
+                    self.admission_hints.push((value, epoch));
+                }
             }
             return;
         }

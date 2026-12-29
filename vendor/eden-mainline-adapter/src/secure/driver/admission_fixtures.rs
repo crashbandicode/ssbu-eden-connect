@@ -277,7 +277,7 @@ fn carried_visit(case: CarriedCase) {
     let mut joiner = worker(Side::Guest, first_join, 0x53, true);
     assert!(joiner.enable_local_endpoint_reports());
     let guest_addr = joiner.bound();
-    joiner.admission_hint = Some((member_addr, EpochWindow::at(wall).current));
+    joiner.admission_hints = vec![(member_addr, EpochWindow::at(wall).current)];
     let mut received_kinds = Vec::new();
     let mut refused = false;
     let mut joined = None;
@@ -639,7 +639,7 @@ impl CarriedFixture {
     fn guest(&self, now: u64, code: [u8; 8], draw: u8) -> Box<SecureRendezvous> {
         let mut guest = worker_with_code(Side::Guest, now, draw, true, code);
         let epoch = EpochWindow::at(WALL + now / 1_000).current;
-        guest.admission_hint = Some((self.member.bound(), epoch));
+        guest.admission_hints = vec![(self.member.bound(), epoch)];
         guest
     }
 
@@ -686,6 +686,126 @@ impl CarriedFixture {
         }
         panic!("no carried attachment within the original Join window");
     }
+}
+
+/// R1316 A (rig self test st-m4-green): one DHT answer for the member lookup names two nominated members, one of
+/// them unreachable for the newcomer (a bound socket nobody reads). The newcomer must join through the other one,
+/// whichever comes first in the answer.
+fn two_nominated_members_in_one_answer(reachable_first: bool) {
+    let mut fixture = CarriedFixture::new();
+    let blocked = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let std::net::SocketAddr::V4(blocked) = blocked.local_addr().unwrap() else { unreachable!() };
+    let mut guest = worker_with_code(Side::Guest, NEXT_JOIN, 0x55, true, [b'1'; 8]);
+    turn(&mut guest, NEXT_JOIN, 0x55); // the first tick advertises and registers the member lookup
+    let live = fixture.member.bound();
+    let values = if reachable_first { vec![live, blocked] } else { vec![blocked, live] };
+    guest.offer_values(
+        RendezvousEvent {
+            target: Some(guest.current.member_admission_id().into()),
+            generation: guest.generation,
+            values,
+            ..RendezvousEvent::default()
+        },
+        NEXT_JOIN,
+    );
+    fixture.finish(&mut guest, NEXT_JOIN + 10, 0x55);
+}
+
+#[test]
+fn a_newcomer_joins_through_the_second_nominated_member_when_the_first_is_unreachable() {
+    two_nominated_members_in_one_answer(false);
+}
+
+#[test]
+fn a_newcomer_joins_through_the_first_nominated_member_when_the_second_is_unreachable() {
+    two_nominated_members_in_one_answer(true);
+}
+
+/// R1320: at most four distinct members per join. The answer names five, only the fifth reachable; the first four
+/// fill the visit, and the fifth takes the place of one that had its try without an answer when the lookup answers
+/// again (as its recovery traversal does), so the newcomer still joins within its one visit.
+#[test]
+fn a_newcomer_with_five_nominated_members_joins_through_the_fifth() {
+    let mut fixture = CarriedFixture::new();
+    let blocked: Vec<std::net::UdpSocket> = (0..4)
+        .map(|_| std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    let mut values: Vec<SocketAddrV4> = blocked
+        .iter()
+        .map(|socket| match socket.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            std::net::SocketAddr::V6(_) => unreachable!(),
+        })
+        .collect();
+    values.push(fixture.member.bound());
+    let mut guest = worker_with_code(Side::Guest, NEXT_JOIN, 0x56, true, [b'1'; 8]);
+    turn(&mut guest, NEXT_JOIN, 0x56);
+    let answer = |guest: &mut SecureRendezvous, now: u64| {
+        guest.offer_values(
+            RendezvousEvent {
+                target: Some(guest.current.member_admission_id().into()),
+                generation: guest.generation,
+                values: values.clone(),
+                ..RendezvousEvent::default()
+            },
+            now,
+        );
+    };
+    answer(&mut guest, NEXT_JOIN);
+    assert_eq!(guest.admission_hints.len(), 4, "the first four distinct values, the fifth left out");
+    for now in (NEXT_JOIN + 10..NEXT_JOIN + JOIN_WINDOW_MS).step_by(10) {
+        if (now - NEXT_JOIN).is_multiple_of(500) {
+            answer(&mut guest, now);
+        }
+        fixture.pump(&mut guest, now, 0x56);
+        if let Some(handoff) = guest.take_handoff() {
+            let attachment = fixture.creator.next_carried_attachment(now).unwrap();
+            let proof = handoff.authenticated.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+            assert!(fixture.creator.verify_carried_attach(
+                attachment.seat, now, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof),
+            ));
+            assert!(fixture.creator.commit_carried(attachment.seat, now));
+            return;
+        }
+    }
+    panic!("the fifth nominated member never carried the join");
+}
+
+/// a11f on a555387: four members held, the reachable one first; its Hello goes out, and a fifth value replaces it
+/// (it had its try) before its cookie is back. That cookie answers this visit's Hello and must make it the peer.
+#[test]
+fn a_member_replaced_while_its_cookie_is_on_the_way_still_carries_the_join() {
+    let mut fixture = CarriedFixture::new();
+    let blocked: Vec<std::net::UdpSocket> = (0..4)
+        .map(|_| std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    let blocked: Vec<SocketAddrV4> = blocked
+        .iter()
+        .map(|socket| match socket.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            std::net::SocketAddr::V6(_) => unreachable!(),
+        })
+        .collect();
+    let mut guest = worker_with_code(Side::Guest, NEXT_JOIN, 0x57, true, [b'1'; 8]);
+    turn(&mut guest, NEXT_JOIN, 0x57);
+    let answer = |guest: &mut SecureRendezvous, values: Vec<SocketAddrV4>, now: u64| {
+        guest.offer_values(
+            RendezvousEvent {
+                target: Some(guest.current.member_admission_id().into()),
+                generation: guest.generation,
+                values,
+                ..RendezvousEvent::default()
+            },
+            now,
+        );
+    };
+    let live = fixture.member.bound();
+    answer(&mut guest, vec![live, blocked[0], blocked[1], blocked[2]], NEXT_JOIN);
+    // The visit starts and its first Hello goes to the reachable member, which is then a tried member.
+    turn(&mut guest, NEXT_JOIN + 10, 0x57);
+    // Before the member has even read that Hello, a fifth value takes the place of the first tried member.
+    answer(&mut guest, vec![blocked[3]], NEXT_JOIN + 10);
+    fixture.finish(&mut guest, NEXT_JOIN + 20, 0x57);
 }
 
 #[test]
