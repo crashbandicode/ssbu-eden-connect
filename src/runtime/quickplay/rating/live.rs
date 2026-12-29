@@ -121,8 +121,16 @@ const TABLE_AT: usize = 0xc0;
 const HISTORY_AT: usize = 0xd30;
 const HISTORY_SIZE: usize = 0x1378 - HISTORY_AT;
 
-/// The native busy word: set by every DataStore job the owner starts (.1704eec, .1705b94)
-/// and cleared by its callback only after the callback's last write (.16ff524, .16ffe70, .16ffeb8).
+/// The native busy word: the id of the job the owner started last. The history loader stores it
+/// at .1705114 (.1704eec stores 0: the job could not start) and the append at .1705b94, each
+/// after its job is running; the history callbacks clear it only after their last write
+/// (.16ff524, .16ffe70, .16ffeb8).
+///
+/// It is ONE word for all of the owner's jobs (some 29 stores in .16fe000-.170d000) and no starter
+/// reads it first. It covers a late history callback only while no second owner job runs beside
+/// the history job: another job's callback clears the word too. The history jobs are not the
+/// job class `check_rating_jobs` looks for (+0x509e018 is set at .1704230 and .17046b4 only).
+/// Not closed here; see docs/DECISIONS.md.
 unsafe fn owner_idle(owner: usize) -> io::Result<()> {
     if owner == 0 {
         return Err(io::ErrorKind::InvalidData.into());
