@@ -250,45 +250,38 @@ fn creator_link_answers_only_the_room_addresses() {
         room.hub.own_recover(now, &mut noise, &mut |path, frame| { out.push(wire_of(path, frame)); true });
         out.into_iter().filter_map(|wire| match wire { Wire::Direct(to, frame) if frame.starts_with(b"EDMP") => Some((to, frame)), _ => None }).collect()
     }
-    let mut creator_probe = None;
+    // Which end initiates the proof depends on the pair's identities: collect both ends'.
+    let (mut to_creator, mut to_b) = (Vec::new(), Vec::new());
     for _ in 0..80 {
         for (to, frame) in passes(&mut room) {
             assert!(to == host || to == b_socket, "a creator link probes only the room addresses");
-            if to == b_socket { creator_probe.get_or_insert(frame); }
+            if to == host { to_creator.push(frame); } else { to_b.push(frame); }
         }
-        if creator_probe.is_some() { break; }
+        if !to_creator.is_empty() && !to_b.is_empty() { break; }
         room.now += PROBE_EVERY_MS;
     }
-    let creator_probe = creator_probe.expect("the creator probes B");
+    assert!(!to_creator.is_empty() || !to_b.is_empty(), "the pair probes its room addresses");
+    // Every probe either end sent, arriving from a stranger's address: neither end answers
+    // there or proves anything from it, on a route probe or a recovery probe alike.
     let now = room.now;
-    // The creator's probe from a stranger's address: B answers nothing and proves nothing.
-    assert!(room.members[B].pairs.inbox().offer(stranger, &creator_probe));
-    let mut sent = Vec::new();
-    while room.members[B].pairs.direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
-    assert!(sent.is_empty() && passes(&mut room).iter().all(|(to, _)| *to == host), "no answer to another source");
-    assert!(guest_link(&room, B).unwrap().route.is_none());
-    // From the room connection's address B answers, to that address only.
-    assert!(room.members[B].pairs.inbox().offer(host, &creator_probe));
-    let mut sent = Vec::new();
-    while room.members[B].pairs.direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
-    let mut answers: Vec<_> = sent.into_iter().filter_map(|wire| match wire { Wire::Direct(to, frame) if frame.starts_with(b"EDMP") => Some((to, frame)), _ => None }).collect();
-    if answers.is_empty() { answers = passes(&mut room).into_iter().filter(|(to, _)| *to == host).collect(); }
-    assert!(answers.iter().all(|(to, _)| *to == host));
-    let answer = answers.pop().expect("B answers the creator's probe").1;
-    // B's answer from a stranger's address: the creator takes nothing from it.
     let inbox = room.hub.own_inbox().expect("the creator's own links have an inbox");
     let mut sent = Vec::new();
-    inbox.offer(stranger, &answer);
+    for frame in &to_creator { inbox.offer(stranger, frame); }
     while room.hub.own_direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
-    assert!(sent.is_empty(), "no answer to another source");
-    assert!(own_link(&room, B).unwrap().route.is_none(), "nothing proved from another source");
-    // The same answer from B's observed room address is taken: the proof goes on there.
-    inbox.offer(b_socket, &answer);
-    while room.hub.own_direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
-    let taken = own_link(&room, B).unwrap().route == Some(b_socket)
-        || sent.iter().any(|wire| matches!(wire, Wire::Direct(to, _) if *to == b_socket))
-        || passes(&mut room).iter().any(|(to, _)| *to == b_socket);
-    assert!(taken, "the creator takes B's answer from its room address");
+    for frame in &to_b { room.members[B].pairs.inbox().offer(stranger, frame); }
+    while room.members[B].pairs.direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_some() {}
+    let later = passes(&mut room);
+    assert!(sent.iter().all(|wire| !matches!(wire, Wire::Direct(to, _) if *to == stranger)), "no answer to another source");
+    assert!(later.iter().all(|(to, _)| *to != stranger), "no answer to another source later");
+    assert!(own_link(&room, B).unwrap().route.is_none() && guest_link(&room, B).unwrap().route.is_none(), "nothing proved from another source");
+    // From the room addresses the same pair proves both ways, as usual.
+    for _ in 0..80 {
+        room.now += 50;
+        room.pass();
+        if direct_both_ways(guest_link(&room, B)) && direct_both_ways(own_link(&room, B)) { break; }
+    }
+    assert_eq!(own_link(&room, B).unwrap().route, Some(b_socket));
+    assert_eq!(guest_link(&room, B).unwrap().route, Some(host));
 }
 
 /// Contract section 4 step 9: a renewed room code changes no key of the creator pair.
