@@ -186,7 +186,7 @@ fn the_chairs_own_route_row_is_one_the_core_stores() {
 }
 
 #[test]
-fn room_routes_choose_the_chair_only_after_three_reports_and_return_to_direct_on_loss() {
+fn room_routes_choose_the_chair_only_after_three_reports_and_return_to_direct_when_it_heals() {
     // C is a published-build-style member (no room-routing capability).
     let mut room = Room::secure_with_routing(3, &[], (1 << B) | (1 << D));
     room.settle();
@@ -216,16 +216,22 @@ fn room_routes_choose_the_chair_only_after_three_reports_and_return_to_direct_on
     assert_eq!(counts(&room, B, D).via_sent, 1);
     assert_eq!(arrived(&room, C, &frame), 1);
 
-    // The detour degrades but both directions of the direct lane remain healthy.
-    for round in 1..=3 {
+    // The direct lane heals. Since core ff3c86f (Ruling 1266) the room transport's loss figure
+    // decides nothing (it counts late ACKs); a chair detour costed only by the room transport
+    // returns when the direct pair is as good as the detour again.
+    for round in 1..=6 {
         room.now = start + 4_000 + 2_000 * round;
         let now = room.now;
         super::release::coordinator_mut(&mut room).at(now);
-        route_sample(&mut room, B, D, 100, 0);
-        route_sample(&mut room, D, B, 100, 0);
-        room.hub.round_trips(&mut |_, _| RelayLegSample { srtt_ms: 20, rttvar_ms: 0, loss_basis_points: 130 });
+        route_sample(&mut room, B, D, 10, 0);
+        route_sample(&mut room, D, B, 10, 0);
+        room.hub.round_trips(&mut |_, _| RelayLegSample { srtt_ms: 20, rttvar_ms: 0, loss_basis_points: 0 });
         room.announce();
+        // A healthy return drains (Ruling 1250 Goal B): the chair stream stays for the drain.
+        if room.members[B].pairs.links.iter().all(|link| link.chair_stream.is_none() || link.chair_drain.is_some()) { break; }
     }
+    room.now += 1_000;
+    room.pass();
     assert!(room.members[B].pairs.links.iter().all(|link| link.chair_stream.is_none()));
     let frame = room.broadcast(B, b"direct recovered");
     room.stream(B, &frame);
