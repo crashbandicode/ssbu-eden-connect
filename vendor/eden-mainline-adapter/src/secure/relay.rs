@@ -1614,9 +1614,10 @@ impl RelayForwarder {
     fn install_room_carrier(&mut self, carrier: Box<RelayCarrier>) -> Option<[u8; 16]> {
         let scope = carrier.scope;
         let admission = self.admission.as_deref().filter(|active| active.occupied());
-        // The tunnel occupies one existing place. Its own guest may need the
-        // remaining place for gameplay when this is also the only proved relay.
-        // Both paths are charged to the same physical stream byte windows.
+        // While the tunnel is held, only its own guest's pairs may be granted.
+        // The tunnel takes none of the room-route places, so that guest's
+        // pathless pairs can all leave it. Every path is charged to the same
+        // physical stream byte windows.
         if admission.is_some_and(|active| {
             active.tunneled_member().is_none_or(|member| !scope.endpoints.contains(&member))
         }) {
@@ -1634,7 +1635,6 @@ impl RelayForwarder {
         // carrier limit forces a replacement, retire the earliest drain.
         let full = self.room_routes.iter().flatten().count()
             + usize::from(self.current.is_some())
-            + usize::from(admission.is_some())
             >= self.room_routes.len();
         let index = self.room_routes.iter().position(|slot| {
             slot.as_ref().is_some_and(|route| route.drain.is_some() && route.scope.endpoints == scope.endpoints)

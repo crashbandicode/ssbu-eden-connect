@@ -649,6 +649,46 @@ impl Carrier {
     }
 }
 
+#[cfg(test)]
+impl Carrier {
+    /// Fixture only: the visit after the creator granted its route, for the
+    /// forwarder's place tests. The carried-join fixtures prove the handshake.
+    pub(super) fn granted_for_fixture(
+        &mut self,
+        now: u64,
+        attach: [u8; 16],
+        guest: SocketAddrV4,
+        scope: Scope,
+        keys: [&[u8; 32]; 2],
+    ) -> bool {
+        let until = now + JOIN_WINDOW_MS;
+        let Some(mut tunnel) =
+            Tunnel::new(scope, [guest, self.creator], keys, (now, until), self.owner.clone())
+        else {
+            return false;
+        };
+        if !tunnel.attached(now) {
+            return false;
+        }
+        let hello = Context::fresh(1, [9; 16]);
+        self.visit = Some(Box::new(Visit {
+            nomination: 1,
+            route: [7; 16],
+            guest,
+            until,
+            hello,
+            context: hello,
+            cookie: [0; 8],
+            step: Step::Confirm,
+            last_guest: hello.packet(Message::Hello, &[1; 16]),
+            guest_sends: 1,
+            creator_sends: [0; 4],
+            tunnel: Some((attach, tunnel)),
+        }));
+        true
+    }
+}
+
 fn valid_source(source: SocketAddrV4) -> bool {
     let ip = source.ip();
     source.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && *ip != Ipv4Addr::BROADCAST
