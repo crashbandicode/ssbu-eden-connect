@@ -12,7 +12,7 @@ use super::admission_wire::{
     Datagram, Header, Kind, EDRA_BYTES_MAX, EDRA_HEADER_BYTES as OUTER_HEADER,
     EDRA_TAIL_BYTES as TAG,
 };
-use super::relay::{stream_wire_cost, Bytes, STREAM_FORWARD_LIMIT};
+use super::relay::{stream_wire_cost, Bytes, FORWARD_LIMIT, STREAM_FORWARD_LIMIT};
 use super::replay::Replay;
 
 pub(super) const DATAGRAM_MAX: usize = 1_024;
@@ -791,9 +791,24 @@ impl Carrier {
     pub(super) fn forward(
         &mut self,
         now: u64,
-        (source, input): (SocketAddrV4, &[u8]),
+        input: (SocketAddrV4, &[u8]),
         output: &mut [u8],
         windows: &mut [Bytes; 2],
+        submit: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
+    ) -> Option<usize> {
+        self.forward_with(now, input, output, (windows, None), submit)
+    }
+
+    /// `queued`: the member's queued allowance and the bytes its frames
+    /// already waiting will spend. A datagram that finds its direction's
+    /// stream window full may spend only what is left of that allowance
+    /// beyond them, so queued frames keep their bytes and their order.
+    pub(super) fn forward_with(
+        &mut self,
+        now: u64,
+        (source, input): (SocketAddrV4, &[u8]),
+        output: &mut [u8],
+        (windows, queued): (&mut [Bytes; 2], Option<(&mut Bytes, usize)>),
         submit: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> Option<usize> {
         let scope = self.scope;
@@ -809,8 +824,21 @@ impl Carrier {
         scope.inner_sequence(inner)?;
         // One forwarding opportunity for each authenticated incoming frame,
         // even if the shared allowance or transport declines the send.
+        let cost = stream_wire_cost(size);
         let mut budget = windows[side].clone();
-        if !budget.spend(now, stream_wire_cost(size), STREAM_FORWARD_LIMIT) {
+        let in_window = budget.spend(now, cost, STREAM_FORWARD_LIMIT);
+        let spill = if in_window {
+            None
+        } else {
+            queued.as_ref().and_then(|(bytes, waiting)| {
+                (**bytes).clone().spend(now, cost + *waiting, FORWARD_LIMIT).then(|| {
+                    let mut spent = (**bytes).clone();
+                    spent.spend(now, cost, FORWARD_LIMIT);
+                    spent
+                })
+            })
+        };
+        if !in_window && spill.is_none() {
             inner.zeroize();
             return None;
         }
@@ -818,7 +846,10 @@ impl Carrier {
         if !submit(endpoints[peer], wire) {
             return None;
         }
-        windows[side] = budget;
+        match (spill, queued) {
+            (Some(spent), Some((bytes, _))) => *bytes = spent,
+            _ => windows[side] = budget,
+        }
         if let Some(renewal) = &mut self.renewal {
             renewal.forwarded |= self.life.attached;
         }

@@ -64,11 +64,14 @@ impl RelayForwarder {
     ) -> Option<usize> {
         let carrier = self.admission.as_mut()?;
         (carrier.authorized(now, control) && carrier.active_route(now).is_some()).then_some(())?;
+        // A datagram that finds its stream window full may spend the queued
+        // allowance beyond what the queued frames will need.
+        let waiting = self.forwarding.waiting();
         carrier.forward(
             now,
             input,
             output,
-            &mut self.forwarding.stream.bytes,
+            (&mut self.forwarding.stream.bytes, Some((&mut self.forwarding.bytes, waiting))),
             send_udp,
         )
     }
