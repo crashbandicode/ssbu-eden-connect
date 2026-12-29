@@ -78,6 +78,46 @@ fn direct_is_comparable(direct: u32, legs: u32) -> bool {
     direct <= legs.saturating_add(FORWARDING_COST_MS).saturating_add(DIRECT_RETURN_MS)
 }
 
+/// What a path costs: with its jitter part (twice the variance), and the
+/// transit alone. `jitter_measured`: some sample of it carried a variance.
+#[derive(Clone, Copy)]
+struct Cost {
+    total: u32,
+    transit: u32,
+    jitter_measured: bool,
+}
+
+impl Cost {
+    fn leg(leg: super::RelayLegSample, receiver_delay_ms: u16) -> Option<Self> {
+        Some(Self {
+            total: leg.cost(receiver_delay_ms)?,
+            transit: leg.transit(receiver_delay_ms)?,
+            jitter_measured: leg.jitter_measured(),
+        })
+    }
+
+    /// The two ends' views of one leg: the slower of each.
+    fn slower(self, other: Self) -> Self {
+        Self {
+            total: self.total.max(other.total),
+            transit: self.transit.max(other.transit),
+            jitter_measured: self.jitter_measured || other.jitter_measured,
+        }
+    }
+
+    /// The direct path and a detour in milliseconds on one basis. Jitter
+    /// counts only when both were measured for it: a path whose jitter was
+    /// not measured is not jitter-free, so the other is not charged for its
+    /// own. The way in and the way back use the same rule.
+    fn against(self, detour: &RankedDetour) -> (u32, u32) {
+        if self.jitter_measured && detour.jitter_measured {
+            (self.total, detour.sum)
+        } else {
+            (self.transit, detour.transit)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LatencySample {
     Unknown,
@@ -196,6 +236,9 @@ fn pair_index(left: usize, right: usize) -> usize {
 struct RankedDetour {
     relay: MemberId,
     sum: u32,
+    /// Both legs without their jitter part, and whether both measured it.
+    transit: u32,
+    jitter_measured: bool,
     spare: u16,
     stamp: u64,
 }
@@ -365,8 +408,9 @@ impl AllocationPool {
                     None => {
                         unknown = relay_cost.is_none();
                         let relay_cost = relay_cost?;
+                        let (direct_ms, detour_ms) = direct_cost.against(&relay_cost);
                         let stamp = direct_stamp.min(
-                            direct_is_comparable(direct_cost, relay_cost.sum).then_some(relay_cost.stamp)?,
+                            direct_is_comparable(direct_ms, detour_ms).then_some(relay_cost.stamp)?,
                         );
                         healthy_return = true;
                         stamp
@@ -380,7 +424,8 @@ impl AllocationPool {
                     unknown = true;
                     return None;
                 };
-                (direct_loss || useful_detour(direct_cost, best.sum)).then_some((RelayRouteDecision {
+                let (direct_ms, detour_ms) = direct_cost.against(&best);
+                (direct_loss || useful_detour(direct_ms, detour_ms)).then_some((RelayRouteDecision {
                     action: ROUTE_REQUEST_DETOUR, endpoints, relay: best.relay, serial: 0,
                 }, direct_stamp.min(best.stamp)))
             }
@@ -442,12 +487,12 @@ impl AllocationPool {
         }
     }
 
-    fn direct_cost(&self, left: usize, right: usize, now: u64) -> Option<(u32, u64)> {
+    fn direct_cost(&self, left: usize, right: usize, now: u64) -> Option<(Cost, u64)> {
         let (left_stamp, left_row) = self.endpoint_row(left, now, super::feedback::ROUTE_ROW_LIFETIME_MS)?;
         let (right_stamp, right_row) = self.endpoint_row(right, now, super::feedback::ROUTE_ROW_LIFETIME_MS)?;
-        let a = left_row.legs[right].cost(right_row.mean_ack_delay_ms)?;
-        let b = right_row.legs[left].cost(left_row.mean_ack_delay_ms)?;
-        Some((a.max(b), left_stamp.min(right_stamp)))
+        let a = Cost::leg(left_row.legs[right], right_row.mean_ack_delay_ms)?;
+        let b = Cost::leg(right_row.legs[left], left_row.mean_ack_delay_ms)?;
+        Some((a.slower(b), left_stamp.min(right_stamp)))
     }
 
     fn leg_high_loss(&self, left: usize, right: usize, now: u64) -> bool {
@@ -489,23 +534,27 @@ impl AllocationPool {
         if self.detour_high_loss(left, right, index, now) {
             return None;
         }
-        let (sum, stamp) = if relay == self.roster.coordinator() {
+        let (first, second, stamp) = if relay == self.roster.coordinator() {
             // Prefer the same delay-normalised datagram cost used for
             // member carriers. Only a leg without a pair sample uses its
             // reliable room-transport RTT and variance.
             let cost = |peer: usize| {
                 self.direct_cost(peer, index, now)
-                    .or_else(|| row.legs[peer].cost(0).map(|cost| (cost, stamp)))
+                    .or_else(|| Cost::leg(row.legs[peer], 0).map(|cost| (cost, stamp)))
             };
             let (first, first_stamp) = cost(left)?;
             let (second, second_stamp) = cost(right)?;
-            (first + second, first_stamp.min(second_stamp))
+            (first, second, first_stamp.min(second_stamp))
         } else {
             let (first, first_stamp) = self.direct_cost(left, index, now)?;
             let (second, second_stamp) = self.direct_cost(right, index, now)?;
-            (first + second, stamp.min(first_stamp).min(second_stamp))
+            (first, second, stamp.min(first_stamp).min(second_stamp))
         };
-        Some(RankedDetour { relay, sum, spare: row.spare, stamp })
+        Some(RankedDetour {
+            relay, sum: first.total + second.total, transit: first.transit + second.transit,
+            jitter_measured: first.jitter_measured && second.jitter_measured,
+            spare: row.spare, stamp,
+        })
     }
 
     fn choose_detour(

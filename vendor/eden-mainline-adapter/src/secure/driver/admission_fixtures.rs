@@ -53,6 +53,16 @@ fn worker_with_code(
     }
 }
 
+#[test]
+fn enabling_member_lookup_reports_a_full_target_table() {
+    let mut guest = worker(Side::Guest, 0, 0x53, false);
+    let generation = guest.generation;
+    let last = (0..=u8::MAX)
+        .find(|value| !guest.dht.lookup([*value; 20], generation));
+    assert!(last.is_some());
+    assert!(!guest.enable_member_admission(true));
+    assert!(!guest.member_admission);
+}
 fn turn(worker: &mut SecureRendezvous, now: u64, draw: u8) {
     worker.clock.fixed = Some(now);
     worker

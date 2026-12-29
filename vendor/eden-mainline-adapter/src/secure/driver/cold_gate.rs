@@ -97,6 +97,7 @@ struct Network {
     foreign_challenges: u32,
     foreign_ready: u32,
     foreign_solicits: u32,
+    first_member_hello: Option<(usize, SocketAddrV4)>,
 }
 
 struct Replica {
@@ -306,6 +307,9 @@ impl DatagramSocket for Socket {
         if let Some(frame) = Frame::parse(bytes) {
             wire.sent[self.1][1] += 1;
             wire.private(self.1, to, bytes, frame.kind);
+        } else if let Some(frame) = super::super::admission_wire::Datagram::decode(bytes) {
+            assert_eq!(frame.header.kind, super::super::admission_wire::Kind::Hello);
+            wire.first_member_hello.get_or_insert((self.1, to));
         } else if bytes.starts_with(b"EDMC") {
             assert_eq!(bytes.len(), super::super::GRANT_BYTES);
             wire.sent[self.1][1] += 1;
@@ -400,10 +404,62 @@ fn network(shape: Shape, issuer_count: u8) -> (Arc<Mutex<Network>>, Vec<SocketAd
         foreign_challenges: 0,
         foreign_ready: 0,
         foreign_solicits: 0,
+        first_member_hello: None,
     }));
     (wire, seeds)
 }
 
+#[test]
+fn cold_guest_looks_up_current_member_nomination_when_enabled() {
+    for enable in [true, false] {
+        let began = Instant::now();
+        mainline::eden_set_test_time(Some(began));
+        let _restore = RestoreClock;
+        let (wire, seeds) = network(Shape::WanLanOff, 6);
+        let mut entropy = |out: &mut [u8]| {
+            out.fill(17);
+            Ok(())
+        };
+        let mut clock = WorkerClock::new(0);
+        clock.fixed = Some(0);
+        let dht = Rendezvous::with_lan(Socket(wire.clone(), 1), &seeds).unwrap();
+        let mut guest = SecureRendezvous::open(
+            dht, (Side::Guest, None), Some(RoomCode::parse([b'1'; 8]).unwrap()),
+            None, UTC, clock, &mut entropy,
+        ).unwrap();
+        guest.routing_start(RoutingStart::Cold, &[], UTC).unwrap();
+        assert!(guest.enable_member_admission(true));
+        if !enable {
+            assert!(guest.enable_member_admission(false));
+        }
+
+        let target = guest.current.member_admission_id();
+        let member = {
+            let mut wire = wire.lock().unwrap();
+            let member = wire.public_endpoint(2);
+            for seed in seeds {
+                wire.published.insert((seed, target), vec![Replica { endpoint: member, written: 0 }]);
+            }
+            member
+        };
+        for now in (0..JOIN_WINDOW_MS).step_by(STEP as usize) {
+            mainline::eden_set_test_time(Some(began + Duration::from_millis(now)));
+            wire.lock().unwrap().advance(now);
+            guest.clock.fixed = Some(now);
+            guest.tick(UTC + now / 1_000, now, &mut entropy).unwrap();
+            if wire.lock().unwrap().first_member_hello.is_some() {
+                break;
+            }
+        }
+        let wire = wire.lock().unwrap();
+        assert_eq!(
+            wire.first_member_hello,
+            enable.then_some((1, member)),
+            "a cold current-epoch DHT value must lead to the member Hello only when enabled",
+        );
+        assert_eq!(wire.issued.iter().any(|(_, seat, key)| *seat == 1 && *key == target), enable);
+    }
+}
 fn row(shape: Shape, persistent: bool) -> Sample {
     let began = Instant::now();
     mainline::eden_set_test_time(Some(began));

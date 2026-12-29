@@ -11,8 +11,21 @@ pub(in crate::secure) enum StreamCarrier {
     Relay,
 }
 
+/// The report slots one loss figure looks back over: as many as a decision
+/// needs qualifying reports.
+const LOSS_SLOTS: usize = 3;
+/// Sequences leave the replay window this far behind the newest. Fewer
+/// retirements than one window are not a loss sample: on a lane with a
+/// handful of frames one missing frame would be most of the figure.
+const LOSS_MIN_FRAMES: u64 = 64;
+
 /// Count only authenticated receives that have aged out of the existing
 /// replay window, and only within runs on one physical carrier.
+///
+/// The figure is the smaller of the newest slot's loss and the loss over the
+/// last `LOSS_SLOTS` slots. A few frames missing once are then below the
+/// ceiling on a lane at game rate, a burst counts for the one slot it fell
+/// in, and loss that goes on is reported in every slot.
 #[derive(Default)]
 pub(in crate::secure) struct ReceiveLoss {
     run: Option<(StreamCarrier, u64)>,
@@ -20,7 +33,13 @@ pub(in crate::secure) struct ReceiveLoss {
     ambiguous: bool,
     expected: u64,
     received: u64,
+    /// Expected and received of the last complete slots, newest first.
+    slots: [(u64, u64); LOSS_SLOTS],
     previous: Option<(u64, u16)>,
+}
+
+fn per_mille((expected, received): (u64, u64)) -> u16 {
+    ((u128::from(expected.saturating_sub(received)) * 1_000) / u128::from(expected.max(1))) as u16
 }
 
 impl ReceiveLoss {
@@ -33,13 +52,16 @@ impl ReceiveLoss {
             return;
         }
         if self.window != Some(slot) {
-            self.previous = self.window.and_then(|previous| {
-                (!self.ambiguous && self.expected > 0 && slot - previous == 1).then(|| {
-                    let missing = self.expected.saturating_sub(self.received);
-                    let per_mille = ((u128::from(missing) * 1_000) / u128::from(self.expected)) as u16;
-                    (slot, per_mille)
-                })
-            });
+            let complete = !self.ambiguous && self.window.is_some_and(|previous| slot - previous == 1);
+            if complete {
+                self.slots.rotate_right(1);
+                self.slots[0] = (self.expected, self.received);
+            } else {
+                self.slots = Default::default();
+            }
+            let total = self.slots.iter().fold((0, 0), |sum, slot| (sum.0 + slot.0, sum.1 + slot.1));
+            self.previous = (self.expected > 0 && total.0 >= LOSS_MIN_FRAMES)
+                .then(|| (slot, per_mille(self.slots[0]).min(per_mille(total))));
             self.window = Some(slot);
             self.expected = 0;
             self.received = 0;
@@ -52,6 +74,7 @@ impl ReceiveLoss {
         if current != carrier {
             self.run = Some((carrier, sequence));
             self.previous = None;
+            self.slots = Default::default();
             self.ambiguous = true;
             return;
         }
@@ -298,12 +321,55 @@ mod tests {
             record(1, 0);
             record(3, 0);
             if late { record(2, 1); }
-            for sequence in 4..=100 { record(sequence, 500); }
-            record(101, MIN_INTERVAL_MS);
+            for sequence in 4..=130 { record(sequence, 500); }
+            record(131, MIN_INTERVAL_MS);
             sample.direct_per_mille(MIN_INTERVAL_MS)
         };
         assert_eq!(run(true), Some(0));
-        assert_eq!(run(false), Some(27));
+        // One of the 66 frames that left the window.
+        assert_eq!(run(false), Some(15));
+    }
+
+    /// `rate` frames per slot for `slots` slots; `lost(slot, frame)` never arrives.
+    /// The figure reported in each slot after the first.
+    fn loss_figures(rate: u64, slots: u64, lost: impl Fn(u64, u64) -> bool) -> Vec<Option<u16>> {
+        use crate::secure::replay::Replay;
+
+        let mut replay = Replay::default();
+        let mut sample = ReceiveLoss::default();
+        let mut figures = Vec::new();
+        for slot in 0..slots {
+            for frame in 0..rate {
+                let now = slot * MIN_INTERVAL_MS + frame * MIN_INTERVAL_MS / rate;
+                let sequence = slot * rate + frame + 1;
+                if lost(slot, frame) { continue; }
+                sample.observe(&replay, StreamCarrier::Direct, sequence, now);
+                replay.commit(sequence);
+                if frame == 0 && slot != 0 { figures.push(sample.direct_per_mille(now)); }
+            }
+        }
+        figures
+    }
+
+    #[test]
+    fn a_few_missing_frames_are_not_high_loss_and_loss_that_goes_on_is() {
+        let high = |figure: &Option<u16>| figure.is_some_and(|loss| {
+            RelayLegSample { srtt_ms: 1, rttvar_ms: 0, loss_basis_points: loss * 10 }.high_loss()
+        });
+        // Two of about 120 ACK datagrams missing once, at game rate.
+        let once = loss_figures(120, 8, |slot, frame| slot == 3 && (frame == 40 || frame == 41));
+        assert!(once[2..].iter().all(Option::is_some) && !once.iter().any(high), "{once:?}");
+        // A lane with a handful of frames has no figure, with or without a missing one.
+        for missing in [false, true] {
+            let quiet = loss_figures(3, 60, |slot, frame| missing && slot % 2 == 1 && frame == 1);
+            assert!(quiet.iter().all(Option::is_none), "{quiet:?}");
+        }
+        // A burst is high in the one slot that reports it.
+        let burst = loss_figures(120, 8, |slot, frame| slot == 3 && frame < 12);
+        assert_eq!(burst.iter().filter(|figure| high(figure)).count(), 1, "{burst:?}");
+        // Three in a hundred, slot after slot: high in every report.
+        let steady = loss_figures(120, 8, |_, frame| frame % 33 == 7);
+        assert!(steady[1..].iter().all(high), "{steady:?}");
     }
 
     #[test]

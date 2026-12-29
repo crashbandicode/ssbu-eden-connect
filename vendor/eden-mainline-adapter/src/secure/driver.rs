@@ -1789,8 +1789,19 @@ impl SecureRendezvous {
     }
 
     /// Enable this optional handshake before the first worker tick.
+    /// False also reports that no spare discovery target fits on the guest.
     pub fn enable_member_admission(&mut self, enabled: bool) -> bool {
         if self.ticked { return false; }
+        if matches!(self.side, Side::Guest) && self.advertised && enabled != self.member_admission {
+            let target = self.current.member_admission_id();
+            if enabled {
+                if !self.dht.lookup(target, self.generation) {
+                    return false;
+                }
+            } else {
+                self.dht.0.stop_target(target.into(), self.generation);
+            }
+        }
         self.member_admission = enabled;
         if let Some(host) = &mut self.host {
             host.enable_member_admission(enabled);
