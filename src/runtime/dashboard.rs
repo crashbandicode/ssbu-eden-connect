@@ -321,7 +321,7 @@ unsafe fn paint_units<const N: usize>(p:*mut Pane,text:&str,focus:bool) -> bool 
 }
 
 unsafe fn hide_controls(root:*mut Pane) {
-    for &name in NAMES.iter().chain(LABELS.iter()).chain([ICON_NAME,c"ssc_qr",PANEL_DOT,MESSAGE_BG].iter()).chain(MESSAGE_PANES.iter()) {
+    for &name in NAMES.iter().chain(LABELS.iter()).chain([ICON_NAME,c"eden_form_status",c"ssc_qr",PANEL_DOT,MESSAGE_BG].iter()).chain(MESSAGE_PANES.iter()) {
         if let Some(pane)=find(root,name){show(pane,false);}
     }
 }
@@ -343,14 +343,14 @@ unsafe fn paint_dot(pane:*mut Pane, status:Option<model::Status>, focused:bool) 
     }
 }
 
-/// The message box's panes: its backing, then its lines from the top (the status line first).
+/// The message box's panes: its backing, then its lines from the top, each a plain pane (the
+/// sign-in's status pane carries no message line: smoke boot aa5df7d lost every first line there).
 const MESSAGE_BG:&CStr=c"eden_msg_bg";
-const MESSAGE_PANES:[&CStr;crate::dashboard_layout::MESSAGE_LINES]=[c"eden_form_status",c"eden_msg_1",c"eden_msg_2",c"eden_msg_3",c"eden_msg_4"];
+const MESSAGE_PANES:[&CStr;crate::dashboard_layout::MESSAGE_LINES]=[c"eden_msg_0",c"eden_msg_1",c"eden_msg_2",c"eden_msg_3",c"eden_msg_4"];
 
-/// Hides the message box's backing and the lines under the status line (the sign-in draws its own
-/// lines in the status line).
+/// Hides the message box: its backing and its lines.
 unsafe fn hide_message(root:*mut Pane) {
-    for &name in [MESSAGE_BG].iter().chain(MESSAGE_PANES[1..].iter()) {
+    for &name in [MESSAGE_BG].iter().chain(MESSAGE_PANES.iter()) {
         if let Some(pane)=find(root,name){show(pane,false);}
     }
 }
@@ -368,7 +368,7 @@ unsafe fn place(pane:*mut Pane, y:f32, h:f32, text:bool) {
 /// The message box under the rows (Ruling 1322): the room's line, else the page's message (on
 /// the volunteering row what volunteering means), else the page's idle text; wrapped inside the
 /// panel, in all the height under the page's last row.
-unsafe fn paint_status(root:*mut Pane, status:*mut Pane, nav:&Navigation, view:&model::View) {
+unsafe fn paint_status(root:*mut Pane, nav:&Navigation, view:&model::View) {
     let (page, index) = match nav.page { Page::Picker => (model::Page::Settings, nav.under), page => (page.menu().unwrap_or_default(), nav.index) };
     let rows = model::rows(page, view);
     let active = super::room_status::line();
@@ -403,8 +403,7 @@ unsafe fn paint_status(root:*mut Pane, status:*mut Pane, nav:&Navigation, view:&
         show(bg, layout.is_some());
     }
     for (i, &name) in MESSAGE_PANES.iter().enumerate() {
-        let pane = if i == 0 { Some(status) } else { find(root, name) };
-        let Some(pane) = pane else { continue };
+        let Some(pane) = find(root, name) else { continue };
         let line = layout.and(lines[i]);
         if let (Some((_, _, at)), Some(line)) = (layout, line) {
             place(pane, at[i], crate::dashboard_layout::STATUS_FONT.1 + 2.0, true);
@@ -451,7 +450,8 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             return draw_rows(root, nav, &labels, true);
         }
         menu_qr(status, "", 0);
-        if form { paint_status(root, status, nav, &view); } else { show(status, false); hide_message(root); }
+        show(status, false);
+        if form { paint_status(root, nav, &view); } else { hide_message(root); }
     }
     if !form {
         // The closed button: only the button, never the rows behind it (boot ssc032-int-sf1,

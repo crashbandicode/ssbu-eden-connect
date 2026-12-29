@@ -34,10 +34,11 @@ pub(crate) const MESSAGE_UNITS: usize = 256;
 /// has. A single pane with a 256-unit reserve (a5e5efd) was never drawn on the boot of
 /// ssc032-int-sf1, while the 96-unit status line of 573e615 was.
 const FORM_STATUS_SIZE:usize=LABEL_SIZE;
-/// The message box's lines: the status line (`eden_form_status`, also the sign-in's lines) and
-/// these four under it.
+/// The message box's lines, each its own plain pane. The status pane (`eden_form_status`) holds
+/// only a sign-in's lines: it is moved and restored by the sign-in, and as a message line its
+/// line went missing (smoke boot aa5df7d).
 pub(crate) const MESSAGE_LINES: usize = 5;
-const MESSAGE_NAMES: [&[u8]; MESSAGE_LINES - 1] = [b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4"];
+const MESSAGE_NAMES: [&[u8]; MESSAGE_LINES] = [b"eden_msg_0", b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4"];
 const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
 
@@ -583,7 +584,7 @@ mod qr_tests {
     #[test]
     fn the_panel_archive_has_room_for_its_qr_and_96_unit_lines() {
         const { assert!(CAPACITY == REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + BACKGROUND_SIZE
-            + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE + LABEL_SIZE * (MESSAGE_LINES - 1) + PICK_ADDED) };
+            + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE + LABEL_SIZE * MESSAGE_LINES + PICK_ADDED) };
         const { assert!((LABEL_SIZE - 168) / 2 == 96) };
         const { assert!(crate::signin_page::LINE_BYTES <= 96) };
         assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
