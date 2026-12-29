@@ -4903,6 +4903,14 @@ mod planned_fixtures;
 #[cfg(test)]
 mod admission_fixtures;
 
+/// Ruling 1267: the carried-join fixture for product host tests.
+#[cfg(any(test, all(
+    feature = "host-test-fixtures",
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+)))]
+pub mod admission_fixture;
+
 #[cfg(any(test, all(
     feature = "host-test-fixtures",
     debug_assertions,

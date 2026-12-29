@@ -52,6 +52,13 @@ pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostD
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub use driver::witness_fixture;
+/// Ruling 1267: one completed join through an admitted member, for product host tests.
+#[cfg(all(
+    feature = "host-test-fixtures",
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use driver::admission_fixture;
 pub use guest::Guest;
 pub use host::{Attachment, Authenticated, CarriedAttachment, ConfirmationReplay, Host};
 pub use keys::{
