@@ -162,6 +162,9 @@ pub const fn early_control_packets(seats: RoomSeats) -> usize {
 /// The largest frame two members exchange: 1,024 bytes of payload under the 40-byte EDMT v2
 /// header and a 16-byte tag (1,080 bytes; the payload limit is unchanged).
 pub const PAIR_FRAME_MAX: usize = 40 + 1_024 + 16;
+/// 0.3.2 admission: the ENet datagram size a join through a carrying member offers before
+/// CONNECT (the core's ADMISSION_DATAGRAM_MAX; checked where the adapter is built in).
+pub const ADMISSION_MTU: u16 = 1_024;
 
 /// The fixed sealed EDMI endpoint report after a code Join's empty token.
 pub(crate) const LOCAL_REPORT_BYTES: usize = 38;

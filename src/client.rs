@@ -279,8 +279,7 @@ impl<S: Socket> Client<S> {
     /// the tunnel's datagram size before CONNECT; the creator's other peers keep the stock size.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub fn by_code_tunneled(sock: S, addr: S::Address, nick: &str, prove: Prove, report: Option<Box<[u8]>>) -> Result<Self,&'static str> {
-        let mtu = u16::try_from(eden_mainline_adapter::secure::ADMISSION_DATAGRAM_MAX).map_err(|_| "transport_init")?;
-        Self::open_sized(sock, addr, Join::Proof(nick.into(), prove, report), Some(mtu))
+        Self::open_sized(sock, addr, Join::Proof(nick.into(), prove, report), Some(model::ADMISSION_MTU))
     }
     /// Returns to a room whose creator handed it over to the member at `addr`. `own` is the
     /// room address this guest keeps. The caller gives the client this guest's links, whose
@@ -800,6 +799,7 @@ impl<S: Socket> Client<S> {
         let prove = || -> Prove { Box::new(|_, _| None) };
         let tunneled = Client::by_code_tunneled(link(1), addr, "n", prove(), None).unwrap();
         assert_eq!(usize::from(tunneled.host.mtu()), eden_mainline_adapter::secure::ADMISSION_DATAGRAM_MAX);
+        assert_eq!(tunneled.host.mtu(), model::ADMISSION_MTU);
         let direct = Client::by_code_with_report(link(2), addr, "n", prove(), None).unwrap();
         assert_eq!(direct.host.mtu(), 1_392);
     }

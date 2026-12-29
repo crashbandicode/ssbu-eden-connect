@@ -104,6 +104,8 @@ const ROSTER_FRAME: usize = 8 + MEMBER_ID + 8 * MEMBER_ID + CONTROL_OVERHEAD;
 /// 0.3.2 admission (R1259 F): the largest control the creator seals for a carrying member, an
 /// admission flight (EDMI 23), on the wire. Replaced by the core's own maximum with its ABI.
 pub(crate) const ADMISSION_FRAME_MAX: usize = 196;
+const _: () = assert!(crate::model::ADMISSION_MTU as usize == eden_mainline_adapter::secure::ADMISSION_DATAGRAM_MAX);
+const _: () = assert!(ADMISSION_FRAME_MAX == eden_mainline_adapter::secure::ADMISSION_CONTROL_MAX);
 /// The largest control the creator seals for one member: a roster, or an admission flight.
 const CONTROL_FRAME: usize = if ADMISSION_FRAME_MAX > ROSTER_FRAME { ADMISSION_FRAME_MAX } else { ROSTER_FRAME };
 /// The largest pair frame.
