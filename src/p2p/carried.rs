@@ -365,6 +365,19 @@ mod tests {
         assert!(!seats.active(false));
     }
 
+    /// Review of Ruling 1333 C: under overload a game packet is dropped on most passes. The
+    /// trace line is written to the log file by the room worker, so drops must not write one
+    /// line a pass: the first drop is logged, then one line per 256, as for the throughput.
+    #[test]
+    fn dropped_game_packets_do_not_write_a_trace_line_each_pass() {
+        let (mut counts, mut was, mut lines) = (TunnelCounts::default(), TunnelCounts::default(), 0);
+        for _ in 0..600 {
+            counts.game_dropped += 1;
+            if counts.line("creator", &mut was).is_some() { lines += 1; }
+        }
+        assert_eq!(lines, 3, "the first drop, then one line per 256 of 600");
+    }
+
     /// Ruling 1285 D: a count-only line when a lost result was counted, none otherwise.
     #[test]
     fn lost_results_are_counted_in_one_line() {

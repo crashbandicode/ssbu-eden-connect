@@ -2688,6 +2688,22 @@ mod tests {
         assert_eq!(server.unseat(PeerID(4)), Some(b));
         assert_ne!(server.admit(PeerID(5), &asking("Asks", b)[1..]), Some(Ok(b)));
     }
+    /// Review of Ruling 1333 C: the host's Local Wireless messages (kind 6) are sent once and
+    /// never repeated, so no member's tunnel window is asked for them and none is dropped,
+    /// to one member or to all. Eden's room asks for proxy packets (kind 5) only.
+    #[test]
+    fn local_wireless_messages_never_ask_a_members_tunnel_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (mut server, client, _held) = voting(None, false);
+        let crate::client::State::Joined(guest) = client.state else { unreachable!() };
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        server.game_gate = Some(Box::new(move |_, _| { counter.fetch_add(1, Relaxed); false }));
+        assert!(server.send_room(&message(HOST_IP, guest.octets(), false)));
+        assert!(server.send_room(&message(HOST_IP, [255; 4], true)));
+        assert_eq!(asked.load(Relaxed), 0, "a Local Wireless message asked for game room");
+        assert_eq!(server.delivery.failures, 0);
+    }
     fn message(source: Ip, destination: Ip, broadcast: bool) -> [u8; 15] {
         let mut wire = [0u8; 15];
         wire[0] = 6;

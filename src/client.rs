@@ -997,4 +997,13 @@ impl<S: Socket> Client<S> {
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert!(game_admits(&mut None, &[5, 0, 0]), "no tunnel: nothing asked");
     }
+    /// Review of Ruling 1333 C: a Local Wireless message (kind 6: Connect, Sync, Disconnect,
+    /// Destroy) is sent once and the game never repeats it, so it is never asked and never
+    /// dropped. Eden asks for its proxy packets (kind 5) only.
+    #[test]
+    fn local_wireless_messages_never_ask_the_tunnels_game_room() {
+        let mut gate: Option<GameGate> = Some(Box::new(|_| false));
+        for kind in 0..=5u8 { assert!(game_admits(&mut gate, &[6, kind, 0]), "Local Wireless message {kind} was dropped"); }
+        assert!(!game_admits(&mut gate, &[5, 0, 0]));
+    }
 }

@@ -121,6 +121,23 @@ mod tests {
         assert!(!held.admit_game(190, 0));
     }
 
+    /// Review (Eden 264b94c2ba): ENet packs the room packets of one pass into one datagram, so
+    /// what is written is less than the estimates (one seal per packet). The difference must
+    /// not pile up: three 60 B packets a pass, 30 passes a second, write about 11.7 KB a window,
+    /// under half the game share, and none of them may be dropped in 30 s.
+    #[test]
+    fn packed_datagrams_under_half_the_share_lose_nothing() {
+        let mut budget = TunnelBudget::default();
+        for pass in 0..900u64 {
+            let now = pass * 33;
+            for _ in 0..3 { assert!(budget.admit_game(60, now), "dropped in pass {pass} with {} B in the window", budget.sum()); }
+            // One datagram: three reliable commands, one inner seal, one EDRA.
+            budget.sent(3 * (60 + 12) + 56 + 64, now);
+        }
+        assert_eq!(budget.counts.dropped, 0);
+        assert!((budget.counts.peak as usize) < GAME_SHARE / 2);
+    }
+
     /// The window rolls by 63 ms ticks over 17 of them: a tick's bytes leave the sum 17 ticks
     /// later, and a whole window without a send clears what was still pending.
     #[test]
