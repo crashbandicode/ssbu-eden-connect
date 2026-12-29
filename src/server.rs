@@ -4,6 +4,7 @@ use crate::{
     proxy::Route,
 };
 use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
+use eden_mainline_adapter::secure::{relay::RelayLegSample, wire_view::{self, FrameView, PairKind}};
 use crate::client::{ClientSocket, Leg};
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
@@ -154,8 +155,10 @@ pub trait Seats<A> {
     }
     /// A frame that the member with this identity sent the host on its sealed channel.
     fn heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
-    /// This host forwarded pair `frame` from the member `from` to the member `to`. The host
-    /// does not open it.
+    /// Authorize a sealed gameplay copy under the pair's current chair grant.
+    fn forward_chair(&mut self, _from: &[u8; MEMBER_ID], _to: &[u8; MEMBER_ID], _frame: &[u8], _submit: &mut dyn FnMut() -> bool) -> bool { false }
+
+    /// Observe a pair frame that the host forwarded without opening it.
     fn carried(&mut self, _from: &[u8; MEMBER_ID], _to: &[u8; MEMBER_ID], _frame: &[u8]) {}
     /// Only the old control can vote. Never fall back to current-member handling.
     fn departure_vote(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
@@ -281,6 +284,9 @@ pub struct Server<S: Socket> {
     retiring: bool,
     /// Frames between two members that a retiring room did not forward.
     unforwarded: u64,
+    // At most one receive batch. Each entry reuses the existing carried message
+    // allocation. The same pass drains these only after the host's own gameplay.
+    chair: Vec<([u8; MEMBER_ID], Vec<u8>)>,
     pub delivery: Delivery,
 }
 
@@ -545,6 +551,7 @@ impl<S: Socket> Server<S> {
             quarantine: Vec::new(),
             retiring: false,
             unforwarded: 0,
+            chair: Vec::new(),
             port, seats, access,
             members: vec![Member {
                 peer: None,
@@ -970,10 +977,18 @@ impl<S: Socket> Server<S> {
     /// Ruling 1007 4: the transport's round trip to the connected member at `address`, in
     /// milliseconds as ENet keeps it; 0 when there is none.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
-    pub fn round_trip(&mut self, address: &S::Address) -> u16 where S::Address: PartialEq {
-        self.host.peers_mut()
-            .find(|peer| peer.connected() && peer.address().as_ref() == Some(address))
-            .map_or(0, |peer| u16::try_from(peer.round_trip_time().as_millis()).unwrap_or(u16::MAX))
+    pub fn round_trip(&mut self, address: &S::Address, room_routing: bool) -> RelayLegSample where S::Address: PartialEq {
+        let Some(peer) = self.host.peers_mut().find(|peer| peer.connected() && peer.address().as_ref() == Some(address)) else {
+            return RelayLegSample::default();
+        };
+        let ms = |duration: Duration| u16::try_from(duration.as_millis()).unwrap_or(u16::MAX);
+        let srtt_ms = ms(peer.round_trip_time());
+        if !room_routing || srtt_ms == 0 { return RelayLegSample { srtt_ms, ..RelayLegSample::default() }; }
+        let loss = peer.packet_loss().min(rusty_enet::consts::PEER_PACKET_LOSS_SCALE);
+        // The shared report accepts per-mille resolution. Rounding up
+        // keeps a value just over the loss limit above it.
+        let loss_basis_points = ((loss * 1_000).div_ceil(rusty_enet::consts::PEER_PACKET_LOSS_SCALE) * 10) as u16;
+        RelayLegSample { srtt_ms, rttvar_ms: ms(peer.round_trip_time_variance()), loss_basis_points }
     }
     pub fn send_room(&mut self, w: &[u8]) -> bool {
         let sent = self.route(None, w).is_some();
@@ -1050,6 +1065,7 @@ impl<S: Socket> Server<S> {
         lost: &mut dyn FnMut(Ip),
         seats: &mut dyn Seats<S::Address>,
     ) -> Result<(), S::Error> {
+        self.chair.clear();
         self.expire(Instant::now());
         self.challenge_standing(seats);
         for _ in crate::closing::service_batch(&running) {
@@ -1145,6 +1161,15 @@ impl<S: Socket> Server<S> {
                         CONTROL_MESSAGE => self.sealed(id, from.as_ref(), body, seats),
                         PAIR_MESSAGE => match self.relayed(id, body) {
                             Some((to, message)) => {
+                                if let Some(dest) = body.first_chunk::<MEMBER_ID>() {
+                                    let frame = &message[1 + MEMBER_ID..];
+                                    if frame.get(5) == Some(&(PairKind::Stream as u8))
+                                        && matches!(wire_view::classify(frame), Some(FrameView::Pair(view)) if view.kind == PairKind::Stream)
+                                    {
+                                        self.chair.push((*dest, message));
+                                        continue;
+                                    }
+                                }
                                 // The two members number their frames, and neither hands on
                                 // what comes after a gap. A frame this host cannot queue
                                 // would stop their link for good, with both still in the
@@ -1178,6 +1203,26 @@ impl<S: Socket> Server<S> {
         }
         Ok(())
     }
+    /// Run after the host's own send batch. A withheld copy is a dropped game
+    /// datagram; it cannot consume reliable space or displace a newer own send.
+    #[inline(never)]
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn chair_turn(&mut self, spare: bool, seats: &mut dyn Seats<S::Address>) {
+        if !spare || self.retiring {
+            self.chair.clear();
+            return;
+        }
+        let Self { chair, host, budget, identities, .. } = self;
+        for (dest, message) in chair.drain(..) {
+            if !budget.half_holds(1, message.len()) { break; }
+            let Some(to) = identities.iter().find_map(|(peer, member)| (*member == dest).then_some(*peer)) else { continue; };
+            let Some((from, frame)) = message[1..].split_first_chunk::<MEMBER_ID>() else { continue; };
+            seats.forward_chair(from, &dest, frame, &mut || {
+                budget.packet(&message).is_some_and(|packet| host.peer_mut(to).send(0, &packet).is_ok())
+            });
+        }
+    }
+
     pub fn member_addresses(&self) -> impl Iterator<Item=S::Address> + '_ {
         self.members.iter().filter_map(|member| self.host.get_peer(member.peer?).and_then(|peer|peer.address()))
     }

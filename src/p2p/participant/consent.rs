@@ -39,6 +39,8 @@ pub(crate) struct Member {
     /// Identifies just the most recently sealed reachability response in the
     /// ordered outbox. The prefix includes this control's unique send sequence.
     reach: Option<[u8; CONTROL_OVERHEAD]>,
+    /// A nonempty room route report was last sealed for this roster.
+    pub(super) reported_legs: bool,
     /// Intents the sink took (for the trace and the tests).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) sent: u32,
@@ -104,11 +106,11 @@ impl Member {
 
     /// The room's roster changed: a snapshot belongs to one roster only. The intent said
     /// is kept by generation, so an On row is said again once under the new one.
-    pub(crate) fn roster(&mut self) { self.consent = None; }
+    pub(crate) fn roster(&mut self) { (self.consent, self.reported_legs) = (None, false); }
 
     /// The control this was said on is gone (left, or replaced by a new host's): nothing
     /// said on it counts any more.
-    pub(crate) fn clear(&mut self) { (self.said, self.consent, self.reach) = (None, None, None); }
+    pub(crate) fn clear(&mut self) { (self.said, self.consent, self.reach, self.reported_legs) = (None, None, None, false); }
 
     /// The coordinator's last snapshot for the current roster (step S5 reads it).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -157,7 +159,9 @@ impl Coordinator {
     /// The snapshot to tell the members: only once some member's intent changed it in this
     /// generation. The pool's first one (nobody consenting) tells a member nothing new: a
     /// member drops its snapshot with every roster.
-    pub(crate) fn snapshot(&self) -> Option<Consent> { self.changed.then(|| self.pool.consent()) }
+    pub(crate) fn snapshot(&self, room_routing: bool) -> Option<Consent> {
+        (self.changed || room_routing).then(|| self.pool.consent())
+    }
 
     /// The pool (step S6 allocates from it).
     #[cfg_attr(not(test), allow(dead_code))]

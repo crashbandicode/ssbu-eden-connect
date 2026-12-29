@@ -28,7 +28,7 @@ use eden_mainline_adapter::secure::{
     wire_view::MemberKind,
 };
 
-pub(crate) use forward::{Forward, Legs};
+pub(crate) use forward::{Forward, Legs, FORWARD_SLOTS};
 
 use crate::model::MEMBER_ID;
 use crate::p2p::pairs::{Inbox, Path};
@@ -39,9 +39,12 @@ pub(crate) type Id = [u8; MEMBER_ID];
 /// A grant's route nonce: bytes 8..24 of every EDMR envelope under that grant.
 pub(crate) type Nonce = [u8; 16];
 
-/// The grants one member can be an endpoint of at a time: the current one and a standby
-/// one during a hand-over (DESIGN F: "keep current and standby grants distinct").
-pub(crate) const NONCES: usize = 2;
+/// As a guest in an eight-seat Eden room this member can have six other guest
+/// pairs. A hand-over holds a separate standby path.
+pub(crate) const NONCES: usize = crate::model::RoomSeats::MAX.get() as usize - 1;
+pub(crate) const STANDBY: usize = 1;
+
+pub(crate) fn current_slots() -> impl Iterator<Item = usize> { (0..NONCES).filter(|&slot| slot != STANDBY) }
 
 /// At least double since the previous log, with a single final line at saturation.
 #[cfg(any(test, target_os = "switch"))]
@@ -102,7 +105,7 @@ pub(crate) trait Carrier {
 /// and the forwarder from the first time its relay setting is On (step S5). On the heap;
 /// `None` in `Pairs` and `Hub` until step S3 builds it.
 pub(crate) struct Participant {
-    /// Slot 0: the current grant; slot 1: a hand-over's standby grant (step S8).
+    /// The standby and all current routes have independent lifetimes.
     carriers: [Option<Box<ParticipantCarrier>>; NONCES],
     /// The room's relay consent as the host last told it: the snapshot the consent exchange
     /// (S3) opened, for the routes (S4) and the forwarder (S5).
@@ -119,7 +122,7 @@ pub(crate) struct Participant {
 
 impl Default for Participant {
     fn default() -> Self {
-        Self { carriers: [None, None], consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None, released: 0 }
+        Self { carriers: std::array::from_fn(|_| None), consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None, released: 0 }
     }
 }
 
@@ -163,8 +166,8 @@ impl Participant {
     /// endpoints. The inbox keeps a transit envelope only under one of these nonces and from
     /// one of that grant's own endpoints (Ruling 808). A routing hint only: the core still
     /// checks roster, consent, live legs, sender, hop, replay and window on every envelope.
-    pub(crate) fn forwarded(&self) -> [Option<(Nonce, [Id; 2])>; 2] {
-        self.forward.as_deref().map_or([None; 2], Forward::slots)
+    pub(crate) fn forwarded(&self) -> [Option<(Nonce, [Id; 2])>; FORWARD_SLOTS] {
+        self.forward.as_deref().map_or([None; FORWARD_SLOTS], Forward::slots)
     }
 
     /// How many players this member relays for (0 or 2): `Status::Relaying(N)`.
@@ -223,8 +226,18 @@ impl Participant {
     #[inline(never)]
     pub(crate) fn grant(&mut self, member: &Id, pair: &mut PairSession, control: &mut MemberControl, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
         let consent = self.consent;
-        let carrier = self.carriers[0].get_or_insert_with(Box::default);
+        let Some(slot) = self.grant_slot(member, control.room_routing()) else { return false };
+        let carrier = self.carriers[slot].get_or_insert_with(Box::default);
         carrier.grant(member, (pair, control), consent, material, now, entropy)
+    }
+
+    pub(crate) fn grant_slot(&self, member: &Id, room_routing: bool) -> Option<usize> {
+        if !room_routing { return Some(0); }
+        current_slots().find(|&slot| {
+            self.carriers[slot].as_deref().and_then(ParticipantCarrier::member) == Some(*member)
+        }).or_else(|| current_slots().find(|&slot| {
+            self.carriers[slot].as_deref().and_then(ParticipantCarrier::member).is_none()
+        }))
     }
 
     /// Step S8a: a hand-over's standby grant for the pair with `member`, under the signed
@@ -234,9 +247,9 @@ impl Participant {
     #[inline(never)]
     pub(crate) fn grant_standby(&mut self, member: &Id, pair: &mut PairSession, control: &mut MemberControl, grant: (&[u8], &Standby), now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
         let consent = self.consent;
-        let mut carrier = self.carriers[1].take().unwrap_or_default();
+        let mut carrier = self.carriers[STANDBY].take().unwrap_or_default();
         let held = carrier.standby(member, (pair, control), consent, grant, now, entropy);
-        if held || carrier.route().is_some() { self.carriers[1] = Some(carrier); }
+        if held || carrier.route().is_some() { self.carriers[STANDBY] = Some(carrier); }
         held
     }
 
@@ -270,22 +283,24 @@ impl Participant {
     /// The proved standby path (slot 1, step S8a) of the pair with `member`: a hand-over's leg
     /// may be made on it. Never an unproved or withdrawn one.
     pub(crate) fn standby_path(&self, member: &Id) -> Option<&relay::EndpointPath> {
-        let carrier = self.carriers[1].as_deref()?;
+        let carrier = self.carriers[STANDBY].as_deref()?;
         (carrier.route()?.0 == *member).then(|| carrier.proved_path()).flatten()
     }
 
     /// Abort, supersession or local expiry is enough. A release notice can be
     /// delayed behind other controls or never arrive.
     pub(crate) fn clear_standby(&mut self) {
-        self.carriers[1] = None;
+        self.carriers[STANDBY] = None;
         if let Some(forward) = self.forward.as_deref_mut() { forward.clear_standby(); }
     }
 
-    /// Only slot zero carries gameplay and delivery acknowledgements. Promotion
-    /// must move the verified route there before making it available to the pair.
+    /// A current route carries gameplay once it proves both ways.
     pub(crate) fn carrying(&self, member: &Id) -> Option<usize> {
-        let carrier = self.carriers[0].as_deref()?;
-        (carrier.proved() && carrier.route()?.0 == *member).then_some(0)
+        current_slots().find(|&slot| {
+            self.carriers[slot].as_deref().is_some_and(|carrier| {
+                carrier.proved() && carrier.route().is_some_and(|(far, _)| far == *member)
+            })
+        })
     }
 
     /// The slot whose route takes envelopes under the nonce of `datagram`.
@@ -326,7 +341,20 @@ impl Participant {
             if let Some(consent) = self.member.consent() { self.consented(consent); }
             return true;
         }
-        // Grant material that names this member as the relay (step S5).
+        // Try the negotiated room scope before the separate volunteer scope.
+        if control.room_routing() && frame.starts_with(&member_header(MemberKind::RelayGrant)) {
+            if let Some(forward) = self.forward.as_deref_mut() {
+                if forward.install_room(control, frame) { return true; }
+            } else if let Some(consent) = self.member.consent() {
+                let mut candidate = Forward::new(control.grant().member);
+                candidate.permit(false);
+                candidate.room_consent(consent);
+                if candidate.install_room(control, frame) {
+                    self.forward = Some(candidate);
+                    return true;
+                }
+            }
+        }
         self.forward.as_deref_mut().is_some_and(|forward| forward.install(control, frame))
     }
 
@@ -467,7 +495,9 @@ mod tests {
     #[test]
     fn a_participant_watches_its_carriers_nonces_and_forgets_them_on_invalidate() {
         let mut participant = Participant::holding([7; 16]);
-        assert_eq!(participant.nonces(), [[7; 16], [0; 16]]);
+        let mut nonces = [[0; 16]; NONCES];
+        nonces[0] = [7; 16];
+        assert_eq!(participant.nonces(), nonces);
         // A nonce without a route is no route's: the forwarder's (step S5).
         assert!(participant.addressed(&envelope_with([7; 16], 40)).is_none());
         assert!(participant.carrier(0).is_none() && participant.carrying(&[1; MEMBER_ID]).is_none());

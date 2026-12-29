@@ -80,6 +80,10 @@ impl ParticipantCarrier {
         self.path.as_deref().map(|path| (self.member, path.relay()))
     }
 
+    pub(crate) fn member(&self) -> Option<Id> { self.path.as_ref().map(|_| self.member) }
+
+    pub(crate) fn room_route(&self) -> bool { self.path.as_deref().is_some_and(EndpointPath::is_room_route) }
+
     pub(crate) fn proved(&self) -> bool { self.path.as_deref().is_some_and(EndpointPath::proved) }
 
     /// The route's path once proved and not withdrawn, for a hand-over's leg on it (step S8a).
@@ -116,7 +120,7 @@ impl ParticipantCarrier {
     pub(crate) fn promoted(&self) -> Option<u64> { self.promoted }
 
     pub(crate) fn withdraw(&mut self) {
-        *self = Self { path: self.path.take(), release_only: true, rejected: self.rejected, ..Self::default() };
+        *self = Self { member: self.member, path: self.path.take(), release_only: true, rejected: self.rejected, ..Self::default() };
     }
 
     /// The proof answer `open` left in the buffer, this long.

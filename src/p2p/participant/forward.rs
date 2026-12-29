@@ -1,8 +1,5 @@
-//! Participant relay, plan step S5: the forwarder on a consenting member (DESIGN F, Rulings
-//! 714/717/718, 797).
-//!
-//! A member whose relay setting is On and that holds a forwarding grant takes the relay
-//! envelopes its two endpoints send it, and sends each one on to the other endpoint. The
+//! A member with an admitted forwarding grant carries sealed envelopes between its
+//! two endpoints. Volunteer and automatic room routes share one forwarder. The
 //! vendored core (`secure::relay::RelayForwarder`) does every check: the grant, the room
 //! roster and consent, both legs live and proved, the sender is the endpoint it names, hop 1
 //! only (an envelope the core already forwarded is never taken again), the replay window, the
@@ -34,6 +31,8 @@ use crate::model::MEMBER_ID;
 use crate::p2p::pairs::Path;
 
 type Id = [u8; MEMBER_ID];
+pub(crate) const FORWARD_SLOTS: usize = 3;
+type Grant = ([u8; 16], [Id; 2]);
 
 /// Forwarded datagrams one worker pass sends at most, per grant (current, standby). The relay's
 /// own room work went first on that pass; the core's byte window bounds the rest.
@@ -55,6 +54,9 @@ pub(crate) struct Forward {
     consent: Option<Consent>,
     /// One forwarded envelope at a time, sealed for the other endpoint's leg.
     out: Box<[u8; MAX_FRAME]>,
+    // Two active carriers share the current queue. A shadow keeps its own role.
+    room_grants: [Option<[u8; 16]>; 2],
+    permitted: bool,
 }
 
 impl Forward {
@@ -63,11 +65,22 @@ impl Forward {
     pub(crate) fn new(local: Id) -> Box<Self> {
         let mut relay = RelayForwarder::new(local);
         relay.set_consent(true);
-        Box::new(Self { relay, consent: None, out: Box::new([0; MAX_FRAME]) })
+        Box::new(Self { relay, consent: None, out: Box::new([0; MAX_FRAME]), room_grants: [None; 2], permitted: true })
     }
 
     /// The member's own relay setting. Off clears the grants and every queued envelope at once.
-    pub(crate) fn permit(&mut self, on: bool) { self.relay.set_consent(on); }
+    pub(crate) fn permit(&mut self, on: bool) {
+        self.permitted = on;
+        self.relay.set_consent(on);
+    }
+
+    fn clear_legacy(&mut self, standby: bool) {
+        if standby { self.relay.clear_standby(); }
+        else {
+            self.relay.set_consent(false);
+            self.relay.set_consent(self.permitted);
+        }
+    }
 
     /// The room's consent snapshot, as the member opened it (step S3).
     pub(crate) fn room_consent(&mut self, consent: Consent) { self.consent = Some(consent); }
@@ -78,6 +91,29 @@ impl Forward {
     pub(crate) fn install(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         let Some(consent) = self.consent else { return false };
         self.relay.install(control, consent, frame).is_some()
+    }
+
+    /// A negotiated automatic grant does not require the volunteer setting.
+    pub(crate) fn install_room(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
+        let Some(consent) = self.consent else { return false };
+        let Some(slot) = self.room_grants.iter_mut().find(|held| {
+            held.is_none_or(|nonce| self.relay.room_grant_members(nonce).is_none())
+        }) else { return false };
+        let Some(nonce) = self.relay.install_room_grant(control, consent, frame) else { return false };
+        *slot = Some(nonce);
+        true
+    }
+
+    fn room_slots(&self) -> [Option<Grant>; 2] {
+        self.room_grants.map(|held| {
+            let nonce = held?;
+            Some((nonce, self.relay.room_grant_members(nonce)?))
+        })
+    }
+
+    fn room_for(&self, datagram: &[u8]) -> Option<Grant> {
+        let nonce = super::nonce_of(datagram)?;
+        self.room_slots().into_iter().flatten().find(|(held, _)| held[..] == *nonce)
     }
 
     /// Step S8a: a hand-over's standby grant naming this member as the relay, under the signed
@@ -92,12 +128,14 @@ impl Forward {
 
     /// The two members this one forwards for, current grant first; None while it holds none.
     pub(crate) fn members(&self) -> Option<[Id; 2]> {
-        self.relay.forwarding_members(false).or_else(|| self.relay.forwarding_members(true))
+        self.slots().into_iter().flatten().next().map(|(_, members)| members)
     }
 
     /// The installed grants, current then standby: the core's routing nonce and endpoints.
-    pub(crate) fn slots(&self) -> [Option<([u8; 16], [Id; 2])>; 2] {
-        [false, true].map(|standby| self.relay.grant_nonce(standby).zip(self.relay.forwarding_members(standby)))
+    pub(crate) fn slots(&self) -> [Option<Grant>; FORWARD_SLOTS] {
+        let legacy = |standby| self.relay.grant_nonce(standby).zip(self.relay.forwarding_members(standby));
+        let mut current = self.room_slots().into_iter().flatten();
+        [legacy(false).or_else(|| current.next()), legacy(true), current.next()]
     }
 
     /// How many players this member relays for: the status line's N (0 or 2).
@@ -109,18 +147,28 @@ impl Forward {
     pub(crate) fn release(&mut self, key: ReleaseKey) -> bool { self.relay.apply_release(key) }
 
     /// Clears every grant and queued envelope (this member leaves).
-    pub(crate) fn stop(&mut self) { self.relay.clear(); }
+    pub(crate) fn stop(&mut self) {
+        self.room_grants = [None; 2];
+        self.relay.clear();
+    }
 
     /// An envelope the inbox kept from one of the endpoints. Whether the core queued it; when
     /// not (another grant, an old one, replayed, second hop, queue full) the caller counts it.
     #[inline(never)]
     pub(crate) fn receive(&mut self, links: &mut dyn Legs, from: SocketAddrV4, datagram: &[u8]) -> bool {
         let (Some(consent), Some(roster)) = (self.consent, links.roster()) else { return false };
+        if let Some((nonce, members)) = self.room_for(datagram) {
+            let Some(legs) = links.legs(members) else {
+                self.relay.clear_room_grant(nonce);
+                return false;
+            };
+            return self.relay.receive_room((&roster, consent), legs, from, datagram);
+        }
         for standby in [false, true] {
             let Some(members) = self.relay.forwarding_members(standby) else { continue };
             // A leg that is no longer live and proved ends the grant, as the core would.
             let Some(legs) = links.legs(members) else {
-                self.relay.clear();
+                self.clear_legacy(standby);
                 return false;
             };
             if self.relay.receive((&roster, consent), legs, from, datagram, standby) { return true; }
@@ -135,10 +183,19 @@ impl Forward {
     #[inline(never)]
     pub(crate) fn forward_stream(&mut self, links: &mut dyn Legs, from: SocketAddrV4, datagram: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         let (Some(consent), Some(roster)) = (self.consent, links.roster()) else { return false };
+        if let Some((nonce, members)) = self.room_for(datagram) {
+            let Some(legs) = links.legs(members) else {
+                self.relay.clear_room_grant(nonce);
+                return false;
+            };
+            let Self { relay, out, .. } = self;
+            return relay.forward_room_stream((&roster, consent), legs, (from, datagram), now,
+                &mut out[..], |to, frame| send(Path::Via(to), frame)).is_some();
+        }
         let Some(members) = self.relay.forwarding_members(false) else { return false };
         // A leg that is no longer live and proved ends the grant, as the core would.
         let Some(legs) = links.legs(members) else {
-            self.relay.clear();
+            self.clear_legacy(false);
             return false;
         };
         let Self { relay, out, .. } = self;
@@ -160,13 +217,26 @@ impl Forward {
     pub(crate) fn turn(&mut self, links: &mut dyn Legs, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> usize {
         let roster = links.roster();
         let mut sent = 0;
+        for (nonce, members) in self.room_slots().into_iter().flatten() {
+            let state = roster.zip(self.consent);
+            if let (Some((roster, consent)), Some(legs)) = (state, links.legs(members)) {
+                for _ in sent..PER_PASS {
+                    if self.relay.dispatch_room(nonce, (&roster, consent), legs, now, &mut self.out[..],
+                        |to, frame| send(Path::Via(to), frame)).is_none() { break; }
+                    sent += 1;
+                }
+            } else {
+                self.relay.clear_room_grant(nonce);
+            }
+        }
         for standby in [false, true] {
             let Some(members) = self.relay.forwarding_members(standby) else { continue };
             let Some(consent) = self.consent else { continue };
-            for _ in 0..PER_PASS {
+            let remaining = if standby { PER_PASS } else { PER_PASS.saturating_sub(sent) };
+            for _ in 0..remaining {
                 let (Some(roster), Some(legs)) = (roster, links.legs(members)) else {
-                    self.relay.clear();
-                    return sent;
+                    self.clear_legacy(standby);
+                    break;
                 };
                 let Self { relay, out, .. } = &mut *self;
                 let forwarded = relay.dispatch((&roster, consent), legs, now, &mut out[..], standby, |to, frame| send(Path::Via(to), frame));

@@ -17,7 +17,7 @@
 
 use eden_mainline_adapter::secure::{
     member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES},
-    relay::{Consent, EndpointPath, Standby, RELAY_RELEASE_BYTES},
+    relay::{Consent, EndpointPath, RelayLegSample, Standby, RELAY_RELEASE_BYTES},
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     authority::{AuthorityRoster, Ballot, Lease, RosterTransition, Voter, VoterIdentity},
     certification::{CertificationMember, DepartureVote},
@@ -41,7 +41,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
-use crate::p2p::participant::{self, allocate::{self, RELAY_BIT}, consent, Carrier as _, Nonce, Opened, Participant, NONCES};
+use crate::p2p::participant::{self, allocate::{self, RELAY_BIT}, consent, Carrier as _, Nonce, Opened, Participant, FORWARD_SLOTS, NONCES, STANDBY};
 use crate::p2p::authority::{half_of, kind, prior, prior_of, same, without, Candidacy, Change, Elector, MESSAGE_MAX};
 use crate::p2p::addressing::Addressing;
 use crate::game_integration::RoomAddressing;
@@ -429,6 +429,8 @@ struct Seat {
     /// Ruling 1007 4: the room transport's round trip to this member, as ENet keeps it (0:
     /// no sample yet).
     rtt_ms: u16,
+    rtt_variance_ms: u16,
+    loss_basis_points: u16,
 }
 
 /// The host's side: one control channel per guest that joined the room.
@@ -639,7 +641,7 @@ impl Hub {
     pub(crate) fn seated_with_report(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>, local: Option<SocketAddrV4>) -> Option<Id> {
         if self.seats.len() == LINKS || self.seats.iter().any(|held| held.seat == seat) { return None; }
         let member = control.grant().member;
-        self.seats.push(Seat { seat, member, address, local, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, return_greeting: None, consent: None, rtt_ms: 0 });
+        self.seats.push(Seat { seat, member, address, local, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, return_greeting: None, consent: None, rtt_ms: 0, rtt_variance_ms: 0, loss_basis_points: 0 });
         Some(member)
     }
 
@@ -656,6 +658,20 @@ impl Hub {
             if let Some(transfer) = self.transfer.as_deref_mut() { Self::fell_back(transfer, from, to); }
         }
         if let Some(coordinator) = coordinator { coordinator.carried(from, to, kind); }
+    }
+
+    /// A pair's sealed STREAM copy. Both controls must still be current and the core
+    /// must accept the chair grant before the ordinary room transport sees this copy.
+    #[inline(never)]
+    pub(crate) fn forward_chair(&mut self, from: &Id, to: &Id, frame: &[u8], submit: &mut dyn FnMut() -> bool) -> bool {
+        if self.transfer.is_some() { return false; }
+        let Self { seats, participant, .. } = self;
+        let control = |member: &Id| seats.iter().find(|seat| {
+            &seat.member == member && !seat.retired && !seat.away && seat.control.room_routing()
+        }).map(|seat| &*seat.control);
+        let (Some(from), Some(to), Some(pool)) = (control(from), control(to),
+            participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut())) else { return false };
+        pool.forward_chair(from, to, frame, submit)
     }
 
     /// A frame a member sent the host on its sealed channel: its voting key, once. The
@@ -1528,8 +1544,12 @@ impl Hub {
     }
 
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-    pub(crate) fn round_trips(&mut self, rtt: &mut dyn FnMut(SocketAddrV4) -> u16) {
-        for seat in &mut self.seats { seat.rtt_ms = rtt(seat.address); }
+    pub(crate) fn round_trips(&mut self, sample: &mut dyn FnMut(SocketAddrV4, bool) -> RelayLegSample) {
+        for seat in &mut self.seats {
+            let sample = sample(seat.address, seat.control.room_routing());
+            (seat.rtt_ms, seat.rtt_variance_ms, seat.loss_basis_points) =
+                (sample.srtt_ms, sample.rttvar_ms, sample.loss_basis_points);
+        }
     }
 
     pub(crate) fn announce(&mut self, budget: &crate::reliable::Budget, generation: Option<u64>, own: Ipv4Addr, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Announced {
@@ -1604,22 +1624,24 @@ impl Hub {
         }
         // The room's relay consent, to every member told this roster, once per change. Like
         // every control message, on the room's reliable channel and its allowance.
-        if let Some(snapshot) = self.participant.as_deref().and_then(|party| party.coordinator.as_deref()?.snapshot()) {
-            for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away && seat.greeted == generation && seat.consent != Some(snapshot)) {
-                // Optional work comes after introductions. Preflight each charge before
-                // sealing: send_member disconnects on budget failure. The worker is the
-                // only producer, and the next pass rechecks the latest snapshot.
+        if let Some(coordinator) = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()) {
+            for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away && seat.greeted == generation) {
+                let Some(snapshot) = coordinator.snapshot(seat.control.room_routing()) else { continue };
+                if seat.consent == Some(snapshot) { continue; }
+                // Optional work comes after introductions and shares the existing budget.
                 if !budget.fits(1 + RELAY_CONSENT_BYTES) { break; }
-                // A control that seals no snapshot now (fenced, or its roster is not the
-                // live one) is not sent away for it: tried again on the next pass.
                 let Some(n) = seat.control.seal_relay_consent(snapshot, &mut message[1..]).filter(|n| *n == RELAY_CONSENT_BYTES) else { continue };
                 if send(&seat.member, Some(&message[..1 + n])) { seat.consent = Some(snapshot); } else { seat.retired = true; }
             }
-        }
-        // Participant relay (step S6): selection on the latest roster and consent, then each
-        // grant to its two endpoints and its relay, on their controls after the snapshot.
-        if let Some(coordinator) = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()) {
-            // The reachability collection a new stranded observation asked for (step S6c).
+            let snapshot = coordinator.pool().consent();
+            let eligible = |seat: &&Seat| !seat.retired && !seat.away && seat.consent == Some(snapshot) && seat.control.room_routing();
+            coordinator.room_capable(self.seats.iter().filter(eligible).map(|seat| seat.member));
+            coordinator.chair_legs(self.seats.iter().filter(eligible).map(|seat| {
+                (seat.member, RelayLegSample {
+                    srtt_ms: seat.rtt_ms, rttvar_ms: seat.rtt_variance_ms,
+                    loss_basis_points: seat.loss_basis_points,
+                })
+            }));
             Self::reach(&mut self.seats, coordinator, budget, entropy, send);
             done.grants = u8::try_from(Self::relay_grants(&mut self.seats, coordinator, budget, entropy, send)).unwrap_or(u8::MAX);
         }
@@ -1634,7 +1656,12 @@ impl Hub {
     #[inline(never)]
     fn reach(seats: &mut [Seat], coordinator: &mut consent::Coordinator, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
         let consent = coordinator.pool().consent();
-        let current = |seat: &Seat| !seat.retired && !seat.away && seat.consent == Some(consent);
+        let roster = coordinator.roster;
+        let mask = coordinator.collection_mask();
+        let current = |seat: &Seat| {
+            !seat.retired && !seat.away && seat.consent == Some(consent)
+                && roster.members().binary_search(&seat.member).is_ok_and(|at| mask & (1 << at) != 0)
+        };
         let (mut seated, mut count) = ([[0; MEMBER_ID]; LINKS], 0);
         for seat in seats.iter().filter(|seat| current(seat)) {
             seated[count] = seat.member;
@@ -1716,11 +1743,12 @@ struct Queue {
     forwarded: Forwarded,
     /// Source-only candidates. Shared HELD bound, always displaced by our own packets.
     transit: VecDeque<(SocketAddrV4, Box<[u8]>)>,
+    room_routing: bool,
     held: VecDeque<(SocketAddrV4, Box<[u8]>)>,
 }
 
 /// Per forwarding grant slot (current, standby): its nonce and its endpoints' proved addresses.
-type Forwarded = [Option<(Nonce, [Option<SocketAddrV4>; 2])>; 2];
+type Forwarded = [Option<(Nonce, [Option<SocketAddrV4>; 2])>; FORWARD_SLOTS];
 
 struct Shared {
     queue: Mutex<Queue>,
@@ -1741,7 +1769,7 @@ pub(crate) struct Inbox(Arc<Shared>);
 
 impl Inbox {
     fn new() -> Self {
-        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; 2], transit: VecDeque::new(), held: VecDeque::new() };
+        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; FORWARD_SLOTS], transit: VecDeque::new(), room_routing: false, held: VecDeque::new() };
         Self(Arc::new(Shared { queue: Mutex::new(queue), dropped: AtomicU32::new(0), busy: AtomicU32::new(0), full: AtomicU32::new(0) }))
     }
 
@@ -1763,7 +1791,7 @@ impl Inbox {
             }
             // Ruling 1006 C1: gameplay a volunteer carries goes on with the pass's own reads
             // (`direct`), not on the spare pass that serves the transit lane.
-            if datagram.get(6) == Some(&(FrameClass::Stream as u8)) {
+            if !queue.room_routing && datagram.get(6) == Some(&(FrameClass::Stream as u8)) {
                 queue.held.push_back((from, datagram.into()));
                 return true;
             }
@@ -1857,9 +1885,9 @@ impl Inbox {
         true
     }
 
-    fn watch(&self, pairs: [Id; LINKS], nonces: [Nonce; NONCES]) {
+    fn watch(&self, pairs: [Id; LINKS], nonces: [Nonce; NONCES], room_routing: bool) {
         if let Ok(mut queue) = self.0.queue.try_lock() {
-            (queue.pairs, queue.nonces) = (pairs, nonces);
+            (queue.pairs, queue.nonces, queue.room_routing) = (pairs, nonces, room_routing);
             let forwarded = queue.forwarded;
             queue.held.retain(|(_, datagram)| {
                 if participant::envelope(datagram) {
@@ -1924,6 +1952,7 @@ struct Link {
     /// The member's room address, from the host's map.
     address: Option<Ipv4Addr>,
     session: PairSession,
+    chair_stream: Option<Box<eden_mainline_adapter::secure::pair_session::ChairStream>>,
     /// One opaque hub offer can arrive before the last proof datagram. It grants
     /// nothing until the adapter opens it again on the proved route.
     early_offer: Option<[u8; PAIR_OVERHEAD + 16]>,
@@ -2222,7 +2251,7 @@ fn relay_lost(party: &mut Participant, slot: usize, pair: Option<&mut Link>, sen
     });
     // The standby owns no gameplay prefix or ACK. Losing its leg must
     // never rewind a packet already handed to the active carrier.
-    if slot != 0 { return; }
+    if slot == STANDBY { return; }
     if let Some(link) = pair {
         link.session.relay_lost();
         link.flush(send);
@@ -2255,7 +2284,7 @@ fn released_route(party: &mut Participant, slot: usize, pair: Option<&mut Link>,
     party.released = party.released.saturating_add(1);
     // A standby route (slot 1, step S8a) carries no gameplay before its promotion: only it
     // goes; the pair and its current route are not touched.
-    if slot != 0 {
+    if slot == STANDBY {
         if let Some(carrier) = party.carrier(slot) { carrier.invalidate(); }
         return;
     }
@@ -2282,6 +2311,7 @@ fn released_route(party: &mut Participant, slot: usize, pair: Option<&mut Link>,
 /// core's release rule takes the same promoted generation). A consent change drops it too.
 fn drop_routes(party: &mut Participant, links: &mut [Link], kept: Option<&Roster>, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
     for slot in 0..NONCES {
+        if kept.is_none() && party.carrier(slot).is_some_and(|carrier| carrier.room_route()) { continue; }
         if let Some((far, relay)) = party.carrier(slot).and_then(|carrier| carrier.route()) {
             let promoted = party.carrier(slot).and_then(|carrier| carrier.promoted());
             let carries_on = kept.is_some_and(|roster| {
@@ -2826,13 +2856,13 @@ impl Pairs {
         for (slot, link) in pairs.iter_mut().zip(&self.links) { *slot = link.session.identity().pair; }
         let nonces = self.participant.as_deref().map_or([[0; 16]; NONCES], Participant::nonces);
         Self::watch_forwarded(&self.inbox, &self.links, self.participant.as_deref());
-        self.inbox.watch(pairs, nonces);
+        self.inbox.watch(pairs, nonces, self.control.room_routing());
     }
 
     /// Each forwarding grant watches only its own endpoints. This never touches
     /// the local gameplay queue or changes which endpoint grants we hold.
     fn watch_forwarded(inbox: &Inbox, links: &[Link], party: Option<&Participant>) {
-        let slots = party.map_or([None; 2], Participant::forwarded);
+        let slots = party.map_or([None; FORWARD_SLOTS], Participant::forwarded);
         let address = |member: Id| links.iter().find(|link| link.member == member).and_then(|link| link.route);
         inbox.relay_from(slots.map(|slot| slot.map(|(nonce, members)| (nonce, members.map(&address)))));
     }
@@ -2864,6 +2894,7 @@ impl Pairs {
             // beneath it, whoever left (a relay that departed included). Only a route promoted
             // into exactly this roster by a verified hand-over carries on (step S8a).
             drop_routes(party, &mut self.links, Some(&roster), send);
+            for link in &mut self.links { link.chair_stream = None; }
             party.member.discard_reach(&mut self.outbox);
             party.member.roster();
             // The row was On before this member had any relay state: its forwarder (S5).
@@ -2957,6 +2988,11 @@ impl Pairs {
                 if frame.starts_with(participant::RELEASE) {
                     let key = (frame.len() == RELAY_RELEASE_BYTES).then(|| self.control.open_relay_release_notice(frame)).flatten();
                     if let Some(key) = key {
+                        for link in &mut self.links {
+                            if link.chair_stream.as_deref().is_some_and(|chair| chair.grant_nonce() == key.nonce()) {
+                                link.chair_stream = None;
+                            }
+                        }
                         if party.release_forwarding(key) { party.released = party.released.saturating_add(1); }
                         if let Some(slot) = party.released_slot(key) {
                             let far = party.carrier(slot).and_then(|carrier| carrier.route()).map(|(far, _)| far);
@@ -2967,21 +3003,37 @@ impl Pairs {
                     }
                     return Ok(());
                 }
-                // Grant material for one of this guest's pairs (step S4), else the rest.
-                let old = party.carrier(0).and_then(|c| Some((c.route()?.0, c.waiting.is_some(), c.clone_ack())));
+                // Room chair material and participant material authenticate separately.
+                // An open for a different recipient or role leaves the sequence alone.
                 let snapshot = party.member.consent();
-                let granted = self.links.iter_mut().any(|link| party.grant(&link.member, &mut link.session, &mut self.control, frame, now, entropy));
-                if granted {
-                    // Replacement is atomic only after the new material authenticates.
-                    if let Some((link, pending, ack)) = old.and_then(|(far, pending, ack)| {
-                        self.links.iter_mut().find(|link| link.member == far).map(|link| (link, pending, ack))
-                    }) {
-                        if pending {
-                            link.session.relay_lost();
-                            link.flush(send);
+                let mut granted = false;
+                if frame.starts_with(&participant::member_header(wire_view::MemberKind::RelayGrant)) {
+                    let room_routing = self.control.room_routing();
+                    for link in &mut self.links {
+                        if room_routing {
+                            if let Some(chair) = link.session.open_chair_grant(&mut self.control, party.consent(), frame) {
+                                link.chair_stream = Some(chair);
+                                granted = true;
+                                break;
+                            }
                         }
-                        if let Some((n, bytes)) = ack { send(Path::Hub(&link.member), &bytes[..n]); }
+                        let old = party.grant_slot(&link.member, room_routing).and_then(|slot| party.carrier(slot))
+                            .and_then(|c| Some((c.route()?.0, c.waiting.is_some(), c.clone_ack())));
+                        if party.grant(&link.member, &mut link.session, &mut self.control, frame, now, entropy) {
+                            if room_routing { link.chair_stream = None; }
+                            // Flush an old carrier only after its replacement authenticated.
+                            if let Some((far, pending, ack)) = old {
+                                if let Some(old) = self.links.iter_mut().find(|link| link.member == far) {
+                                    if pending { old.session.relay_lost(); old.flush(send); }
+                                    if let Some((n, bytes)) = ack { send(Path::Hub(&old.member), &bytes[..n]); }
+                                }
+                            }
+                            granted = true;
+                            break;
+                        }
                     }
+                }
+                if granted {
                     self.watch();
                 } else if party.control(&mut self.control, frame) {
                     if party.member.consent() != snapshot {
@@ -3012,7 +3064,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default() });
+            self.links.push(Link { member, address, session, chair_stream: None, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default() });
         }
         self.watch();
         Ok(())
@@ -3763,8 +3815,17 @@ impl Pairs {
     pub(crate) fn relayed(&mut self, body: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
         let (member, sealed) = body.split_first_chunk::<MEMBER_ID>()?;
         let own = self.own();
-        let Self { links, frame, packet, mail, .. } = self;
+        let Self { links, frame, packet, mail, control, .. } = self;
         let link = links.iter_mut().find(|link| link.member == *member)?;
+        if control.room_routing() && matches!(wire_view::classify(sealed),
+            Some(FrameView::Pair(view)) if view.kind == PairKind::Stream)
+        {
+            let n = link.chair_stream.as_deref_mut()?.open(&mut link.session, control, sealed, now, &mut packet[..])?;
+            if n == 0 { return None; }
+            let n = link.streamed(sealed, &packet[..], n, own)?;
+            bump(&mut link.stream.counts.via_received);
+            return Some(&packet[..n]);
+        }
         let Some(opened) = link.session.open(Transport::Hub, sealed, &mut packet[..]) else {
             // EDMT v2 Offer (two u64s). These public fields only select what to
             // retain for this link. Proof and acceptance both stay in the adapter. A link
@@ -3939,7 +4000,9 @@ impl Pairs {
             bump(&mut link.trace.counts.window_streamed);
             #[cfg(feature = "test-block-direct")]
             if link.blocked(peer) { return Some(true); }
-            link.send_direct(to, &frame[..n], send);
+            if link.send_direct(to, &frame[..n], send) && self.control.room_routing() {
+                link.session.note_route_stream_dispatch(&frame[..n], now);
+            }
             return Some(true);
         }
         if link.session.send_blocked() && !link.fall_back(&mut frame[..], send) { return Some(false); }
@@ -3978,7 +4041,11 @@ impl Pairs {
         let changing = |s: &Succession| s.retired && !(s.followed() && s.following == Some(creator));
         if self.succession.as_deref().is_some_and(changing) { return None; }
         if !roster.members().iter().all(|member| address_of(&self.map, member).is_some()) { return None; }
-        self.links.iter().any(|link| link.direct && !link.ended && link.member != creator && roster.members().contains(&link.member)).then_some(roster)
+        self.links.iter().any(|link| {
+            let on_route = (link.direct && !link.ended) || self.control.room_routing()
+                && self.participant.as_deref().and_then(|party| party.carrying(&link.member)).is_some();
+            on_route && link.member != creator && roster.members().contains(&link.member)
+        }).then_some(roster)
     }
 
     /// Ruling 1002 C1: this guest's own game broadcast as one addressed copy per other member
@@ -4007,7 +4074,8 @@ impl Pairs {
         let (me, creator) = (self.member(), roster.coordinator());
         // Ruling 1006 A2: a volunteer carries only outside a hand-over and a leave (the fence).
         let fenced = self.handing_over() || self.leaving;
-        let Self { links, map, frame, packet, stream, participant: party, .. } = self;
+        let Self { links, map, frame, packet, stream, participant: party, control, .. } = self;
+        let room_routing = control.room_routing();
         for member in roster.members().iter().filter(|member| **member != me) {
             // `copies` checked the map and the packet; neither fails here.
             let (Some(address), Some(copy)) = (address_of(map, member), packet.get_mut(..wire.len())) else { return Some(false) };
@@ -4018,6 +4086,22 @@ impl Pairs {
                 bump(&mut stream.counts.hub);
                 continue;
             };
+            if room_routing && !fenced {
+                let link = &mut links[index];
+                let carried = link.chair_stream.as_deref_mut()
+                    .filter(|chair| !chair.stalled(now))
+                    .and_then(|chair| chair.seal(&mut link.session, control, copy, now, &mut frame[..]));
+                if let Some(n) = carried {
+                    bump(&mut link.stream.counts.sent);
+                    bump(&mut link.stream.counts.via_sent);
+                    send(Path::Hub(member), &frame[..n]);
+                    continue;
+                }
+                if party.as_deref_mut().is_some_and(|party| {
+                    party.carrying(member).and_then(|slot| party.carrier(slot)).is_some_and(|c| c.room_route())
+                        && Self::via_stream(party, &roster, links, member, copy, now, send)
+                }) { continue; }
+            }
             let link = &mut links[index];
             if link.direct && !link.ended {
                 if let Some((to, n)) = link.session.seal_stream(copy, &mut frame[..], now) {
@@ -4025,7 +4109,9 @@ impl Pairs {
                     // Test seats only: the dropped pair's copy is lost like a dropped datagram.
                     #[cfg(feature = "test-block-direct")]
                     if link.blocked(peer) { continue; }
-                    link.send_direct(to, &frame[..n], send);
+                    if link.send_direct(to, &frame[..n], send) && room_routing {
+                        link.session.note_route_stream_dispatch(&frame[..n], now);
+                    }
                     continue;
                 }
             }
@@ -4059,13 +4145,15 @@ impl Pairs {
     /// it, after the pass's sends (the core spaces it and sends the hold's probes).
     fn via_stream_ack(party: &mut Participant, roster: Option<Roster>, links: &mut [Link], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         let (consent, Some(roster)) = (party.consent(), roster) else { return };
-        let Some(carrier) = party.carrier(0) else { return };
-        let Some((far, relay)) = carrier.route() else { return };
-        let Some((pair, leg)) = ends(links, &far, &relay) else { return };
-        pair.stream.counts.via_budget = u32::try_from(carrier.stream_budget_dropped()).unwrap_or(u32::MAX);
-        let Some((to, wire)) = carrier.stream_ack((&mut pair.session, &mut leg.session), (&roster, consent), now) else { return };
-        bump(&mut pair.stream.counts.acks);
-        if leg.permits(to, false) { send(Path::Via(to), wire); }
+        for slot in participant::current_slots() {
+            let Some(carrier) = party.carrier(slot) else { continue };
+            let Some((far, relay)) = carrier.route() else { continue };
+            let Some((pair, leg)) = ends(links, &far, &relay) else { continue };
+            pair.stream.counts.via_budget = u32::try_from(carrier.stream_budget_dropped()).unwrap_or(u32::MAX);
+            let Some((to, wire)) = carrier.stream_ack((&mut pair.session, &mut leg.session), (&roster, consent), now) else { continue };
+            bump(&mut pair.stream.counts.acks);
+            if leg.permits(to, false) { send(Path::Via(to), wire); }
+        }
     }
 
     /// A room packet for the link at `index`, on the host path: sealed once and kept by the
@@ -4099,7 +4187,8 @@ impl Pairs {
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
         let roster = self.roster;
-        let Self { links, frame, participant: party, .. } = self;
+        let Self { links, frame, participant: party, control, .. } = self;
+        let room_routing = control.room_routing();
         for link in links.iter_mut() {
             if !quiet && !link.ended && now >= link.probe_at && (link.candidates.iter().any(Option::is_some) || link.local.as_ref().is_some_and(|hint| hint.permits(hint.endpoint, false))) {
                 if let Some(probe) = link.session.probe(now) {
@@ -4152,7 +4241,21 @@ impl Pairs {
             // holds for it as for the ACK wait below: a hand-over's leg is not revoked.
             if let Some((to, n)) = link.session.stream_ack(&mut frame[..], now) {
                 bump(&mut link.stream.counts.acks);
-                link.send_direct(to, &frame[..n], send);
+                if link.send_direct(to, &frame[..n], send) && room_routing {
+                    link.session.note_route_stream_dispatch(&frame[..n], now);
+                }
+            }
+            if let Some(chair) = link.chair_stream.as_deref_mut() {
+                if chair.stalled(now) || !link.direct || link.ended {
+                    if self.outbox.is_empty() {
+                        if let Some(n) = chair.seal_release(control, now, &mut frame[..]) {
+                            if !send(Path::Host, &frame[..n]) { self.outbox.push_back(frame[..n].into()); }
+                            link.chair_stream = None;
+                        }
+                    }
+                } else if let Some(n) = chair.seal(&mut link.session, control, &[], now, &mut frame[..]) {
+                    send(Path::Hub(&link.member), &frame[..n]);
+                }
             }
             let draining = || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member));
             if !link.ended && link.session.stream_stalled(now) && !draining() {
@@ -4219,8 +4322,15 @@ impl Pairs {
         // The route report the core says is due (step S6): only the core's frozen leg RTT of
         // each pair, nothing measured here. Nothing in an all-Off room.
         if let Some(roster) = roster.as_ref() {
-            let mut legs = links.iter().map(|link| (link.member, link.session.relay_leg_rtt_ms()));
-            if let Some(n) = allocate::report(control, roster, party.member.consent(), &mut legs, *relay_on, fence, now, &mut frame[..]) {
+            let snapshot = party.member.consent();
+            let reported = if control.room_routing() {
+                let mut legs = links.iter().map(|link| (link.member, link.session.relay_stream_sample(now)));
+                allocate::room_report(control, roster, snapshot, &mut legs, &mut party.member, fence, now, &mut frame[..])
+            } else {
+                let mut legs = links.iter().map(|link| (link.member, link.session.relay_leg_rtt_ms()));
+                allocate::report(control, roster, snapshot, &mut legs, *relay_on, fence, now, &mut frame[..])
+            };
+            if let Some(n) = reported {
                 // The core marks the measurement reported at seal time. Keep
                 // exactly this head on backpressure; unchanged rows never reseal.
                 if !send(Path::Host, &frame[..n]) { outbox.push_back(frame[..n].into()); }
@@ -4324,7 +4434,8 @@ impl Pairs {
         let Some(direct) = links.iter().find(|link| link.member == far).map(|pair| !pair.ended && pair.direct && pair.inbound) else { return false };
         // The same leg check as the route's own turn.
         let leg = links.iter_mut().find(|link| link.member == relay).is_some_and(|leg| leg.session.relay_leg().is_some());
-        if !direct && leg { return false; }
+        let room = party.carrier(slot).is_some_and(|carrier| carrier.room_route());
+        if leg && (!direct || room) { return false; }
         let Some(n) = party.carrier(slot).and_then(|carrier| carrier.seal_release(control, now, scratch)) else { return false };
         if !send(Path::Host, &scratch[..n]) { outbox.push_back(scratch[..n].into()); }
         released_route(party, slot, links.iter_mut().find(|link| link.member == far), send);
@@ -4350,17 +4461,17 @@ impl Pairs {
             // holds both grants' envelopes in one queue, so a proof every pass from both ends
             // (and the answers to each) fills it and the carrying route's gameplay finds no
             // room. Its proof keeps the pair's own route-probe cadence instead.
-            if slot != 0 && now < pair.probe_at { return; }
+            if slot == STANDBY && now < pair.probe_at { return; }
             let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
             if let Some((to, wire)) = carrier.prove(ends, now) {
                 if leg.permits(to, false) { send(Path::Via(to), wire); }
-                if slot != 0 { pair.probe_at = now + PROBE_EVERY_MS; }
+                if slot == STANDBY { pair.probe_at = now + PROBE_EVERY_MS; }
             }
             return;
         }
         // A proved standby is for shadow traffic, never a second copy of
         // the active pair's delivery machinery.
-        if slot != 0 { return; }
+        if slot == STANDBY { return; }
         if !pair.on_host() || !pair.session.awaiting_delivery() {
             // Frames handed to the relay and not yet acknowledged stay the pair's oldest: a
             // pair that leaves the host path with them must resend them on its next fallback,
@@ -4402,7 +4513,7 @@ impl Pairs {
         // unpromoted standby); handed on like a stream copy that came straight. Its receipt is
         // no direct evidence (the core's rule).
         if datagram.get(6) == Some(&(FrameClass::Stream as u8)) {
-            if slot != 0 {
+            if slot == STANDBY {
                 carrier.rejected = carrier.rejected.saturating_add(1);
                 return None;
             }
@@ -4416,7 +4527,7 @@ impl Pairs {
         // Step S8a: what the standby path opened is a hand-over's bare shadow or drain frame,
         // authenticated by the core on the proved path, for this guest's stage only. Never ordinary pair
         // traffic: one the stage does not take is rejected, as by the guard below.
-        if let (Opened::Frame(n), true) = (&opened, slot != 0) {
+        if let (Opened::Frame(n), true) = (&opened, slot == STANDBY) {
             if !staged_heard(links, succession, declined, &far, &frame[..*n], true) { carrier.rejected = carrier.rejected.saturating_add(1); }
             return None;
         }
@@ -4428,7 +4539,7 @@ impl Pairs {
             Opened::Proof => None,
             // A standby envelope must never be treated as ordinary pair traffic,
             // even when its sender labelled the inner datagram as control.
-            Opened::Frame(_) if slot != 0 => {
+            Opened::Frame(_) if slot == STANDBY => {
                 carrier.rejected = carrier.rejected.saturating_add(1);
                 None
             }
@@ -4449,7 +4560,7 @@ impl Pairs {
 
     /// Defer even outer authentication of source-only traffic until after
     /// the local player's gameplay, ACKs and hand-over work.
-    fn read_transit(&mut self) {
+    fn read_transit(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         let Some(party) = self.participant.as_deref_mut() else { return };
         if party.forwarding().is_none() { return; }
         // A proof may have moved one leg since the last spare pass. Invalidate
@@ -4457,15 +4568,20 @@ impl Pairs {
         Self::watch_forwarded(&self.inbox, &self.links, Some(party));
         let mut legs = LinkLegs { links: &mut self.links, roster: self.roster };
         while let Some((from, datagram)) = self.inbox.transit() {
-            if !party.forward(&mut legs, from, &datagram) { self.inbox.missed(); }
+            let accepted = if datagram.get(6) == Some(&(FrameClass::Stream as u8)) {
+                party.forward_stream(&mut legs, from, &datagram, now, send)
+            } else {
+                party.forward(&mut legs, from, &datagram)
+            };
+            if !accepted { self.inbox.missed(); }
         }
-        if party.forwarding().is_none() { self.inbox.relay_from([None; 2]); }
+        if party.forwarding().is_none() { self.inbox.relay_from([None; FORWARD_SLOTS]); }
     }
 
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn forward_transit(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         if self.leaving { return; }
-        self.read_transit();
+        self.read_transit(now, send);
         let Some(party) = self.participant.as_deref_mut() else { return };
         if party.forwarding().is_none() { return; }
         party.relay_turn(&mut LinkLegs { links: &mut self.links, roster: self.roster }, now, send);
@@ -4799,8 +4915,11 @@ mod tests {
                     Wire::Hub(to, frame) => {
                         self.forwarded += 1;
                         let Some(index) = self.members.iter().position(|member| member.id == to) else { continue };
-                        // As the room server does once it forwarded the frame (S6b).
-                        self.hub.carried(&id, &to, &frame);
+                        if matches!(wire_view::classify(&frame), Some(wire_view::FrameView::Pair(view)) if view.kind == wire_view::PairKind::Stream) {
+                            if !self.hub.forward_chair(&id, &to, &frame, &mut || true) { continue; }
+                        } else {
+                            self.hub.carried(&id, &to, &frame);
+                        }
                         let (now, member) = (self.now, &mut self.members[index]);
                         let body = [&id[..], &frame[..]].concat();
                         let got = member.pairs.relayed(&body, now, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec);
@@ -6282,7 +6401,7 @@ mod tests {
         let (x, y, z) = (at(1), at(2), at(3));
         let (current, standby) = ([5; 16], [6; 16]);
         let inbox = Inbox::new();
-        inbox.relay_from([Some((current, [Some(x), Some(y)])), Some((standby, [Some(x), Some(z)]))]);
+        inbox.relay_from([Some((current, [Some(x), Some(y)])), Some((standby, [Some(x), Some(z)])), None]);
         assert!(inbox.offer_relay(y, &envelope(current)), "current grant, its endpoint");
         assert!(inbox.offer_relay(z, &envelope(standby)), "standby grant registered before any envelope");
         assert!(!inbox.offer_relay(z, &envelope(current)), "an endpoint of the other grant only");
@@ -6293,13 +6412,13 @@ mod tests {
         assert!(inbox.take().is_none(), "transit never enters the own lane");
         // Promotion: the standby grant is now current, the old current grant is gone. What the
         // transit lane held under the old slots is dropped and counted.
-        inbox.relay_from([Some((standby, [Some(x), Some(z)])), None]);
+        inbox.relay_from([Some((standby, [Some(x), Some(z)])), None, None]);
         assert_eq!(inbox.relay_dropped(), 6);
         assert!(inbox.transit().is_none());
         assert!(inbox.offer_relay(z, &envelope(standby)));
         assert!(!inbox.offer_relay(y, &envelope(current)));
         // Withdrawal: both slots clear; nothing more is kept and the lane is emptied.
-        inbox.relay_from([None, None]);
+        inbox.relay_from([None, None, None]);
         assert_eq!(inbox.relay_dropped(), 8);
         assert!(!inbox.offer_relay(z, &envelope(standby)));
         assert!(inbox.transit().is_none() && inbox.take().is_none());
@@ -6314,8 +6433,10 @@ mod tests {
         let (x, y) = (at(1), at(2));
         let (grant, own) = ([5; 16], [7; 16]);
         let inbox = Inbox::new();
-        inbox.watch([[0; MEMBER_ID]; LINKS], [own, [0; 16]]);
-        inbox.relay_from([Some((grant, [Some(x), Some(y)])), None]);
+        let mut nonces = [[0; 16]; NONCES];
+        nonces[0] = own;
+        inbox.watch([[0; MEMBER_ID]; LINKS], nonces, false);
+        inbox.relay_from([Some((grant, [Some(x), Some(y)])), None, None]);
         let mut carried = envelope(grant);
         carried[6] = FrameClass::Stream as u8;
         for _ in 0..HELD { assert!(inbox.offer_relay(x, &carried)); }
@@ -6331,6 +6452,26 @@ mod tests {
     }
 
     #[test]
+    fn room_routing_keeps_our_gameplay_ahead_of_a_full_forwarding_queue() {
+        let at = |last| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), 40_000);
+        let inbox = Inbox::new();
+        let grant = [5; 16];
+        let own = [7; 16];
+        let mut nonces = [[0; 16]; NONCES];
+        nonces[0] = own;
+        inbox.watch([[0; MEMBER_ID]; LINKS], nonces, true);
+        inbox.relay_from([Some((grant, [Some(at(1)), Some(at(2))])), None, None]);
+        let mut carried = envelope(grant);
+        carried[6] = FrameClass::Stream as u8;
+        for _ in 0..HELD { assert!(inbox.offer_relay(at(1), &carried)); }
+        assert!(inbox.offer_relay(at(3), &envelope(own)));
+        assert_eq!(inbox.take().unwrap().1.as_ref(), envelope(own));
+        assert!(inbox.take().is_none(), "no forwarded packets ahead of own work");
+        assert_eq!(std::iter::from_fn(|| inbox.transit()).count(), HELD - 1);
+        assert_eq!(inbox.relay_dropped(), 1);
+    }
+
+    #[test]
     fn a_relay_envelope_under_an_unknown_nonce_is_dropped_and_counted() {
         let inbox = Inbox::new();
         // Every envelope is the seam's, well-formed or not: offer says so, and the gate
@@ -6341,14 +6482,16 @@ mod tests {
         assert!(inbox.take().is_none());
         assert_eq!(inbox.relay_dropped(), 3);
         // Under a watched grant nonce it is kept for the participant; another is not.
-        inbox.watch([[0; MEMBER_ID]; LINKS], [[7; 16], [0; 16]]);
+        let mut nonces = [[0; 16]; NONCES];
+        nonces[0] = [7; 16];
+        inbox.watch([[0; MEMBER_ID]; LINKS], nonces, false);
         assert!(inbox.offer(stranger(), &envelope([7; 16])));
         assert!(inbox.offer(stranger(), &envelope([8; 16])));
         assert_eq!(inbox.relay_dropped(), 4);
         assert_eq!(inbox.take().map(|(_, datagram)| datagram.to_vec()), Some(envelope([7; 16])));
         // A nonce no longer watched takes what is still held with it.
         assert!(inbox.offer(stranger(), &envelope([7; 16])));
-        inbox.watch([[0; MEMBER_ID]; LINKS], [[0; 16]; NONCES]);
+        inbox.watch([[0; MEMBER_ID]; LINKS], [[0; 16]; NONCES], false);
         assert!(inbox.take().is_none());
         assert_eq!(inbox.relay_dropped(), 5, "revoked queued envelope counted once");
         // The room transport's own datagrams are still not the inbox's.
@@ -6363,7 +6506,9 @@ mod tests {
         let pair = [5; MEMBER_ID];
         let mut pairs = [[0; MEMBER_ID]; LINKS];
         pairs[0] = pair;
-        inbox.watch(pairs, [[7; 16], [0; 16]]);
+        let mut nonces = [[0; 16]; NONCES];
+        nonces[0] = [7; 16];
+        inbox.watch(pairs, nonces, false);
         let mut data = vec![0; PAIR_OVERHEAD + 8];
         data[..5].copy_from_slice(b"EDMT\x02");
         data[8..24].copy_from_slice(&pair);

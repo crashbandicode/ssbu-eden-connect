@@ -146,7 +146,7 @@ impl Relayed {
         assert!(relay.direct(now, &mut noise, &mut |_, _| { early += 1; true }).is_none());
         assert_eq!(early, 0, "nothing is sent while the pass reads");
         // Model the post-gameplay admission phase separately from dispatch.
-        relay.read_transit();
+        relay.read_transit(0, &mut |_, _| false);
     }
 
     /// The relay's turn: the relay datagrams it sent (anything else fails the test).
@@ -269,7 +269,7 @@ fn a_changed_far_leg_discards_old_transit_before_the_first_spare_pass() {
     let inbox = relayed.room.members[RELAY].pairs.inbox();
     // Model the previous pass's watch. The source is still right. Only the
     // other endpoint has moved to the live address already proved in the room.
-    inbox.relay_from([Some((relayed.paths[0].grant_nonce(), [Some(source), Some(stranger())])), None]);
+    inbox.relay_from([Some((relayed.paths[0].grant_nonce(), [Some(source), Some(stranger())])), None, None]);
     let before = relayed.dropped();
     assert!(inbox.offer_relay(source, &wire));
     assert!(relayed.turn().is_empty());
@@ -382,7 +382,7 @@ fn the_relay_watches_its_grants_nonce_from_its_endpoints_and_forgets_it_on_withd
     let nonce = relayed.paths[0].grant_nonce();
     assert_eq!(nonce, relayed.paths[1].grant_nonce());
     let ends = ENDS.map(|at| relayed.room.members[at].id);
-    let [current, standby] = relayed.room.members[RELAY].pairs.participant.as_deref().unwrap().forwarded();
+    let [current, standby, _] = relayed.room.members[RELAY].pairs.participant.as_deref().unwrap().forwarded();
     let (watched, members) = current.expect("the installed grant is watched");
     assert_eq!(watched, nonce);
     assert!(members == ends || members == [ends[1], ends[0]]);
@@ -401,7 +401,7 @@ fn the_relay_watches_its_grants_nonce_from_its_endpoints_and_forgets_it_on_withd
     assert_eq!(relayed.open(1, &sent[0].1), Some((FrameClass::Data, inner(64, 2))));
     // Withdrawal: both slots clear at once and the inbox keeps nothing more for them.
     relayed.room.members[RELAY].pairs.set_relay(false);
-    assert_eq!(relayed.room.members[RELAY].pairs.participant.as_deref().unwrap().forwarded(), [None, None]);
+    assert_eq!(relayed.room.members[RELAY].pairs.participant.as_deref().unwrap().forwarded(), [None; FORWARD_SLOTS]);
     let (wire, before) = (relayed.wrap(0, FrameClass::Data, &inner(64, 3)), relayed.dropped());
     assert!(relayed.room.members[RELAY].pairs.inbox().offer(source, &wire));
     assert_eq!(relayed.dropped(), before + 1);
@@ -433,7 +433,7 @@ fn the_row_and_the_opened_snapshot_reach_the_forwarder_through_the_member_contro
     assert_eq!(room.members[RELAY].pairs.relaying(), 2, "installed with the snapshot S3 opened");
     room.members[RELAY].pairs.relay_consent(false);
     assert_eq!(room.members[RELAY].pairs.relaying(), 0);
-    assert_eq!(room.members[RELAY].pairs.participant.as_deref().unwrap().forwarded(), [None, None]);
+    assert_eq!(room.members[RELAY].pairs.participant.as_deref().unwrap().forwarded(), [None; FORWARD_SLOTS]);
 }
 
 #[test]

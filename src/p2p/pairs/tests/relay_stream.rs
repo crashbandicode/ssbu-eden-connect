@@ -106,9 +106,9 @@ fn a_spent_allowance_sends_the_copy_through_the_host_and_one_to_one_still_flows(
 fn the_hosts_round_trips_reach_the_coordinators_relay_pass() {
     let mut room = hub_pair();
     let sockets: Vec<_> = room.members.iter().map(|member| member.socket).collect();
-    room.hub.round_trips(&mut |address| if sockets.contains(&address) { 40 } else { 0 });
+    room.hub.round_trips(&mut |address, _| RelayLegSample { srtt_ms: if sockets.contains(&address) { 40 } else { 0 }, ..RelayLegSample::default() });
     assert!(room.hub.seats.iter().all(|seat| seat.rtt_ms == 40));
-    room.hub.round_trips(&mut |_| 0);
+    room.hub.round_trips(&mut |_, _| RelayLegSample::default());
     assert!(room.hub.seats.iter().all(|seat| seat.rtt_ms == 0));
 }
 /// Ruling 1011 C2: a class Stream envelope on its way opens at its endpoint while a planned
@@ -142,4 +142,68 @@ fn the_round_trip_bound_reports_each_new_pair_of_sums_once() {
     assert_eq!(room.hub.hub_rtt_kept(), None);
     super::release::coordinator_mut(&mut room).routes_mut().rtt_sums = (96, 0);
     assert_eq!(room.hub.hub_rtt_kept(), Some((96, 0)));
+}
+
+/// Inject measured costs into the genuine admitted controls. The room's topology and
+/// grant/stream/release paths are real; network timing is supplied rather than slept.
+fn route_sample(room: &mut Room, as_guest: usize, to: usize, rtt: u16, loss: u16) {
+    let target = room.members[to].id;
+    let member = &mut room.members[as_guest];
+    let roster = member.pairs.roster.unwrap();
+    let mut legs = [RelayLegSample::default(); 8];
+    legs[roster.members().binary_search(&target).unwrap()] = RelayLegSample {
+        srtt_ms: rtt, rttvar_ms: 0, loss_basis_points: loss,
+    };
+    let consent = member.pairs.participant.as_ref().unwrap().consent();
+    let mut frame = [0; CONTROL_FRAME];
+    let n = member.pairs.control.seal_route_report_v2(consent, legs, u16::MAX, 0, room.now, room.now, &mut frame).unwrap();
+    room.hub.heard(&member.id, &frame[..n]);
+}
+
+#[test]
+fn room_routes_choose_the_chair_only_after_three_reports_and_return_to_direct_on_loss() {
+    // C is a published-build-style member (no room-routing capability).
+    let mut room = Room::secure_with_routing(3, &[], (1 << B) | (1 << D));
+    room.settle();
+    assert!(!room.members[C].pairs.control.room_routing());
+    assert_eq!(room.members[C].pairs.participant.as_ref().unwrap().member.consent(), None);
+    assert!(room.members[B].pairs.participant.as_ref().unwrap().member.consent().is_some());
+    let (host_legs, ids) = ([room.members[B].socket, room.members[D].socket], [room.members[B].id, room.members[D].id]);
+    let start = room.now + 10_000;
+    for round in 0..3 {
+        room.now = start + 2_000 * round;
+        let now = room.now;
+        super::release::coordinator_mut(&mut room).at(now);
+        route_sample(&mut room, B, D, 100, 0);
+        route_sample(&mut room, D, B, 100, 0);
+        room.hub.round_trips(&mut |addr, capable| {
+            assert_eq!(capable, host_legs.contains(&addr));
+            RelayLegSample { srtt_ms: 20, rttvar_ms: 0, loss_basis_points: 0 }
+        });
+        assert_eq!(room.announce().grants, if round == 2 { 2 } else { 0 });
+    }
+    for (index, other) in [(B, ids[1]), (D, ids[0])] {
+        assert!(room.members[index].pairs.links.iter().any(|link| link.member == other && link.chair_stream.is_some() && link.direct));
+    }
+    let frame = room.broadcast(B, b"chair carries one copy");
+    room.stream(B, &frame);
+    assert_eq!(arrived(&room, D, &frame), 1);
+    assert_eq!(counts(&room, B, D).via_sent, 1);
+    assert_eq!(arrived(&room, C, &frame), 1);
+
+    // The detour degrades but both directions of the direct lane remain healthy.
+    for round in 1..=3 {
+        room.now = start + 4_000 + 2_000 * round;
+        let now = room.now;
+        super::release::coordinator_mut(&mut room).at(now);
+        route_sample(&mut room, B, D, 100, 0);
+        route_sample(&mut room, D, B, 100, 0);
+        room.hub.round_trips(&mut |_, _| RelayLegSample { srtt_ms: 20, rttvar_ms: 0, loss_basis_points: 130 });
+        room.announce();
+    }
+    assert!(room.members[B].pairs.links.iter().all(|link| link.chair_stream.is_none()));
+    let frame = room.broadcast(B, b"direct recovered");
+    room.stream(B, &frame);
+    assert_eq!(arrived(&room, D, &frame), 1);
+    assert_eq!(counts(&room, B, D).via_sent, 1);
 }

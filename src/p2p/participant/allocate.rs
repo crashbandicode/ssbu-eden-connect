@@ -57,7 +57,9 @@ use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_GRANT_BYTES},
     pair_session::{PairSession, PAIR_OVERHEAD},
     reachability::{Collection, Reports, CONTEXT_BYTES, REPORT_BYTES},
-    relay::{Consent, RelayHubRtt, ReleaseReceipt, RouteOption, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES},
+    relay::{Consent, RelayHubRtt, RelayLegSample, RelayRouteEvidence, RelayStreamSample, ReleaseReceipt, RouteOption,
+        RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, ROUTE_REPORT_V2_BYTES, ROUTE_REQUEST_DETOUR, ROUTE_RETURN_DIRECT,
+        UNKNOWN_ACK_DELAY_MS},
     wire_view::{self, FrameView, MemberKind, PairKind},
 };
 
@@ -216,13 +218,44 @@ pub(crate) struct Granted {
     pub(crate) candidates: [Option<Id>; MEMBERS],
     pub(crate) relay: Option<Id>,
     pub(crate) told: u8,
+    room_route: bool,
 }
 
 pub(crate) const RELAY_BIT: u8 = 0b100;
 
+/// Seal the existing report slot with current gameplay measurements in roster order.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn room_report(
+    control: &mut MemberControl, roster: &Roster, consent: Option<Consent>,
+    pairs: &mut dyn Iterator<Item = (Id, Option<RelayStreamSample>)>,
+    member: &mut consent::Member, fence: consent::Fence, now: u64, out: &mut [u8],
+) -> Option<usize> {
+    if fence.held || fence.queued { return None; }
+    let mut legs = [RelayLegSample::default(); MEMBERS];
+    let (mut sampled_at, mut ack_sum, mut count) = (None::<u64>, 0u32, 0u16);
+    for (id, sample) in pairs {
+        let Ok(at) = roster.members().binary_search(&id) else { continue };
+        let Some(sample) = sample else { continue };
+        legs[at] = sample.leg;
+        sampled_at = Some(sampled_at.map_or(sample.sampled_at_ms, |stamp| stamp.min(sample.sampled_at_ms)));
+        if sample.mean_ack_delay_ms != UNKNOWN_ACK_DELAY_MS {
+            ack_sum += u32::from(sample.mean_ack_delay_ms);
+            count += 1;
+        }
+    }
+    let delay = ack_sum.checked_div(u32::from(count)).map_or(UNKNOWN_ACK_DELAY_MS, |ms| ms as u16);
+    let present = sampled_at.is_some();
+    if !present && !member.reported_legs { return None; }
+    let n = control.seal_route_report_v2(consent?, legs, u16::MAX, delay, sampled_at.unwrap_or(now), now, out)?;
+    member.reported_legs = present;
+    Some(n)
+}
+
 /// The coordinator's S6 state beside its pool (on the heap inside `consent::Coordinator`).
 pub(crate) struct Routes {
     pub(crate) evidence: Evidence,
+    capable: u8,
     /// Pairs whose fallback the hub carried and whose return it has not (by roster index,
     /// both bits). Pair state, not evidence: it only says which hub-carried data counts.
     pub(crate) fallen: [u8; MEMBERS],
@@ -283,7 +316,7 @@ pub(crate) struct Asking {
 impl Routes {
     pub(crate) fn new(room: [u8; 16], term: u64) -> Self {
         Self {
-            evidence: Evidence::default(), fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
+            evidence: Evidence::default(), capable: 0, fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
             reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, opened: None, asking: None, collections: 0, asked: 0, reached: 0,
             released: 0, unreleased: 0, notices: [None, None, None], untold: 0, hub_rtt: [([0; 16], 0); MEMBERS], rtt_refused: 0, rtt_sums: (0, 0), rtt_shown: (0, 0),
         }
@@ -310,7 +343,11 @@ impl consent::Coordinator {
     pub(crate) fn heard_report(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         if !frame.starts_with(REPORT) { return false; }
         let now = self.routes.now();
-        let taken = frame.len() == ROUTE_REPORT_BYTES && self.pool.accept_route_report(control, frame, now);
+        let taken = match frame.len() {
+            ROUTE_REPORT_BYTES => self.pool.accept_route_report(control, frame, now),
+            ROUTE_REPORT_V2_BYTES => self.pool.accept_route_report_v2(control, frame, now),
+            _ => false,
+        };
         if taken { self.routes.reports = self.routes.reports.saturating_add(1); } else { self.routes.unreported = self.routes.unreported.saturating_add(1); }
         true
     }
@@ -322,15 +359,23 @@ impl consent::Coordinator {
     pub(crate) fn heard_release(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         if !frame.starts_with(RELEASE) { return false; }
         let now = self.routes.now();
+        let before = self.routes.granted.map(|entry| entry.filter(|grant| {
+            self.pool.allocation_serial(grant.slot) == Some(grant.serial)
+        }));
         let receipt = (frame.len() == RELAY_RELEASE_BYTES).then(|| self.pool.accept_release(control, frame, now)).flatten();
         let Some(receipt) = receipt else {
             self.routes.unreleased = self.routes.unreleased.saturating_add(1);
             return true;
         };
         self.routes.released = self.routes.released.saturating_add(1);
-        // The grant's entry goes on the next selection (its serial is no longer live).
+        // The chair's own leg cannot receive a notice, and holds no local grant.
+        let removed = before.iter().position(|entry| entry.is_some_and(|grant| {
+            self.pool.allocation_serial(grant.slot) != Some(grant.serial)
+        }));
+        let chair = removed.and_then(|at| self.routes.granted[at].take())
+            .is_some_and(|grant| grant.relay == Some(self.roster.coordinator()));
         match self.routes.notices.iter_mut().find(|place| place.is_none()) {
-            Some(place) => *place = Some((receipt, 2)),
+            Some(place) => *place = Some((receipt, if chair { 1 } else { 2 })),
             None => self.routes.untold = self.routes.untold.saturating_add(1),
         }
         true
@@ -418,6 +463,29 @@ impl consent::Coordinator {
         (self.routes.wanted, self.routes.asking) = (false, None);
     }
 
+    /// Who can take a room grant, indexed by the currently acknowledged roster.
+    pub(crate) fn room_capable(&mut self, guests: impl Iterator<Item = Id>) {
+        let members = self.roster.members();
+        let mut mask = 0;
+        for guest in guests {
+            if let Ok(index) = members.binary_search(&guest) { mask |= 1 << index; }
+        }
+        if mask != 0 {
+            if let Ok(index) = members.binary_search(&self.roster.coordinator()) { mask |= 1 << index; }
+        }
+        self.routes.capable = mask;
+    }
+
+    pub(crate) fn chair_legs(&mut self, legs: impl Iterator<Item = (Id, RelayLegSample)>) {
+        if self.routes.capable.count_ones() < 3 { return; }
+        let mut row = [RelayLegSample::default(); MEMBERS];
+        for (id, sample) in legs {
+            if let Ok(index) = self.roster.members().binary_search(&id) { row[index] = sample; }
+        }
+        let now = self.routes.now();
+        self.pool.observe_local_route_report(row, u16::MAX, 0, now, now);
+    }
+
     /// Whether some stranded pair of `seated` members (never the coordinator) has a
     /// consenting candidate: a seated member other than its endpoints and the coordinator.
     fn needed(&self, seated: &[Id]) -> bool {
@@ -426,8 +494,22 @@ impl consent::Coordinator {
         let fit = |id: &Id| *id != roster.coordinator() && seated.contains(id);
         members.iter().enumerate().any(|(a, first)| members.iter().enumerate().skip(a + 1).any(|(b, second)| {
             fit(first) && fit(second) && self.routes.evidence.stranded(a, b)
-                && members.iter().enumerate().any(|(c, relay)| c != a && c != b && fit(relay) && consent.allows(&roster, *relay))
+                && members.iter().enumerate().any(|(c, relay)| {
+                    if c == a || c == b || !fit(relay) { return false; }
+                    let room = (1 << a) | (1 << b) | (1 << c);
+                    self.routes.capable & room == room || consent.allows(&roster, *relay)
+                })
         }))
+    }
+
+    /// Legacy volunteer collections reach every live member. With no volunteer,
+    /// only members supporting room routing can contribute to the selection.
+    pub(crate) fn collection_mask(&self) -> u8 {
+        let consent = self.pool.consent();
+        if self.roster.members().iter().any(|id| consent.allows(&self.roster, *id)) {
+            return u8::MAX;
+        }
+        if self.routes.capable.count_ones() >= 3 { self.routes.capable } else { 0 }
     }
 
     /// The pass's collection (Ruling 814): after a new stranded observation, a new one with a
@@ -529,7 +611,10 @@ impl consent::Coordinator {
                 Some(relay) => qualified(&relay),
                 None => granted.candidates.iter().flatten().all(qualified),
             };
-            if live && legs && granted.endpoints.iter().all(|id| seated.contains(id)) { continue; }
+            let held = if granted.room_route {
+                granted.relay.is_some_and(|relay| relay == roster.coordinator() || seated.contains(&relay))
+            } else { legs };
+            if live && held && granted.endpoints.iter().all(|id| seated.contains(id)) { continue; }
             if live && granted.told != 0 {
                 // A grant a member holds: the issuing pool's own release, and the core's
                 // notice to each of its three members, told in control order before any
@@ -538,7 +623,7 @@ impl consent::Coordinator {
                 let Some(place) = self.routes.notices.iter().position(Option::is_none) else { continue };
                 let (room, term, generation) = granted.issued;
                 if let Some(receipt) = self.pool.release_with_notice(room, term, generation, granted.serial) {
-                    self.routes.notices[place] = Some((receipt, 3));
+                    self.routes.notices[place] = Some((receipt, if granted.relay == Some(roster.coordinator()) { 2 } else { 3 }));
                     self.routes.released = self.routes.released.saturating_add(1);
                 }
             } else if live {
@@ -547,10 +632,11 @@ impl consent::Coordinator {
             }
             *entry = None;
         }
-        if !anyone(&roster, consent) { return 0; }
+        let routed = self.select_room(entropy);
+        if !anyone(&roster, consent) { return routed; }
         let now = self.routes.now();
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
-        let mut made = 0;
+        let mut made = routed;
         for (a, first) in members.iter().enumerate() {
             for (b, second) in members.iter().enumerate().skip(a + 1) {
                 if [first, second].iter().any(|id| **id == roster.coordinator() || !seated.contains(id)) || !evidence.stranded(a, b) { continue; }
@@ -586,12 +672,71 @@ impl consent::Coordinator {
                     continue;
                 };
                 let issued = (self.routes.room, self.routes.term, roster.generation());
-                self.routes.granted[free] = Some(Granted { slot, serial, issued, endpoints: [*first, *second], candidates, relay: None, told: 0 });
+                self.routes.granted[free] = Some(Granted { slot, serial, issued, endpoints: [*first, *second], candidates, relay: None, told: 0, room_route: false });
                 self.routes.grants = self.routes.grants.saturating_add(1);
                 made += 1;
             }
         }
         made
+    }
+
+    /// The core selects one room-route action at a time in authenticated roster order.
+    #[inline(never)]
+    fn select_room(&mut self, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> u32 {
+        let capable = self.routes.capable;
+        if capable.count_ones() < 3 { return 0; }
+        let roster = self.roster;
+        let now = self.routes.now();
+        let mut evidence = RelayRouteEvidence {
+            roster_generation: roster.generation(), capable, proved: self.routes.evidence.proved,
+            stranded: self.routes.evidence.stranded, forwarding: [0; MEMBERS],
+        };
+        for grant in self.routes.granted.iter().flatten().filter(|g| g.told & (3 | RELAY_BIT) == (3 | RELAY_BIT)) {
+            let [left, right] = grant.endpoints;
+            if let (Ok(a), Ok(b)) = (roster.members().binary_search(&left), roster.members().binary_search(&right)) {
+                Evidence::set(&mut evidence.forwarding, a, b, true);
+                Evidence::set(&mut evidence.stranded, a, b, false);
+            }
+        }
+        for (proved, stranded) in evidence.proved.iter_mut().zip(evidence.stranded) {
+            *proved &= !stranded;
+        }
+        let Some(decision) = self.pool.relay_route_step(&evidence, now) else { return 0; };
+        if decision.action == ROUTE_RETURN_DIRECT {
+            let Some(at) = self.routes.granted.iter().position(|entry| entry.is_some_and(|grant| {
+                grant.room_route && grant.serial == decision.serial
+            })) else { return 0; };
+            let Some(notice) = self.routes.notices.iter_mut().find(|notice| notice.is_none()) else { return 0; };
+            let grant = self.routes.granted[at].expect("selected live grant");
+            let (room, term, generation) = grant.issued;
+            if let Some(released) = self.pool.release_with_notice(room, term, generation, grant.serial) {
+                *notice = Some((released, if decision.relay == roster.coordinator() { 2 } else { 3 }));
+                self.routes.released = self.routes.released.saturating_add(1);
+                self.routes.granted[at] = None;
+            }
+            return 0;
+        }
+        if decision.action != ROUTE_REQUEST_DETOUR { return 0; }
+        let Some(at) = self.routes.granted.iter().position(Option::is_none) else { return 0; };
+        let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
+        let Some(slot) = self.pool.allocate_room_route(&evidence, decision, now, &mut fill) else { return 0; };
+        let Some(serial) = self.pool.allocation_serial(slot) else { return 0; };
+        let issued = (self.routes.room, self.routes.term, roster.generation());
+        let told = if decision.relay == roster.coordinator() { RELAY_BIT } else { 0 };
+        self.routes.granted[at] = Some(Granted {
+            slot, serial, issued, endpoints: decision.endpoints,
+            candidates: [None; MEMBERS], relay: Some(decision.relay), told, room_route: true,
+        });
+        self.routes.grants = self.routes.grants.saturating_add(1);
+        1
+    }
+
+    pub(crate) fn forward_chair(
+        &mut self, from: &MemberControl, to: &MemberControl, frame: &[u8],
+        submit: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let now = self.routes.now();
+        self.pool.forward_chair_stream(from, to, frame, now, |_| submit())
     }
 
     /// The members allocation `at` still has to tell, with their bits: each endpoint, then

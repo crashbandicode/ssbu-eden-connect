@@ -32,6 +32,19 @@ impl DatagramSocket for Capture {
     fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> { Ok(None) }
 }
 
+/// In-memory UDP for a guest that exercises negotiation through the real driver.
+#[derive(Debug)]
+struct GuestSocket(SocketAddrV4, Sent);
+
+impl DatagramSocket for GuestSocket {
+    fn local_addr(&self) -> io::Result<SocketAddrV4> { Ok(self.0) }
+    fn send_to(&mut self, bytes: &[u8], to: SocketAddrV4) -> io::Result<()> {
+        self.1.lock().unwrap().push((to, bytes.to_vec()));
+        Ok(())
+    }
+    fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> { Ok(None) }
+}
+
 const UTC: u64 = 24 * 3600 + 900;
 
 /// The real host of a `Room::secure` and its creator's voter.
@@ -65,6 +78,10 @@ impl Room {
     /// `guests` guests (members 0..) as `secure`, with the direct datagrams of each listed
     /// pair of members lost both ways from before the first introduction (Ruling 835 rows).
     pub(super) fn secure_apart(guests: u8, apart: &[(usize, usize)]) -> Self {
+        Self::secure_with_routing(guests, apart, 0)
+    }
+
+    pub(super) fn secure_with_routing(guests: u8, apart: &[(usize, usize)], routing: u8) -> Self {
         let sent: Sent = Arc::default();
         let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
         let referral = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003);
@@ -74,6 +91,7 @@ impl Room {
         let code = RoomCode::parse([b'2'; 8]).unwrap();
         let invite = Workspace::allocate().unwrap().derive(&code, 24).unwrap();
         let mut worker = SecureRendezvous::new_host_with_policy(dht, (4, Default::default()), code, None, UTC, 0, &mut crypto).unwrap();
+        if routing != 0 { assert!(worker.enable_room_routing()); }
         let scope = worker.certification_genesis_room().unwrap();
         let mut chair = Voter::new(scope, [1; 16], &mut crypto).unwrap();
         let genesis = AuthorityRoster::new(scope, 1, &[chair.identity()]).unwrap();
@@ -109,25 +127,70 @@ impl Room {
         let socket = |at: usize| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1 + at as u8), 4001 + at as u16);
         room.apart.extend(apart.iter().flat_map(|&(a, b)| [(socket(a), socket(b)), (socket(b), socket(a))]));
         let route = worker.bound();
+        let mut now = 0;
         for number in 1..=guests {
-            // Each guest from its own source, its joins spaced as the adapter's fixture does.
-            let (peer, now) = (SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 10 + number), 4_010 + u16::from(number)), 20 * u64::from(number));
-            let mut guest = Guest::new(route, &invite, now, &mut crypto).unwrap();
-            for flight in 0..3 {
-                let packet = *guest.outbound(now).unwrap();
-                if flight == 2 { guest.note_sent(); }
-                ingress.ingest(peer, &packet);
-                worker.tick(UTC, now, &mut crypto).unwrap();
-                let replies: Vec<_> = {
-                    let mut all = sent.lock().unwrap();
-                    let mine = all.iter().filter(|(to, _)| *to == peer).map(|(_, bytes)| bytes.clone()).collect();
-                    all.retain(|(to, _)| *to != peer);
-                    mine
-                };
-                assert!(!replies.is_empty(), "handshake reply");
-                for reply in replies { guest.receive(route, &reply, &invite, now, &mut crypto).unwrap(); }
-            }
-            let mut admitted = guest.take_admitted().unwrap();
+            // Each guest joins from its own source.
+            let peer = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 10 + number), 4_010 + u16::from(number));
+            now += 20;
+            let modern = routing & (1 << (number - 1)) != 0;
+            let mut admitted = if modern {
+                let outbound: Sent = Arc::default();
+                let socket = GuestSocket(peer, outbound.clone());
+                let (dht, input) = Rendezvous::with_ingress(socket, &[seed_addr], true).unwrap();
+                let mut guest = SecureRendezvous::new(dht, Side::Guest, RoomCode::parse([b'2'; 8]).unwrap(), None, UTC, now, &mut crypto).unwrap();
+                guest.require_grant();
+                assert!(guest.enable_room_routing());
+                let mut complete = None;
+                for _ in 0..100 {
+                    guest.tick(UTC, now, &mut crypto).unwrap();
+                    for (to, packet) in std::mem::take(&mut *outbound.lock().unwrap()) {
+                        if to == route {
+                            ingress.ingest(peer, &packet);
+                        } else if to == seed_addr {
+                            let at = packet.windows(5).rposition(|w| w == b"1:t4:").unwrap() + 5;
+                            let mut reply = b"d1:rd2:id20:".to_vec();
+                            reply.extend([2; 20]);
+                            if packet.windows(9).any(|w| w == b"get_peers") {
+                                reply.extend(b"5:token1:x6:valuesl6:");
+                                reply.extend(route.ip().octets());
+                                reply.extend(route.port().to_be_bytes());
+                                reply.push(b'e');
+                            }
+                            reply.extend(b"e1:t4:");
+                            reply.extend(&packet[at..at + 4]);
+                            reply.extend(b"1:y1:re");
+                            input.ingest(seed_addr, &reply);
+                        }
+                    }
+                    worker.tick(UTC, now, &mut crypto).unwrap();
+                    for (to, packet) in std::mem::take(&mut *sent.lock().unwrap()) {
+                        if to == peer { input.ingest(route, &packet); }
+                    }
+                    if let Some(handoff) = guest.take_handoff() {
+                        complete = Some(handoff.authenticated);
+                        break;
+                    }
+                    now += 20;
+                }
+                complete.expect("a routing-capable guest finished the authenticated join")
+            } else {
+                let mut guest = Guest::new(route, &invite, now, &mut crypto).unwrap();
+                for flight in 0..3 {
+                    let packet = *guest.outbound(now).unwrap();
+                    if flight == 2 { guest.note_sent(); }
+                    ingress.ingest(peer, &packet);
+                    worker.tick(UTC, now, &mut crypto).unwrap();
+                    let replies: Vec<_> = {
+                        let mut all = sent.lock().unwrap();
+                        let mine = all.iter().filter(|(to, _)| *to == peer).map(|(_, bytes)| bytes.clone()).collect();
+                        all.retain(|(to, _)| *to != peer);
+                        mine
+                    };
+                    assert!(!replies.is_empty(), "handshake reply");
+                    for reply in replies { guest.receive(route, &reply, &invite, now, &mut crypto).unwrap(); }
+                }
+                guest.take_admitted().unwrap()
+            };
             let seat = worker.next_attachment().unwrap().seat;
             let proof = admitted.attach_proof(&[3; 16], b"join").unwrap();
             assert!(worker.verify_attach(seat, peer, now, &[3; 16], b"join", &proof));
@@ -142,6 +205,10 @@ impl Room {
             room.announce();
         }
         assert_eq!(room.hub.enrolled(), usize::from(guests));
+        for (index, member) in room.members.iter().enumerate() {
+            assert_eq!(member.pairs.control.room_routing(), routing & (1 << index) != 0);
+        }
+        room.now = room.now.max(now);
         // The host's own background certification of the four voters, on each seat's control.
         let (mut wire, mut plain, mut scratch) = (vec![0; AUTHORITY_FRAME], vec![0; AUTHORITY_FRAME], vec![0; AUTHORITY_FRAME]);
         for _ in 0..40 {

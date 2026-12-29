@@ -916,6 +916,7 @@ impl Attempt {
         let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit, None), &[], lan.is_some()).map_err(|_| "socket")?;
         let mut fill = entropy;
         let RestoredHost { driver: mut room, seats } = SecureRendezvous::new_successor(dht, *successor, lan, (now, utc_ms), &mut fill).map_err(|_| "restore")?;
+        room.enable_room_routing();
         let capacity = room.occupancy(now).and_then(|s| crate::model::RoomSeats::new(s.capacity)).ok_or("capacity")?;
         let (mut hub, mut held) = (Hub::taken(member, proof, chair, now), [None; MAX]);
         let mut installed = Vec::with_capacity(MAX);
@@ -1029,7 +1030,7 @@ impl Attempt {
     /// reliable room channel, and sends away a member it cannot queue for or is given no
     /// message for.
     /// Ruling 1007 4: the room transport's round trip to each seated member, for the relay pass.
-    pub(super) fn round_trips(&mut self, rtt: &mut dyn FnMut(SocketAddrV4) -> u16) { self.hub.round_trips(rtt); }
+    pub(super) fn round_trips(&mut self, rtt: &mut dyn FnMut(SocketAddrV4, bool) -> eden_mainline_adapter::secure::relay::RelayLegSample) { self.hub.round_trips(rtt); }
 
     pub(super) fn announce(&mut self, budget: &crate::reliable::Budget, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
         // A room that was handed over to this host: a member that stayed and did not come
@@ -1267,6 +1268,7 @@ impl Attempt {
             SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill).map(|mut room| { room.require_grant(); room })
         };
         let mut room = room.map_err(|error| end_of(&error))?;
+        room.enable_room_routing();
         // A creator outside the LAN can still broker a pair's two reports.
         if LOCAL_ENDPOINT_REPORTS && (self.host || (self.lan.is_some() && report_interface(&self.socket).is_some())) {
             room.enable_local_endpoint_reports();
@@ -1773,6 +1775,10 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
             if self.hub.certification(member, frame, now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 }) { return; }
         }
         self.hub.heard(member, frame);
+    }
+
+    fn forward_chair(&mut self, from: &[u8; MEMBER_ID], to: &[u8; MEMBER_ID], frame: &[u8], submit: &mut dyn FnMut() -> bool) -> bool {
+        self.hub.forward_chair(from, to, frame, submit)
     }
 
     fn carried(&mut self, from: &[u8; MEMBER_ID], to: &[u8; MEMBER_ID], frame: &[u8]) {

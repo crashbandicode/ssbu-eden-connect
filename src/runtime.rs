@@ -746,7 +746,7 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
 /// waiting room, with a guest in the room, starts a hand-over; a hand-over takes one step.
 #[inline(never)]
 fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>) {
-    search.round_trips(&mut |address| server.round_trip(&address));
+    search.round_trips(&mut |address, room_routing| server.round_trip(&address, room_routing));
     search.announce(&server.budget.clone(), &mut |member, message| server.send_member(member, message));
     // With a full reliable queue, wait before sealing any background work.
     // One producer, one maximum frame per active or leaving voter.
@@ -1386,6 +1386,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
             // Never borrow an admission or return pass. A full outbound batch
             // leaves the next gameplay packet ahead of any recovery probe.
+            let mut spare_sends = true;
             recovery_turn = by_code && !returning && matches!(prev, State::Joined(_)) && matches!(c, Session::Guest(..));
             if crate::closing::normal_service(failure,CONTROL_FAILED.load(Relaxed)) && matches!(c.state(), State::Joined(_)) && in_network()
             {
@@ -1409,8 +1410,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 }
                 if failure.is_none() && counts[0] != before { c.flush(); }
                 recovery_turn &= !full_batch;
+                spare_sends = !full_batch;
                 // The batch bound left frames queued: the next pass comes after the floor.
                 if taken == 32 { wake.more(); }
+            }
+            if let (Session::Host(server, _), Some(search)) = (&mut *c, attempt.as_deref_mut()) {
+                let spare = spare_sends && failure.is_none() && normal_io() && local_scene::MODE.permits(Some(server.socket_mut().1));
+                server.chair_turn(spare, search);
             }
             let (peak,reliable_declined)=c.backlog();
             if (full && Instant::now()>=report_at) || failure.is_some(){
