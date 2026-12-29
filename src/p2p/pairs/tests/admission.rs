@@ -413,8 +413,9 @@ fn a_carried_joiner_plays_30_seconds_with_two_members_and_the_creator() {
 /// at 12 s, so control goes down to B while the tunnel is loaded. Required: B keeps its seat;
 /// nothing waits in the tunnel at the end; control crosses on the pass it was sent; the direct
 /// pair is whole; every room packet that did not arrive was dropped by its sending end, none is
-/// late; and B–D takes its member route through C no later than Eden's carried guest took its
-/// own (R1334: grant at +6.38 s).
+/// late; and B–D takes its member route through C no later than in the same room without the
+/// tunnel (when its 10 s introduction ends unproved: fallback, one-to-one data, collection and
+/// grant in one pass, as Eden's guest pair at +14.6 s; HANDOFF-core-032-slots).
 #[test]
 fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overload() {
     let (room, sent, granted) = carried_room_overload();
@@ -429,7 +430,8 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     // Nothing is late (the tunnel is empty after the last second); every copy the sending ends
     // dropped is one that did not arrive.
     assert!(tunnel.dropped[0] as usize <= counts[1] + counts[2] && tunnel.dropped[1] as usize <= counts[4] + counts[5], "{report}");
-    assert!(granted.is_some_and(|ms| ms <= 6_380), "B-D's member route through C came late: {report}");
+    let (_, _, untunneled) = carried_room_load(false, &mut |_, _| ());
+    assert!(granted.is_some() && granted <= untunneled, "B-D's member route through C came later than without the tunnel ({untunneled:?}): {report}");
 }
 
 /// Every broadcast sent, with its sender.
