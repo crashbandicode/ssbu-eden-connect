@@ -473,7 +473,7 @@ impl consent::Coordinator {
         true
     }
 
-    /// Ruling 1343: grant was released by eleaser; note it when that is the grant's relay
+    /// Ruling 1343: `grant` was released by `releaser`; note it when that is the grant's relay
     /// (or, before its grant was sealed, one of the candidates). A full list drops its oldest.
     fn refused_by(&mut self, grant: &Granted, releaser: &Id) {
         let relay = grant.relay.is_some_and(|relay| relay == *releaser)
@@ -489,7 +489,11 @@ impl consent::Coordinator {
         routes.refusals = routes.refusals.saturating_add(1);
     }
 
-    /// Ruling 1343: whether elay released a grant for the pair nds and has not reported since.
+    /// Ruling 1343: route reports taken from `member` so far (tests).
+    #[cfg(test)]
+    pub(crate) fn reported_by(&self, member: &Id) -> u32 { self.roster.members().binary_search(member).map_or(0, |at| self.routes.reported[at]) }
+
+    /// Ruling 1343: whether `relay` released a grant for the pair `ends` and has not reported since.
     fn refused(&self, ends: [Id; 2], relay: &Id) -> bool {
         let Ok(at) = self.roster.members().binary_search(relay) else { return false };
         self.routes.refused.iter().flatten().any(|(endpoints, by, reported)| {

@@ -154,4 +154,22 @@ mod tests {
         assert!(!idle.admit_game(190, TICK_MS - 1), "the same tick: still pending");
         assert!(idle.admit_game(190, TICK_MS), "the next tick: nothing pending");
     }
+    /// Ruling 1346: the measured busiest window of a full room (69 game packets of 153 B per
+    /// player in 1.071 s) through a carried seat's tunnel, every copy to or from the others in it:
+    /// for 4 and for 8 players nothing is dropped by the gate, over ten windows, each packet sent
+    /// as its own datagram (sealed: + 12 B ENet, + 120 B tunnel).
+    #[test]
+    fn a_full_room_at_the_measured_peak_loses_nothing_to_the_gate() {
+        for players in [4u64, 8] {
+            let mut budget = TunnelBudget::default();
+            let per_window = (players - 1) * 69;
+            let window_ms = TICKS as u64 * TICK_MS;
+            for at in 0..per_window * 10 {
+                let now = at * window_ms / per_window;
+                assert!(budget.admit_game(153, now), "{players} players: packet {at} dropped at {now} ms");
+                budget.sent(153 + 12 + 120, now);
+            }
+            assert_eq!(budget.counts.dropped, 0);
+        }
+    }
 }

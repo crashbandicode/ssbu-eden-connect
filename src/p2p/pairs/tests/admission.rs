@@ -447,7 +447,7 @@ fn carried_room_overload() -> (Room, Sent, Option<u64>) { carried_room_load(true
 
 /// The overload case's room and load; with `tunneled` B's room connection crosses the tunnel's limits.
 /// `watch` sees the room after every pass, with the ms since the load began.
-fn carried_room_load(tunneled: bool, setup: &mut dyn FnMut(&mut Room), watch: &mut dyn FnMut(&Room, u64)) -> (Room, Sent, Option<u64>) {
+fn carried_room_load(tunneled: bool, setup: &mut dyn FnMut(&mut Room), watch: &mut dyn FnMut(&mut Room, u64)) -> (Room, Sent, Option<u64>) {
     let all = (1 << B) | (1 << C) | (1 << D);
     let mut room = Room::secure_tunneled_apart(3, &[(B, D)], all, all, 1 << B);
     room.settle();
@@ -481,7 +481,8 @@ fn carried_room_load(tunneled: bool, setup: &mut dyn FnMut(&mut Room), watch: &m
             }
         }
         room.play_pass();
-        watch(&room, room.now - start);
+        let since = room.now - start;
+        watch(&mut room, since);
         if granted.is_none() && room.coordinator().granted().any(|g| g.endpoints.contains(&b) && g.endpoints.contains(&d) && g.relay == Some(c)) {
             granted = Some(room.now - start);
         }
@@ -617,4 +618,26 @@ fn a_carried_seats_pair_never_gets_the_creator_as_its_detour() {
         }
     }
     assert_eq!(chosen[0], Some(true), "unmarked, the same rows take the creator (the case is real)");
+}
+/// Ruling 1343, the core reader's note 1: a refusal is sealed once per grant. When the room
+/// connection does not take it (C's control sends fail for a while), the sealed release waits in
+/// C's own queue and goes on a later pass, unchanged: the slot is freed once sends pass again.
+#[test]
+fn a_refusal_the_connection_did_not_take_goes_on_a_later_pass() {
+    let mut held = Vec::new();
+    let mut deaf_until = None;
+    carried_room_load(true, &mut |room| {
+        room.members[C].pairs.participant.as_deref_mut().expect("C's participant").declines = true;
+    }, &mut |room, ms| {
+        let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
+        let with_c = room.coordinator().granted().any(|grant| grant.endpoints.contains(&b) && grant.endpoints.contains(&d)
+            && (grant.relay == Some(c) || grant.relay.is_none() && grant.candidates.contains(&Some(c))));
+        // From the first grant to C, nothing C sends on its room connection gets through for ten passes.
+        if with_c && deaf_until.is_none() { deaf_until = Some(ms + 500); room.deaf = true; }
+        if deaf_until.is_some_and(|until| ms >= until) { room.deaf = false; }
+        held.push((ms, with_c, room.deaf));
+    });
+    let until = deaf_until.expect("the room step gave C the pair");
+    let freed = held.iter().find(|(ms, with_c, _)| *ms >= until && !*with_c).map(|(ms, ..)| *ms);
+    assert!(freed.is_some_and(|ms| ms <= until + 100), "the kept refusal did not free the slot after the sends passed again (from {until} ms): {freed:?}");
 }
