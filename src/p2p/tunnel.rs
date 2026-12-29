@@ -139,5 +139,8 @@ mod tests {
         // The same from the carrier opens once; the replay is dropped.
         assert_eq!(guest.receive(now, carrier, &packet, &mut enet), TunnelRead::Deliver(32));
         assert_eq!(guest.receive(now, carrier, &packet, &mut enet), TunnelRead::Skip);
+        // The core is told of the Join once, however often the room socket sees it Joined.
+        guest.joined(now);
+        assert!(!guest.joined(now));
     }
 }
