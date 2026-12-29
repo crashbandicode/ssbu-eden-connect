@@ -275,11 +275,12 @@ impl<C: Core> Volunteer<C> {
             if self.core.is_some() { self.counts.opened += 1; } else { (self.failed, self.counts.open_failed) = (true, self.counts.open_failed + 1); }
         }
         let Some(core) = self.core.as_mut() else { return false };
-        // A core that fails its pass is stopped as on opt-out.
+        // A core that fails its pass is stopped as on opt-out, and, as a failed open, is not
+        // opened again before the next stop (a0d9's review: not a reopen on every pass).
         if core.service(now, activity).is_err() {
             self.counts.service_error += 1;
             if let Some(mut core) = self.core.take() { let _ = core.service(now, Activity::default()); }
-            self.activity = Activity::default();
+            (self.activity, self.failed) = (Activity::default(), true);
             return false;
         }
         if activity.reclaim { self.counts.reclaims += 1; }
@@ -413,6 +414,9 @@ mod tests {
         failing.pass(1, None, &mut NoShare);
         assert_eq!(failing.counts.service_error, 1);
         assert!(!failing.running());
+        let mut reopened = false;
+        assert!(!failing.turn(ON, 2, || { reopened = true; Some(Failing) }));
+        assert!(!reopened, "not reopened on the next pass, only after a stop");
     }
 
     /// What the engine was asked, and what it answers.
