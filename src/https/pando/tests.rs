@@ -70,7 +70,7 @@ fn the_pando_session_rotates_survives_a_restart_and_is_sealed() {
     fs::write(root.join("session.tmp"), b"partial").unwrap();
     assert_eq!(Store::<store::Pando>::default().load(&root).unwrap().unwrap().bytes(), value(BEARER_A).bytes());
     assert!(!root.join("session.tmp").exists() && !root.join("session.prev").exists());
-    // A new import can replace a sign-in without an intervening sign-out. A late
+    // A new sign-in can replace a sign-in without an intervening sign-out. A late
     // renewal answer from the old bearer must not erase the new one.
     let old = s.generation();
     s.rotated(&root, old, value(BEARER_B).bytes()).unwrap();
@@ -330,6 +330,128 @@ fn wrong_state_port_or_path_second_use_denied_late_and_malformed_returns_are_ref
     // Too late.
     let mut late = fixture_sign_in(port, now).unwrap();
     assert_eq!(late.take(returned(port, &ok).as_bytes(), now + Duration::from_secs(600)).err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn the_address_and_its_keys_are_compared_as_written_and_never_decoded() {
+    let now = std::time::Instant::now();
+    let port = 50000;
+    let ok = format!("code={CODE}&state={STATE}");
+    let mut sign_in = fixture_sign_in(port, now).unwrap();
+    for bad in [
+        // A percent-encoded or differently cased key is another parameter: the state is missing.
+        returned(port, &format!("code={CODE}&%73tate={STATE}")),
+        returned(port, &format!("code={CODE}&State={STATE}")),
+        // And so is the code.
+        returned(port, &format!("%63ode={CODE}&state={STATE}")),
+        returned(port, &format!("CODE={CODE}&state={STATE}")),
+        // A percent-encoded state is not this attempt's state.
+        returned(port, &format!("code={CODE}&state=%4D{}", &STATE[1..])),
+        // Only the first `?` starts the query.
+        returned(port, &format!("x?{ok}")),
+        // The part before the query is this attempt's redirect, byte for byte.
+        format!("HTTP://127.0.0.1:{port}/callback?{ok}"),
+        format!("http://x@127.0.0.1:{port}/callback?{ok}"),
+        format!("http://127.0.0.1:0{port}/callback?{ok}"),
+        format!("http://127.0.0.1:{port}//callback?{ok}"),
+        format!("http://127.0.0.1:{port}/%63allback?{ok}"),
+        format!("127.0.0.1:{port}/callback?{ok}"),
+    ] {
+        assert_eq!(sign_in.take(bad.as_bytes(), now).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData), "{bad:?}");
+    }
+    // An encoded look-alike beside the real keys is an unknown parameter: it replaces nothing.
+    let taken = sign_in.take(returned(port, &format!("{ok}&%63ode=other&%73tate=other")).as_bytes(), now).unwrap();
+    assert!(matches!(&taken, Returned::Code(code) if code.bytes() == CODE.as_bytes()));
+}
+
+/// The console's page for `sign_in` on loopback, with `pastes` sent one after the other as the
+/// page's form sends them. Gives what the page ended with, the status line of each answer
+/// ("closed" when the page no longer listens), and last whether it still listens.
+fn page_with_pastes(sign_in: SignIn, pastes: Vec<String>) -> (io::Result<Returned>, Vec<String>) {
+    use crate::https::lan_page;
+    use std::cell::RefCell;
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let SocketAddr::V4(addr) = listener.local_addr().unwrap() else { unreachable!() };
+    let (shown_tx, shown) = mpsc::channel();
+    let phone = std::thread::spawn(move || {
+        let line: String = shown.recv_timeout(Duration::from_secs(5)).unwrap();
+        let authority = line.rsplit("http://").next().unwrap().strip_suffix("/acdefhjk").unwrap().to_owned();
+        let mut answers = Vec::new();
+        for paste in pastes {
+            let Ok(mut post) = TcpStream::connect(&authority) else { answers.push("closed".to_owned()); continue };
+            post.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let body = format!("result={paste}\r\n");
+            write!(post, "POST /acdefhjk HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{authority}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut answer = Vec::new();
+            let _ = post.read_to_end(&mut answer);
+            answers.push(String::from_utf8_lossy(&answer).lines().next().unwrap_or("").to_owned());
+        }
+        answers.push(if TcpStream::connect(&authority).is_ok() { "open" } else { "closed" }.to_owned());
+        answers
+    });
+    let link = sign_in.link();
+    let sign_in = RefCell::new(sign_in);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let result = lan_page::receive(
+        addr,
+        move || { let (s, _) = listener.accept()?; s.set_nonblocking(true)?; Ok(s) },
+        "/acdefhjk", link.bytes(),
+        || if Instant::now() < deadline { Ok(()) } else { Err(io::ErrorKind::TimedOut.into()) },
+        |line| shown_tx.send(line.to_owned()).unwrap(),
+        |raw| sign_in.borrow_mut().take(raw, Instant::now()),
+    );
+    (result, phone.join().unwrap())
+}
+
+#[test]
+fn the_page_keeps_open_after_a_wrong_paste_and_closes_after_five_or_a_denial() {
+    let port = 50000;
+    let right = returned(port, &format!("code={CODE}&state={STATE}"));
+    // Another attempt's address: the right shape, a state that is not this attempt's.
+    let wrong = returned(port, &format!("code={CODE}&state=MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZI"));
+    let fresh = || fixture_sign_in(port, std::time::Instant::now()).unwrap();
+    // Four wrong pastes leave the page open; the right address is then taken.
+    let mut pastes = vec![wrong.clone(); 4];
+    pastes.push(right.clone());
+    let (result, answers) = page_with_pastes(fresh(), pastes);
+    assert!(matches!(&result, Ok(Returned::Code(code)) if code.bytes() == CODE.as_bytes()));
+    assert_eq!(answers, ["HTTP/1.1 400 Bad Request", "HTTP/1.1 400 Bad Request", "HTTP/1.1 400 Bad Request",
+                         "HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK", "closed"]);
+    // The fifth wrong paste ends the attempt: the right address is no longer taken.
+    let mut pastes = vec![wrong; 5];
+    pastes.push(right.clone());
+    let (result, answers) = page_with_pastes(fresh(), pastes);
+    assert_eq!(result.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
+    assert_eq!(answers[..4], ["HTTP/1.1 400 Bad Request"; 4]);
+    assert!(!answers[4].starts_with("HTTP/1.1 200"), "{}", answers[4]);
+    assert_eq!(answers[5..], ["closed", "closed"]);
+    // Pando's denial for this attempt ends it at once.
+    let (result, answers) = page_with_pastes(fresh(), vec![returned(port, &format!("error=access_denied&state={STATE}")), right]);
+    assert!(matches!(result, Ok(Returned::Denied)));
+    assert_eq!(answers, ["HTTP/1.1 200 OK", "closed", "closed"]);
+}
+
+#[test]
+fn the_exchange_is_built_only_from_a_plain_code_and_the_seats_device_id() {
+    let sign_in = fixture_sign_in(50000, std::time::Instant::now()).unwrap();
+    let long = "a".repeat(513);
+    for code in ["", "a b", "a&device_id=0", "a%26b", "a=b", "a\r\nAuthorization: x", long.as_str()] {
+        assert!(sign_in.token_request(&Scratch::concat(&[code.as_bytes()]), &DEVICE).is_err(), "{code:?}");
+    }
+    let code = Scratch::concat(&[CODE.as_bytes()]);
+    for device in [*b"0123456789ABCDEF0123456789abcdef", *b"0123456789abcdef0123456789abcde&", *b"0123456789abcdef0123456789abcde "] {
+        assert!(sign_in.token_request(&code, &device).is_err());
+    }
+    // No bearer or key header exists before the exchange has answered.
+    let q = sign_in.token_request(&code, &DEVICE).unwrap();
+    let text = std::str::from_utf8(q.bytes()).unwrap();
+    assert!(text.starts_with("POST /api/oauth/token HTTP/1.1\r\nHost: pandoproject.net\r\n"));
+    assert!(!text.contains("Authorization") && !text.contains("apikey"));
 }
 
 #[test]
