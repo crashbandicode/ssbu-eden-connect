@@ -325,6 +325,89 @@ fn report_creator_detour(room: &mut Room, straight: u16) {
     room.hub.round_trips(&mut |_, _| RelayLegSample { srtt_ms: 10, rttvar_ms: 0, loss_basis_points: 0 });
 }
 
+/// One report round of a room whose B–D pair is slow straight (100 ms) while both reach the
+/// creator in 12 ms: B's and D's rows, the creator's own pair rows with `pair_loss` on its leg
+/// to B, and the room transport's row with `transport_loss` on every seat.
+fn report_chair_detour(room: &mut Room, transport_loss: u16, pair_loss: u16) {
+    let now = room.now;
+    coordinator_mut(room).at(now);
+    let creator = creator(room);
+    let (b, d) = (room.members[B].id, room.members[D].id);
+    super::relay_stream::route_samples_ids(room, B, &[(creator, 12, 0), (d, 100, 0)]);
+    super::relay_stream::route_samples_ids(room, D, &[(creator, 12, 0), (b, 100, 0)]);
+    room.hub.observe_creator_pairs(now, &mut |member| RelayLegSample {
+        srtt_ms: 12, rttvar_ms: 0, loss_basis_points: if *member == b { pair_loss } else { 0 },
+    });
+    room.hub.round_trips(&mut |_, _| RelayLegSample { srtt_ms: 20, rttvar_ms: 0, loss_basis_points: transport_loss });
+}
+
+/// Whether the member at `at` sends its stream for the member at `to` through the chair now.
+fn chair_carries(room: &Room, at: usize, to: usize) -> bool {
+    let far = room.members[to].id;
+    room.members[at].pairs.links.iter().any(|link| link.member == far && link.chair_stream.is_some() && link.chair_drain.is_none())
+}
+
+fn pair_counts(room: &Room, at: usize, to: usize) -> StreamCounts {
+    let far = room.members[to].id;
+    room.members[at].pairs.links.iter().find(|link| link.member == far).unwrap().stream.counts
+}
+
+/// Ruling 1266 at SSC's own boundary. The creator carries B–D, costed from the pair rows SSC
+/// feeds (`observe_creator_pairs`, the rows `own_tick` gives the pool). (a) The room
+/// transport's loss figure (late ACKs of a stalled guest) decides nothing: the detour stays.
+/// (b) Datagram loss on a creator leg, read from the creator's pair row, ends it after three
+/// reports (or one step later, when the same loss moves another pair first): an immediate
+/// release, no drain, and the next broadcast goes straight.
+#[test]
+fn a_chair_detour_ignores_the_room_transports_loss_and_ends_on_pair_loss() {
+    // C has no room routing, so the creator is the only carrier for B–D.
+    let mut room = Room::secure_with_creator_links(3, (1 << B) | (1 << D), (1 << B) | (1 << D));
+    room.settle();
+    prove(&mut room);
+    let start = room.now + 10_000;
+    for round in 0..3 {
+        room.now = start + 2_000 * round;
+        report_chair_detour(&mut room, 0, 0);
+        assert_eq!(room.announce().grants, if round == 2 { 2 } else { 0 });
+    }
+    assert!(chair_carries(&room, B, D) && chair_carries(&room, D, B), "the chair detour is granted from the pair rows");
+
+    // (a) Three rounds of 3 % room-transport loss beside clean pair rows.
+    for round in 3..6 {
+        room.now = start + 2_000 * round;
+        report_chair_detour(&mut room, 300, 0);
+        room.announce();
+        assert!(chair_carries(&room, B, D) && chair_carries(&room, D, B), "round {round}: the room transport's loss ended the detour");
+    }
+    let carried = room.broadcast(B, b"still by the chair");
+    room.stream(B, &carried);
+    assert_eq!(arrived(&room, D, &carried), 1);
+    let via = pair_counts(&room, B, D).via_sent;
+    assert_eq!(via, 1, "the copy for D went through the chair");
+
+    // (b) 3 % datagram loss on the creator's leg to B. The third report qualifies the return.
+    // The core acts on one pair per step, in roster order, and the same loss first moves the
+    // creator's own pair with B off its lossy link; the chair route then ends on the next step.
+    let mut ended = None;
+    for round in 6..10 {
+        room.now = start + 2_000 * round;
+        report_chair_detour(&mut room, 0, 300);
+        room.announce();
+        if !chair_carries(&room, B, D) {
+            ended = Some(round);
+            break;
+        }
+    }
+    assert!(matches!(ended, Some(8 | 9)), "pair loss ends the detour on the third report or the step after it: {ended:?}");
+    for at in [B, D] {
+        assert!(room.members[at].pairs.links.iter().all(|link| link.chair_stream.is_none() && link.chair_drain.is_none()), "released at once, without a drain");
+    }
+    let straight = room.broadcast(B, b"straight after the loss");
+    room.stream(B, &straight);
+    assert_eq!(arrived(&room, D, &straight), 1);
+    assert_eq!(pair_counts(&room, B, D).via_sent, via, "nothing more through the chair");
+}
+
 /// Owed check (brief item 4): the heap the creator's own links take in a full room (three
 /// guests, every link proved and a full direct window to one of them): the links with their
 /// sessions and windows, the inbox and the two frame buffers. Measured by what dropping it frees:
