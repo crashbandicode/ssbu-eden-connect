@@ -85,7 +85,7 @@ impl Room {
         }
     }
 
-    fn as_u8(self) -> u8 {
+    fn number(self) -> u8 {
         match self {
             Room::None => 0,
             Room::CodeHost => 1,
@@ -156,7 +156,7 @@ impl Context {
     }
 
     pub fn publish(&self, facts: &Facts) {
-        self.room.store(facts.room.as_u8(), Release);
+        self.room.store(facts.room.number(), Release);
         self.online.store(facts.online, Release);
     }
 
