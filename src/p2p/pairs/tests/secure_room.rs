@@ -86,23 +86,29 @@ impl Room {
     }
 
     pub(super) fn secure_with_routing(guests: u8, apart: &[(usize, usize)], routing: u8) -> Self {
-        Self::secure_with_links(guests, apart, routing, 0, 0)
+        Self::secure_with_links(guests, apart, routing, 0, 0, 0)
     }
 
     /// Ruling 1250 Goal A: as `secure_with_routing`; the host and the guests in `creator` also
     /// enable creator links (bit 3), and every guest knows where its room connection reaches the host.
     pub(super) fn secure_with_creator_links(guests: u8, routing: u8, creator: u8) -> Self {
-        Self::secure_with_links(guests, &[], routing, creator, 0)
+        Self::secure_with_links(guests, &[], routing, creator, 0, 0)
+    }
+
+    /// 0.3.2 admission: as `secure_with_routing`; the host and the guests in `admission` also agree
+    /// member admission (bit 4), so those guests can carry joins.
+    pub(super) fn secure_admission(guests: u8, routing: u8, admission: u8) -> Self {
+        Self::secure_with_links(guests, &[], routing, 0, 0, admission)
     }
 
     /// 0.3.2 admission: as `secure_with_creator_links`; the guests in `tunneled` joined through a
     /// carrying member, so their room connection has no direct leg. The creator holds their
     /// observed address `TUNNELED_HINT` as a hint only.
     pub(super) fn secure_tunneled(guests: u8, routing: u8, creator: u8, tunneled: u8) -> Self {
-        Self::secure_with_links(guests, &[], routing, creator, tunneled)
+        Self::secure_with_links(guests, &[], routing, creator, tunneled, 0)
     }
 
-    fn secure_with_links(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8, tunneled: u8) -> Self {
+    fn secure_with_links(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8, tunneled: u8, admission: u8) -> Self {
         let sent: Sent = Arc::default();
         let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
         let referral = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003);
@@ -114,6 +120,7 @@ impl Room {
         let mut worker = SecureRendezvous::new_host_with_policy(dht, (4, Default::default()), code, None, UTC, 0, &mut crypto).unwrap();
         if routing != 0 { assert!(worker.enable_room_routing()); }
         if creator != 0 { assert!(worker.enable_creator_links(true)); }
+        if admission != 0 { assert!(worker.enable_member_admission(true)); }
         let scope = worker.certification_genesis_room().unwrap();
         let mut chair = Voter::new(scope, [1; 16], &mut crypto).unwrap();
         let genesis = AuthorityRoster::new(scope, 1, &[chair.identity()]).unwrap();
@@ -163,6 +170,7 @@ impl Room {
                 guest.require_grant();
                 assert!(guest.enable_room_routing());
                 if creator & (1 << (number - 1)) != 0 { assert!(guest.enable_creator_links(true)); }
+                if admission & (1 << (number - 1)) != 0 { assert!(guest.enable_member_admission(true)); }
                 let mut complete = None;
                 for _ in 0..100 {
                     guest.tick(UTC, now, &mut crypto).unwrap();

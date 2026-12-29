@@ -162,3 +162,23 @@ fn the_exported_carried_join_fixture_gives_a_working_tunnel() {
     assert_eq!(join.creator.open_carried(from, now, &packet, &mut scratch, &mut plain), Some((join.seat, 64)));
     assert_eq!(&plain[..64], &[0x5a; 64]);
 }
+
+/// 0.3.2: only directly joined members whose control agreed member admission (bit 4) are
+/// carriers the creator nominates; an older member and a member that joined through a carrier
+/// are not.
+#[test]
+fn only_direct_members_with_the_admission_bit_are_carriers() {
+    let mut room = Room::secure_admission(3, (1 << B) | (1 << C) | (1 << D), (1 << B) | (1 << D));
+    room.settle();
+    let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
+    let mut carriers: Vec<Id> = room.hub.admission_carriers().map(|(_, member, _)| member).collect();
+    carriers.sort_unstable();
+    let mut expected = vec![b, d];
+    expected.sort_unstable();
+    assert_eq!(carriers, expected);
+    assert!(room.hub.admission_carrier(&c).is_none() && room.hub.admission_carrier(&b).is_some());
+    // A member that joined through a carrier never carries one itself.
+    let at = room.hub.seats.iter().position(|seat| seat.member == d).unwrap();
+    room.hub.seats[at].direct = false;
+    assert!(room.hub.admission_carrier(&d).is_none());
+}
