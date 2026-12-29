@@ -91,7 +91,7 @@ PC: **Emulation → Configure... → Network → Enable Airplane Mode**. Android
 
 **Sign in once, with your phone**
 
-1. In the SSC menu, open **Account**, go back and open it again for the Pando page. Choose **Sign in**.
+1. In the SSC menu (**Start here** above), open **Account**, go back and open it again for the Pando page. Choose **Sign in**.
 2. Scan the QR code with a phone on the same Wi-Fi. Tap **Sign in**, sign in to Pando and tap **Allow**.
 3. The phone then opens an address that starts with `http://127.0.0.1`. It does not load. That is expected: copy the whole address.
 4. Go back to the first page, paste it and tap **Send to Switch**. SSC shows **Pando: Signed in** and keeps it until you choose **Sign out**.
