@@ -172,6 +172,7 @@ impl StreamLane {
         self.restart_wait();
         if let Some(samples) = &mut self.samples { **samples = RouteSamples::default(); }
         self.announced = self.last_ackable_received;
+        self.probe_waiting = false;
     }
 
     pub(super) fn restart_wait(&mut self) {

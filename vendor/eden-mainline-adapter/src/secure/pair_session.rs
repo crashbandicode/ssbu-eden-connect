@@ -843,15 +843,15 @@ impl PairSession {
         // The peer may finish both cutovers one hub leg before this end. Its
         // DATA is then already admitted here and must not wait for feedback.
         let endpoint = self.transport.endpoint()?;
-        if !self.stream_peer_live() || !self.transport.incoming_direct() || self.stream_stalled(now_ms)
-            || (self.stream_last_sent.is_some_and(|sent| now_ms.saturating_sub(sent) < TICK_MS)
-                // A timed lane answers the peer's probe at once: one frame
-                // per probe either way, only sooner.
-                && !self.stream.state.direct.probe_waiting())
-        {
+        if !self.stream_peer_live() || !self.transport.incoming_direct() || self.stream_stalled(now_ms) {
             return None;
         }
-        let mode = if self.pending_term.as_ref().is_some_and(|pending| {
+        let mode = if self.stream_last_sent.is_some_and(|sent| now_ms.saturating_sub(sent) < TICK_MS) {
+            // Only the current lane's probe reply can bypass feedback pacing.
+            let lane = &self.stream.state.direct;
+            if !lane.probe_waiting() || !lane.ack_due() { return None; }
+            StreamSend::Ack
+        } else if self.pending_term.as_ref().is_some_and(|pending| {
             pending.retired() && pending.stream.state.direct.ack_due()
         }) {
             StreamSend::PendingAck
@@ -1712,6 +1712,33 @@ mod tests {
         assert_eq!(a.open_at(Transport::Direct(right), &wire[..len], &mut plain, 1_021), Some(PairPacket::Stream(0)));
         // The sample is the direct round trip, not the round trip plus B's spacing.
         assert_eq!(a.relay_stream_sample(1_021).unwrap().leg.srtt_ms, 11);
+    }
+
+    #[test]
+    fn an_immediate_probe_reply_in_hold_only_sends_an_ack() {
+        let (mut a, mut b, _live, [_, right]) = direct_pair();
+        a.enable_route_sampling();
+        b.enable_route_sampling();
+        let mut wire = [0; 128];
+        let mut plain = [0; 128];
+
+        // Neither of A's first two frames reaches B, so A enters its normal hold.
+        a.seal_stream(b"first", &mut wire, 0).unwrap();
+        a.seal_stream(b"second", &mut wire, 10).unwrap();
+        let (_, len) = a.stream_ack(&mut wire, 260).unwrap();
+        assert_eq!(wire[7], STREAM_PROBE);
+        assert!(a.note_route_stream_dispatch(&wire[..len], 260));
+
+        // B's probe has an empty feedback watermark and cannot clear A's hold.
+        b.mark_room_detour();
+        let (_, len) = b.stream_ack(&mut wire, 262).unwrap();
+        assert_eq!(wire[7], STREAM_PROBE);
+        assert_eq!(a.open_at(Transport::Direct(right), &wire[..len], &mut plain, 263), Some(PairPacket::Stream(0)));
+        let (_, len) = a.stream_ack(&mut wire, 263).expect("the peer's bare ACK goes at once");
+        assert_eq!((wire[7], len), (0, STREAM_OVERHEAD));
+        assert!(a.stream_ack(&mut wire, 325).is_none(), "the local probe still observes the spacing");
+        assert!(a.stream_ack(&mut wire, 326).is_some());
+        assert_eq!(wire[7], STREAM_PROBE, "the ordinary hold probe resumes");
     }
 
     #[test]
