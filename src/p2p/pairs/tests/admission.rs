@@ -547,33 +547,42 @@ fn host_arrived(room: &Room, sent: &[u8]) -> usize {
 }
 
 /// Ruling 1343 (R1342 point 2): C, the only way for B–D, does not install the grant the room
-/// step gives it (as a carrier whose places are taken). It releases that grant at once, so the
-/// pair's slot is free again on the next pass; the creator does not give C that pair again
-/// before C's next route report; and at no time does a grant for the pair stay with C for more
-/// than two passes.
+/// step gives it (as a carrier whose places are taken). It releases that grant at once, in the
+/// same pass, so no grant stays with C past it; and the creator does not give C that pair again
+/// before the pool has taken a newer route report from C.
 #[test]
 fn a_relay_that_does_not_install_a_grant_frees_the_pairs_slot_at_once() {
-    let mut held = Vec::new();
-    let mut reports_at_release = None;
-    let mut regranted_after_report = None;
+    let mut passes = Vec::new();
     carried_room_load(true, RIG, &mut |room| {
         room.members[C].pairs.participant.as_deref_mut().expect("C's participant").declines = true;
-    }, &mut |room, ms| {
-        let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
-        let routes = room.coordinator().routes();
-        let with_c = room.coordinator().granted().any(|grant| grant.endpoints.contains(&b) && grant.endpoints.contains(&d)
-            && (grant.relay == Some(c) || grant.relay.is_none() && grant.candidates.contains(&Some(c))));
-        if !with_c && held.last().is_some_and(|(_, was)| *was) && reports_at_release.is_none() { reports_at_release = Some(routes.reports); }
-        if with_c && !held.last().is_none_or(|(_, was)| *was) {
-            if let Some(before) = reports_at_release { regranted_after_report.get_or_insert(routes.reports > before); }
+    }, &mut |room, _| passes.push(refusal_pass(room)));
+    assert_refusals(&passes);
+}
+
+/// One pass of a refusal case: grants the coordinator made so far, refusals it noted so far,
+/// route reports it took from C so far, and whether a grant for B–D is with C now.
+pub(super) fn refusal_pass(room: &Room) -> (u32, u32, u32, bool) {
+    let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
+    let coordinator = room.coordinator();
+    let with_c = coordinator.granted().any(|grant| grant.endpoints.contains(&b) && grant.endpoints.contains(&d)
+        && (grant.relay == Some(c) || grant.relay.is_none() && grant.candidates.contains(&Some(c))));
+    (coordinator.routes().grants, coordinator.routes().refusals, coordinator.reported_by(&c), with_c)
+}
+
+/// C refused at least once; no grant stayed with C for more than two passes; and every grant
+/// after a refusal came only once the pool had taken a newer report from C.
+pub(super) fn assert_refusals(passes: &[(u32, u32, u32, bool)]) {
+    assert!(passes.last().is_some_and(|last| last.1 >= 1), "C refused no grant: {:?}", passes.last());
+    let longest = passes.split(|pass| !pass.3).map(<[_]>::len).max().unwrap_or(0);
+    assert!(longest <= 2, "a grant stayed with C for {longest} passes");
+    let mut refused_at = None;
+    for at in 1..passes.len() {
+        let (grants, refusals, reported, _) = passes[at];
+        if grants > passes[at - 1].0 {
+            if let Some(reported_then) = refused_at { assert!(reported > reported_then, "pass {at}: C asked again before a newer report ({reported} after {reported_then})"); }
         }
-        held.push((ms, with_c));
-    });
-    let first = held.iter().position(|(_, with_c)| *with_c).expect("the room step gave C the pair");
-    let longest = held.split(|(_, with_c)| !*with_c).map(<[_]>::len).max().unwrap_or(0);
-    assert!(longest <= 2, "a grant stayed with C for {longest} passes (first at {} ms)", held[first].0);
-    assert!(reports_at_release.is_some(), "C's slot was never freed");
-    assert_ne!(regranted_after_report, Some(false), "C was given the pair again before a new report");
+        if refusals > passes[at - 1].1 { refused_at = Some(reported); }
+    }
 }
 /// Ruling 1344 (core 6c50557): a pair with a seat that joined through a carrier never gets the
 /// creator as its latency detour, on SSC's worker selector. The carrier and the guest reach each
@@ -626,24 +635,28 @@ fn a_carried_seats_pair_never_gets_the_creator_as_its_detour() {
     assert_eq!(chosen[0], Some(true), "unmarked, the same rows take the creator (the case is real)");
 }
 /// Ruling 1343, the core reader's note 1: a refusal is sealed once per grant. When the room
-/// connection does not take it (C's control sends fail for a while), the sealed release waits in
-/// C's own queue and goes on a later pass, unchanged: the slot is freed once sends pass again.
+/// connection does not take it (every member's control sends fail from the moment B–D is
+/// stranded until half a second after the first grant), the sealed release waits in C's own
+/// queue and goes on a later pass, unchanged: the grant is held while the sends fail and freed
+/// once they pass again.
 #[test]
 fn a_refusal_the_connection_did_not_take_goes_on_a_later_pass() {
-    let mut held = Vec::new();
-    let mut deaf_until = None;
+    let (mut held, mut off_at) = (Vec::new(), None);
     carried_room_load(true, RIG, &mut |room| {
         room.members[C].pairs.participant.as_deref_mut().expect("C's participant").declines = true;
     }, &mut |room, ms| {
-        let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
-        let with_c = room.coordinator().granted().any(|grant| grant.endpoints.contains(&b) && grant.endpoints.contains(&d)
-            && (grant.relay == Some(c) || grant.relay.is_none() && grant.candidates.contains(&Some(c))));
-        // From the first grant to C, nothing C sends on its room connection gets through for ten passes.
-        if with_c && deaf_until.is_none() { deaf_until = Some(ms + 500); room.deaf = true; }
-        if deaf_until.is_some_and(|until| ms >= until) { room.deaf = false; }
-        held.push((ms, with_c, room.deaf));
+        let at = |member: usize| room.members[0].pairs.roster.unwrap().members().binary_search(&room.members[member].id).unwrap();
+        let (b, d) = (at(B), at(D));
+        let stranded = room.coordinator().routes().evidence.stranded[b] & (1 << d) != 0;
+        let (grants, refusals, _, with_c) = refusal_pass(room);
+        if stranded && off_at.is_none() && grants == 0 { room.deaf = true; }
+        if room.deaf && grants > 0 && off_at.is_none() { off_at = Some(ms + 500); }
+        if off_at.is_some_and(|until| ms >= until) { room.deaf = false; }
+        held.push((ms, with_c, room.deaf, refusals));
     });
-    let until = deaf_until.expect("the room step gave C the pair");
-    let freed = held.iter().find(|(ms, with_c, _)| *ms >= until && !*with_c).map(|(ms, ..)| *ms);
+    let until = off_at.expect("a grant was made while the sends failed");
+    assert!(held.iter().any(|(ms, with_c, deaf, _)| *deaf && *with_c && *ms < until), "the grant was not held while the refusal could not be sent");
+    let freed = held.iter().find(|(ms, with_c, ..)| *ms >= until && !*with_c).map(|(ms, ..)| *ms);
     assert!(freed.is_some_and(|ms| ms <= until + 100), "the kept refusal did not free the slot after the sends passed again (from {until} ms): {freed:?}");
+    assert!(held.last().is_some_and(|last| last.3 >= 1));
 }

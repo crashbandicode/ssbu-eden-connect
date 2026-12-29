@@ -88,31 +88,20 @@ fn a_carried_seats_collection_opens_when_its_first_leg_is_live() {
 
 /// Ruling 1343, the core reader's note 2: the core bars a refusing relay for room grants only.
 /// A consent grant (here for B–D, whose D speaks no room routing, so the room step cannot serve
-/// it) that C does not install is released, its slot freed, and SSC itself does not give C that
-/// pair again until the pool has taken a newer route report from C.
+/// it: every grant in this room is one) that C does not install is released, its slot freed in
+/// the same pass, and SSC itself does not give C that pair again until the pool has taken a
+/// newer route report from C.
 #[test]
 fn a_refused_consent_grant_is_not_asked_of_the_same_member_before_its_next_report() {
     let mut room = Room::secure_with_routing(3, &[(B, D)], (1 << B) | (1 << C));
     consented(&mut room);
     room.members[C].pairs.participant.as_deref_mut().expect("C's participant").declines = true;
-    let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
-    // (granted to C, a consent grant, C's reports taken so far), each pass.
     let mut passes = Vec::new();
     for _ in 0..200 {
         b_d_stranded_c_proved(&mut room);
         room.now += 50;
         room.play_pass();
-        let coordinator = room.coordinator();
-        let grant = coordinator.granted().find(|grant| grant.endpoints.contains(&b) && grant.endpoints.contains(&d)
-            && (grant.relay == Some(c) || grant.relay.is_none() && grant.candidates.contains(&Some(c))));
-        passes.push((grant.is_some(), grant.is_some_and(|grant| !grant.room_route()), coordinator.reported_by(&c)));
+        passes.push(super::admission::refusal_pass(&room));
     }
-    let grants: Vec<usize> = (0..passes.len()).filter(|&at| passes[at].0 && (at == 0 || !passes[at - 1].0)).collect();
-    assert!(!grants.is_empty() && grants.iter().all(|&at| passes[at].1), "C got no consent grant for B-D: {passes:?}");
-    let longest = passes.split(|pass| !pass.0).map(<[_]>::len).max().unwrap_or(0);
-    assert!(longest <= 2, "a refused consent grant held its slot {longest} passes");
-    for pair in grants.windows(2) {
-        let released = (pair[0]..pair[1]).find(|&at| !passes[at].0).unwrap();
-        assert!(passes[pair[1]].2 > passes[released].2, "C was asked again before a newer report: {passes:?}");
-    }
+    super::admission::assert_refusals(&passes);
 }
