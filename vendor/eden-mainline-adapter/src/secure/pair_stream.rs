@@ -65,6 +65,8 @@ pub(super) struct StreamLane {
     wait_since: Option<u64>,
     last_progress: Option<u64>,
     hold_reported: bool,
+    /// On a timed lane: the peer's probe has no answer on its way yet.
+    probe_waiting: bool,
     samples: Option<Box<RouteSamples>>,
 }
 
@@ -96,6 +98,7 @@ impl StreamLane {
             samples.sealed(sequence, data || probe, self.last_ackable_received, now_ms);
         }
         self.announced = self.last_ackable_received;
+        self.probe_waiting = false;
         if data || probe {
             self.last_ackable_sent = sequence;
         }
@@ -123,6 +126,18 @@ impl StreamLane {
             self.last_progress = now_ms;
             self.hold_reported = false;
         }
+    }
+
+    /// An authenticated probe arrived on this lane. On a timed lane the
+    /// sender measures the path with it, so its answer must not sit out the
+    /// feedback spacing behind this end's own last frame: that wait would be
+    /// read as round trip.
+    pub(super) fn probe_received(&mut self) {
+        self.probe_waiting = self.samples.is_some();
+    }
+
+    pub(super) fn probe_waiting(&self) -> bool {
+        self.probe_waiting
     }
 
     pub(super) fn last_progress(&self) -> Option<u64> {

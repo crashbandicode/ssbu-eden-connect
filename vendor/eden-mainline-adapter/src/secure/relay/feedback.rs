@@ -120,7 +120,11 @@ impl RelayLegSample {
         if receiver_delay_ms > MAX_ACK_DELAY_MS || self.srtt_ms == 0 {
             return None;
         }
-        let transit = self.srtt_ms.checked_sub(receiver_delay_ms)?.max(1);
+        // The receiver reports one mean over all its legs. A leg whose own
+        // ACK came sooner than that mean (a probe answered at once beside
+        // game legs that wait for the next frame) costs the minimum; it is
+        // not a leg without a cost.
+        let transit = self.srtt_ms.saturating_sub(receiver_delay_ms).max(1);
         Some(u32::from(transit) + 2 * u32::from(self.rttvar_ms))
     }
 }
@@ -846,6 +850,234 @@ mod tests {
         assert_eq!((decision.action, decision.endpoints, decision.relay), (ROUTE_REQUEST_DETOUR, ENDPOINTS, C));
     }
 
+    /// One end of a pair in the healed-detour run: the pair's real stream state
+    /// (replay window, direct lane with its sampler) and the lane of its relay path.
+    struct StreamEnd {
+        state: crate::secure::pair_stream::StreamState,
+        relay: crate::secure::pair_stream::StreamLane,
+        /// The last frame on the direct lane, for the feedback spacing.
+        last_direct: Option<u64>,
+    }
+
+    struct Flight {
+        at: u64,
+        to: usize,
+        sequence: u64,
+        ackable: bool,
+        probe: bool,
+        ack: u64,
+        direct: bool,
+    }
+
+    /// What `PairSession::write_stream` and the relay path's stream writer do
+    /// to the lanes, without the sealing.
+    fn stream_send(end: &mut StreamEnd, flights: &mut Vec<Flight>, to: usize, (data, probe, direct): (bool, bool, bool), (now, delay): (u64, u64)) {
+        let sequence = end.state.next_sequence().unwrap();
+        end.state.record_sent(sequence);
+        let lane = if direct { &mut end.state.direct } else { &mut end.relay };
+        let ack = u64::from_be_bytes(lane.watermark());
+        lane.sent(sequence, data, probe, now);
+        if direct {
+            end.state.direct.note_route_dispatch(sequence, now);
+            end.last_direct = Some(now);
+        }
+        flights.push(Flight { at: now + delay, to, sequence, ackable: data || probe, probe, ack, direct });
+    }
+
+    /// What the chair did in one healed-detour run.
+    #[derive(Default)]
+    struct DetourRun {
+        /// When the chair asked for the detour of A-B.
+        detoured: Option<u64>,
+        /// When it asked for the way back to direct.
+        returned: Option<u64>,
+        /// When it asked for a detour of the pair again, and through whom.
+        again: Option<(u64, MemberId)>,
+        /// Reports of A or B during the detour that had no direct leg.
+        absent: u32,
+        /// A or B reported a mean ACK delay above the round trip of the healed leg.
+        delay_above_round_trip: bool,
+    }
+
+    /// Virtual time in 1 ms steps until `until`. Guests A, B and C play at one
+    /// frame per 16 ms on every pair. Every leg is `leg` ms one way but the
+    /// direct path A-B, which is `direct(now, when the chair asked for the way
+    /// back)`. The run ends early when the chair asks for a second detour.
+    fn detour_run(leg: u64, until: u64, direct: impl Fn(u64, Option<u64>) -> u64) -> DetourRun {
+        use super::super::{route_sample::StreamCarrier, RelayRouteEvidence, ROUTE_REQUEST_DETOUR, ROUTE_RETURN_DIRECT, TICK_MS};
+        const FRAME_MS: u64 = 16;
+        // By roster index (chair 0, A 1, B 2, C 3); end 2 * pair + side.
+        const PAIRS: [[usize; 2]; 3] = [[1, 2], [1, 3], [2, 3]];
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let mut ends: Vec<StreamEnd> = (0..6).map(|_| {
+            let mut state = crate::secure::pair_stream::StreamState::default();
+            state.enable_route_sampling();
+            StreamEnd { state, relay: Default::default(), last_direct: None }
+        }).collect();
+        let mut flights: Vec<Flight> = Vec::new();
+        let mut evidence = RelayRouteEvidence {
+            roster_generation: 4, capable: 0b1111, ..RelayRouteEvidence::default()
+        };
+        let mut run = DetourRun::default();
+        let mut grant = None;
+        // The newest direct sample A and B each put into a report.
+        let mut reported = [0u64; 2];
+        for now in 0..until {
+            let between = direct(now, run.returned);
+            let one_way = |pair: usize| if pair == 0 { between } else { leg };
+            // What arrives now.
+            let (due, rest): (Vec<Flight>, Vec<Flight>) = flights.drain(..).partition(|flight| flight.at == now);
+            flights = rest;
+            for flight in due {
+                let end = &mut ends[flight.to];
+                if !end.state.accepts(flight.sequence) { continue; }
+                let carrier = if flight.direct { StreamCarrier::Direct } else { StreamCarrier::Relay };
+                end.state.commit_receive(flight.sequence, carrier, Some(now));
+                if flight.direct {
+                    end.state.direct.received(flight.sequence, flight.ackable, flight.ack, Some(now));
+                    if flight.probe { end.state.direct.probe_received(); }
+                } else {
+                    end.relay.received(flight.sequence, flight.ackable, flight.ack, Some(now));
+                }
+            }
+            // One game frame per pair and direction.
+            if now.is_multiple_of(FRAME_MS) {
+                for index in 0..ends.len() {
+                    let detour = grant.is_some() && index / 2 == 0;
+                    if detour != ends[index].state.room_detour {
+                        // As `PairSession::mark_room_detour`, and as the first
+                        // direct frame after the detour.
+                        ends[index].state.room_detour = detour;
+                        ends[index].state.direct.restart_wait();
+                        ends[index].state.reset_receive_loss();
+                    }
+                    let delay = if detour { 2 * leg } else { one_way(index / 2) };
+                    stream_send(&mut ends[index], &mut flights, index ^ 1, (true, false, !detour), (now, delay));
+                }
+            }
+            // The direct lane's feedback turn, as `PairSession::stream_ack`.
+            for index in 0..ends.len() {
+                let end = &mut ends[index];
+                if end.last_direct.is_some_and(|sent| now - sent < TICK_MS) && !end.state.direct.probe_waiting() { continue; }
+                let probe = end.state.room_detour && end.state.direct.sampled_probe_due(now);
+                if !probe && !end.state.direct.ack_due() { continue; }
+                stream_send(end, &mut flights, index ^ 1, (false, probe, true), (now, one_way(index / 2)));
+            }
+            if now == 0 || !now.is_multiple_of(MIN_INTERVAL_MS) { continue; }
+            // Each guest's report, built as the callers build it.
+            for (guest, control) in controls.iter_mut().enumerate() {
+                let own = guest + 1;
+                let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                let (mut sampled_at, mut delays, mut counted) = (0, 0u32, 0u32);
+                let mut between = None;
+                for (pair, members) in PAIRS.iter().enumerate() {
+                    let Some(side) = members.iter().position(|&member| member == own) else { continue };
+                    let Some(sample) = ends[2 * pair + side].state.sample(now) else {
+                        if pair == 0 && grant.is_some() { run.absent += 1; }
+                        continue;
+                    };
+                    legs[members[side ^ 1]] = sample.leg;
+                    sampled_at = sampled_at.max(sample.sampled_at_ms);
+                    if pair == 0 { between = Some(sample); }
+                    if sample.mean_ack_delay_ms != UNKNOWN_ACK_DELAY_MS {
+                        delays += u32::from(sample.mean_ack_delay_ms);
+                        counted += 1;
+                    }
+                }
+                let delay = delays.checked_div(counted).map_or(UNKNOWN_ACK_DELAY_MS, |mean| mean as u16);
+                let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+                if control.guest.seal_route_report_v2(pool.consent(), legs, 2_048, delay, sampled_at, now, &mut wire).is_none() {
+                    continue;
+                }
+                pool.accept_route_report_v2(&mut control.hub, &wire, now);
+                if let Some(sample) = between {
+                    // Three qualifying reports are three samples: no report
+                    // carries the direct sample of an earlier one.
+                    assert!(sample.sampled_at_ms > reported[guest], "the report at {now} repeats a direct sample");
+                    reported[guest] = sample.sampled_at_ms;
+                    run.delay_above_round_trip |= grant.is_some() && delay != UNKNOWN_ACK_DELAY_MS
+                        && delay > sample.leg.srtt_ms;
+                }
+            }
+            match pool.relay_route_step(&evidence, now) {
+                Some(decision) if decision.action == ROUTE_REQUEST_DETOUR => {
+                    assert!(grant.is_none() && decision.endpoints == ENDPOINTS);
+                    if run.returned.is_some() {
+                        run.again = Some((now, decision.relay));
+                        return run;
+                    }
+                    assert_eq!(decision.relay, C);
+                    let slot = pool.allocate_room_route(&evidence, decision, now, &mut entropy).unwrap();
+                    grant = pool.allocation_serial(slot);
+                    run.detoured = Some(now);
+                    evidence.forwarding[1] = 1 << 2;
+                    evidence.forwarding[2] = 1 << 1;
+                }
+                Some(decision) if decision.action == ROUTE_RETURN_DIRECT => {
+                    assert!(run.returned.is_none() && decision.endpoints == ENDPOINTS);
+                    assert!(pool.release(grant.take().expect("a way back from a detour")));
+                    run.returned = Some(now);
+                    evidence.forwarding = [0; MAX_ROOM_MEMBERS];
+                }
+                Some(decision) => panic!("unexpected route action {}", decision.action),
+                None => {}
+            }
+        }
+        run
+    }
+
+    /// The detour starts in the first seconds; the direct path changes here.
+    const HEAL_AT: u64 = 16_000;
+
+    #[test]
+    fn a_healed_pair_leaves_its_detour_after_three_reports() {
+        // One way: the rig's r5 (90 ms round trip healed to 14, legs 14 each)
+        // and the first real run (160 ms healed to 10, legs 10 each). On the
+        // third the members' mean ACK delay is above the healed round trip.
+        for (slow, leg, delayed) in [(45, 7, false), (80, 5, false), (80, 2, true)] {
+            let run = detour_run(leg, HEAL_AT + 20_000, |now, _| if now < HEAL_AT { slow } else { leg });
+            assert!(run.detoured.is_some_and(|at| at < HEAL_AT), "{slow}/{leg}: the slow pair is detoured first");
+            let after = run.returned.expect("the healed pair goes back to direct") - HEAL_AT;
+            // Three reports of the healed path, each with its own sample.
+            assert!((4_000..=8_000).contains(&after), "{slow}/{leg}: back to direct {after} ms after the heal");
+            assert_eq!(run.absent, 0, "{slow}/{leg}: every report during the detour has the direct leg");
+            assert!(run.delay_above_round_trip || !delayed, "{slow}/{leg}: the case has the delay above the round trip");
+            assert!(run.again.is_none());
+        }
+    }
+
+    #[test]
+    fn a_flapping_direct_path_keeps_its_detour() {
+        // After the heal the direct path is good for three seconds of every
+        // eight: never for three reports in a row.
+        let run = detour_run(5, HEAL_AT + 48_000, |now, _| {
+            if now >= HEAL_AT && (now - HEAL_AT) % 8_000 < 3_000 { 5 } else { 80 }
+        });
+        assert!(run.detoured.is_some_and(|at| at < HEAL_AT));
+        assert_eq!((run.returned, run.again), (None, None));
+    }
+
+    #[test]
+    fn a_pair_back_on_direct_is_not_detoured_again_inside_the_start_limit() {
+        // The direct path is slow again as soon as the pair is back on it.
+        let run = detour_run(5, HEAL_AT + 60_000, |now, returned| {
+            if now >= HEAL_AT && returned.is_none() { 5 } else { 80 }
+        });
+        let returned = run.returned.expect("the healed pair goes back to direct");
+        let (again, relay) = run.again.expect("the slow pair is detoured again");
+        assert!((30_000..=38_000).contains(&(again - returned)), "detoured again {} ms after the way back", again - returned);
+        assert_eq!(relay, C, "a way back the chair asked for bars nobody");
+    }
+
+    #[test]
+    fn a_receiver_delay_above_the_round_trip_costs_the_minimum() {
+        let leg = RelayLegSample { srtt_ms: 10, ..RelayLegSample::default() };
+        assert_eq!(leg.cost(14), Some(1));
+        assert_eq!(leg.cost(10), Some(1));
+        assert_eq!(leg.cost(4), Some(6));
+        assert_eq!(leg.cost(MAX_ACK_DELAY_MS + 1), None, "an implausible delay is still no cost");
+    }
+
     #[test]
     fn a_released_room_route_that_never_carried_is_not_granted_again_within_the_bar() {
         use super::super::RelayRouteEvidence;
@@ -986,7 +1218,7 @@ mod tests {
 
     #[test]
     fn chair_carried_stream_is_pair_sealed_and_bound_to_current_grant() {
-        use crate::secure::{pair_session::PairPacket, pairs::Transport, relay::MAX_INNER};
+        use crate::secure::{pair_session::{PairPacket, PairSession}, pairs::Transport, relay::MAX_INNER};
         use std::net::{Ipv4Addr, SocketAddrV4};
 
         let (mut pool, mut peers, _active) = fixture_with_routing(4, true);

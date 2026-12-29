@@ -1,5 +1,6 @@
 use super::{RelayLegSample, UNKNOWN_ACK_DELAY_MS, feedback::MIN_INTERVAL_MS};
 use crate::secure::pair_delivery::DIRECT_WINDOW;
+use crate::secure::timing::{ACK_STRIKES, ACK_WAIT_MS};
 
 const EWMA_FRACTION: u32 = 8;
 pub(super) const UNKNOWN_LOSS: u16 = u16::MAX;
@@ -136,7 +137,9 @@ impl RouteSamples {
 
     pub fn live_report(&self, now: u64, loss_per_mille: Option<u16>) -> Option<RelayStreamSample> {
         let (leg, sampled_at_ms) = self.report(loss_per_mille.map_or(UNKNOWN_LOSS, |loss| loss * 10))?;
-        if now.checked_sub(sampled_at_ms)? > MIN_INTERVAL_MS {
+        // Reports are a full interval apart, so a sample that is not live for
+        // the whole interval is never in two of them.
+        if now.checked_sub(sampled_at_ms)? >= MIN_INTERVAL_MS {
             return None;
         }
         let mean_ack_delay_ms = self.ack_mean_at.filter(|&at| {
@@ -167,9 +170,12 @@ impl RouteSamples {
         true
     }
 
+    /// A probe's sample is live for one report interval, and a report without
+    /// the leg starts the chair's count again. The probe therefore goes one
+    /// ACK wait early: the next sample is there before the last one ends.
     pub fn probe_due(&self, now: u64) -> bool {
         self.last_dispatched_at.is_none_or(|last| {
-            now.checked_sub(last).is_some_and(|elapsed| elapsed >= MIN_INTERVAL_MS)
+            now.checked_sub(last).is_some_and(|elapsed| elapsed >= MIN_INTERVAL_MS - ACK_WAIT_MS)
         })
     }
 
@@ -207,7 +213,14 @@ impl RouteSamples {
         let Some(elapsed) = send.and_then(|send| at.checked_sub(send.at)) else { return; };
         let Ok(elapsed) = u16::try_from(elapsed.max(1)) else { return; };
         let sample = u32::from(elapsed) * EWMA_FRACTION;
-        self.estimate = Some(match self.estimate {
+        // The averages are made for a sample per frame. A lane that gave no
+        // sample for longer than the stream's stall limit is not flowing: a
+        // detoured pair's direct path is probed once per report slot. Its
+        // next sample starts the estimate afresh; averaged at 1/8 per probe,
+        // a changed path would take a minute to show. The smoothing is then
+        // the three qualifying reports.
+        let flowing = |old: &Estimate| at.saturating_sub(old.sampled_at) < ACK_WAIT_MS * u64::from(ACK_STRIKES);
+        self.estimate = Some(match self.estimate.filter(flowing) {
             None => Estimate { rtt: sample, variance: 0, sampled_at: at },
             Some(old) => Estimate {
                 rtt: (7 * old.rtt + sample) / 8,
@@ -365,6 +378,36 @@ mod tests {
             if samples.live_report(now, None).is_some() { live.push(now); }
         });
         assert_eq!(live, [6_000], "the last sample is live for one report interval only");
+    }
+
+    #[test]
+    fn a_probed_leg_gives_each_report_its_own_sample() {
+        let mut samples = RouteSamples::default();
+        samples.dispatched(1, 3_990);
+        samples.acknowledged(1, 4_000);
+        // The next probe is on its way before this sample ends.
+        assert!(!samples.probe_due(3_990 + MIN_INTERVAL_MS - ACK_WAIT_MS - 1));
+        assert!(samples.probe_due(3_990 + MIN_INTERVAL_MS - ACK_WAIT_MS));
+        // Without it, the sample is in the report at 4 s and in no later one.
+        assert!(samples.live_report(4_000, None).is_some());
+        assert!(samples.live_report(4_000 + MIN_INTERVAL_MS - 1, None).is_some());
+        assert!(samples.live_report(4_000 + MIN_INTERVAL_MS, None).is_none());
+    }
+
+    #[test]
+    fn a_sample_after_a_gap_starts_the_estimate_afresh() {
+        let mut samples = RouteSamples::default();
+        // A flowing lane is averaged.
+        samples.dispatched(1, 0);
+        samples.acknowledged(1, 160);
+        samples.dispatched(2, 200);
+        samples.acknowledged(2, 216);
+        assert_eq!(samples.report(0).unwrap().0.srtt_ms, 142);
+        // One probe per report slot is not: the path's new round trip shows at once.
+        samples.dispatched(3, 2_000);
+        samples.acknowledged(3, 2_010);
+        let (leg, at) = samples.report(0).unwrap();
+        assert_eq!((leg.srtt_ms, leg.rttvar_ms, at), (10, 0, 2_010));
     }
 
     #[test]

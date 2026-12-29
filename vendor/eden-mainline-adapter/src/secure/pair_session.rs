@@ -844,7 +844,10 @@ impl PairSession {
         // DATA is then already admitted here and must not wait for feedback.
         let endpoint = self.transport.endpoint()?;
         if !self.stream_peer_live() || !self.transport.incoming_direct() || self.stream_stalled(now_ms)
-            || self.stream_last_sent.is_some_and(|sent| now_ms.saturating_sub(sent) < TICK_MS)
+            || (self.stream_last_sent.is_some_and(|sent| now_ms.saturating_sub(sent) < TICK_MS)
+                // A timed lane answers the peer's probe at once: one frame
+                // per probe either way, only sooner.
+                && !self.stream.state.direct.probe_waiting())
         {
             return None;
         }
@@ -999,6 +1002,9 @@ impl PairSession {
             super::relay::route_sample::StreamCarrier::Direct, now_ms,
         )?;
         stream.state.direct.received(sequence, ackable, ack, now_ms);
+        if frame[7] == STREAM_PROBE {
+            stream.state.direct.probe_received();
+        }
         Some(PairPacket::Stream(len))
     }
 
@@ -1682,6 +1688,30 @@ mod tests {
         assert!(b.open_at(from, &first, &mut plain, 213).is_none());
         assert!(!a.awaiting_delivery());
         assert!(a.next_relay().is_none());
+    }
+
+    #[test]
+    fn a_probe_on_a_timed_lane_is_answered_inside_the_feedback_spacing() {
+        let (mut a, mut b, _live, [left, right]) = direct_pair();
+        a.enable_route_sampling();
+        b.enable_route_sampling();
+        let mut wire = [0; 128];
+        let mut plain = [0; 128];
+        // B's own frame starts its feedback spacing.
+        let (_, len) = b.seal_stream(b"own", &mut wire, 1_000).unwrap();
+        assert_eq!(a.open_at(Transport::Direct(right), &wire[..len], &mut plain, 1_005), Some(PairPacket::Stream(3)));
+        // A's gameplay runs over a room grant, so its direct lane sends the timing probe.
+        a.mark_room_detour();
+        let (_, len) = a.stream_ack(&mut wire, 1_010).unwrap();
+        assert_eq!(wire[7], STREAM_PROBE);
+        assert!(a.note_route_stream_dispatch(&wire[..len], 1_010));
+        assert_eq!(b.open_at(Transport::Direct(left), &wire[..len], &mut plain, 1_015), Some(PairPacket::Stream(0)));
+        // 16 ms after B's own frame: the answer does not wait for the 63 ms spacing.
+        let (_, len) = b.stream_ack(&mut wire, 1_016).expect("the probe's answer at once");
+        assert!(b.stream_ack(&mut wire, 1_017).is_none(), "one answer per probe");
+        assert_eq!(a.open_at(Transport::Direct(right), &wire[..len], &mut plain, 1_021), Some(PairPacket::Stream(0)));
+        // The sample is the direct round trip, not the round trip plus B's spacing.
+        assert_eq!(a.relay_stream_sample(1_021).unwrap().leg.srtt_ms, 11);
     }
 
     #[test]
