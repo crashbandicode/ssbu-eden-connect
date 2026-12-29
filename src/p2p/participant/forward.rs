@@ -103,6 +103,7 @@ impl Forward {
         // `allocate_reported_with_hub_rtt`), and every SSC guest consents (runtime/p2p.rs
         // `links`). Its install carries no marker to read and always serves a blocked pair of
         // this room: the same reclaim as a marked room grant.
+        self.reclaim |= installed;
         installed
     }
 
@@ -117,6 +118,7 @@ impl Forward {
         // Ruling 1292: only the coordinator's authenticated blocked-pair marker on this live,
         // just installed grant takes the forwarding place back from an outside route; a latency
         // detour, an older room's grant (no marker) or a stale one never does.
+        self.reclaim |= self.relay.room_grant_reclaims(control, consent, nonce);
         true
     }
 

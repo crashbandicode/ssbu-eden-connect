@@ -522,8 +522,32 @@ impl consent::Coordinator {
     /// end): a first collection that came before the carrier's leg to the newcomer was proved is
     /// then followed by one that has it. A member whose seat is gone has both cleared.
     pub(crate) fn creator_legs(&mut self, leg: &dyn Fn(&Id) -> Option<CreatorLeg>) {
-        // Red: the creator's own legs are not evidence yet.
-        let _ = leg;
+        let members = self.roster.members();
+        let coordinator = self.roster.coordinator();
+        let Ok(chair) = members.binary_search(&coordinator) else { return };
+        let now = self.routes.now();
+        let routes = &mut self.routes;
+        for (at, member) in members.iter().enumerate() {
+            if at == chair { continue; }
+            let Some(state) = leg(member) else { continue };
+            let carried = state == CreatorLeg::Carried;
+            Evidence::set(&mut routes.carried, chair, at, carried);
+            match state {
+                CreatorLeg::Direct | CreatorLeg::Down => Evidence::set(&mut routes.evidence.proved, chair, at, state == CreatorLeg::Direct),
+                CreatorLeg::Carried => {
+                    let new = !Evidence::bit(&routes.evidence.stranded, chair, at);
+                    let again = !new && routes.opened.is_some_and(|opened| now.saturating_sub(opened) >= STEADY_WINDOW_MS)
+                        && !routes.granted.iter().flatten().any(|granted| granted.endpoints.contains(&coordinator) || granted.endpoints.contains(member));
+                    routes.wanted |= new || again;
+                    Evidence::set(&mut routes.evidence.proved, chair, at, false);
+                    Evidence::set(&mut routes.evidence.stranded, chair, at, true);
+                }
+                CreatorLeg::Gone => {
+                    Evidence::set(&mut routes.evidence.proved, chair, at, false);
+                    Evidence::set(&mut routes.evidence.stranded, chair, at, false);
+                }
+            }
+        }
     }
 
     /// A new roster's pool keeps the fallen pairs of `old` whose members it still holds;
@@ -578,7 +602,8 @@ impl consent::Coordinator {
         let (roster, consent) = (self.roster, self.pool.consent());
         let members = roster.members();
         let fit = |id: &Id| *id != roster.coordinator() && seated.contains(id);
-        let ends = |_: usize, first: &Id, _: usize, second: &Id| fit(first) && fit(second);
+        let ends = |a: usize, first: &Id, b: usize, second: &Id| (fit(first) && fit(second))
+            || Evidence::bit(&self.routes.carried, a, b) && (fit(first) || fit(second));
         members.iter().enumerate().any(|(a, first)| members.iter().enumerate().skip(a + 1).any(|(b, second)| {
             ends(a, first, b, second) && self.routes.evidence.stranded(a, b)
                 && members.iter().enumerate().any(|(c, relay)| {

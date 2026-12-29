@@ -2104,7 +2104,7 @@ impl Inbox {
     fn outside_may(&self) -> bool {
         let Ok(queue) = self.0.queue.try_lock() else { return false };
         let used = queue.held.len() + queue.transit.len() + queue.outside;
-        used < HELD
+        used < HELD && HELD - used > queue.outside
     }
 
     /// An outside route's datagram took one of this pass's places.
