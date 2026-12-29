@@ -136,3 +136,29 @@ fn the_gate_prefix_takes_admission_datagrams() {
     for kind in 1..=5u8 { assert!(pair_prefix(&[b'E', b'D', b'R', b'A', kind, 0, 0, 0]), "EDRA {kind}"); }
     assert!(!pair_prefix(&[5, 0, 0, 0]) && !pair_prefix(&[0x80, 0, 0x12, 0x34]) && !pair_prefix(b"ED"));
 }
+
+/// Ruling 1267: the core's exported carried-join fixture runs from SSC's tests and gives a
+/// committed carried seat with its observed address, and a guest endpoint whose datagram the
+/// carrier forwards and the creator opens for that seat.
+#[test]
+fn the_exported_carried_join_fixture_gives_a_working_tunnel() {
+    use eden_mainline_adapter::secure::{admission_fixture::{carried_join, Side3}, ADMISSION_DATAGRAM_MAX, ADMISSION_WIRE_MAX};
+    let mut join = carried_join();
+    assert_eq!(join.observed, Some(join.guest_addr));
+    let now = join.joined_at + 1;
+    let (mut wire, mut forwarded, mut scratch, mut plain) = ([0; ADMISSION_WIRE_MAX], [0; ADMISSION_WIRE_MAX], vec![0; ADMISSION_WIRE_MAX], [0; ADMISSION_DATAGRAM_MAX]);
+    let (to, n) = join.endpoint.seal(now, &[0x5a; 64], &mut wire).unwrap();
+    assert_eq!(to, join.member_addr);
+    assert!(join.send_raw(Side3::Guest, to, &wire[..n]));
+    let (from, packet) = join.next_raw(Side3::Member).expect("the carrier got the datagram");
+    let creator_addr = join.creator_addr;
+    let mut out = None;
+    let carried = join.forwarder.admission_forward(&mut join.carrier_control, now, (from, &packet), &mut forwarded, |to, wire| { out = Some((to, wire.to_vec())); true });
+    assert!(carried.is_some());
+    let (to, wire) = out.unwrap();
+    assert_eq!(to, creator_addr);
+    assert!(join.send_raw(Side3::Member, to, &wire));
+    let (from, packet) = join.next_raw(Side3::Creator).expect("the creator got the datagram");
+    assert_eq!(join.creator.open_carried(from, now, &packet, &mut scratch, &mut plain), Some((join.seat, 64)));
+    assert_eq!(&plain[..64], &[0x5a; 64]);
+}
