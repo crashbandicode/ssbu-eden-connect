@@ -60,33 +60,60 @@ fn take(room: &mut Room, at: usize, message: &[u8]) -> bool {
     room.members[at].pairs.admission_counts().controls == before + 1
 }
 
+/// The time the creator's worker is given by this test: `at_least`, and never before the real
+/// time since `started` (taken before the room was built).
+///
+/// Why: the worker's own clock is the later of the time it is given and the real time since it
+/// was made (core driver.rs:1967, clock.rs `observe`), and it stamps the code's display deadline
+/// with that clock; the invite lasts until that deadline plus the grace (driver.rs:224-226). A
+/// nomination carries the invite's remaining time, until minus the `now` it is asked at, and the
+/// core seals none above DISPLAY_MS + GRACE_MS (admission_wire.rs:85, `Nomination::valid`). The
+/// room's test clock (`room.now`) runs on its own: when building the room took longer in real
+/// time than `room.now` says (a loaded host), the remaining time came out above the bound and no
+/// nomination was made: "B is nominated" 0 against 1 (XPS, 16 runs at once: 396 of 400 failed,
+/// with `room.now` 1,004 ms against 6,000 to 6,900 ms real). Real time since `started` bounds the
+/// worker's clock from above, so a time never before it is never behind the worker. The product
+/// gives the worker `now_ms()` read after its tick, from the same system tick its clock follows.
+fn worker_time(started: std::time::Instant, at_least: u64) -> u64 {
+    at_least.max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Ruling 1295 B (a11f's 622f23d68e in Eden): SSC's creator remembers no nomination; it asks
 /// every capable carrier on every pass, and the core alone decides. While the core holds B's
 /// nomination it gives no second one. When the room stops admitting (a full room, a pause or
 /// the invite's end: here the pause), the core revokes it on that carrier's service; once the
-/// room admits again under the same code, the next pass nominates B again.
+/// room admits again under the same code, the next pass nominates B again. Every call gets
+/// `worker_time`, so the result does not depend on how long the room took to build.
 #[test]
 fn a_member_whose_nomination_the_core_revoked_is_nominated_again_under_the_same_code() {
+    let started = std::time::Instant::now();
     let mut room = Room::secure_admission(2, (1 << B) | (1 << C), 1 << B);
     room.settle();
     room.members[B].pairs.relay_consent(true);
     let b = room.members[B].id;
-    let now = room.now;
+    // One clock for the test, the members and the worker from here on.
+    let step = |room: &mut Room, by: u64| { room.now = worker_time(started, room.now + by); room.now };
+    let now = step(&mut room, 0);
     let first = admission_pass(&mut room, now);
     assert_eq!(first.len(), 1, "B is nominated");
     assert_eq!((first[0].0, first[0].1[0]), (b, crate::model::CONTROL_MESSAGE));
     assert!(take(&mut room, B, &first[0].1));
-    assert!(admission_pass(&mut room, now + 20).is_empty(), "no second nomination while the first is held");
+    let now = step(&mut room, 20);
+    assert!(admission_pass(&mut room, now).is_empty(), "no second nomination while the first is held");
     // The room stops admitting: the core revokes B's nomination on its service.
+    let now = step(&mut room, 20);
     let worker = &mut room.secure.as_deref_mut().unwrap().worker;
-    let revision = worker.pause_admission(now + 40).expect("admission pauses");
-    let revoked = admission_pass(&mut room, now + 60);
+    let revision = worker.pause_admission(now).expect("admission pauses");
+    let now = step(&mut room, 20);
+    let revoked = admission_pass(&mut room, now);
     assert_eq!(revoked.len(), 1, "the core's revocation goes to B");
     assert!(take(&mut room, B, &revoked[0].1));
     // Admitting again, same code: the next pass nominates B afresh.
+    let now = step(&mut room, 20);
     let worker = &mut room.secure.as_deref_mut().unwrap().worker;
-    assert!(worker.resume_admission(revision, eden_mainline_adapter::secure::Workspace::allocate().unwrap(), now + 80));
-    let again = admission_pass(&mut room, now + 100);
+    assert!(worker.resume_admission(revision, eden_mainline_adapter::secure::Workspace::allocate().unwrap(), now));
+    let now = step(&mut room, 20);
+    let again = admission_pass(&mut room, now);
     assert_eq!(again.len(), 1, "nominated again under the same code");
     assert_eq!(again[0].0, b);
     assert!(take(&mut room, B, &again[0].1));
