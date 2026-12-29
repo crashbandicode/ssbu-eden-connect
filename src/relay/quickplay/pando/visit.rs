@@ -946,10 +946,10 @@ mod tests {
         assert!(check.contains("let verdict = if answered { pando::check_verdict(&retail, &own, console) } else { Verdict::Unknown };"));
         assert!(check.contains("CONSOLE.get_or_init(super::platform_facts::console_by_hardware)"));
         assert!(check.contains("REDIRECT.publish(serial, verdict)"));
-        assert!(check.contains("if visit { pando::visit_routes(&retail, &own) } else { None }"));
+        assert!(check.contains("let routes = if visit { pando::visit_routes(&retail, &own) } else { None };"));
         assert!(!runtime.contains("Verdict::Active"), "the redirect no longer admits Pando");
         assert_eq!(runtime.matches("post(&mut helper, now, true)").count(), 1, "only the selection builds routes");
-        assert!(runtime.contains("pando::visit_admits(REDIRECT.answer(serial), routes.is_some())"));
+        assert!(runtime.contains("checked.routes.filter(|_| pando::visit_admits(REDIRECT.answer(serial), true))"));
         for gone in ["SELECTED", "fn selected(", "fn choose(", "fn deselect("] {
             assert!(!runtime.contains(gone), "{gone}");
         }
@@ -974,8 +974,11 @@ mod tests {
         let mode = include_str!("../../../runtime/mode_provider.rs");
         assert!(mode.contains("Some(ServiceId::Nintendo) => Route::Native") && !mode.contains("ServiceId::Pando) => Route::Native"));
 
-        // A failed selection reuses the existing cause and text ("Pando not set up").
-        assert!(switch.contains("if target == ServiceId::Pando && !Self::pando_admitted(id)? {\n            return Err(crate::relay::quickplay::pando::text::NOT_ACTIVE);"));
+        // A failed selection reuses the existing causes and texts (Ruling 1310 A4): "Pando not set
+        // up" for a missing hook, an unfinished check or a redirect elsewhere; "Pando unreachable"
+        // for Pando's own name without a public answer on a console.
+        assert!(switch.contains("if let Some(text) = Self::pando_admitted(id)? { return Err(text); }"));
+        assert!(admitted.contains("checked.map_or(rules::text::NOT_ACTIVE, |c| rules::refused_text(c.own, c.console))"));
     }
 
     #[test]

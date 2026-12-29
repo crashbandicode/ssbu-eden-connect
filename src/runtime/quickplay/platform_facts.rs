@@ -1,5 +1,6 @@
-//! The read-only facts behind where Pando is told SSC runs (Rulings 1000, 1015 A). Read once, on the
-//! Pando visit's helper thread, never on a game thread. The verdicts are in
+//! The read-only facts behind where Pando is told SSC runs (Rulings 1000, 1015 A), and whether the
+//! account stores may use SSC's own id (Ruling 1307 B1). Read on SSC's worker before its first pass
+//! and once on the Pando visit's helper thread, never on a game thread. The verdicts are in
 //! `https::pando::presence`; no value read here is kept, logged or sent.
 use crate::https::pando::presence::{fact_a, fact_b, fact_c, first_code_start, Fact, MESOSPHERE_META, NSD_QUERY};
 
@@ -65,6 +66,35 @@ fn code_fact() -> Fact {
     let aslr = get_info(ASLR_REGION_ADDRESS, CURRENT_PROCESS, 0).ok();
     match (code, aslr) { (Some(code), Some(aslr)) => fact_c(code, aslr), _ => Fact::Unknown }
 }
+/// Ruling 1307 B1: the facts' verdict for the account stores' device key (Ruling 1000: an emulator
+/// if any fact says so). Published, never logged as a value.
+pub(super) fn store_host(facts: [Fact; 3]) -> crate::https::store::Host {
+    crate::https::store::Host::of(facts.contains(&Fact::Emulator), facts.contains(&Fact::Console))
+}
+
+/// A, B and C now, for the account stores: SSC's worker before its first pass. nsd's fact may
+/// not be readable yet; the Pando visit publishes its own read later.
+pub(super) fn read_host() -> crate::https::store::Host { store_host(read()) }
+
+/// The emulator verdict for the birthday hook (Ruling 1308 A): set once any read says emulator.
+static EMULATOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a read of the facts said emulator. One relaxed load: game hooks may ask.
+pub(super) fn emulator() -> bool { EMULATOR.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// Publish a verdict to the account stores and the birthday hook. Evidence only adds.
+pub(super) fn publish(host: crate::https::store::Host) {
+    if host == crate::https::store::Host::Emulator { EMULATOR.store(true, std::sync::atomic::Ordering::Release); }
+    crate::https::store::set_host(host);
+}
+
+/// At plugin start, before any game code runs and so before the title's first account cache
+/// load: the kernel facts B and C only (two kernel calls and a bounded memory walk, no
+/// service; nsd's fact A is not up yet).
+pub(super) fn publish_at_start() {
+    publish(store_host([Fact::Unknown, fact_b(get_info(MESOSPHERE_META, 0, 0)), code_fact()]));
+}
+
 /// A, B and C, each a verdict only.
 fn read() -> [Fact; 3] {
     let a = fact_a(super::retail_tcp::fixed_names::sdk_resolve(NSD_QUERY).as_ref());

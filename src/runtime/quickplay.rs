@@ -51,9 +51,20 @@ static SELECTED: AtomicU64 = AtomicU64::new(0);
 // Keep its ownership on transport loss until leaving the native Online sequence.
 pub(super) static PRIVATE_BOOT: AtomicBool = AtomicBool::new(false);
 
+/// Ruling 1307 B1: tell the account stores whether SSC runs on an emulator. SSC's worker, once,
+/// before its first pass; out of line so the worker loop's frame stays as it was.
+#[inline(never)]
+pub(in crate::runtime) fn publish_store_host() { platform_facts::publish(platform_facts::read_host()); }
+
 #[inline]
 pub(in crate::runtime) fn private_selected_this_boot() -> bool {
     PRIVATE_BOOT.load(Ordering::Acquire)
+}
+
+/// SSC worker only: the events.log line once the birthday hook wrote the neutral date (Ruling
+/// 1308 A), once per boot; never the value.
+pub(in crate::runtime) fn birthday_line() -> Option<&'static str> {
+    account::birthday_filled_once().then_some("account birthday filled")
 }
 
 /// SSC worker only: the events.log line for a rating write outcome not logged yet.
@@ -274,6 +285,9 @@ pub(super) fn boot() -> Boot {
 }
 
 pub(super) fn install(boot: Boot) {
+    // Ruling 1308 A: the emulator verdict is published before any game code can load the
+    // account cache (the birthday hook below only reads it).
+    platform_facts::publish_at_start();
     // The file's defining lines are read once, here on the plugin thread, never in a hook.
     // They fix which row index belongs to which token for the whole boot.
     crate::relay::quickplay::service::init_boot_table(switch::SERVICE_LIST.as_ref());

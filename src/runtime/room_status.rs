@@ -169,6 +169,11 @@ fn fixed_part(value: Status, text: &str) -> String {
 
 // The worker republishes the same status marker while the trial owns the visit.
 pub(super) fn lan_signin_line(visit: crate::https::Visit, serial: u64, marker: &'static str, text: &str) {
+    // A main-menu sign-in's line goes to its own page (Ruling 1307 B2), never to a room's line.
+    if crate::signin_page::is_menu(visit) {
+        if super::https_probe::trial_live(visit, serial) { super::https_probe::MENU.set_line(visit, text); }
+        return;
+    }
     let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
     if !super::https_probe::trial_live(visit, serial) || text.len() >= guard.1.len() { return; }
     // Keep exactly the marker the worker passes to store(). The address

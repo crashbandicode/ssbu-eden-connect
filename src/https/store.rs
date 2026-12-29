@@ -119,7 +119,54 @@ fn recover(root: &Path) -> io::Result<()> {
 
 mod protection;
 pub(crate) use protection::digest;
+#[cfg(target_os = "switch")]
+pub(crate) use protection::{set_host, Host};
 use protection::{Binding, OVERHEAD};
+
+/// SSC's own device id (Ruling 1307 B1), in SSC's folder beside the stores' folders: 16 random
+/// bytes, made once and kept. Sign-out leaves it.
+const OWN_ID: &str = "seal.id";
+const OWN_ID_STAGED: &str = "seal.tmp";
+/// One reader or maker at a time: both stores may resolve their key at once on two threads.
+static OWN_ID_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The folder that holds `OWN_ID`: the parent of a store's folder.
+fn own_dir(root: &Path) -> &Path { root.parent().unwrap_or(root) }
+
+/// SSC's own id from `dir`. A missing file, or one of the wrong length or all zero, gets a new
+/// id (a record sealed under the old one then no longer opens, and the player signs in again).
+/// A file that exists but cannot be read is an error: nothing is replaced, and the store keeps
+/// the account in RAM for this boot. Never logged: only "made" or "replaced".
+fn own_id(dir: &Path) -> io::Result<[u8; 16]> {
+    let _one = OWN_ID_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = dir.join(OWN_ID);
+    let mut id = [0u8; 16];
+    // The Switch reports a missing read-only open as `Other`: absence is asked first.
+    let replaced = if path.try_exists()? {
+        let mut file = File::open(&path)?;
+        if file.metadata()?.len() == id.len() as u64 {
+            io::Read::read_exact(&mut file, &mut id)?;
+            if id != [0; 16] { return Ok(id); }
+        }
+        drop(file);
+        remove(&path)?;
+        true
+    } else { false };
+    protection::random(&mut id)?;
+    if id == [0; 16] { return Err(io::ErrorKind::InvalidData.into()); }
+    fs::create_dir_all(dir)?;
+    let staged = dir.join(OWN_ID_STAGED);
+    remove(&staged)?;
+    let written = reserve(&staged, id.len()).and_then(|mut file| { file.write_all(&id)?; file.sync_all() })
+        .and_then(|()| fs::rename(&staged, &path)).and_then(|()| sync_directory(dir));
+    if let Err(error) = written {
+        crate::https::wipe(&mut id);
+        let _ = remove(&staged);
+        return Err(error);
+    }
+    report(if replaced { "store own id replaced" } else { "store own id made" });
+    Ok(id)
+}
 
 // The Switch SD handle must be exclusive-created and sized before any write.
 pub(crate) fn reserve(path: &Path, length: usize) -> io::Result<File> {
@@ -166,13 +213,14 @@ impl<K: Kind> Default for Store<K> {
 }
 
 impl<K: Kind> Store<K> {
-    pub(crate) fn persistent(&mut self) -> bool { Self::key(&mut self.binding).0.is_some() }
+    /// The account in `root` is kept across boots: a device key exists.
+    pub(crate) fn persistent(&mut self, root: &Path) -> bool { Self::key(&mut self.binding, root).0.is_some() }
 
     /// The device key, and whether this call resolved it (the store's first use this boot).
     /// The boot's first resolution of each kind is reported once, with its thread's class.
-    fn key(binding: &mut Binding) -> (Option<&protection::Key>, bool) {
+    fn key<'a>(binding: &'a mut Binding, root: &Path) -> (Option<&'a protection::Key>, bool) {
         let fresh = binding.unchecked();
-        let key = binding.key(K::LABEL);
+        let key = binding.key(K::LABEL, || own_id(own_dir(root)));
         if fresh && key.is_some() && !K::resolved().swap(true, Ordering::AcqRel) {
             report(&format!("{} store key resolved thread={}", K::NAME, protection::thread()));
         }
@@ -209,7 +257,7 @@ impl<K: Kind> Store<K> {
             self.erase(root, Cleared::ErasingRetry)?;
         }
         if let Some(value) = self.pending.as_ref() {
-            if let Some(key) = Self::key(&mut self.binding).0 {
+            if let Some(key) = Self::key(&mut self.binding, root).0 {
                 save(root, key, value.bytes(), K::check)?;
                 return Ok(self.pending.take());
             }
@@ -230,7 +278,7 @@ impl<K: Kind> Store<K> {
         };
         // A transient inability to obtain the identity is not an authentication
         // failure. Preserve the protected record until the player signs in again.
-        let (Some(key), fresh) = Self::key(&mut self.binding) else { return Ok(None); };
+        let (Some(key), fresh) = Self::key(&mut self.binding, root) else { return Ok(None); };
         match protection::open(key, record, K::check) {
             Ok(value) => Ok(Some(value)),
             Err(step) => {
@@ -249,7 +297,7 @@ impl<K: Kind> Store<K> {
         // disk fails. A delayed rejection of the previous record must miss it.
         if K::NEW_GENERATION_ON_SAVE { self.generation = self.generation.wrapping_add(1); }
         self.pending = Some(Scratch::concat(&[value]));
-        if let Some(key) = Self::key(&mut self.binding).0 {
+        if let Some(key) = Self::key(&mut self.binding, root).0 {
             save(root, key, value, K::check)?;
             self.pending = None;
         } else if root.try_exists()? {
@@ -447,8 +495,8 @@ mod tests {
         assert_eq!(thread_class(Some(b"ssc-https-dns")), "other");
         assert_eq!(thread_class(None), "other");
         let seen = std::thread::Builder::new().name("ssc-pando-account".into()).spawn(|| {
-            assert!(super::Store::<Resolve>::default().persistent());
-            assert!(super::Store::<Resolve>::default().persistent());
+            assert!(super::Store::<Resolve>::default().persistent(Path::new("/nonexistent-ssc-resolve")));
+            assert!(super::Store::<Resolve>::default().persistent(Path::new("/nonexistent-ssc-resolve")));
             lines()
         }).unwrap().join().unwrap();
         assert_eq!(seen, ["resolve store key resolved thread=signin"]);
@@ -512,7 +560,7 @@ mod tests {
     fn getter_failure_keeps_one_ram_session_and_creates_no_record() {
         let root=std::env::temp_dir().join(format!("ssc-no-id-{}",std::process::id()));
         let mut ram=Store {binding:Binding::Unavailable,..Store::default()};
-        assert!(!ram.persistent());
+        assert!(!ram.persistent(&root));
         assert!(ram.load(&root).unwrap().is_none());
         ram.rotated(&root,0,b"ram-only").unwrap();
         assert_eq!(ram.load(&root).unwrap().unwrap().bytes(),b"ram-only");
@@ -520,5 +568,172 @@ mod tests {
         assert!(!root.exists());
         ram.clear(&root).unwrap();
         assert!(ram.load(&root).unwrap().is_none());
+    }
+
+    // Ruling 1307 B1: SSC's own id on an emulator whose pseudo-device ID is zero or missing.
+    use protection::{set_host, source, Host, Source, IDENTITY};
+
+    /// SSC's folder for one test, with the store's folder inside it (as on the card).
+    fn ssc(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ssc-own-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("opensmash");
+        (dir, root)
+    }
+
+    #[test]
+    fn source_of_the_device_key() {
+        let id = Some([7; 16]);
+        for host in [Host::Unknown, Host::Console, Host::Emulator] {
+            assert_eq!(source(id, host), Source::Title([7; 16]), "a usable ID is always used: {host:?}");
+        }
+        for missing in [None, Some([0; 16])] {
+            assert_eq!(source(missing, Host::Emulator), Source::Own);
+            assert_eq!(source(missing, Host::Console), Source::None, "a console keeps RAM only, as before");
+            assert_eq!(source(missing, Host::Unknown), Source::None, "not certain: as before");
+        }
+        assert_eq!(Host::of(true, true), Host::Emulator, "Ruling 1000: Eden if any fact says emulator");
+        assert_eq!(Host::of(false, true), Host::Console);
+        assert_eq!(Host::of(false, false), Host::Unknown);
+    }
+
+    #[test]
+    fn emulator_without_id_keeps_the_account_across_boots() {
+        for missing in [Some([0; 16]), None] {
+            let (dir, root) = ssc("boots");
+            IDENTITY.with(|i| i.set(missing));
+            set_host(Host::Emulator);
+            let mut s = Store::default();
+            s.rotated(&root, 0, b"synthetic-eden-secret").unwrap();
+            assert!(s.persistent(&root));
+            assert!(root.join("session.bin").exists());
+            let own = fs::read(dir.join(OWN_ID)).unwrap();
+            assert_eq!(own.len(), 16);
+            assert!(own != [0; 16]);
+            assert!(!fs::read(root.join("session.bin")).unwrap().windows(16).any(|w| w == own));
+            // The next boot: a new store, the same folder.
+            let mut next = Store::default();
+            assert_eq!(next.load(&root).unwrap().unwrap().bytes(), b"synthetic-eden-secret");
+            assert!(next.persistent(&root));
+            assert_eq!(fs::read(dir.join(OWN_ID)).unwrap(), own, "made once and kept");
+            // Sign-out removes the account, not the id.
+            next.clear(&root).unwrap();
+            assert!(dir.join(OWN_ID).exists());
+            assert_eq!(own_lines(), ["store own id made", "opensmash store cleared reason=sign_out"]);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// This thread's lines without the once-per-boot "key resolved" line (another test of the
+    /// same kind may have reported it first).
+    fn own_lines() -> Vec<String> { lines().into_iter().filter(|l| !l.contains(" key resolved ")).collect() }
+
+    #[test]
+    fn console_without_id_stays_in_ram_as_before() {
+        let (dir, root) = ssc("console");
+        IDENTITY.with(|i| i.set(Some([0; 16])));
+        set_host(Host::Console);
+        let mut s = Store::default();
+        s.rotated(&root, 0, b"synthetic-console-secret").unwrap();
+        assert!(!s.persistent(&root));
+        assert_eq!(s.load(&root).unwrap().unwrap().bytes(), b"synthetic-console-secret");
+        assert!(!dir.exists(), "no record and no own id");
+        assert!(Store::default().load(&root).unwrap().is_none());
+        assert!(own_lines().is_empty());
+    }
+
+    #[test]
+    fn verdict_known_after_the_first_use_decides_then() {
+        let (dir, root) = ssc("later");
+        IDENTITY.with(|i| i.set(None));
+        // The sign-in finishes before the plugin has a verdict, or while the kernel facts
+        // alone said console (B does on Eden too) and nsd's fact was not read yet.
+        set_host(Host::Console);
+        let mut s = Store::default();
+        assert!(!s.persistent(&root));
+        s.rotated(&root, 0, b"synthetic-later-secret").unwrap();
+        assert!(!root.join("session.bin").exists() && !dir.join(OWN_ID).exists());
+        assert_eq!(s.load(&root).unwrap().unwrap().bytes(), b"synthetic-later-secret");
+        // Then the verdict arrives: the next use saves the account sealed under SSC's own id.
+        set_host(Host::Emulator);
+        assert_eq!(s.load(&root).unwrap().unwrap().bytes(), b"synthetic-later-secret");
+        assert!(s.persistent(&root) && root.join("session.bin").exists());
+        assert_eq!(Store::default().load(&root).unwrap().unwrap().bytes(), b"synthetic-later-secret");
+        // A later verdict never takes the emulator back.
+        set_host(Host::Console);
+        assert!(Store::default().persistent(&root));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_or_missing_own_id_means_a_new_id_and_choose_sign_in() {
+        IDENTITY.with(|i| i.set(Some([0; 16])));
+        set_host(Host::Emulator);
+        for damage in ["short", "zero", "missing"] {
+            let (dir, root) = ssc(damage);
+            Store::default().rotated(&root, 0, b"synthetic-damage-secret").unwrap();
+            let own = dir.join(OWN_ID);
+            let before = fs::read(&own).unwrap();
+            match damage {
+                "short" => fs::write(&own, [9; 15]).unwrap(),
+                "zero" => fs::write(&own, [0; 16]).unwrap(),
+                _ => fs::remove_file(&own).unwrap(),
+            }
+            own_lines();
+            // The next boot: no account ("Choose Sign in"), a new id, no error.
+            let mut next = Store::default();
+            assert!(next.load(&root).unwrap().is_none(), "{damage}");
+            assert!(next.persistent(&root), "{damage}");
+            let after = fs::read(&own).unwrap();
+            assert!(after.len() == 16 && after != [0; 16] && after != before, "{damage}");
+            let made = if damage == "missing" { "store own id made" } else { "store own id replaced" };
+            assert_eq!(own_lines(), [made, "opensmash store cleared reason=decrypt_tag key=fresh"], "{damage}");
+            // And the boot after that is quiet: the new id is kept, nothing is erased again.
+            let mut third = Store::default();
+            assert!(third.load(&root).unwrap().is_none() && third.persistent(&root));
+            assert_eq!(fs::read(&own).unwrap(), after);
+            assert!(own_lines().is_empty(), "{damage}");
+            // Signing in again saves under the new id.
+            third.rotated(&root, third.generation(), b"synthetic-again").unwrap();
+            assert_eq!(Store::default().load(&root).unwrap().unwrap().bytes(), b"synthetic-again");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn unreadable_own_id_keeps_the_account_in_ram_once() {
+        IDENTITY.with(|i| i.set(Some([0; 16])));
+        set_host(Host::Emulator);
+        let (dir, root) = ssc("unreadable");
+        // Something that is not a file stands where the id belongs: nothing is replaced.
+        fs::create_dir_all(dir.join(OWN_ID).join("keep")).unwrap();
+        let mut s = Store::default();
+        s.rotated(&root, 0, b"synthetic-ram-secret").unwrap();
+        assert!(!s.persistent(&root) && !root.join("session.bin").exists());
+        assert_eq!(s.load(&root).unwrap().unwrap().bytes(), b"synthetic-ram-secret");
+        assert!(dir.join(OWN_ID).join("keep").exists());
+        assert!(own_lines().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_account_saved_with_a_real_id_still_opens_on_an_emulator() {
+        // Our Eden gives a real pseudo-device ID: that key is used, SSC's own id is not made.
+        let (dir, root) = ssc("real");
+        set_host(Host::Emulator);
+        IDENTITY.with(|i| i.set(Some([5; 16])));
+        Store::default().rotated(&root, 0, b"synthetic-real-secret").unwrap();
+        let mut next = Store::default();
+        assert_eq!(next.load(&root).unwrap().unwrap().bytes(), b"synthetic-real-secret");
+        assert!(next.persistent(&root) && !dir.join(OWN_ID).exists());
+        // Both services share the one id when they need it.
+        IDENTITY.with(|i| i.set(None));
+        let pando = dir.join("pando");
+        let mut p = super::Store::<Pando>::default();
+        assert!(p.persistent(&pando));
+        let mut o = Store::default();
+        assert!(o.persistent(&dir.join("opensmash-2")));
+        assert_eq!(fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name() == OWN_ID).count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

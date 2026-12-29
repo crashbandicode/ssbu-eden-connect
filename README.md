@@ -92,7 +92,7 @@ PC: **Emulation → Configure... → Network → Enable Airplane Mode**. Android
 **Sign in once, with your phone**
 
 1. In the SSC menu (**Start here** above), open **Account**, go back and open it again for the Pando page. Choose **Sign in**.
-2. Scan the QR code with a phone on the same Wi-Fi, and leave that screen open until you are signed in (**B** there ends the sign-in). Tap **Sign in**, sign in to Pando and tap **Allow**.
+2. The QR code appears on that same page. Scan it with a phone on the same Wi-Fi, and leave the page open until you are signed in (**B** there ends the sign-in). Tap **Sign in**, sign in to Pando and tap **Allow**.
 3. The phone then opens an address that starts with `http://127.0.0.1`. It does not load. That is expected: copy the whole address.
 4. Go back to the first page, paste it and tap **Send**. SSC shows **Pando: Signed in** and keeps it until you choose **Sign out**.
 
@@ -178,7 +178,7 @@ Build with `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo
 
 <details><summary>Saved OpenSmash sign-in</summary>
 
-Only the renewable OpenSmash credential is saved. Sign out removes it. If the console identifier is unavailable, sign-in lasts for this boot. This protects against a copied SD file being loaded on another console and against tampering; it does not protect against someone who has both the SD and that console's identifier.
+Only the renewable OpenSmash credential is saved. Sign out removes it. The saved sign-in is locked to the console's identifier. An emulator that gives no identifier, such as stock Eden, gets one that SSC makes once and keeps in its folder (`seal.id`), so the sign-in is kept across restarts there too. On a Switch without an identifier, sign-in lasts for this boot. This protects against a copied SD file being loaded on another console and against tampering; it does not protect against someone who has both the SD and that console's identifier. With SSC's own identifier both are in the same folder, so a copy of the whole folder opens elsewhere.
 
 </details>
 

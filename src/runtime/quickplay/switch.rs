@@ -246,8 +246,8 @@ impl Change {
             return Err("Private Online unavailable");
         }
         // Pando's routes come only from its own fresh check, made before anything is parked.
-        if target == ServiceId::Pando && !Self::pando_admitted(id)? {
-            return Err(crate::relay::quickplay::pando::text::NOT_ACTIVE);
+        if target == ServiceId::Pando {
+            if let Some(text) = Self::pando_admitted(id)? { return Err(text); }
         }
         let mut s = worker();
         if !s.working(id) {
@@ -276,21 +276,26 @@ impl Change {
     /// open; otherwise nothing is carried, nothing is parked, and the row is passed through
     /// (its notice, then on by itself). Editor thread only.
     #[inline(never)]
-    fn pando_admitted(id: u32) -> Result<bool, &'static str> {
+    /// None when Pando is admitted; otherwise the text of why not (Ruling 1310 A4).
+    fn pando_admitted(id: u32) -> Result<Option<&'static str>, &'static str> {
         use super::pando;
+        use crate::relay::quickplay::pando as rules;
         // Outside the state lock: the check waits for its lookups.
-        let routes = pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick());
+        let (routes, checked) = pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick());
+        // Ruling 1310 A5: one line per selection, classes only.
+        if let Some(checked) = &checked { super::super::event(&rules::selection_line(checked.own, checked.retail)); }
         let admitted = routes.is_some();
         pando::carry(routes, super::super::dashboard::tick());
         let mut s = worker();
         if !s.working(id) { return Err(CLOSED); }
         if !admitted {
             s.pass_through(ServiceId::Pando, super::super::dashboard::tick());
-            return Ok(false);
+            // A missing hook or a check that did not finish: "Pando not set up" as before.
+            return Ok(Some(checked.map_or(rules::text::NOT_ACTIVE, |c| rules::refused_text(c.own, c.console))));
         }
         drop(s);
         super::super::event("Pando Online selected: own routes");
-        Ok(true)
+        Ok(None)
     }
 
     /// The open of `generation` failed after the route moved to a private

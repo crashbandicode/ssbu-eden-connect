@@ -4,7 +4,7 @@ use super::{
     AccountScope as Scope, CACHE_CAPACITY, Owner, Provider, Route, Worker, utility_route,
     login::{CAPACITY, LoginOrigins, Scratch, dispatch},
     stock::{
-        APP_PREFLIGHT_STORE, ARENA_DESCRIPTOR_ACCOUNT_ID, ENSURE_WITH_ACCOUNT, INFO_WITH_ACCOUNT, LOAD_WITH_PENDING_CONTEXT,
+        APP_PREFLIGHT_STORE, ARENA_DESCRIPTOR_ACCOUNT_ID, CACHE_LOADED, ENSURE_WITH_ACCOUNT, INFO_WITH_ACCOUNT, LOAD_WITH_PENDING_CONTEXT,
         LOGIN_ACCOUNT, LOGIN_ARGUMENTS, LOGIN_JOB_DELETE, LOGIN_JOB_DROP, LOGIN_JOB_STORE,
         NEX_SCHEDULE, NEX_WORKER_SLOT, REQUEST_WITH_ACCOUNT, REQUEST_WITH_PENDING_CONTEXT,
         RetailAccount, SAVE_PROFILE_CHECK, UTILITY_COUNTRY_READY, UTILITY_COUNTRY_WORK,
@@ -118,6 +118,40 @@ unsafe fn info_without_account(ctx: &mut InlineCtx) {
     if private_account_route() {
         let end = ctx.registers[10].x();
         ctx.registers[8].set_x(end);
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "_ZNK2nn7account25CachedNintendoAccountInfo11GetBirthdayEPm"]
+    fn get_birthday(info: *const u8, length: *mut usize) -> *const u8;
+}
+
+/// Set by the hook below once it wrote the neutral birthday; the worker logs it once per boot.
+static BIRTHDAY_FILLED: AtomicBool = AtomicBool::new(false);
+static BIRTHDAY_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// True the first time the worker asks after a fill (one events.log line per boot).
+pub(in crate::runtime::quickplay) fn birthday_filled_once() -> bool {
+    BIRTHDAY_FILLED.load(Ordering::Acquire) && !BIRTHDAY_LOGGED.swap(true, Ordering::AcqRel)
+}
+
+// Ruling 1308 A: on an emulator, an empty birthday in a cache the SDK just loaded becomes
+// 2000-01-01, before any title reader can split it. On the loading thread, in the loader's own
+// sequence: one relaxed load, the SDK's pure getter, at most 11 bytes written. No lock, no
+// allocation, no log; a console (or an unknown host) returns at the first load.
+#[skyline::hook(offset = CACHE_LOADED, inline)]
+unsafe fn ssc_birthday_after_load(ctx: &InlineCtx) {
+    if !super::super::platform_facts::emulator() { return; }
+    let result = ctx.registers[0].x() as u32;
+    let record = ctx.registers[21].x() as usize;
+    if result != 0 || record == 0 { return; }
+    let Some(object) = record.checked_add(crate::account_birthday::OBJECT_AT) else { return };
+    let mut length = 0usize;
+    let pointer = unsafe { get_birthday(object as *const u8, &mut length) } as usize;
+    let Some(at) = crate::account_birthday::offset(object, pointer) else { return };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(object as *mut u8, crate::account_birthday::OBJECT) };
+    if crate::account_birthday::fill(bytes, Some(at), result, true) {
+        BIRTHDAY_FILLED.store(true, Ordering::Release);
     }
 }
 
@@ -457,6 +491,7 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
             load_without_pending_context,
             ensure_without_account,
             info_without_account,
+            ssc_birthday_after_load,
             schedule_worker,
             login_job_store,
             login_job_drop,

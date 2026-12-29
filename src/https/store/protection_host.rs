@@ -13,7 +13,12 @@ unsafe extern "C" {
     fn EVP_CIPHER_CTX_ctrl(ctx:*mut c_void, cmd:c_int, arg:c_int, ptr:*mut c_void)->c_int;
     fn EVP_CipherUpdate(ctx:*mut c_void, out:*mut u8, len:*mut c_int, input:*const u8, n:c_int)->c_int;
 }
-pub(super) fn identity()->Option<[u8;16]> { Some([1;16]) }
+thread_local! {
+    /// What the title's getter answers on this test thread: a usable id unless a test says otherwise.
+    pub(in crate::https::store) static IDENTITY: std::cell::Cell<Option<[u8;16]>> = const { std::cell::Cell::new(Some([1;16])) };
+}
+pub(super) fn identity()->Option<[u8;16]> { IDENTITY.with(std::cell::Cell::get) }
+pub(super) fn random(out:&mut [u8])->io::Result<()> { std::fs::File::open("/dev/urandom")?.read_exact(out) }
 pub(super) fn hash(input:&[u8], out:&mut [u8;32]) {unsafe {SHA256(input.as_ptr(),input.len(),out.as_mut_ptr());}}
 pub(super) fn nonce(out:&mut [u8;NONCE])->io::Result<()> { std::fs::File::open("/dev/urandom")?.read_exact(out) }
 // OpenSSL's CCM decrypt checks the tag inside the ciphertext update, so that step failing is

@@ -1,0 +1,215 @@
+//! Why a sign-in failed, for events.log (Ruling 1308 B): the step it was in and the number the
+//! SDK, the socket layer or the server gave. Never an address, a host's answer, a token, a code
+//! or a body: a step word, one number and the error's kind.
+use std::{fmt::Write, io};
+
+/// The step a sign-in's network work was in when it ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Nothing network-side had started.
+    #[default]
+    None,
+    /// The console's own address and the LAN page's listener.
+    Listen,
+    /// The name lookup.
+    Lookup,
+    /// The TCP connect.
+    Connect,
+    /// The TLS context and connection set-up.
+    Setup,
+    /// The TLS handshake.
+    Handshake,
+    /// Sending the request and reading the answer.
+    Exchange,
+    /// The server answered; its status did not grant.
+    Answer,
+}
+
+impl Step {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::None => "none", Self::Listen => "listen", Self::Lookup => "lookup", Self::Connect => "connect",
+            Self::Setup => "setup", Self::Handshake => "handshake", Self::Exchange => "exchange", Self::Answer => "answer",
+        }
+    }
+}
+
+/// The number behind a failed step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Code {
+    #[default]
+    None,
+    /// An SDK result (nn::Result).
+    Sdk(u32),
+    /// A socket errno.
+    Errno(i32),
+    /// getaddrinfo's own code.
+    Lookup(i32),
+    /// The HTTP status.
+    Status(u16),
+}
+
+/// The last step a sign-in's thread began, and the number its failure gave.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Note {
+    pub(crate) step: Step,
+    pub(crate) code: Code,
+}
+
+/// No console running this build has a correct clock before this day (2026-12-29 00:00 UTC).
+/// Raise it with each release.
+pub(crate) const CLOCK_FLOOR_UNIX: i64 = 1_798_502_400;
+
+/// The operator's approved text for a sign-in whose certificate check failed on the date
+/// (2026-12-29), for Pando and OpenSmash.
+pub(crate) const CONSOLE_DATE_TEXT: &str = "The console's date is wrong. Set it in System Settings, then try again.";
+
+/// Why a sign-in failed, as far as the player is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// The TLS handshake failed while the console's clock read a day before this build: the
+    /// certificate check failed on the date (a certificate not valid yet at that date).
+    ConsoleDate,
+    /// Anything else: today's texts.
+    Other,
+}
+
+/// The cause of a failure noted at `note`, with the console's clock (`None`: not readable).
+/// Only a failed handshake under a clock before `CLOCK_FLOOR_UNIX` is the date; other TLS,
+/// lookup and network failures are not.
+pub(crate) fn cause(note: Note, clock: Option<i64>) -> Cause {
+    if note.step == Step::Handshake && clock.is_some_and(|now| now < CLOCK_FLOOR_UNIX) { Cause::ConsoleDate } else { Cause::Other }
+}
+
+/// The mark a sign-in's error carries when its cause is the console's date. Its kind stays.
+#[derive(Debug)]
+struct ConsoleDate;
+impl std::fmt::Display for ConsoleDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("console date") }
+}
+impl std::error::Error for ConsoleDate {}
+
+/// The job's error with its cause: marked for the console's date, unchanged otherwise.
+pub(crate) fn classify(cause: Cause, error: io::Error) -> io::Error {
+    match cause { Cause::ConsoleDate => io::Error::new(error.kind(), ConsoleDate), Cause::Other => error }
+}
+
+/// Whether a job's error was the console's date.
+pub(crate) fn is_console_date(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<ConsoleDate>())
+}
+
+/// What the player is shown for a failed sign-in: the date text for that cause, otherwise the
+/// text the service shows today (`ended`).
+pub(crate) fn shown(ended: &'static str, error: &io::Error) -> &'static str {
+    if is_console_date(error) { CONSOLE_DATE_TEXT } else { ended }
+}
+
+/// The words of an error kind the sign-in paths give.
+fn kind(error: &io::Error) -> &'static str {
+    use io::ErrorKind::*;
+    match error.kind() {
+        TimedOut => "timed_out",
+        Interrupted => "interrupted",
+        NotConnected => "not_connected",
+        AddrNotAvailable => "addr_not_available",
+        PermissionDenied => "permission_denied",
+        InvalidData => "invalid_data",
+        WouldBlock => "would_block",
+        ConnectionRefused => "connection_refused",
+        ConnectionReset => "connection_reset",
+        ConnectionAborted => "connection_aborted",
+        NetworkUnreachable => "network_unreachable",
+        HostUnreachable => "host_unreachable",
+        OutOfMemory => "out_of_memory",
+        _ => "other",
+    }
+}
+
+/// `<service> sign-in failed step=<step> <code> kind=<kind> [cause=console_date]`: class words
+/// and one number.
+pub(crate) fn line(service: &str, note: Note, error: &io::Error) -> String {
+    let mut out = format!("{service} sign-in failed step={}", note.step.word());
+    let _ = match note.code {
+        Code::None => Ok(()),
+        Code::Sdk(result) => write!(out, " sdk={result:#x}"),
+        Code::Errno(errno) => write!(out, " errno={errno}"),
+        Code::Lookup(code) => write!(out, " lookup={code}"),
+        Code::Status(status) => write!(out, " status={status}"),
+    };
+    let _ = write!(out, " kind={}", kind(error));
+    if is_console_date(error) { out.push_str(" cause=console_date"); }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_sign_in_names_its_step_and_number_only() {
+        let e = |k| io::Error::from(k);
+        let cases = [
+            (Note { step: Step::Handshake, code: Code::Sdk(0x1987b) }, e(io::ErrorKind::Other),
+                "pando sign-in failed step=handshake sdk=0x1987b kind=other"),
+            (Note { step: Step::Connect, code: Code::Errno(65) }, e(io::ErrorKind::HostUnreachable),
+                "pando sign-in failed step=connect errno=65 kind=host_unreachable"),
+            (Note { step: Step::Lookup, code: Code::Lookup(-2) }, e(io::ErrorKind::AddrNotAvailable),
+                "pando sign-in failed step=lookup lookup=-2 kind=addr_not_available"),
+            (Note { step: Step::Answer, code: Code::Status(503) }, e(io::ErrorKind::NotConnected),
+                "pando sign-in failed step=answer status=503 kind=not_connected"),
+            (Note { step: Step::Listen, code: Code::None }, e(io::ErrorKind::AddrNotAvailable),
+                "pando sign-in failed step=listen kind=addr_not_available"),
+            (Note::default(), e(io::ErrorKind::TimedOut), "pando sign-in failed step=none kind=timed_out"),
+            (Note { step: Step::Setup, code: Code::Sdk(0x1c87b) }, e(io::ErrorKind::Other),
+                "pando sign-in failed step=setup sdk=0x1c87b kind=other"),
+        ];
+        for (note, error, expected) in cases {
+            let line = line("pando", note, &error);
+            assert_eq!(line, expected);
+            assert!(!line.contains("refus"));
+        }
+        assert_eq!(line("opensmash", Note { step: Step::Exchange, code: Code::Sdk(0x2a7b) }, &e(io::ErrorKind::Interrupted)),
+            "opensmash sign-in failed step=exchange sdk=0x2a7b kind=interrupted");
+    }
+
+    /// The operator's emuMMC (2026-12-29): the console shows 17 July 2026, Pando's certificate
+    /// is valid only from 2026-12-16, so its TLS check fails "not yet valid". Both sign-ins name
+    /// the date in events.log and show the approved text; today's text stays for the rest.
+    #[test]
+    fn a_certificate_not_valid_yet_at_the_console_date_is_named_and_shown_for_both_services() {
+        const CONSOLE: i64 = 1_784_289_600; // 2026-07-17 12:00 UTC
+        const PANDO_NOT_BEFORE: i64 = 1_797_379_200; // 2026-12-16 00:00 UTC
+        const { assert!(CONSOLE < PANDO_NOT_BEFORE && PANDO_NOT_BEFORE < CLOCK_FLOOR_UNIX) };
+        let handshake = Note { step: Step::Handshake, code: Code::Sdk(0x5e7b) };
+        for (service, today) in [("pando", "Pando unreachable"), ("opensmash", "Sign-in ended")] {
+            let error = classify(cause(handshake, Some(CONSOLE)), io::Error::from(io::ErrorKind::NotConnected));
+            assert_eq!(error.kind(), io::ErrorKind::NotConnected, "the kind stays");
+            assert_eq!(shown(today, &error), CONSOLE_DATE_TEXT, "{service}");
+            assert_eq!(line(service, handshake, &error),
+                format!("{service} sign-in failed step=handshake sdk=0x5e7b kind=not_connected cause=console_date"));
+        }
+    }
+
+    #[test]
+    fn other_failures_keep_todays_text() {
+        let today = "Pando unreachable";
+        let console_date = 1_784_289_600;
+        for (note, clock) in [
+            // A handshake failure under a right clock: another TLS failure.
+            (Note { step: Step::Handshake, code: Code::Sdk(0x5e7b) }, Some(CLOCK_FLOOR_UNIX + 86_400)),
+            // The clock could not be read.
+            (Note { step: Step::Handshake, code: Code::Sdk(0x5e7b) }, None),
+            // A wrong clock, but the failure was not the certificate check.
+            (Note { step: Step::Lookup, code: Code::Lookup(-2) }, Some(console_date)),
+            (Note { step: Step::Connect, code: Code::Errno(65) }, Some(console_date)),
+            (Note { step: Step::Setup, code: Code::Sdk(0x1c87b) }, Some(console_date)),
+            (Note { step: Step::Answer, code: Code::Status(503) }, Some(console_date)),
+        ] {
+            assert_eq!(cause(note, clock), Cause::Other, "{note:?} {clock:?}");
+            let error = classify(cause(note, clock), io::Error::from(io::ErrorKind::NotConnected));
+            assert_eq!(shown(today, &error), today);
+            assert!(!line("pando", note, &error).contains("cause="));
+        }
+    }
+}

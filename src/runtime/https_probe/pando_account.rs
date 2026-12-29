@@ -100,7 +100,7 @@ impl PandoAccount {
     pub(in crate::runtime) fn account_status(&mut self) -> &'static str {
         let mut store = self.saved.lock().unwrap();
         match store.load(Path::new(ROOT)) {
-            Ok(Some(_)) if store.persistent() => text::STATUS_SIGNED_IN,
+            Ok(Some(_)) if store.persistent(Path::new(ROOT)) => text::STATUS_SIGNED_IN,
             Ok(Some(_)) => text::STATUS_THIS_BOOT,
             Ok(None) => text::STATUS_SIGN_IN,
             Err(_) => text::STATUS_STORAGE,
@@ -136,9 +136,13 @@ impl PandoAccount {
         let ok = matches!(result, Some(Ok(())));
         // Saved, but the account API could not be reached: the session stays.
         let unreachable = matches!(&result, Some(Err(e)) if e.kind() == io::ErrorKind::NotConnected);
-        let kept = ok && self.saved.lock().unwrap().persistent();
+        let kept = ok && self.saved.lock().unwrap().persistent(Path::new(ROOT));
         self.message = Some(if kept { text::STATUS_SIGNED_IN } else if ok { text::STATUS_THIS_BOOT }
-            else if unreachable { text::UNREACHABLE } else { text::SIGN_IN_ENDED });
+            else {
+                // The certificate check failed on the console's date: the approved text (2026-12-29).
+                let today = if unreachable { text::UNREACHABLE } else { text::SIGN_IN_ENDED };
+                match &result { Some(Err(error)) => https::failure::shown(today, error), _ => today }
+            });
         crate::runtime::event(if ok { "pando sign-in saved" } else { "pando sign-in ended" });
     }
 
@@ -146,7 +150,19 @@ impl PandoAccount {
     // Out of line: the worker loop's frame stays as it was.
     #[inline(never)]
     pub(in crate::runtime) fn start(&mut self) {
-        let Some(visit) = super::super::local_scene::account_visit().filter(|v| current() == Some(*v)) else { return };
+        self.start_in(super::super::local_scene::account_visit().filter(|v| current() == Some(*v)));
+    }
+
+    /// A sign-in on the main menu's Account page, in its own visit (Ruling 1307 B2).
+    // Out of line: the worker loop's frame stays as it was.
+    #[inline(never)]
+    pub(in crate::runtime) fn start_menu(&mut self, visit: https::Visit) { self.start_in(Some(visit)); }
+
+    /// True while a sign-in job is running.
+    pub(in crate::runtime) fn signing_in(&self) -> bool { self.job.is_some() }
+
+    fn start_in(&mut self, visit: Option<https::Visit>) {
+        let Some(visit) = visit else { return };
         if self.job.is_some() { return; }
         if BUSY.swap(true, Ordering::AcqRel) {
             self.message = Some("Applet already active");
@@ -170,7 +186,16 @@ impl PandoAccount {
         let saved = self.saved.clone();
         let serial = trial::serial();
         let started = self.job.start("ssc-pando-account", Some(64 * 1024), move || {
+            sdk::take_note();
             let result = run(visit, serial, path, device, sign_in, saved, generation);
+            // Ruling 1308 B: the step and number it ended at, never an address, code or body.
+            // A failed handshake under a clock before this build is the console's date.
+            let result = result.map_err(|error| {
+                let note = sdk::take_note();
+                let error = https::failure::classify(https::failure::cause(note, unix_seconds().ok()), error);
+                crate::runtime::event(&https::failure::line("pando", note, &error));
+                error
+            });
             BUSY.store(false, Ordering::Release);
             result
         });
@@ -193,6 +218,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
     }
     // As OpenSmash's LAN sign-in (`trial::run`): the console's own address in any range serves
     // the page (Ruling 502); only one nothing can reach is refused.
+    sdk::begin(https::failure::Step::Listen);
     let lan = super::super::room_status::lan_address()
         .filter(|ip| crate::relay::unicast(*ip))
         .ok_or(io::ErrorKind::AddrNotAvailable)?;
@@ -201,10 +227,11 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
     }
     let set_line = |line: &str| super::super::room_status::lan_signin_line(visit, serial, trial::LAN_MESSAGE, line);
     budget.check()?;
-    // Wait for a Rooms List frame from this attempt before opening a socket, as OpenSmash's.
-    use super::super::dashboard::{list_tick, tick};
+    // Wait for a frame of this attempt's page (the Rooms List, or the main menu's side panel)
+    // before opening a socket, as OpenSmash's.
+    use super::super::dashboard::tick;
     let armed_at = tick();
-    while list_tick() <= armed_at {
+    while super::page_tick(visit) <= armed_at {
         budget.check()?;
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -360,8 +387,18 @@ fn request(visit: https::Visit, serial: u64, q: &Scratch) -> io::Result<https::R
     let mut a = Attempt::new(visit, 12);
     a.trial_serial = Some(serial);
     let ip = sdk::resolve(&a, API)?;
-    sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), API, |stream| {
+    let response = sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), API, |stream| {
         stream.send(q.bytes())?;
         https::response(stream)
-    })
+    });
+    note_status(&response);
+    response
+}
+
+/// Ruling 1308 B: an answer that is not a success names its status in the failure note.
+pub(super) fn note_status(response: &io::Result<https::Response>) {
+    if let Some(r) = response.as_ref().ok().filter(|r| !(200..300).contains(&r.status)) {
+        sdk::begin(https::failure::Step::Answer);
+        sdk::failed(https::failure::Code::Status(r.status));
+    }
 }

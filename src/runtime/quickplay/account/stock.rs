@@ -15,6 +15,8 @@ pub(in crate::runtime::quickplay) const REQUEST_WITH_ACCOUNT: usize = 0x3755ac0;
 pub(in crate::runtime::quickplay) const LOAD_WITH_PENDING_CONTEXT: usize = 0x3755c6c;
 pub(in crate::runtime::quickplay) const ENSURE_WITH_ACCOUNT: usize = 0x3755ebc;
 pub(in crate::runtime::quickplay) const INFO_WITH_ACCOUNT: usize = 0x37560b8;
+/// Right after LoadCachedNintendoAccountInfo returns (w0) into the record in x21 (Ruling 1308 A).
+pub(in crate::runtime::quickplay) const CACHE_LOADED: usize = 0x3756154;
 pub(super) const LOGIN_JOB_STORE: usize = 0x1681728;
 pub(super) const LOGIN_JOB_DROP: usize = 0x370fa20;
 pub(super) const LOGIN_JOB_DELETE: usize = 0x370fac0;
@@ -60,6 +62,10 @@ const WINDOWS: &[(usize, u32)] = &[
     (0x3755f54, 0x425d6afa),
     (0x3755f74, 0x23eb1198),
     (0x3756150, 0x518542be),
+    // Ruling 1308 A: the load's object is the record's +0xc54 (x21), and the title's birthday
+    // reader takes GetBirthday from that same object after the same loader.
+    (0x3756140, 0xc2a8b15b),
+    (0x172a3fc, 0xbc06fb4d),
     (0x3755b50, 0x535200e6),
     (0x3755d18, 0x48b7ddd1),
     (0x3755ddc, 0x847161b2),

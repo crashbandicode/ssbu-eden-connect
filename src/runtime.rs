@@ -1330,6 +1330,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
         event(&line("worker", placed(WORKER)));
         if watching { event(&line("waiter", placed(WAITER))); }
     }
+    // Before any account store is used: where SSC runs decides whether a store may use SSC's own id.
+    quickplay::publish_store_host();
     let mut new_host=false;
     let mut attempt: Option<Box<p2p::Attempt>> = None;
     let mut keys = p2p::Keys::new();
@@ -1409,6 +1411,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         flush_socket_errors();
         if let Some(line) = title_version::noted() { event(line); }
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
+        if let Some(line) = quickplay::birthday_line() { event(line); }
         if session.is_none(){
             room_log.close(mode_provider::now_ms(),event);
             game::actions::discard_idle(&mut actions);

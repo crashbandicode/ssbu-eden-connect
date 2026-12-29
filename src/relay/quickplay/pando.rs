@@ -233,11 +233,62 @@ fn station_text(text: &[u8], resolve_name: impl FnOnce(&[u8]) -> Option<Ipv4Addr
 }
 
 /// The game's resolver shows a redirect outside Pando's set: an answer that is neither empty
-/// (no redirect seen), wholly inside Pando's set (an emulator redirect to Pando) nor complete
-/// and wholly outside it (the retail servers). A mixed, sinkholed, unusable or incomplete
-/// answer keeps the visit closed. The retail answer never becomes a route.
+/// (no redirect seen), blocked (Ruling 1310 A), wholly inside Pando's set (an emulator redirect
+/// to Pando) nor complete and wholly outside it (the retail servers). A mixed, private,
+/// partly overlapping, unusable or incomplete answer keeps the visit closed. The retail answer
+/// never becomes a route.
 fn redirected_elsewhere(retail: &Addresses, pando: &Addresses) -> bool {
-    *retail != Addresses::default() && (!public(retail) || classify(retail, pando) == Verdict::Unknown)
+    *retail != Addresses::default() && !blocked(retail) && (!public(retail) || classify(retail, pando) == Verdict::Unknown)
+}
+
+/// Ruling 1310 A: Nintendo is blocked on this console (an Atmosphère hosts file or a DNS
+/// sinkhole): a complete, non-empty answer whose every address is loopback or unspecified. It
+/// sends nothing anywhere, so it does not stop a Pando visit. It never opens Nintendo's row.
+fn blocked(retail: &Addresses) -> bool {
+    !retail.is_empty() && !retail.overflow && retail.iter().all(|address| address.is_loopback() || address.is_unspecified())
+}
+
+/// The class of SSC's own answer for Pando's name, for the selection's log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnClass { Public, Empty, Unusable }
+
+impl OwnClass {
+    pub fn of(own: &Addresses) -> Self {
+        if *own == Addresses::default() { Self::Empty } else if public(own) { Self::Public } else { Self::Unusable }
+    }
+    const fn word(self) -> &'static str {
+        match self { Self::Public => "public", Self::Empty => "empty", Self::Unusable => "unusable" }
+    }
+}
+
+/// The class of the game's resolver's answer for Nintendo's auth name, for the same line.
+/// `mixed` is any answer that is neither wholly one class nor complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetailClass { Public, Blocked, Private, Mixed, Empty }
+
+impl RetailClass {
+    pub fn of(retail: &Addresses) -> Self {
+        if *retail == Addresses::default() { Self::Empty }
+        else if blocked(retail) { Self::Blocked }
+        else if public(retail) { Self::Public }
+        else if !retail.overflow && retail.iter().all(|address| !global_unicast(address)) { Self::Private }
+        else { Self::Mixed }
+    }
+    const fn word(self) -> &'static str {
+        match self { Self::Public => "public", Self::Blocked => "blocked", Self::Private => "private", Self::Mixed => "mixed", Self::Empty => "empty" }
+    }
+}
+
+/// One events.log line per Pando selection (Ruling 1310 A5): classes only, no name or address.
+pub fn selection_line(own: OwnClass, retail: RetailClass) -> String {
+    format!("pando selection own={} nintendo={}", own.word(), retail.word())
+}
+
+/// Why a selection built no routes, as the player is told (Ruling 1310 A4): Pando's own name
+/// without a public answer on a console is "Pando unreachable"; a redirect elsewhere, Eden, or
+/// a missing hook stays "Pando not set up" (its status text `NOT_ACTIVE`).
+pub fn refused_text(own: OwnClass, console: bool) -> &'static str {
+    if console && own != OwnClass::Public { text::UNREACHABLE } else { text::NOT_ACTIVE }
 }
 
 /// The addresses a Pando visit routes: the auth host and the two NAT hosts.
@@ -770,7 +821,7 @@ mod tests {
         assert!(lookup.contains("for _ in 0..pando::MAX_ADDRESSES {"));
         assert!(lookup.contains("if !current.is_null() { found.incomplete(); }"));
         let select = &runtime[runtime.find("fn select(").unwrap()..runtime.find("fn carry(").unwrap()];
-        let ready = select.find("if !super::retail_tcp::fixed_names::available() { return None; }").unwrap();
+        let ready = select.find("if !super::retail_tcp::fixed_names::available() { return (None, None); }").unwrap();
         assert!(ready < select.find("post(&mut helper, now, true)").unwrap());
     }
 
@@ -779,16 +830,53 @@ mod tests {
         let pando = set(&[[203, 0, 114, 1]]);
         let mut incomplete = set(&[[203, 0, 114, 1]]);
         incomplete.incomplete();
-        // Mixed (part Pando, part elsewhere), sinkholed, unusable or incomplete: closed.
-        for retail in [set(&[[203, 0, 114, 1], [198, 51, 101, 9]]), set(&[[127, 0, 0, 1]]), set(&[[0, 0, 0, 0]]), incomplete] {
+        let mut blocked_incomplete = set(&[[127, 0, 0, 1]]);
+        blocked_incomplete.incomplete();
+        // Mixed (part Pando, part elsewhere), private, blocked mixed with a real address,
+        // unusable or incomplete: closed.
+        for retail in [set(&[[203, 0, 114, 1], [198, 51, 101, 9]]), set(&[[192, 168, 1, 20]]), set(&[[10, 0, 0, 5], [127, 0, 0, 1]]),
+                       set(&[[127, 0, 0, 1], [198, 51, 101, 9]]), set(&[[255, 255, 255, 255]]), incomplete, blocked_incomplete] {
             assert_eq!(visit_routes(&retail, &pando), None, "{retail:?}");
         }
-        // Whatever the game's resolver says, a route is never an address outside Pando's set.
-        for retail in [set(&[[198, 51, 101, 9]]), set(&[[203, 0, 114, 1]]), Addresses::default()] {
+        // Ruling 1310 A: Nintendo blocked (every address loopback or unspecified, complete) does
+        // not stop the visit. Whatever the game's resolver says, a route is never outside Pando's set.
+        for retail in [set(&[[198, 51, 101, 9]]), set(&[[203, 0, 114, 1]]), Addresses::default(),
+                       set(&[[127, 0, 0, 1]]), set(&[[0, 0, 0, 0]]), set(&[[127, 0, 0, 1], [0, 0, 0, 0], [127, 1, 2, 3]])] {
             let routes = visit_routes(&retail, &pando).unwrap();
             for address in [routes.auth, routes.nat[0]] { assert!(pando.contains(address) && !retail_only(&retail, &pando, address)); }
         }
         fn retail_only(retail: &Addresses, pando: &Addresses, address: Ipv4Addr) -> bool { retail.contains(address) && !pando.contains(address) }
+    }
+
+    /// Ruling 1310 A: a console whose hosts file sends Nintendo's names to 127.0.0.1 signs in and
+    /// selects Pando; its log line names the classes, and a refusal names its cause.
+    #[test]
+    fn a_console_that_blocks_nintendo_selects_pando_and_says_why_when_it_cannot() {
+        let pando = set(&[[203, 0, 114, 1]]);
+        let blocked = set(&[[127, 0, 0, 1]]);
+        assert!(visit_routes(&blocked, &pando).is_some());
+        assert_eq!(check_verdict(&blocked, &pando, true), Verdict::Unknown, "Nintendo's row stays closed");
+        assert_eq!(selection_line(OwnClass::of(&pando), RetailClass::of(&blocked)), "pando selection own=public nintendo=blocked");
+        let mut incomplete = set(&[[127, 0, 0, 1]]);
+        incomplete.incomplete();
+        for (retail, class) in [(Addresses::default(), "empty"), (set(&[[198, 51, 101, 9]]), "public"), (blocked, "blocked"),
+                                (set(&[[0, 0, 0, 0], [127, 0, 0, 1]]), "blocked"), (set(&[[192, 168, 1, 20]]), "private"),
+                                (set(&[[10, 0, 0, 5], [127, 0, 0, 1]]), "private"), (set(&[[127, 0, 0, 1], [198, 51, 101, 9]]), "mixed"),
+                                (incomplete, "mixed")] {
+            assert!(selection_line(OwnClass::Public, RetailClass::of(&retail)).ends_with(&format!(" nintendo={class}")), "{retail:?}");
+        }
+        for (own, class) in [(pando, "public"), (Addresses::default(), "empty"), (set(&[[10, 0, 0, 1]]), "unusable"), (blocked, "unusable")] {
+            assert!(selection_line(OwnClass::of(&own), RetailClass::Empty).starts_with(&format!("pando selection own={class} ")));
+        }
+        // Pando's own name without a public answer on a console: "Pando unreachable".
+        for own in [OwnClass::Empty, OwnClass::Unusable] {
+            assert_eq!(refused_text(own, true), text::UNREACHABLE);
+            assert_eq!(refused_text(own, false), text::NOT_ACTIVE, "Eden: not set up");
+        }
+        // A redirect elsewhere (own answer fine) stays "not set up".
+        assert_eq!(refused_text(OwnClass::Public, true), text::NOT_ACTIVE);
+        let line = selection_line(OwnClass::Unusable, RetailClass::Mixed);
+        assert!(!line.chars().any(|c| c.is_ascii_digit()) && !line.contains("refus"));
     }
 
     /// P2 C17: every form the game's Secure StationURL can take at Main+0x23ef04, and every class.
@@ -1042,7 +1130,8 @@ mod tests {
             (set(&[[198, 51, 101, 1]]), true),          // not redirected
             (set(&[[203, 0, 114, 1]]), false),          // redirected to Pando
             (set(&[[203, 0, 114, 1], [198, 51, 101, 1]]), false), // mixed
-            (set(&[[127, 0, 0, 1]]), false),            // sinkholed
+            (set(&[[127, 0, 0, 1]]), false),            // sinkholed or blocked: Nintendo stays closed
+            (set(&[[0, 0, 0, 0]]), false),              // blocked by an unspecified answer
         ] {
             let serial = r.begin();
             assert!(!r.retail_open(false), "pending");

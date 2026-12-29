@@ -54,6 +54,8 @@ pub(in crate::runtime) struct Trial {
     /// The renewal that `maintenance` describes, on one helper thread kept for good.
     ticket: Runner<(Login, io::Result<()>)>,
     native: Option<NativeAttempt>,
+    /// The main-menu sign-in this trial's job and login belong to (Ruling 1307 B2).
+    menu: Option<Visit>,
 }
 struct NativeAttempt {
     game: Visit,
@@ -87,9 +89,9 @@ impl Trial {
     pub(in crate::runtime) fn account_status(&mut self) -> &'static str {
         let mut store=self.saved.lock().unwrap();
         match store.load(Path::new(STORE)) {
-            Ok(Some(_)) if store.persistent() => "Signed in",
+            Ok(Some(_)) if store.persistent(Path::new(STORE)) => "Signed in",
             Ok(Some(_)) => "Signed in for this boot",
-            Ok(None) if store.persistent() => "Choose Sign in",
+            Ok(None) if store.persistent(Path::new(STORE)) => "Choose Sign in",
             Ok(None) => "Sign in for this boot",
             Err(_) => "Account storage error",
         }
@@ -277,25 +279,34 @@ impl Trial {
             let _ = self.ticket.join();
         }
         let was = self.login.signed_in();
-        self.login.release_closed_visit(current);
-        if was && !self.login.signed_in() {
+        // A main-menu sign-in's login lives as long as its page; when the page closes, the
+        // saved account stays and nothing says "Signed out".
+        let menu = self.menu.filter(|visit| super::live(*visit).is_none());
+        let live_menu = self.menu.and_then(super::live);
+        self.login.release_closed_visit(|| live_menu.or_else(current));
+        if menu.is_some() && self.job.is_none() { self.menu = None; }
+        else if was && !self.login.signed_in() && menu.is_none() {
             self.message = Some("Signed out");
         }
         if self.job.is_finished() {
             use crate::relay::quickplay::service::switching::Cause;
             let result = self.job.join();
+            // The certificate check failed on the console's date: the approved text (2026-12-29).
+            let failed = match &result { Some(Err(error)) => https::failure::shown("Sign-in ended", error), _ => "Sign-in ended" };
             let ended = match &result {
                 Some(Ok(_)) => None,
                 Some(Err(error)) => Some(Cause::of_sign_in(Some(error.kind()))),
                 None => Some(Cause::of_sign_in(None)),
             };
             let outcome = result.and_then(Result::ok);
-            let ok=outcome.is_some_and(|grant| self.login.install(grant,current()).is_ok());
+            let live = self.menu.and_then(super::live).or_else(current);
+            let ok=outcome.is_some_and(|grant| self.login.install(grant,live).is_ok());
             self.ended = if ok { None } else { ended.or(Some(Cause::LoginFailed)) };
             // Without a readable device key the record lives in memory only:
             // say so here as the Account status line already does.
-            let kept = ok && self.saved.lock().unwrap().persistent();
-            self.message=Some(if kept { "Signed in" } else if ok { "Signed in for this boot" } else { "Sign-in ended" });
+            let kept = ok && self.saved.lock().unwrap().persistent(Path::new(STORE));
+            self.message=Some(if kept { "Signed in" } else if ok { "Signed in for this boot" }
+                else { failed });
         }
     }
     /// True while a sign-in job is running.
@@ -307,9 +318,20 @@ impl Trial {
     }
 
     pub(in crate::runtime) fn start(&mut self, require_saved: bool, file: bool) {
+        self.menu = None;
+        self.start_in(current(), require_saved, file);
+    }
+
+    /// A sign-in on the main menu's Account page, in its own visit (Ruling 1307 B2).
+    pub(in crate::runtime) fn start_menu(&mut self, visit: Visit) {
+        self.menu = Some(visit);
+        self.start_in(Some(visit), false, false);
+    }
+
+    fn start_in(&mut self, visit: Option<Visit>, require_saved: bool, file: bool) {
         self.ended = None;
         self.leave_region();
-        let Some(visit) = current() else { return };
+        let Some(visit) = visit else { return };
         // A lobby-ticket renewal in flight rotates the same saved record: no
         // second renewal starts from the old record until its answer is saved.
         let ticket_renewal = self.maintenance.is_some() && !self.ticket.is_finished();
@@ -354,6 +376,7 @@ impl Trial {
         let (_, generation) = self.login.scope(Some(visit)).unwrap();
         let serial = SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let started_job = self.job.start("ssc-account", Some(96 * 1024), move || {
+                sdk::take_note();
                 let result = attempt.and_then(|a| {
                     run(
                         a,
@@ -367,6 +390,14 @@ impl Trial {
                             initial, file, started,
                         },
                     )
+                });
+                // Ruling 1308 B: the step and number it ended at, never an address, code or body.
+                // A failed handshake under a clock before this build is the console's date.
+                let result = result.map_err(|error| {
+                    let note = sdk::take_note();
+                    let error = https::failure::classify(https::failure::cause(note, unix_seconds().ok()), error);
+                    crate::runtime::event(&https::failure::line("opensmash", note, &error));
+                    error
                 });
                 BUSY.store(false, Ordering::Release);
                 result
@@ -441,13 +472,15 @@ fn request(
         a.deadline = a.deadline.min(end);
     }
     let ip = sdk::resolve(&a, host)?;
-    sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), host, |stream| {
+    let response = sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), host, |stream| {
         stream.send(q.bytes())?;
         if renewal {
             stream.mark_sent();
         }
         https::response(stream)
-    })
+    });
+    super::pando_account::note_status(&response);
+    response
 }
 
 struct SavedAttempt {
@@ -471,7 +504,7 @@ fn run(
     let deadline = Some(a.deadline);
     budget.deadline = a.deadline;
     budget.check()?;
-    let scope = || current().filter(|_| valid(serial)).map(|v| (v, generation));
+    let scope = || super::live(visit).filter(|_| valid(serial)).map(|v| (v, generation));
     let started = storage.started;
     let launch = a.launcher_url();
     let exchange = |stage: &str, q: &Scratch| {
@@ -493,6 +526,7 @@ fn run(
     } else {
         // The console's own address in any range serves the sign-in page (operator order
         // 2026-12-20, coordinator Ruling 502); only one nothing can reach is refused.
+        sdk::begin(https::failure::Step::Listen);
         let lan = super::super::room_status::lan_address()
             .filter(|ip| crate::relay::unicast(*ip))
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
@@ -501,11 +535,11 @@ fn run(
         }
         let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, LAN_MESSAGE, text);
         budget.check()?;
-        // The outer Local Wireless parent also owns Waiting and gameplay.
-        // Wait for a Rooms List frame from this attempt before opening a socket.
-        use super::super::dashboard::{list_tick, tick};
+        // The outer Local Wireless parent also owns Waiting and gameplay. Wait for a frame of
+        // this attempt's page (the Rooms List, or the main menu's side panel) before opening a socket.
+        use super::super::dashboard::tick;
         let armed_at = tick();
-        while list_tick() <= armed_at {
+        while super::page_tick(visit) <= armed_at {
             budget.check()?;
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

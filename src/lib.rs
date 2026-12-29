@@ -49,6 +49,10 @@ mod last_session;
 #[cfg(any(test, target_os = "switch"))]
 mod account;
 #[cfg(any(test, target_os = "switch"))]
+mod account_birthday;
+#[cfg(any(test, target_os = "switch"))]
+mod signin_page;
+#[cfg(any(test, target_os = "switch"))]
 mod stun;
 #[cfg(any(test, target_os = "switch"))]
 mod form_input;
