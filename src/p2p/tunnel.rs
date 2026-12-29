@@ -35,13 +35,26 @@ impl GuestTunnel {
     /// ENet sends `datagram`: sealed for the carrier and handed to `write`. The bytes ENet may
     /// count as sent (all of them, or 0 when refused: over the tunnel's size, before anything is
     /// copied, or the core seals nothing).
-    pub(crate) fn send(&mut self, _now: u64, _datagram: &[u8], _write: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> usize { 0 }
+    pub(crate) fn send(&mut self, now: u64, datagram: &[u8], write: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> usize {
+        if datagram.len() > ADMISSION_DATAGRAM_MAX { return 0; }
+        let Some((to, n)) = self.endpoint.seal(now, datagram, &mut self.wire[..]) else { return 0 };
+        if write(to, &self.wire[..n]) { datagram.len() } else { 0 }
+    }
 
     /// A datagram the room socket read from `from`. `out` is ENet's receive buffer.
-    pub(crate) fn receive(&mut self, _now: u64, _from: SocketAddrV4, _datagram: &[u8], _out: &mut [u8]) -> TunnelRead { TunnelRead::NotMine }
+    pub(crate) fn receive(&mut self, now: u64, from: SocketAddrV4, datagram: &[u8], out: &mut [u8]) -> TunnelRead {
+        if from != self.carrier { return TunnelRead::NotMine; }
+        // The carrier is also a member: its own pair datagrams are its links', not ENet's.
+        if datagram.starts_with(b"EDM") { return TunnelRead::NotMine; }
+        if !datagram.starts_with(b"EDRA") { return TunnelRead::Skip; }
+        match self.endpoint.open(now, from, datagram, out) {
+            Some(n) => TunnelRead::Deliver(n),
+            None => TunnelRead::Skip,
+        }
+    }
 
     /// The ordinary application Join completed on this connection.
-    pub(crate) fn attached(&mut self, _now: u64) -> bool { false }
+    pub(crate) fn attached(&mut self, now: u64) -> bool { self.endpoint.attached(now) }
 }
 
 const _: () = assert!(ADMISSION_DATAGRAM_MAX == crate::model::ADMISSION_MTU as usize);
@@ -57,14 +70,13 @@ mod tests {
         GuestTunnel::new(endpoint, join.member_addr)
     }
 
-    /// The carrier forwards one datagram it got from `from` and the far end reads it.
-    fn carry(join: &mut CarriedJoin, from: Side3, to: Side3, now: u64) -> Option<(SocketAddrV4, Vec<u8>)> {
+    /// The carrier forwards the next datagram it got, and the far end `to` reads it.
+    fn carry(join: &mut CarriedJoin, to: Side3, now: u64) -> Option<(SocketAddrV4, Vec<u8>)> {
         let (source, packet) = join.next_raw(Side3::Member)?;
         let mut forwarded = [0; ADMISSION_WIRE_MAX];
         let mut out = None;
         join.forwarder.admission_forward(&mut join.carrier_control, now, (source, &packet), &mut forwarded, |to, wire| { out = Some((to, wire.to_vec())); true })?;
         let (dest, wire) = out?;
-        let _ = from;
         assert!(join.send_raw(Side3::Member, dest, &wire));
         join.next_raw(to)
     }
@@ -81,14 +93,14 @@ mod tests {
         let (to, wire) = written.pop().expect("sealed for the carrier");
         assert_eq!(to, join.member_addr);
         assert!(join.send_raw(Side3::Guest, to, &wire));
-        let (from, packet) = carry(&mut join, Side3::Guest, Side3::Creator, now).expect("the creator got it");
+        let (from, packet) = carry(&mut join, Side3::Creator, now).expect("the creator got it");
         let (mut scratch, mut plain) = (vec![0; ADMISSION_WIRE_MAX], [0; ADMISSION_DATAGRAM_MAX]);
         assert_eq!(join.creator.open_carried(from, now, &packet, &mut scratch, &mut plain), Some((join.seat, ADMISSION_DATAGRAM_MAX)));
         // The creator's answer.
         let mut sealed = [0; ADMISSION_WIRE_MAX];
         let (to, n) = join.creator.seal_carried(join.seat, now, &[0x22; ADMISSION_DATAGRAM_MAX], &mut sealed).unwrap();
         assert!(join.send_raw(Side3::Creator, to, &sealed[..n]));
-        let (from, packet) = carry(&mut join, Side3::Creator, Side3::Guest, now).expect("the guest got it");
+        let (from, packet) = carry(&mut join, Side3::Guest, now).expect("the guest got it");
         let mut enet = [0; 1_400];
         assert_eq!(guest.receive(now, from, &packet, &mut enet), TunnelRead::Deliver(ADMISSION_DATAGRAM_MAX));
         assert_eq!(&enet[..ADMISSION_DATAGRAM_MAX], &[0x22; ADMISSION_DATAGRAM_MAX][..]);
@@ -115,7 +127,7 @@ mod tests {
         let mut sealed = [0; ADMISSION_WIRE_MAX];
         let (to, n) = join.creator.seal_carried(join.seat, now, &[0x44; 32], &mut sealed).unwrap();
         assert!(join.send_raw(Side3::Creator, to, &sealed[..n]));
-        let (_, packet) = carry(&mut join, Side3::Creator, Side3::Guest, now).unwrap();
+        let (_, packet) = carry(&mut join, Side3::Guest, now).unwrap();
         let stranger = SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 9), 40_009);
         assert_eq!(guest.receive(now, stranger, &packet, &mut enet), TunnelRead::NotMine);
         // The same from the carrier opens once; the replay is dropped.
