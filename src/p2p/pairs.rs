@@ -5550,6 +5550,16 @@ mod tests {
             quiet
         }
 
+        /// Since core 9be3592 (Ruling 1366) a chair route carries probes only until each end has
+        /// heard the far end over it; gameplay stays on the path that works until then. The
+        /// passes that exchange those probes, before a test's first copy on a new route.
+        fn hear_routes(&mut self) {
+            for _ in 0..4 {
+                self.now += 50;
+                self.pass();
+            }
+        }
+
         /// Worker passes until nobody has anything left to send.
         fn settle(&mut self) {
             for _ in 0..40 {

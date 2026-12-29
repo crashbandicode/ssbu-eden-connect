@@ -36,6 +36,8 @@ fn in_flight(room: &mut Room, tag: u8) -> (Vec<u8>, Vec<Wire>) {
 
 fn check_healthy_return(guest_carrier: bool) {
     let mut room = room_detour(guest_carrier);
+    room.hear_routes();
+    if guest_carrier { pump(&mut room); }
     let slot = room.coordinator().granted().next().unwrap().slot;
     let released = room.coordinator().routes().released;
     let (mut frames, mut flying) = (Vec::new(), Vec::new());

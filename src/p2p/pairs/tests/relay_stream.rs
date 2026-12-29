@@ -214,6 +214,7 @@ fn room_routes_choose_the_chair_only_after_three_reports_and_return_to_direct_wh
     for (index, other) in [(B, ids[1]), (D, ids[0])] {
         assert!(room.members[index].pairs.links.iter().any(|link| link.member == other && link.chair_stream.is_some() && link.direct));
     }
+    room.hear_routes();
     let frame = room.broadcast(B, b"chair carries one copy");
     room.stream(B, &frame);
     assert_eq!(arrived(&room, D, &frame), 1);
@@ -336,6 +337,8 @@ fn check_one_to_one_detour(guest_carrier: bool) {
         }
         assert_eq!(arrived(&room, D, &first), 1, "the first copy arrived through the host");
     }
+    room.hear_routes();
+    if guest_carrier { super::release::pump(&mut room); }
     let broadcast = room.broadcast(B, b"room detour broadcast");
     assert_eq!(room.stream(B, &broadcast), Some(true));
     if guest_carrier { super::release::pump(&mut room); }

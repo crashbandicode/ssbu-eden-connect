@@ -385,6 +385,7 @@ fn a_chair_detour_ignores_the_room_transports_loss_and_ends_on_pair_loss() {
         room.announce();
         assert!(chair_carries(&room, B, D) && chair_carries(&room, D, B), "round {round}: the room transport's loss ended the detour");
     }
+    room.hear_routes();
     let carried = room.broadcast(B, b"still by the chair");
     room.stream(B, &carried);
     assert_eq!(arrived(&room, D, &carried), 1);
