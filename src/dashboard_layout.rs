@@ -24,7 +24,8 @@ const LABEL_NAMES: [&[u8]; 10] = [b"eden_label0", b"eden_label1", b"eden_label2"
 const ROW_NAMES: [&[u8]; 10] = [b"eden_btn", b"eden_title", b"eden_field_1", b"eden_field_2", b"eden_field_3", b"eden_field_4", b"eden_field_5", b"eden_field_6", b"eden_field_7", b"eden_field_8"];
 const BACKGROUND:usize = 2892;
 const BACKGROUND_SIZE:usize = 136;
-const FORM_STATUS_SIZE:usize=LABEL_SIZE;
+/// The message box: 256 UTF-16 units, so the approved volunteering text fits whole.
+const FORM_STATUS_SIZE:usize=168 + 2 * crate::menu_model::MESSAGE_UNITS;
 const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
 
@@ -44,6 +45,12 @@ pub(crate) const ROW_FONT: (f32, f32) = (26.0, 30.0);
 pub(crate) const STATUS_Y: f32 = -377.0;
 pub(crate) const STATUS_SIZE: (f32, f32) = (580.0, 88.0);
 pub(crate) const STATUS_FONT: (f32, f32) = (17.0, 24.0);
+/// The message box of a page with `rows` rows under its title: all the height between its last
+/// row and the help bar (top, bottom). The longest page leaves the status line's own box.
+pub(crate) fn message_box(rows: usize) -> (f32, f32) {
+    (row_y(rows.max(1) + 1) - ROW_HEIGHT / 2.0 - 4.0, HELP_BAR_TOP + 4.0)
+}
+
 /// The help bar's top and the side menu's left edge.
 pub(crate) const HELP_BAR_TOP: f32 = -425.0;
 pub(crate) const SIDE_MENU_LEFT: f32 = -167.0;
@@ -518,6 +525,7 @@ mod qr_tests {
         const { assert!((LABEL_SIZE - 168) / 2 == 96) };
         const { assert!(crate::signin_page::LINE_BYTES <= 96) };
         assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
+        const { assert!((FORM_STATUS_SIZE - 168) / 2 == crate::menu_model::MESSAGE_UNITS) };
     }
 
     /// Every page's title and eight rows, the status line and the picker stay above the game's
@@ -546,6 +554,9 @@ mod qr_tests {
         assert!(PICK_MARK_X > -ROW_WIDTH / 2.0 && PICK_TEXT.0 - PICK_TEXT.1 / 2.0 > PICK_DOT_X && PICK_TEXT.0 + PICK_TEXT.1 / 2.0 <= ROW_WIDTH / 2.0);
         // The panel's dot sits inside the first row under the title.
         assert!(PANEL_DOT.0 > ROW_X - ROW_WIDTH / 2.0 && PANEL_DOT.1 == row_y(2));
+        // The message box of the longest page is the status line's box; every page's stays above the help bar.
+        let (top, bottom) = message_box(crate::menu_model::MAX_ROWS);
+        assert!(top <= STATUS_Y + STATUS_SIZE.1 / 2.0 && bottom >= HELP_BAR_TOP && top - bottom >= crate::menu_model::STATUS_LINES as f32 * STATUS_FONT.1);
         // The QR code (296 units) stays inside the rows and above the status line.
         assert!(PANEL_QR.1 - 148.0 > STATUS_Y + STATUS_SIZE.1 / 2.0 + 24.0 * 3.0);
     }

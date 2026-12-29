@@ -16,6 +16,11 @@ pub(crate) const NAME_CHARS: usize = 17;
 pub(crate) const NAME_BYTES: usize = 72;
 /// A row's text fits the panes' reserved 96 UTF-16 units.
 pub(crate) const TEXT_UNITS: usize = 96;
+/// The message box under the rows has its own capacity: the approved volunteering text fits whole.
+pub(crate) const MESSAGE_UNITS: usize = 256;
+/// Sign in via Email waits for the operator (coordinator, 13:3xZ): without a real email sign-in
+/// the branch would lead to the QR panel anyway. Its rows stay in the model, switched off.
+pub(crate) const EMAIL_SIGN_IN: bool = false;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Page {
@@ -246,6 +251,7 @@ pub(crate) fn rows(page: Page, v: &View) -> Rows {
         Page::Settings => match (v.service, v.signed_in, v.via) {
             (Service::Pando, false, _) => Rows::of(&[SelectedService, Service, SignIn]),
             (Service::Pando, true, _) => Rows::of(&[SelectedService, Service, Account, SignOut]),
+            (Service::OpenSmash, false, _) if !EMAIL_SIGN_IN => Rows::of(&[SelectedService, Service, SignIn]),
             (Service::OpenSmash, false, SignInVia::Qr) => Rows::of(&[SelectedService, Service, SignInVia, SignIn]),
             (Service::OpenSmash, false, SignInVia::Email) => Rows::of(&[SelectedService, Service, SignInVia, Email, AccountPassword, SignIn]),
             (Service::OpenSmash, true, _) if v.private => Rows::of(&[SelectedService, Service, Account, Region, Room, RoomCode, BrowseRooms, SignOut]),
@@ -357,15 +363,20 @@ pub(crate) const MAIN_TITLE: &str = "Smash Switch\nConnect";
 
 /// A page's title row. It always stays: messages go to the status line under the rows
 /// (Ruling 1322).
-pub(crate) fn title(page: Page, focus: Option<Row>, v: &View) -> &'static str {
+pub(crate) fn title(page: Page, v: &View) -> &'static str {
     match page {
         Page::Picker => PICKER_TITLE,
-        // 0.3.2: on the volunteering row, what volunteering means (Ruling 1283).
-        Page::Main if focus == Some(Row::Volunteering) => crate::p2p::volunteer::SETTING_TEXT,
         Page::Main => MAIN_TITLE,
         Page::Ip => match v.form { IpForm::Create => "Create Room", IpForm::Join => "Join Room" },
         Page::Settings => "Online Settings",
     }
+}
+
+/// The message box under the rows: on the volunteering row what volunteering means, word for
+/// word (Ruling 1283; the coordinator's answer of 13:3xZ), else the editor's message.
+pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &'static str {
+    if page == Page::Main && focus == Some(Row::Volunteering) { return crate::p2p::volunteer::SETTING_TEXT; }
+    v.message
 }
 
 /// The status line under the rows: its box (the panel's width at font 17 x 24) takes this many
@@ -387,8 +398,10 @@ impl<'a> Line<'a> {
     }
     /// The text, or "" when it did not fit the buffer.
     pub(crate) fn text(self) -> &'a str {
-        if !self.whole { return ""; }
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        let Self { buf, len, whole } = self;
+        let buf: &'a [u8] = buf;
+        if !whole { return ""; }
+        core::str::from_utf8(&buf[..len]).unwrap_or("")
     }
 }
 

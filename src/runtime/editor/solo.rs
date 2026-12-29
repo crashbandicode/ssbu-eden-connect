@@ -25,10 +25,11 @@ impl Draft {
                 }
                 ""
             }
-            Ok(None) => "Using service default",
+            Ok(None) => "",
             Err(_) => {
                 draft.private = true;
-                "Check saved Solo settings"
+                // Proposed text without "Solo" (coordinator 13:3xZ, for the operator).
+                "Check saved OpenSmash settings"
             }
         };
         Ok((draft, status))
@@ -67,7 +68,8 @@ impl Draft {
         let result: io::Result<()> = settings.save(self.service);
         // A public room keeps a typed code for this boot, so Private shows it again.
         if let Some(code) = settings.take_code() { self.code = code; }
-        result.map_err(|_| "Could not save Solo settings")
+        // Proposed text without "Solo" (coordinator 13:3xZ, for the operator).
+        result.map_err(|_| "Could not save OpenSmash settings")
     }
 }
 

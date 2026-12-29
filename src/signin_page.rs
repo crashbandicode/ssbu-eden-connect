@@ -121,8 +121,9 @@ pub(crate) fn width(text: &str) -> u32 { text.chars().map(em_hundredths).sum() }
 /// The sign-in's text wrapped to `max` hundredths of an em per line (ssc-menu's 13:16Z finding,
 /// the coordinator's answer): a message breaks at spaces; the page's address stays whole on its
 /// own line when it fits, otherwise it breaks after a "/". Returns the text and its line count;
-/// the text is unchanged when nothing needs to break or the result would not fit `out`.
-pub(crate) fn wrap<'a>(text: &'a str, max: u32, out: &'a mut [u8; 2 * LINE_BYTES]) -> (&'a str, usize) {
+/// the text is unchanged when nothing needs to break or the result would not fit `out`. Breaks
+/// replace spaces or add one byte each, so `out` of twice the pane's units is always enough.
+pub(crate) fn wrap<'a, const N: usize>(text: &'a str, max: u32, out: &'a mut [u8; N]) -> (&'a str, usize) {
     fn push(out: &mut [u8], len: &mut usize, part: &str) -> bool {
         let Some(room) = out.get_mut(*len..*len + part.len()) else { return false };
         room.copy_from_slice(part.as_bytes());
@@ -156,8 +157,8 @@ pub(crate) fn wrap<'a>(text: &'a str, max: u32, out: &'a mut [u8; 2 * LINE_BYTES
         }
         lines += 1;
     }
-    // The pane takes 96 UTF-16 units; a result that does not fit is not used.
-    if !fits || len >= LINE_BYTES { return (text, text.split('\n').count()); }
+    // A result that does not fit `out` is not used.
+    if !fits || len >= N { return (text, text.split('\n').count()); }
     (core::str::from_utf8(&out[..len]).unwrap_or(text), lines)
 }
 #[cfg(test)]

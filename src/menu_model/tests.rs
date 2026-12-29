@@ -71,18 +71,48 @@ fn connect_by_ip_table() {
     assert_eq!(press(Page::Ip, Row::YourIp, Key::A, &v), Act::None);
 }
 
-/// Design 3, "Online Settings / Signed out": Pando, OpenSmash by QR code, OpenSmash by email.
+/// Design 3, "Online Settings / Signed out": Pando, and OpenSmash by QR code. Sign in via Email
+/// is off until the operator decides (coordinator 13:3xZ): OpenSmash signed out shows Sign In only,
+/// whatever the saved choice; its rows stay in the model behind `EMAIL_SIGN_IN`.
 #[test]
 fn settings_signed_out_table() {
     let mut v = view();
     v.service = Service::Pando;
     assert_eq!(shown(Page::Settings, &v)[1..], ["Service: ◀ Pando ▶", "Sign In"]);
     v.service = Service::OpenSmash;
-    assert_eq!(shown(Page::Settings, &v)[1..], ["Service: ◀ OpenSmash ▶", "Sign in via: ◀ QR Code ▶", "Sign In"]);
+    for via in [SignInVia::Qr, SignInVia::Email] {
+        v.via = via;
+        if EMAIL_SIGN_IN {
+            assert_eq!(shown(Page::Settings, &v)[2], "Sign in via: ◀ QR Code ▶".replace("QR Code", if via == SignInVia::Qr { "QR Code" } else { "Email" }));
+        } else {
+            assert_eq!(shown(Page::Settings, &v)[1..], ["Service: ◀ OpenSmash ▶", "Sign In"]);
+        }
+    }
+    // The design's email column, as it would read when switched on.
+    let mut buf = [0; 128];
     v.via = SignInVia::Email;
-    assert_eq!(shown(Page::Settings, &v)[1..], ["Service: ◀ OpenSmash ▶", "Sign in via: ◀ Email ▶", "Email", "Password", "Sign In"]);
+    assert_eq!(text(Row::SignInVia, &v, Glyphs::FULL, &mut buf), "Sign in via: ◀ Email ▶");
+    assert_eq!(text(Row::AccountPassword, &v, Glyphs::FULL, &mut buf), "Password");
 }
 
+/// The approved volunteering text shows whole in the message box while the cursor is on the
+/// row: 256 units, wrapped at 17 x 24 inside the height under the Room Code page's last row.
+#[test]
+fn the_volunteering_text_fits_the_message_box_whole() {
+    let v = view();
+    let text = message(Page::Main, Some(Row::Volunteering), &v);
+    assert_eq!(text, crate::p2p::volunteer::SETTING_TEXT);
+    assert!(text.encode_utf16().count() <= MESSAGE_UNITS);
+    assert_eq!(message(Page::Main, Some(Row::JoinRoom), &v), "");
+    let mut out = [0; 2 * MESSAGE_UNITS];
+    let (wrapped, lines) = crate::signin_page::wrap(text, STATUS_EM, &mut out);
+    assert_eq!(wrapped.replace('\n', " "), text, "nothing is cut");
+    for line in wrapped.lines() { assert!(crate::signin_page::width(line.trim_end()) <= STATUS_EM, "{line}"); }
+    let rows = rows(Page::Main, &v).len();
+    let (top, bottom) = crate::dashboard_layout::message_box(rows);
+    assert!(lines as f32 * 24.0 <= top - bottom, "{lines} lines in {}", top - bottom);
+    assert!(bottom >= crate::dashboard_layout::HELP_BAR_TOP);
+}
 /// Design 3, "Online Settings / Signed in", and Private revealing the room code.
 #[test]
 fn settings_signed_in_table() {
@@ -132,7 +162,7 @@ fn selected_service_and_picker_table() {
     // Up to nine services (OpenSmash, Pando, four files, companion, mock, Nintendo).
     v.entry_count = MAX_ENTRIES as u8;
     assert_eq!(rows(Page::Picker, &v).len(), MAX_ENTRIES);
-    assert_eq!(title(Page::Picker, None, &v), "SELECT ONLINE SERVICE");
+    assert_eq!(title(Page::Picker, &v), "SELECT ONLINE SERVICE");
 }
 
 /// Navigation: Left/Right change a value at once and never leave the page; A activates,
@@ -216,7 +246,7 @@ fn signing_in_or_out_changes_the_open_page() {
     v.signed_in = true;
     let after = rows(Page::Settings, &v);
     assert!(!after.as_slice().contains(&Row::SignIn) && after.as_slice().contains(&Row::SignOut));
-    assert_eq!(after.get(follow(after.as_slice(), Some(Row::SignIn), sign_in)), Some(Row::Region));
+    assert_eq!(after.get(follow(after.as_slice(), Some(Row::SignIn), sign_in)), Some(Row::Account));
     let out = after.as_slice().iter().position(|r| *r == Row::SignOut).unwrap();
     v.signed_in = false;
     let signed_out = rows(Page::Settings, &v);
@@ -254,7 +284,7 @@ fn long_names_are_cut_and_no_row_overflows() {
                     assert!(!line.is_empty() && line.encode_utf16().count() <= TEXT_UNITS, "{row:?}");
                 }
             }
-            assert!(title(page, None, &v).encode_utf16().count() <= TEXT_UNITS || page == Page::Main);
+            assert!(title(page, &v).encode_utf16().count() <= TEXT_UNITS);
         }
     }
 }
@@ -294,7 +324,8 @@ fn every_row_has_one_name() {
 fn the_title_stays_and_every_status_text_fits_its_box() {
     let mut v = view();
     v.message = "Keyboard unavailable";
-    for page in [Page::Main, Page::Ip, Page::Settings, Page::Picker] { assert_ne!(title(page, None, &v), v.message); }
+    for page in [Page::Main, Page::Ip, Page::Settings, Page::Picker] { assert_ne!(title(page, &v), v.message); }
+    assert_eq!(message(Page::Settings, Some(Row::Service), &v), "Keyboard unavailable");
     let sources = [
         include_str!("../runtime/editor.rs"), include_str!("../runtime/https_probe/trial.rs"),
         include_str!("../runtime/https_probe/pando_account.rs"), include_str!("../relay/quickplay/pando.rs"),

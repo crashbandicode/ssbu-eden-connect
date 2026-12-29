@@ -273,11 +273,14 @@ unsafe fn paint_qr(backing: *mut Pane, url: Option<&str>) {
     cache.write_unaligned(stamp);
     show(backing,true);
 }
-unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) -> bool {
+unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) -> bool { paint_units::<97>(p,text,focus) }
+/// `paint_text` for a pane with a longer reserve (the message box: 256 units).
+unsafe fn paint_long(p:*mut Pane,text:&str) -> bool { paint_units::<{ model::MESSAGE_UNITS + 1 }>(p,text,false) }
+unsafe fn paint_units<const N: usize>(p:*mut Pane,text:&str,focus:bool) -> bool {
     let tb=&mut *(p as *mut TextBox);
     // TrainingRooms ui/pane.rs: let the game's UI job own and resize its
     // TextBox buffer. Only call the native setter when the text has changed.
-    let mut units=[0u16;97];
+    let mut units=[0u16;N];
     let n=text.encode_utf16().count();
     if n>=units.len() || tb.is_utf8 {return false;}
     for (slot,unit) in units.iter_mut().zip(text.encode_utf16()){*slot=unit;}
@@ -315,9 +318,12 @@ unsafe fn paint_dot(pane:*mut Pane, status:Option<model::Status>) {
     }
 }
 
-/// The status line under the rows (Ruling 1322): the room's line, else the editor's message,
-/// else the page's idle text; wrapped inside the panel.
+/// The message box under the rows (Ruling 1322): the room's line, else the page's message (on
+/// the volunteering row what volunteering means), else the page's idle text; wrapped inside the
+/// panel, in all the height under the page's last row.
 unsafe fn paint_status(status:*mut Pane, nav:&Navigation, view:&model::View) {
+    let (page, index) = match nav.page { Page::Picker => (model::Page::Settings, nav.under), page => (page.menu().unwrap_or_default(), nav.index) };
+    let rows = model::rows(page, view);
     let active = super::room_status::line();
     let room = active.as_ref().and_then(|line| {
         let end = line.iter().position(|b| *b == 0).unwrap_or(line.len());
@@ -326,21 +332,30 @@ unsafe fn paint_status(status:*mut Pane, nav:&Navigation, view:&model::View) {
     let mut count = [0; crate::dashboard_layout::BANNER_BYTES];
     let mut line = [0; crate::dashboard_layout::MENU_LINE_BYTES];
     let now = super::mode_provider::now_ms();
-    let settings = matches!(nav.page, Page::Settings | Page::Picker);
+    let message = model::message(page, rows.get(index), view);
     let text = if let Some(room) = room { stamp_code_screen(); room }
-        else if !view.message.is_empty() { view.message }
-        else if settings && view.service == model::Service::Pando {
+        else if !message.is_empty() { message }
+        else if page == model::Page::Settings && view.service == model::Service::Pando {
             // Ruling 987 C: on Pando's settings its counts while they are known.
             crate::net_state::TAPS.pando_shown(now).map_or("Switch account", |counts| crate::dashboard_layout::pando_menu_text(counts, &mut line))
-        } else if settings {
+        } else if page == model::Page::Settings {
             crate::net_state::TAPS.online_shown(now).map_or("Switch account", |online| crate::dashboard_layout::count_text(online, &mut count))
         } else { "Not connected" };
-    let mut wrapped = [0; 2 * crate::signin_page::LINE_BYTES];
+    // The box: under the page's last row down to the help bar.
+    let (top, bottom) = crate::dashboard_layout::message_box(rows.len());
+    let tb = &mut *status.cast::<TextBox>();
+    let (y, h) = ((top + bottom) / 2.0, top - bottom);
+    if tb.pos_y != y || tb.size_y != h {
+        tb.pos_y = y;
+        tb.size_y = h;
+        tb.flags |= 1 << 4;
+        tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;
+    }
+    let mut wrapped = [0; 2 * model::MESSAGE_UNITS];
     let (text, _) = crate::signin_page::wrap(text, model::STATUS_EM, &mut wrapped);
     show(status, !text.is_empty());
-    if !text.is_empty() { paint_text(status, text, false); }
+    if !text.is_empty() { paint_long(status, text); }
 }
-
 unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
     let form=nav.page.menu().is_some();
@@ -373,7 +388,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
                 // The address for the code comes from the unwrapped text.
                 menu_qr(status, raw, lines);
                 show(status, !text.is_empty());
-                if !text.is_empty() { paint_text(status, text, false); }
+                if !text.is_empty() { paint_long(status, text); }
             }
             return draw_rows(root, nav, &labels, true);
         }
@@ -389,11 +404,10 @@ unsafe fn draw_rows(root:*mut Pane, nav:&Navigation, labels:&editor::Labels, sig
     // Under the picker the panel keeps Online Settings, its cursor on Selected Service.
     let (page, index) = match nav.page { Page::Picker => (model::Page::Settings, nav.under), page => (page.menu().unwrap_or_default(), nav.index) };
     let rows = model::rows(page, view);
-    let focus = rows.get(index);
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
         let Some(pane)=find(root,name) else{continue;};
         let mut scratch=[0;192];
-        let line = if i == 1 { model::title(page, focus, view) }
+        let line = if i == 1 { model::title(page, view) }
             else { rows.get(i - 2).map_or("", |row| model::text(row, view, labels.glyphs, &mut scratch)) };
         let line = if signing && i >= 2 { "" } else { line };
         let selected = i >= 2 && i - 2 == index && nav.page != Page::Picker;
