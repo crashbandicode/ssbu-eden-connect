@@ -469,9 +469,9 @@ fn every_pair_datagram_has_the_gates_prefix_and_game_datagrams_do_not() {
 }
 
 /// a0d9 (review of c058e63, Ruling 1295 F): a bare chair feedback frame takes its place in the
-/// receiver's trace. Over the creator's chair detour B sends D data, D sends B data so B owes it
-/// feedback, B's next passes send that feedback bare (no game data) through the chair, then B
-/// sends data again. D's link to B saw every frame of B's sequence: nothing counted missing.
+/// receiver's trace. Over the creator's chair detour D sends B data, so B owes it feedback;
+/// B, with nothing of its own to send, sends that feedback bare (no packet) through the chair on
+/// its own turns, then B sends data. D's link to B saw every frame of B's sequence: nothing counted missing.
 /// Before c058e63 the bare frame was dropped ahead of the trace: one hole per feedback frame.
 #[test]
 fn a_bare_chair_feedback_frame_leaves_no_hole_in_the_trace() {
@@ -485,9 +485,8 @@ fn a_bare_chair_feedback_frame_leaves_no_hole_in_the_trace() {
         room.announce();
     }
     assert!(chair_carries(&room, B, D) && chair_carries(&room, D, B), "the chair detour is up");
-    let first = room.broadcast(B, b"data before the feedback");
-    room.stream(B, &first);
-    assert_eq!(arrived(&room, D, &first), 1);
+    // a0d9: B gets chair data and has nothing of its own to send (no data of B's is waiting
+    // to be resent), so its acknowledgement goes as a frame without a packet (n == 0).
     let owed = room.broadcast(D, b"data that B acknowledges");
     room.stream(D, &owed);
     assert_eq!(arrived(&room, B, &owed), 1);
