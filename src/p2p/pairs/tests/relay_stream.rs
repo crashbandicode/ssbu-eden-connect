@@ -14,7 +14,7 @@ fn counts(room: &Room, at: usize, to: usize) -> StreamCounts {
 }
 
 /// How often the game frame of `sent` reached the member at `at`.
-fn arrived(room: &Room, at: usize, sent: &[u8]) -> usize {
+pub(super) fn arrived(room: &Room, at: usize, sent: &[u8]) -> usize {
     let (route, body) = Route::read(sent).unwrap();
     room.members[at].got.iter().filter(|wire| Route::read(wire).is_some_and(|(r, b)| r.from == route.from && b == body)).count()
 }
@@ -146,11 +146,11 @@ fn the_round_trip_bound_reports_each_new_pair_of_sums_once() {
 
 /// Inject measured costs into the genuine admitted controls. The room's topology and
 /// grant/stream/release paths are real; network timing is supplied rather than slept.
-fn route_sample(room: &mut Room, as_guest: usize, to: usize, rtt: u16, loss: u16) {
+pub(super) fn route_sample(room: &mut Room, as_guest: usize, to: usize, rtt: u16, loss: u16) {
     route_samples(room, as_guest, &[(to, rtt, loss)]);
 }
 
-fn route_samples(room: &mut Room, as_guest: usize, samples: &[(usize, u16, u16)]) {
+pub(super) fn route_samples(room: &mut Room, as_guest: usize, samples: &[(usize, u16, u16)]) {
     let targets: Vec<_> = samples.iter().map(|&(to, rtt, loss)| (room.members[to].id, rtt, loss)).collect();
     let member = &mut room.members[as_guest];
     let roster = member.pairs.roster.unwrap();
@@ -267,7 +267,7 @@ fn expired_room_relay_stops_while_its_release_waits_behind_older_control() {
 }
 
 /// Ruling 1248: real grants on a direct pair. The report fixture supplies measured legs.
-fn room_detour(guest_carrier: bool) -> Room {
+pub(super) fn room_detour(guest_carrier: bool) -> Room {
     let capable = (1 << B) | (1 << D) | if guest_carrier { 1 << C } else { 0 };
     let mut room = Room::secure_with_routing(3, &[], capable);
     room.settle();

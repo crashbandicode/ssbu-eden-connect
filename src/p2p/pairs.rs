@@ -6441,6 +6441,9 @@ mod tests {
     /// Ruling 1006 (G7): gameplay through a consenting guest.
     mod relay_stream;
 
+    /// Ruling 1250 Goal B: a healthy return drains the copies already on their way.
+    mod return_drain;
+
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.
     /// (No SSC caller installs a standby grant before plan step S8a, so the slots are set as
