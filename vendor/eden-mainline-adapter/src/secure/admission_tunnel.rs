@@ -774,10 +774,9 @@ impl Carrier {
             };
             // The successful second proof can complete two requests. Each
             // reply spends one received copy and its exact egress direction.
-            let mut budget = windows[peer ^ 1].clone();
-            if !budget.spend(now, stream_wire_cost(RENEW_BODY), STREAM_FORWARD_LIMIT) {
+            let Some(budget) = Bytes::spend_shared(windows, peer ^ 1, now, stream_wire_cost(RENEW_BODY)) else {
                 continue;
-            }
+            };
             wire.copy_from_slice(ack);
             if submit(self.endpoints[peer], wire) {
                 windows[peer ^ 1] = budget;
@@ -825,15 +824,15 @@ impl Carrier {
         // One forwarding opportunity for each authenticated incoming frame,
         // even if the shared allowance or transport declines the send.
         let cost = stream_wire_cost(size);
-        let mut budget = windows[side].clone();
-        let in_window = budget.spend(now, cost, STREAM_FORWARD_LIMIT);
+        let shared = Bytes::spend_shared(windows, side, now, cost);
+        let in_window = shared.is_some();
         let spill = if in_window {
             None
         } else {
             queued.as_ref().and_then(|(bytes, waiting)| {
-                (**bytes).clone().spend(now, cost + *waiting, FORWARD_LIMIT).then(|| {
+                (**bytes).clone().spend(now, cost + *waiting, u32::from(FORWARD_LIMIT)).then(|| {
                     let mut spent = (**bytes).clone();
-                    spent.spend(now, cost, FORWARD_LIMIT);
+                    spent.spend(now, cost, u32::from(FORWARD_LIMIT));
                     spent
                 })
             })
@@ -846,9 +845,10 @@ impl Carrier {
         if !submit(endpoints[peer], wire) {
             return None;
         }
-        match (spill, queued) {
-            (Some(spent), Some((bytes, _))) => *bytes = spent,
-            _ => windows[side] = budget,
+        match (shared, spill, queued) {
+            (Some(budget), _, _) => windows[side] = budget,
+            (None, Some(spent), Some((bytes, _))) => *bytes = spent,
+            _ => {}
         }
         if let Some(renewal) = &mut self.renewal {
             renewal.forwarded |= self.life.attached;
@@ -1082,7 +1082,7 @@ mod tests {
         let cost = WIRE_MAX + 28;
         assert!(windows[0].spend(
             BEGIN,
-            usize::from(STREAM_FORWARD_LIMIT) - cost,
+            STREAM_FORWARD_LIMIT as usize - cost,
             STREAM_FORWARD_LIMIT
         ));
 
@@ -1132,10 +1132,22 @@ mod tests {
             ),
             None
         );
+        // Ruling 1346: one allowance for the helper, both directions together.
         creator.seal(BEGIN, &payload, &mut input).unwrap();
         assert_eq!(
             replacement.forward(
                 BEGIN,
+                (CREATOR, &input),
+                &mut forwarded,
+                &mut windows,
+                |_, _| panic!("the other direction shares the full allowance")
+            ),
+            None
+        );
+        creator.seal(BEGIN + 17 * 63, &payload, &mut input).unwrap();
+        assert_eq!(
+            replacement.forward(
+                BEGIN + 17 * 63,
                 (CREATOR, &input),
                 &mut forwarded,
                 &mut windows,

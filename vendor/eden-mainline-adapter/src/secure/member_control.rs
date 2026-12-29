@@ -2077,6 +2077,7 @@ mod tests {
             let b_state = (&roster, b_consent);
             let mut inner = [0; MAX_INNER];
             let mut plaintext = [0; 1024];
+            a_path.heard_for_fixture(); // the announcement exchange has its own cases (Ruling 1345)
             let (_, size) = a_path.seal_stream(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
                 b"game", 20, &mut outbound).unwrap();
             assert!(forward(b, 20, &outbound[..size], &mut forwarded).is_none());
@@ -2193,6 +2194,7 @@ mod tests {
         if matches!(exercise, RelayExercise::StreamHandover) {
             let mut in_flight = [[0; MAX_FRAME]; 2];
             let legs = [c_a.relay_leg().unwrap(), c_b.relay_leg().unwrap()];
+            a_path.heard_for_fixture();
             let lengths = in_flight.each_mut().map(|pending| {
                 let (_, size) = a_path.seal_stream(&mut a_pair, (&roster, a_consent),
                     a_c.relay_leg().unwrap(), b"old term", 20, &mut outbound).unwrap();
@@ -2346,6 +2348,7 @@ mod tests {
             if step < 3 { size = reply.unwrap(); } else { assert!(reply.is_none()); }
         }
         assert!(a_standby.proved());
+        a_standby.heard_for_fixture(); // declined for being unpromoted, not for the far end (Ruling 1345)
         assert!(a_standby.seal_stream(&mut a_pair, (&roster, a_consent), a_c.relay_leg().unwrap(),
             b"unpromoted", 27, &mut outbound).is_none());
         let a_route = a_pair.standby_relay_route(&a_standby, (&roster, a_consent), a_c.relay_leg().unwrap(), 27).unwrap();
