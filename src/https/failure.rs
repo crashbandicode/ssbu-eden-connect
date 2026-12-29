@@ -116,7 +116,7 @@ fn kind(error: &io::Error) -> &'static str {
         PermissionDenied => "permission_denied",
         InvalidData => "invalid_data",
         WouldBlock => "would_block",
-        ConnectionRefused => "connection_refused",
+        ConnectionRefused => "connection_declined",
         ConnectionReset => "connection_reset",
         ConnectionAborted => "connection_aborted",
         NetworkUnreachable => "network_unreachable",
@@ -171,6 +171,11 @@ mod tests {
         }
         assert_eq!(line("opensmash", Note { step: Step::Exchange, code: Code::Sdk(0x2a7b) }, &e(io::ErrorKind::Interrupted)),
             "opensmash sign-in failed step=exchange sdk=0x2a7b kind=interrupted");
+        // A server that turns the connection down: the kind's own name holds the word no log
+        // line may carry.
+        let turned_down = line("pando", Note { step: Step::Connect, code: Code::Errno(111) }, &e(io::ErrorKind::ConnectionRefused));
+        assert_eq!(turned_down, "pando sign-in failed step=connect errno=111 kind=connection_declined");
+        assert!(!turned_down.contains("refus"));
     }
 
     /// The operator's emuMMC (2026-12-29): the console shows 17 July 2026, Pando's certificate
