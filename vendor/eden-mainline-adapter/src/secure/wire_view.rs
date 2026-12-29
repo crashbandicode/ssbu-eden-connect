@@ -76,6 +76,7 @@ pub enum MemberKind {
     RelayGrant = member::RELAY_ROUTE_KIND,
     RouteReport = relay::ROUTE_REPORT_KIND,
     RelayRelease = relay::RELAY_RELEASE_KIND,
+    RelayReturn = relay::RELAY_RETURN_KIND,
 }
 
 impl MemberKind {
@@ -97,6 +98,7 @@ impl MemberKind {
             member::RELAY_ROUTE_KIND => Some(Self::RelayGrant),
             relay::ROUTE_REPORT_KIND => Some(Self::RouteReport),
             relay::RELAY_RELEASE_KIND => Some(Self::RelayRelease),
+            relay::RELAY_RETURN_KIND => Some(Self::RelayReturn),
             _ => None,
         }
     }

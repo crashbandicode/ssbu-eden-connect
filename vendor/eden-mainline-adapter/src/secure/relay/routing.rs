@@ -181,6 +181,14 @@ impl AllocationPool {
     /// Choose from independently demonstrated routes within the current
     /// authenticated roster. Grant issuance and proof remain separate steps.
     pub fn relay_route_step(&mut self, evidence: &RelayRouteEvidence, now: u64) -> Option<RelayRouteDecision> {
+        for slot in &mut self.allocations {
+            if slot.as_ref().and_then(|a| a.drain.as_ref()).is_some_and(|drain| {
+                !drain.live(now, self.consent.revision)
+            }) {
+                *slot = None;
+            }
+            if let Some(allocation) = slot { allocation.return_ready_at = None; }
+        }
         let members = self.roster;
         if !evidence.valid(members.members().len(), members.generation()) {
             return None;
@@ -233,8 +241,9 @@ impl AllocationPool {
         let on_hub = evidence.hub_fallback(left, right);
         let direct = !on_hub && self.mutually_reported(left, right, now);
         let pair = pair_index(left, right);
-        let active = self.active_slot(endpoints)
-            .and_then(|index| self.allocations[index].as_ref())
+        let active_slot = self.active_slot(endpoints);
+        let active = active_slot.and_then(|index| self.allocations[index].as_ref())
+            .filter(|allocation| allocation.drain.is_none())
             .map(|allocation| (allocation.scope.relay, allocation.scope.serial));
         let previous = self.routing.as_ref().is_some_and(|state| {
             state.forwarding[left] & (1 << right) != 0
@@ -259,7 +268,7 @@ impl AllocationPool {
         let sample = direct.then(|| self.direct_cost(left, right, now)).flatten();
         let direct_loss = self.leg_high_loss(left, right, now);
 
-        let next_route = self.free_room_slot().filter(|_| active.is_none() && !on_relay)
+        let next_route = self.free_room_slot().filter(|_| active_slot.is_none() && !on_relay)
             .and_then(|_| self.choose_detour(evidence, left, right, now, on_hub));
         if let Some(best) = next_route.filter(|_| on_hub) {
             // Connectivity fallback is independent of the latency switch interval.
@@ -267,6 +276,7 @@ impl AllocationPool {
                 action: ROUTE_REQUEST_DETOUR, endpoints, relay: best.relay, serial: 0,
             });
         }
+        let mut healthy_return = false;
         let proposed = sample.and_then(|(direct_cost, direct_stamp)| {
             if let Some((id, serial)) = active.filter(|_| on_relay) {
                 let index = self.roster.members().binary_search(&id).ok()?;
@@ -280,7 +290,11 @@ impl AllocationPool {
                 // one loss report beside fresh direct reports is one sample.
                 let stamp = match relay_loss {
                     Some(loss_stamp) => direct_stamp.min(loss_stamp),
-                    None => direct_stamp.min(faster?),
+                    None => {
+                        let stamp = direct_stamp.min(faster?);
+                        healthy_return = true;
+                        stamp
+                    }
                 };
                 Some((RelayRouteDecision { action: ROUTE_RETURN_DIRECT, endpoints, relay: id, serial }, stamp))
             } else {
@@ -303,6 +317,11 @@ impl AllocationPool {
         if decided.is_some_and(|decision| decision.action == ROUTE_RETURN_DIRECT) {
             // The end of this detour is then no route loss.
             pair_state.returning = true;
+            if healthy_return {
+                if let Some(allocation) = active_slot.and_then(|slot| self.allocations[slot].as_mut()) {
+                    allocation.return_ready_at = Some(now);
+                }
+            }
         }
         decided
     }

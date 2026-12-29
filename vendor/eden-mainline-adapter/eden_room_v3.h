@@ -636,6 +636,7 @@ enum {
     EDEN_ROOM_M3B_RELAY_INTENT = 49, EDEN_ROOM_M3B_RELAY_CONSENT = 57,
     EDEN_ROOM_M3B_RELAY_GRANT = 304,
     EDEN_ROOM_M3B_ROUTE_REPORT_KIND = 15, EDEN_ROOM_M3B_RELAY_RELEASE_KIND = 16,
+    EDEN_ROOM_M3B_RELAY_RETURN_KIND = 21,
     EDEN_ROOM_M3B_ROUTE_REPORT = 74, EDEN_ROOM_M3B_RELAY_RELEASE = 72,
     EDEN_ROOM_M3B_RELAY_PROOF = 1, EDEN_ROOM_M3B_RELAY_CONTROL = 2, EDEN_ROOM_M3B_RELAY_DATA = 3,
     EDEN_ROOM_M3B_RELAY_STREAM = 4,
@@ -812,6 +813,11 @@ uint32_t eden_room_m3b_relay_release_accept(eden_room_m3b_relay_pool*, eden_room
    returns NO_RESULT. A nonnull output slot is cleared on failure. */
 uint32_t eden_room_m3b_relay_release_with_notice(eden_room_m3b_relay_pool*, const uint8_t room[16],
     uint64_t term, uint64_t roster_generation, uint64_t serial, eden_room_m3b_relay_release_receipt** out);
+/* Call for RETURN_DIRECT using the same clock sample as relay_route_step.
+ * The receipt seals either a healthy EDMI 21 or an immediate EDMI 16. */
+uint32_t eden_room_m3b_relay_return_room_route(eden_room_m3b_relay_pool*, const uint8_t room[16],
+    uint64_t term, uint64_t roster_generation, uint64_t serial, uint64_t now,
+    eden_room_m3b_relay_release_receipt** out);
 uint32_t eden_room_m3b_relay_release_notice_seal(eden_room_m3b_relay_release_receipt*, eden_room_m2_control*,
     uint8_t out[EDEN_ROOM_M3B_RELAY_RELEASE]);
 /* Pass up to six live endpoint paths (current and standby) and an optional
@@ -821,6 +827,17 @@ uint32_t eden_room_m3b_relay_release_notice_seal(eden_room_m3b_relay_release_rec
 uint32_t eden_room_m3b_relay_release_notice_open(eden_room_m2_control*,
     const uint8_t notice[EDEN_ROOM_M3B_RELAY_RELEASE], const eden_room_m3b_relay_path* const* paths,
     size_t count, eden_room_m3b_relay_forwarder*, uint32_t* matched_paths);
+typedef struct eden_room_m3b_chair_stream eden_room_m3b_chair_stream;
+/* Opens an authenticated EDMI 21 once. Keep the matching nonce for receiving
+ * until drain_until_ms; stop sending immediately and erase it on EDMI 16 or
+ * when no longer authorized. At expiry free the paths and remove the grant
+ * from the local room carrier. Nonnull outputs are zeroed on failure.
+ * Arrays are optional at count zero; live handles and outputs must not alias. */
+uint32_t eden_room_m3b_relay_return_notice_open(eden_room_m2_control*,
+    const uint8_t notice[EDEN_ROOM_M3B_RELAY_RELEASE], uint64_t now,
+    eden_room_m3b_relay_path* const* paths, size_t path_count,
+    eden_room_m3b_chair_stream* const* chair_paths, size_t chair_count,
+    eden_room_m3b_relay_forwarder* room_relay, uint8_t nonce[16], uint64_t* drain_until_ms);
 void eden_room_m3b_relay_release_receipt_stop(eden_room_m3b_relay_release_receipt*);
 uint32_t eden_room_m3b_relay_feedback_stats(const eden_room_m3b_relay_pool*, eden_room_m3b_relay_feedback_counts*);
 uint32_t eden_room_m3b_relay_release(eden_room_m3b_relay_pool*, uint64_t serial);
@@ -856,7 +873,6 @@ uint32_t eden_room_m3b_relay_open(eden_room_m3b_relay_path*, const eden_room_m2_
 /* A chair grant reuses an admitted room connection. Reliable pair data never
  * uses this carrier. Empty input to seal requests paced stream feedback.
  * A successful open with zero bytes is feedback. Buffers may not alias. */
-typedef struct eden_room_m3b_chair_stream eden_room_m3b_chair_stream;
 typedef uint32_t (*eden_room_m3b_chair_submit)(void*, const uint8_t*, size_t);
 eden_room_m3b_chair_stream* eden_room_m3b_chair_grant_open(
     eden_room_m2_pair*, eden_room_m2_control*, const eden_room_m3b_relay_consent*, const uint8_t[304]);

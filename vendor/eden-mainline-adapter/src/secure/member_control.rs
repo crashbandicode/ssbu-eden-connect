@@ -17,7 +17,7 @@ use super::control::Grant;
 use super::migration::{MigrationState, SNAPSHOT_BYTES};
 use super::pair_session::PairSession;
 use super::pairs::PairIdentity;
-use super::relay::{Consent, ReleaseKey, Scope, RELAY_RELEASE_KIND, ROUTE_REPORT_KIND};
+use super::relay::{Consent, ReleaseKey, ReturnNotice, Scope, RELAY_RELEASE_KIND, RELAY_RETURN_KIND, ROUTE_REPORT_KIND};
 use super::relay::feedback::{MIN_INTERVAL_MS, RelayLegSample, ReleaseWindow, RouteReport, RouteReportV2, RELAY_RELEASE_BODY};
 
 const HEADER_BYTES: usize = 16;
@@ -304,6 +304,13 @@ impl MemberControl {
     pub fn open_relay_release_notice(&mut self, frame: &[u8]) -> Option<ReleaseKey> {
         self.relay_feedback_scope(MemberSide::Member)?;
         self.open_relay_feedback::<RELAY_RELEASE_BODY>(frame, RELAY_RELEASE_KIND).map(ReleaseKey::decode)
+    }
+
+    pub fn open_relay_return_notice(&mut self, frame: &[u8], now: u64) -> Option<ReturnNotice> {
+        let channel = self.relay_feedback_scope(MemberSide::Member)?;
+        if !self.room_routing() { return None; }
+        let body = self.open_relay_feedback::<RELAY_RELEASE_BODY>(frame, RELAY_RETURN_KIND)?;
+        ReturnNotice::new(ReleaseKey::decode(body), channel.term, channel.roster.generation(), now)
     }
 
     pub fn seal_relay_intent(&mut self, permit: bool, out: &mut [u8]) -> Option<usize> {

@@ -1369,6 +1369,7 @@ pub struct ChairStream {
     budget: super::relay::Bytes,
     last_sent: Option<u64>,
     last_probe: Option<u64>,
+    return_until: Option<u64>,
 }
 
 impl ChairStream {
@@ -1388,7 +1389,7 @@ impl ChairStream {
         &mut self, pair: &mut PairSession, control: &MemberControl,
         packet: &[u8], now: u64, out: &mut [u8],
     ) -> Option<usize> {
-        if packet.len() > STREAM_PAYLOAD_MAX || pair.handover_pending() || !self.live(pair, control)
+        if self.return_until.is_some() || packet.len() > STREAM_PAYLOAD_MAX || pair.handover_pending() || !self.live(pair, control)
             || !pair.transport.both_direct()
         {
             return None;
@@ -1427,7 +1428,9 @@ impl ChairStream {
         &mut self, pair: &mut PairSession, control: &MemberControl,
         frame: &[u8], now: u64, out: &mut [u8],
     ) -> Option<usize> {
-        if !self.live(pair, control) || !pair.relay_stream_header(frame) {
+        if self.return_until.is_some_and(|until| now >= until)
+            || !self.live(pair, control) || !pair.relay_stream_header(frame)
+        {
             return None;
         }
         let (sequence, ack, len) = PairSession::read_stream(
@@ -1436,6 +1439,14 @@ impl ChairStream {
         )?;
         self.lane.received(sequence, len != 0 || frame[7] == STREAM_PROBE, ack, Some(now));
         Some(len)
+    }
+
+    pub fn begin_return_drain(&mut self, notice: super::relay::ReturnNotice) -> bool {
+        if self.return_until.is_some() || !notice.matches(self.scope) {
+            return false;
+        }
+        self.return_until = Some(notice.deadline_ms());
+        true
     }
 
     pub fn stalled(&self, now: u64) -> bool { self.lane.stalled(now) }
@@ -1477,6 +1488,7 @@ impl PairSession {
         Some(Box::new(ChairStream {
             scope, identity: self.identity, keys, side: self.side, lane: StreamLane::default(),
             budget: super::relay::Bytes::default(), last_sent: None, last_probe: None,
+            return_until: None,
         }))
     }
 }

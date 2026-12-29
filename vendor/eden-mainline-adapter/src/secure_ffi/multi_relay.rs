@@ -415,6 +415,55 @@ pub unsafe extern "C" fn eden_room_m3b_relay_release_with_notice(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_return_room_route(
+    pool: *mut AllocationPool, room: *const [u8; 16], term: u64, roster_generation: u64,
+    serial: u64, now: u64, out: *mut *mut ReleaseReceipt,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(ptr::null_mut()) };
+    let (Some(pool), Some(room)) = (unsafe { pool.as_mut() }, unsafe { room.as_ref() }) else {
+        return INVALID;
+    };
+    let Some(receipt) = pool.return_room_route(*room, term, roster_generation, serial, now) else {
+        return NO_RESULT;
+    };
+    unsafe { out.write(Box::into_raw(Box::new(receipt))) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_return_notice_open(
+    control: *mut MemberControl, frame: *const [u8; RELAY_RELEASE_BYTES], now: u64,
+    paths: *const *mut EndpointPath, path_count: usize,
+    chair_paths: *const *mut ChairStream, chair_count: usize, room_relay: *mut RelayForwarder,
+    nonce: *mut [u8; 16], drain_until: *mut u64,
+) -> u32 {
+    unsafe {
+        if !nonce.is_null() { nonce.write([0; 16]); }
+        if !drain_until.is_null() { drain_until.write(0); }
+    }
+    if nonce.is_null() || drain_until.is_null() || path_count > MAX_ROOM_MEMBERS || chair_count > MAX_ROOM_MEMBERS
+        || (path_count != 0 && paths.is_null()) || (chair_count != 0 && chair_paths.is_null())
+    {
+        return INVALID;
+    }
+    let (Some(control), Some(frame)) = (unsafe { control.as_mut() }, unsafe { frame.as_ref() })
+        else { return INVALID; };
+    let Some(notice) = control.open_relay_return_notice(frame, now) else { return NO_RESULT; };
+    let paths = if path_count == 0 { &[] } else { unsafe { slice::from_raw_parts(paths, path_count) } };
+    let chairs = if chair_count == 0 { &[] } else { unsafe { slice::from_raw_parts(chair_paths, chair_count) } };
+    for &path in paths {
+        if let Some(path) = unsafe { path.as_mut() } { path.begin_return_drain(notice); }
+    }
+    for &path in chairs {
+        if let Some(path) = unsafe { path.as_mut() } { path.begin_return_drain(notice); }
+    }
+    if let Some(relay) = unsafe { room_relay.as_mut() } { relay.begin_return_drain(notice); }
+    unsafe { nonce.write(notice.nonce()); drain_until.write(notice.deadline_ms()); }
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_release_notice_seal(
     receipt: *mut ReleaseReceipt, control: *mut MemberControl, out: *mut [u8; RELAY_RELEASE_BYTES],
 ) -> u32 {

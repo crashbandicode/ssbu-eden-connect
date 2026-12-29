@@ -9,6 +9,7 @@ use crate::secure::roster_limits::MAX_ROOM_MEMBERS;
 
 pub const ROUTE_REPORT_KIND: u8 = 15;
 pub const RELAY_RELEASE_KIND: u8 = 16;
+pub const RELAY_RETURN_KIND: u8 = 21;
 pub(in crate::secure) const ROUTE_REPORT_BODY: usize = 26 + 2 * MAX_ROOM_MEMBERS;
 pub(in crate::secure) const RELAY_RELEASE_BODY: usize = 40;
 pub const ROUTE_REPORT_BYTES: usize = ROUTE_REPORT_BODY + CONTROL_OVERHEAD;
@@ -275,7 +276,36 @@ impl ReleaseKey {
     }
 }
 
+/// A coordinator-authenticated receive-only transition for one grant.
+/// The receiver's monotonic time fixes the deadline on the first notice.
+#[derive(Clone, Copy)]
+pub struct ReturnNotice {
+    key: ReleaseKey,
+    received: u64,
+    until: u64,
+}
+
+impl ReturnNotice {
+    pub(in crate::secure) fn new(
+        key: ReleaseKey, term: u64, roster: u64, now: u64,
+    ) -> Option<Self> {
+        if key.term != term || key.roster != roster || key.serial == 0 || key.nonce == [0; 16] {
+            return None;
+        }
+        Some(Self { key, received: now, until: now.checked_add(super::RETURN_DRAIN_MS)? })
+    }
+
+    pub fn nonce(self) -> [u8; 16] { self.key.nonce() }
+
+    pub fn deadline_ms(self) -> u64 { self.until }
+
+    pub(in crate::secure) fn matches(self, scope: Scope) -> bool {
+        scope.room_routing() && self.key.matches(scope)
+    }
+}
+
 pub struct ReleaseReceipt {
+    kind: u8,
     key: ReleaseKey,
     room: [u8; 16],
     term: u64,
@@ -290,7 +320,7 @@ impl ReleaseReceipt {
         let notified = requester.and_then(|member| participants.iter().position(|id| *id == member))
             .map_or(0, |index| 1 << index);
         Self {
-            key: ReleaseKey::from_scope(scope), room: pool.room, term: pool.term, roster: pool.roster.generation(),
+            kind: RELAY_RELEASE_KIND, key: ReleaseKey::from_scope(scope), room: pool.room, term: pool.term, roster: pool.roster.generation(),
             participants, notified,
         }
     }
@@ -304,7 +334,7 @@ impl ReleaseReceipt {
         {
             return None;
         }
-        let len = control.seal_relay_feedback(RELAY_RELEASE_KIND, &self.key.encode(), out)?;
+        let len = control.seal_relay_feedback(self.kind, &self.key.encode(), out)?;
         self.notified |= bit;
         Some(len)
     }
@@ -542,6 +572,34 @@ impl AllocationPool {
         Some(ReleaseReceipt::new(self, scope, None))
     }
 
+    /// Apply the most recent explicit return decision at the same clock sample.
+    /// Failed legs use immediate release. Only a qualified, healthy carrier
+    /// can finish a drain, and its grant material is destroyed immediately.
+    pub fn return_room_route(
+        &mut self, room: [u8; 16], term: u64, roster_generation: u64, serial: u64, now: u64,
+    ) -> Option<ReleaseReceipt> {
+        if (room, term, roster_generation) != (self.room, self.term, self.roster.generation()) {
+            return None;
+        }
+        let Some(allocation) = self.allocations.iter_mut().flatten().find(|allocation| {
+            allocation.scope.serial == serial && allocation.scope.room_routing()
+        }) else { return None };
+        if allocation.drain.is_some() {
+            return None;
+        }
+        let Some(until) = now.checked_add(super::RETURN_DRAIN_MS)
+            .filter(|_| allocation.return_ready_at == Some(now))
+        else { return self.release_with_notice(room, term, roster_generation, serial) };
+        let unused = Default::default();
+        let windows = self.chair_stream.as_deref().unwrap_or(&unused);
+        allocation.drain = Some(super::ReturnDrain::new(until, now, Some(self.consent.revision), windows));
+        allocation.secret = None;
+        let scope = allocation.scope;
+        let mut receipt = ReleaseReceipt::new(self, scope, None);
+        receipt.kind = RELAY_RETURN_KIND;
+        Some(receipt)
+    }
+
     pub fn accept_release(&mut self, control: &mut MemberControl, frame: &[u8], now: u64) -> Option<ReleaseReceipt> {
         let receipt = self.take_release(control, frame, now);
         if receipt.is_none() {
@@ -581,6 +639,15 @@ impl EndpointPath {
         control.seal_relay_release(scope, scope.endpoints[usize::from(self.carrier.side)], self.promoted, now, out)
     }
 
+    /// Stop sending immediately and keep this exact path for in-flight STREAM.
+    pub fn begin_return_drain(&mut self, notice: ReturnNotice) -> bool {
+        if self.return_drain.is_some() || !notice.matches(self.carrier.scope) {
+            return false;
+        }
+        self.return_drain = Some((notice.until, self.observed_consent));
+        true
+    }
+
     /// On match, the caller withdraws this path and rewinds its pair delivery.
     pub fn matches_release(&self, key: ReleaseKey) -> bool {
         key.matches(self.carrier.scope)
@@ -591,6 +658,18 @@ impl RelayForwarder {
     pub fn seal_release(&self, control: &mut MemberControl, standby: bool, now: u64, out: &mut [u8]) -> Option<usize> {
         let carrier = if standby { self.standby.as_ref() } else { self.current.as_ref() }?;
         control.seal_relay_release(carrier.scope, self.local, carrier.promoted, now, out)
+    }
+
+    /// Retain the exact stream carrier with the unspent credit at release.
+    pub fn begin_return_drain(&mut self, notice: ReturnNotice) -> bool {
+        let Some(carrier) = self.room_routes.iter_mut().flatten().find(|carrier| {
+            notice.matches(carrier.scope) && carrier.drain.is_none()
+        }) else { return false };
+        carrier.drain = Some(super::ReturnDrain::new(
+            notice.until, notice.received, carrier.observed_consent, &self.forwarding.stream.bytes,
+        ));
+        self.forwarding.queue.retain(|frame| frame.scope != carrier.scope.nonce);
+        true
     }
 
     pub fn apply_release(&mut self, key: ReleaseKey) -> bool {
@@ -1218,6 +1297,60 @@ mod tests {
 
     #[test]
     fn chair_carried_stream_is_pair_sealed_and_bound_to_current_grant() {
+        exercise_chair_release(false);
+    }
+
+    #[test]
+    fn healthy_return_drains_chair_stream_in_flight() {
+        exercise_chair_release(true);
+    }
+
+    /// Supply distinct live reports on both sides of the recovering pair.
+    fn qualify_healthy_return(
+        pool: &mut AllocationPool, mut endpoints: [&mut Controls; 2], carrier: Option<&mut Controls>,
+    ) -> u64 {
+        use super::super::{RelayRouteEvidence, ROUTE_RETURN_DIRECT};
+        let mut evidence = RelayRouteEvidence {
+            roster_generation: pool.roster.generation(), capable: 0b1111,
+            ..RelayRouteEvidence::default()
+        };
+        evidence.forwarding[1] = 1 << 2;
+        evidence.forwarding[2] = 1 << 1;
+        let mut carrier = carrier;
+        let mut now = 0;
+        for round in 1..=3 {
+            now = round * MIN_INTERVAL_MS;
+            let mut carrier_legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+            carrier_legs[1].srtt_ms = 35;
+            carrier_legs[2].srtt_ms = 35;
+            let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+            let snapshot = pool.consent();
+            if let Some(control) = carrier.as_mut() {
+                assert!(control.guest.seal_route_report_v2(snapshot,
+                    carrier_legs, 2048, 0, now, now, &mut wire).is_some());
+                assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+            } else {
+                assert!(pool.observe_local_route_report(carrier_legs, 2048, 0, now, now));
+            }
+            for (control, remote) in endpoints.iter_mut().zip([2, 1]) {
+                let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                legs[remote].srtt_ms = 15;
+                if carrier.is_some() { legs[3].srtt_ms = 35; }
+                assert!(control.guest.seal_route_report_v2(snapshot,
+                    legs, 2048, 0, now, now, &mut wire).is_some());
+                assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+            }
+            let decision = pool.relay_route_step(&evidence, now);
+            if round == 3 {
+                assert_eq!(decision.unwrap().action, ROUTE_RETURN_DIRECT);
+            } else {
+                assert!(decision.is_none());
+            }
+        }
+        now
+    }
+
+    fn exercise_chair_release(healthy: bool) {
         use crate::secure::{pair_session::{PairPacket, PairSession}, pairs::Transport, relay::MAX_INNER};
         use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -1263,17 +1396,42 @@ mod tests {
         let mut b_carried = b_pair.open_chair_grant(&mut b.guest, consent, &sealed_b).unwrap();
         assert_eq!(a_carried.grant_nonce(), b_carried.grant_nonce());
 
+        let release_at = if healthy { qualify_healthy_return(&mut pool, [a, b], None) + 4 } else { 10 };
         let mut frame = [0; MAX_INNER];
         let mut plain = [0; MAX_INNER];
-        let size = a_carried.seal(&mut a_pair, &a.guest, b"carried", 6, &mut frame).unwrap();
-        assert!(!pool.forward_chair_stream(&other.hub, &b.hub, &frame[..size], 7, |_| panic!("wrong sender")));
-        assert!(pool.forward_chair_stream(&a.hub, &b.hub, &frame[..size], 7, |bytes| bytes == &frame[..size]));
+        let size = a_carried.seal(&mut a_pair, &a.guest, b"carried", release_at - 4, &mut frame).unwrap();
+        assert!(!pool.forward_chair_stream(&other.hub, &b.hub, &frame[..size], release_at - 3, |_| panic!("wrong sender")));
+        assert!(pool.forward_chair_stream(&a.hub, &b.hub, &frame[..size], release_at - 3, |bytes| bytes == &frame[..size]));
         assert_eq!(b_pair.open_at(Transport::Direct(a_addr), &frame[..size], &mut plain, 8), None);
-        assert_eq!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], 8, &mut plain), Some(7));
+        assert_eq!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], release_at - 2, &mut plain), Some(7));
         assert_eq!(&plain[..7], b"carried");
-        assert_eq!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], 9, &mut plain), None);
+        assert_eq!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], release_at - 1, &mut plain), None);
 
-        let size = a_carried.seal(&mut a_pair, &a.guest, b"retired grant", 10, &mut frame).unwrap();
+        let now = release_at;
+        let size = a_carried.seal(&mut a_pair, &a.guest, b"retired grant", now, &mut frame).unwrap();
+        if healthy {
+            let mut receipt = pool.return_room_route(ROOM, 1, pool.roster.generation(), serial, now - 4).unwrap();
+            assert!(pool.return_room_route(ROOM, 1, pool.roster.generation(), serial, now - 4).is_none());
+            assert!(pool.seal_grant(slot, &mut a.hub, &mut sealed_a).is_none());
+            let mut notice = [0; RELAY_RELEASE_BYTES];
+            receipt.seal_notice(&mut a.hub, &mut notice).unwrap();
+            let local = a.guest.open_relay_return_notice(&notice, now).unwrap();
+            assert!(a_carried.begin_return_drain(local));
+            assert!(!a_carried.begin_return_drain(local));
+            assert!(a_carried.seal(&mut a_pair, &a.guest, b"no more", now, &mut sealed_a).is_none());
+            receipt.seal_notice(&mut b.hub, &mut notice).unwrap();
+            assert!(b.guest.open_relay_release_notice(&notice).is_none());
+            let remote = b.guest.open_relay_return_notice(&notice, now).unwrap();
+            assert!(b.guest.open_relay_return_notice(&notice, now + 1).is_none());
+            assert!(b_carried.begin_return_drain(remote));
+            assert!(pool.forward_chair_stream(&a.hub, &b.hub, &frame[..size], now + 1, |_| true),
+                "a frame sent before a healthy return still has a forwarding opportunity");
+            assert_eq!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], now + 1, &mut plain), Some(13));
+            assert!(b_carried.open(&mut b_pair, &b.guest, &frame[..size], now + 2, &mut plain).is_none());
+            assert!(!pool.forward_chair_stream(&a.hub, &b.hub, &frame[..size], remote.deadline_ms(),
+                |_| panic!("expired grant")));
+            return;
+        }
         let mut receipt = pool.release_with_notice(ROOM, 1, pool.roster.generation(), serial).unwrap();
         let mut notice = [0; RELAY_RELEASE_BYTES];
         receipt.seal_notice(&mut b.hub, &mut notice).unwrap();
@@ -1319,6 +1477,33 @@ mod tests {
         assert!(!relay.apply_release(key));
         assert!(relay.room_grant_members(first_nonce).is_none());
         assert_eq!(relay.room_grant_members(second_nonce), Some([A, D]));
+    }
+
+    #[test]
+    fn healthy_return_retains_only_the_released_guest_carrier() {
+        let (mut pool, mut controls, _active) = fixture_with_routing(8, true);
+        let [a, b, c, ..] = controls.as_mut_slice() else { panic!("fixture seats") };
+        let mut forwarder = RelayForwarder::new(C);
+        let mut wire = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
+        let slot = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).unwrap();
+        let serial = pool.allocation_serial(slot).unwrap();
+        pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
+        let nonce = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire).unwrap();
+        let now = qualify_healthy_return(&mut pool, [a, b], Some(c));
+        let mut receipt = pool.return_room_route(ROOM, 1, pool.roster.generation(), serial, now).unwrap();
+        let mut notice = [0; RELAY_RELEASE_BYTES];
+        receipt.seal_notice(&mut c.hub, &mut notice).unwrap();
+        let returned = c.guest.open_relay_return_notice(&notice, now).unwrap();
+        assert!(forwarder.begin_return_drain(returned));
+        assert_eq!(forwarder.room_grant_members(nonce), Some(ENDPOINTS),
+            "a healthy return keeps the exact carrier for in-flight frames");
+        assert!(pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).is_none(),
+            "the draining grant cannot overlap a replacement for the same pair");
+        let mut lost = pool.release_with_notice(ROOM, 1, pool.roster.generation(), serial).unwrap();
+        lost.seal_notice(&mut c.hub, &mut notice).unwrap();
+        let key = c.guest.open_relay_release_notice(&notice).unwrap();
+        assert!(forwarder.apply_release(key));
+        assert!(forwarder.room_grant_members(nonce).is_none());
     }
 
     #[test]

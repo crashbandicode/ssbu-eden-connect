@@ -49,7 +49,7 @@ pub use route_sample::RelayStreamSample;
 use assignment::MAX_STANDBY_ALLOCATIONS;
 pub use assignment::{StandbyAssignment, StandbyLeg};
 pub use feedback::{FeedbackStats, RELAY_RELEASE_BYTES, RELAY_RELEASE_KIND, ROUTE_REPORT_BYTES,
-    ROUTE_REPORT_KIND, RelayHubRtt, ReleaseKey, ReleaseReceipt};
+    ROUTE_REPORT_KIND, RelayHubRtt, ReleaseKey, ReleaseReceipt, RELAY_RETURN_KIND, ReturnNotice};
 use feedback::Feedback;
 pub use feedback::{RelayLegSample, ROUTE_REPORT_V2_BYTES, UNKNOWN_ACK_DELAY_MS};
 pub use routing::{RelayRouteDecision, RelayRouteEvidence, ROUTE_REQUEST_DETOUR, ROUTE_RETURN_DIRECT};
@@ -339,6 +339,34 @@ pub(super) struct Bytes {
     latest: Option<u64>,
 }
 
+/// A healthy return can finish one bounded flight with the credit that was
+/// still available when the exact grant was released.
+const RETURN_DRAIN_MS: u64 = ACK_WAIT_MS * super::timing::ACK_STRIKES as u64;
+
+struct ReturnDrain {
+    until: u64,
+    revision: Option<u64>,
+    remaining: [u16; 2],
+}
+
+impl ReturnDrain {
+    fn new(until: u64, now: u64, revision: Option<u64>, windows: &[Bytes; 2]) -> Self {
+        let remaining = windows.each_ref().map(|window| {
+            let mut current = window.clone();
+            if current.spend(now, 0, STREAM_FORWARD_LIMIT) {
+                STREAM_FORWARD_LIMIT - current.rotations.iter().copied().sum::<u16>()
+            } else {
+                0
+            }
+        });
+        Self { until, revision, remaining }
+    }
+
+    fn live(&self, now: u64, revision: u64) -> bool {
+        now < self.until && self.revision.is_none_or(|current| current == revision)
+    }
+}
+
 impl Bytes {
     pub(super) fn spend(&mut self, now_ms: u64, len: usize, limit: u16) -> bool {
         let tick = now_ms / TICK_MS;
@@ -398,6 +426,8 @@ pub(super) struct RelayCarrier {
     send: [Zeroizing<[u8; 32]>; 2],
     receive: [Zeroizing<[u8; 32]>; 2],
     promoted: Option<u64>,
+    drain: Option<ReturnDrain>,
+    observed_consent: Option<u64>,
 }
 
 impl Forwarding {
@@ -465,7 +495,10 @@ impl RelayCarrier {
         // the socket or this direction's allowance declines it.
         self.rx[side].commit(header.sequence);
         let mut budget = state.bytes[side].clone();
-        if !budget.spend(now_ms, stream_wire_cost(header.size), STREAM_FORWARD_LIMIT) {
+        let cost = stream_wire_cost(header.size);
+        if self.drain.as_ref().is_some_and(|drain| cost > usize::from(drain.remaining[side]))
+            || !budget.spend(now_ms, cost, STREAM_FORWARD_LIMIT)
+        {
             inner.zeroize();
             state.stats.budget_dropped = state.stats.budget_dropped.saturating_add(1);
             return None;
@@ -479,6 +512,7 @@ impl RelayCarrier {
             return None;
         }
         state.bytes[side] = budget;
+        if let Some(drain) = &mut self.drain { drain.remaining[side] -= cost as u16; }
         state.stats.forwarded = state.stats.forwarded.saturating_add(1);
         Some(len)
     }
@@ -631,6 +665,7 @@ impl Installed {
             Some(Self::Relay(Box::new(RelayCarrier {
                 scope, rx: std::array::from_fn(|_| Replay::default()), tx: [0; 2],
                 send: [key(0)?, key(2)?], receive: [key(1)?, key(3)?], promoted: None,
+                drain: None, observed_consent: Some(consent.revision),
             })))
         } else {
             let side = scope.endpoints.iter().position(|&id| id == member)? as u8;
@@ -670,6 +705,8 @@ struct Allocation {
     // until the same route is removed, and its grant cannot be reissued.
     secret: Option<Zeroizing<[u8; 32]>>,
     chair_life: Option<std::sync::Arc<()>>,
+    return_ready_at: Option<u64>,
+    drain: Option<ReturnDrain>,
 }
 
 /// Coordinator-only policy for one sealed roster. Product code keeps one
@@ -725,23 +762,27 @@ impl AllocationPool {
         let mut endpoints = [sender.member, recipient.member];
         endpoints.sort_unstable();
         let side = usize::from(sender.member != endpoints[0]);
-        if usize::from(frame[6]) != side || !self.active_slot(endpoints).is_some_and(|slot| {
-            self.allocations[slot].as_ref().is_some_and(|allocation| {
-                let scope = allocation.scope;
-                scope.room_routing() && scope.relay == self.roster.coordinator()
-                    && scope.matches(&self.roster, self.consent)
+        let Some(slot) = self.active_slot(endpoints) else { return false };
+        let Some(allocation) = &mut self.allocations[slot] else { return false };
+        let scope = allocation.scope;
+        let cost = stream_wire_cost(frame.len());
+        if usize::from(frame[6]) != side || !scope.room_routing()
+            || scope.relay != self.roster.coordinator() || !scope.matches(&self.roster, self.consent)
+            || allocation.drain.as_ref().is_some_and(|drain| {
+                !drain.live(now, self.consent.revision) || cost > usize::from(drain.remaining[side])
             })
-        }) {
+        {
             return false;
         }
         // The creator's grants share a single existing-size allowance per
         // direction. Switching or replacing a grant cannot refill it.
         let windows = self.chair_stream.get_or_insert_with(Default::default);
         let mut budget = windows[side].clone();
-        if !budget.spend(now, stream_wire_cost(frame.len()), STREAM_FORWARD_LIMIT) || !submit(frame) {
+        if !budget.spend(now, cost, STREAM_FORWARD_LIMIT) || !submit(frame) {
             return false;
         }
         windows[side] = budget;
+        if let Some(drain) = &mut allocation.drain { drain.remaining[side] -= cost as u16; }
         true
     }
 
@@ -770,7 +811,7 @@ impl AllocationPool {
         // A new consent snapshot fences old scopes. Send replacements only
         // after peers have consumed the new authenticated roster consent.
         for item in &mut self.allocations {
-            if item.as_ref().is_some_and(|allocation| !allocation.scope.room_routing()) {
+            if item.as_ref().is_some_and(|allocation| !allocation.scope.room_routing() || allocation.drain.is_some()) {
                 *item = None;
             }
         }
@@ -844,7 +885,7 @@ impl AllocationPool {
             self.allocations[index].is_none() && self.standby[index].is_none()
         }) else { return false };
         self.sequence = self.sequence.max(scope.serial);
-        self.allocations[slot] = Some(Box::new(Allocation { scope, secret: None, chair_life: None }));
+        self.allocations[slot] = Some(Box::new(Allocation { scope, secret: None, chair_life: None, return_ready_at: None, drain: None }));
         true
     }
 
@@ -928,7 +969,7 @@ impl AllocationPool {
         } else {
             &mut self.allocations
         };
-        entries[slot] = Some(Box::new(Allocation { scope, secret: Some(random), chair_life: None }));
+        entries[slot] = Some(Box::new(Allocation { scope, secret: Some(random), chair_life: None, return_ready_at: None, drain: None }));
         if let Some((_, rtt)) = reported {
             rtt.selected_sum_ms = selected_sum_ms;
         }
@@ -970,7 +1011,7 @@ impl AllocationPool {
         if !scope.matches(&self.roster, self.consent) {
             return None;
         }
-        self.allocations[slot] = Some(Box::new(Allocation { scope, secret: Some(secret), chair_life: None }));
+        self.allocations[slot] = Some(Box::new(Allocation { scope, secret: Some(secret), chair_life: None, return_ready_at: None, drain: None }));
         self.sequence = serial;
         Some(slot as u8)
     }
@@ -1064,6 +1105,8 @@ pub struct EndpointPath {
     carrier: Box<EndpointCarrier>,
     proof: Box<RouteProof<[u8; 16]>>,
     until: u64,
+    return_drain: Option<(u64, Option<u64>)>,
+    observed_consent: Option<u64>,
     pub(super) lifetime: std::sync::Arc<()>,
     promoted: Option<u64>,
     former_owner: Option<std::sync::Weak<()>>,
@@ -1110,7 +1153,7 @@ impl EndpointPath {
         let lifetime = u32::try_from(super::recovery::PROOF_WINDOW_MS).ok()?;
         let key = ProbeKey::new(identity, scope.endpoints[usize::from(carrier.side)], &key, lifetime)?;
         let proof = Box::new(RouteProof::new(key, challenge, until)?);
-        Some(Self { carrier, proof, until, lifetime: std::sync::Arc::new(()), promoted: None,
+        Some(Self { carrier, proof, until, return_drain: None, observed_consent: None, lifetime: std::sync::Arc::new(()), promoted: None,
             former_owner: None, former_allocation: None, former_bound: false,
             stream: StreamLane::default(), stream_endpoint: None, stream_last_sent: None,
             stream_last_probe: None, stream_budget: Bytes::default(), stream_budget_dropped: 0 })
@@ -1131,6 +1174,7 @@ impl EndpointPath {
         if !self.live_leg(roster, consent, leg) {
             return None;
         }
+        if self.return_drain.is_some() { return None; }
         let proof = self.proof.probe(now)?;
         Some((leg.endpoint, self.carrier.wrap(FrameClass::Proof, &proof, out)?))
     }
@@ -1141,7 +1185,7 @@ impl EndpointPath {
         &mut self, (roster, consent): (&Roster, Consent), leg: DirectLeg<'_>,
         (source, frame): (SocketAddrV4, &[u8]), now: u64, out: &mut [u8],
     ) -> Option<Option<usize>> {
-        if leg.endpoint != source || !self.live_leg(roster, consent, leg) || now >= self.until {
+        if self.return_drain.is_some() || leg.endpoint != source || !self.live_leg(roster, consent, leg) || now >= self.until {
             return None;
         }
         let mut proof = [0; PROBE_LEN];
@@ -1458,6 +1502,11 @@ impl RelayForwarder {
                 current.purge(&mut self.forwarding);
             }
             self.clear_standby();
+            for slot in &mut self.room_routes {
+                if slot.as_ref().is_some_and(|route| route.drain.is_some()) {
+                    if let Some(carrier) = slot.take() { carrier.purge(&mut self.forwarding); }
+                }
+            }
         }
     }
 
@@ -1574,7 +1623,7 @@ impl RelayForwarder {
         let Some((incoming, _)) = Self::routed_legs(legs, source) else { return false; };
         let nonce: [u8; 16] = wire[8..24].try_into().expect("checked relay header");
         self.room_carrier(nonce, state, legs).is_some_and(|(carrier, queue)| {
-            carrier.receive(queue, incoming.remote, wire).is_some()
+            carrier.drain.is_none() && carrier.receive(queue, incoming.remote, wire).is_some()
         })
     }
 
@@ -1589,6 +1638,10 @@ impl RelayForwarder {
         let (incoming, outgoing) = Self::routed_legs(legs, source)?;
         let nonce = wire[8..24].try_into().ok()?;
         let (carrier, budget) = self.room_carrier(nonce, state, legs)?;
+        carrier.observed_consent = Some(state.1.revision);
+        if carrier.drain.as_ref().is_some_and(|drain| !drain.live(now, state.1.revision)) {
+            return None;
+        }
         carrier.forward_stream(&mut budget.stream, incoming.remote, wire, now, out, |frame| {
             submit(outgoing.endpoint, frame)
         })
@@ -1599,6 +1652,7 @@ impl RelayForwarder {
         now: u64, out: &mut [u8], submit: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> Option<usize> {
         let (carrier, queue) = self.room_carrier(nonce, state, legs)?;
+        if carrier.drain.is_some() { return None; }
         let index = queue.next(carrier.scope, None)?;
         let leg = legs[usize::from(queue.queue.get(index)?.header.direction ^ 1)];
         carrier.dispatch(queue, now, leg.remote, out, |frame| submit(leg.endpoint, frame))
@@ -1857,9 +1911,10 @@ impl EndpointPath {
         &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
         packet: &[u8], now: u64, out: &mut [u8],
     ) -> Option<(SocketAddrV4, usize)> {
-        if pair.handover_pending() || !self.can_stream(pair, state, leg) {
+        if self.return_drain.is_some() || pair.handover_pending() || !self.can_stream(pair, state, leg) {
             return None;
         }
+        self.observed_consent = Some(state.1.revision);
         self.stream_leg_changed(leg.endpoint);
         if !(1..=STREAM_PAYLOAD_MAX).contains(&packet.len()) || pair.relay_stream_in_hold(&mut self.stream, now) {
             return None;
@@ -1871,9 +1926,10 @@ impl EndpointPath {
         &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
         now: u64, out: &mut [u8],
     ) -> Option<(SocketAddrV4, usize)> {
-        if pair.handover_pending() || !self.can_stream(pair, state, leg) {
+        if self.return_drain.is_some() || pair.handover_pending() || !self.can_stream(pair, state, leg) {
             return None;
         }
+        self.observed_consent = Some(state.1.revision);
         self.stream_leg_changed(leg.endpoint);
         if self.stream_last_sent.is_some_and(|sent| now.saturating_sub(sent) < TICK_MS) {
             return None;
@@ -1890,7 +1946,7 @@ impl EndpointPath {
     /// An automatic room grant that never proved or whose stream stopped
     /// acknowledging. The caller can release this exact grant.
     pub fn room_route_failed(&self, now: u64) -> bool {
-        self.is_room_route() && if self.proved() {
+        self.return_drain.is_none() && self.is_room_route() && if self.proved() {
             self.stream.stalled(now)
         } else {
             now >= self.until
@@ -1940,10 +1996,15 @@ impl EndpointPath {
         &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
         (source, wire, now): (SocketAddrV4, &[u8], u64), (inner, out): (&mut [u8], &mut [u8]),
     ) -> Option<usize> {
-        if leg.endpoint != source || !self.can_stream(pair, state, leg) {
+        if leg.endpoint != source || !self.can_stream(pair, state, leg)
+            || self.return_drain.is_some_and(|(until, revision)| {
+                now >= until || revision.is_some_and(|revision| revision != state.1.revision)
+            })
+        {
             return None;
         }
         let (_, len) = self.carrier.unwrap(FrameClass::Stream, wire, inner)?;
+        self.observed_consent = Some(state.1.revision);
         self.stream_leg_changed(leg.endpoint);
         pair.open_relay_stream(&mut self.stream, &inner[..len], out, now)
     }
@@ -1955,7 +2016,7 @@ impl EndpointPath {
         &mut self, pair: &PairSession, (roster, consent): (&Roster, Consent),
         leg: DirectLeg<'_>, class: FrameClass, inner: &[u8], out: &mut [u8],
     ) -> Option<(SocketAddrV4, usize)> {
-        if matches!(class, FrameClass::Proof | FrameClass::Stream)
+        if self.return_drain.is_some() || matches!(class, FrameClass::Proof | FrameClass::Stream)
             || class == FrameClass::Data && self.carrier.scope.transfer != [0; 32] && self.promoted.is_none()
             || !self.can_carry(pair, roster, consent, leg)
         {
@@ -1975,7 +2036,7 @@ impl EndpointPath {
             return None;
         }
         let class = Header::parse(self.carrier.scope, frame)?.class;
-        if matches!(class, FrameClass::Proof | FrameClass::Stream)
+        if self.return_drain.is_some() || matches!(class, FrameClass::Proof | FrameClass::Stream)
             || class == FrameClass::Data && self.carrier.scope.transfer != [0; 32] && self.promoted.is_none()
         {
             return None;
