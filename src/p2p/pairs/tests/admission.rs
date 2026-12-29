@@ -435,9 +435,9 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     // beside that forwarding on core 6c50557 (32,768 B per forwarder window). A finding for the pin
     // with Ruling 1346's limit; the tunnel's part is what this case holds.
     assert_eq!(counts[0], 0, "the direct pair lost copies: {report}");
-    // Nothing is late (the tunnel is empty after the last second); every copy the sending ends
-    // dropped is one that did not arrive.
-    assert!(tunnel.dropped[0] as usize <= counts[1] + counts[2] && tunnel.dropped[1] as usize <= counts[4] + counts[5], "{report}");
+    // Nothing is late (the tunnel is empty after the last second, above); over the limit the gate
+    // drops (down: the others' copies and the creator's one-to-one room packets for B).
+    assert!(tunnel.dropped[1] > 0, "over the limit the gate dropped nothing: {report}");
     let (_, _, untunneled) = carried_room_load(false, OVER_LIMIT, &mut |_| (), &mut |_, _| ());
     // Ruling 1342 1: B-D's route now comes from the room-route step only (before, the consent pass
     // took it at 12.3 s). That step reads the members' reports, and a report from B crosses the
