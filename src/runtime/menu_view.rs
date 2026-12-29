@@ -1,7 +1,7 @@
 //! What the menu model needs from the running game, built on the editor's thread: the font's
 //! glyph set for the game's language, read once, and the picker's services from
-//! ssc-service-select's lock-free calls (stubbed until its module lands).
-use super::selection_stub as selection;
+//! ssc-service-select's lock-free calls (quickplay::selection, Ruling 1319).
+use super::quickplay::selection;
 use crate::menu_model::{Entry, Glyphs, Status, View, MAX_ENTRIES};
 use crate::relay::quickplay::service::ServiceId;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -56,10 +56,14 @@ pub(super) fn entries(v: &mut View) {
     v.selected = offered.position(selection::selected()).filter(|i| *i < n).map(|i| i as u8);
 }
 
+/// Whether `id`'s account is signed in, from service-select's status (no store read).
+pub(super) fn signed_in(id: ServiceId) -> bool { selection::status(id) == selection::Status::SignedIn }
+
 /// The selected service (the settings selector opens on it).
 pub(super) fn selected() -> ServiceId { selection::selected() }
 
-/// A press of A on the picker's `index`-th entry. Lock-free: the frame or input hook calls it.
+/// A press of A on the picker's `index`-th entry: true when the choice was taken. Lock-free: the
+/// frame or input hook calls it.
 pub(super) fn choose(index: usize) -> bool {
     selection::offered().as_slice().get(index).is_some_and(|id| selection::select(*id))
 }

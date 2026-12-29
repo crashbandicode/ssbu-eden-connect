@@ -10,6 +10,8 @@ mod teardown_native;
 mod nat_pair;
 use teardown::{Phase, STATE as TEARDOWN};
 pub(in crate::runtime) mod switch;
+/// The picker's four calls and the stored choice (Rulings 1319, 1321).
+pub(in crate::runtime) mod selection;
 mod lease;
 pub(in crate::runtime) mod park;
 mod recovery_lease;
@@ -59,6 +61,18 @@ pub(in crate::runtime) fn publish_store_host() { platform_facts::publish(platfor
 #[inline]
 pub(in crate::runtime) fn private_selected_this_boot() -> bool {
     PRIVATE_BOOT.load(Ordering::Acquire)
+}
+
+/// The hooks are installed and warm: SSC can close Nintendo (`PRIVATE_BOOT`) when a private
+/// service is chosen. Written once by `install`; without it no private choice is taken (R1321-3).
+static FENCEABLE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn fenceable() -> bool { FENCEABLE.load(Ordering::Acquire) }
+
+/// Title reports and mesh history keep Nintendo out while a private owner is present, and also
+/// while a private service is chosen but not yet in charge (R1321 b).
+pub(super) fn nintendo_fenced() -> bool {
+    private_owner_present() || !selection::nintendo_selected()
 }
 
 /// SSC worker only: the events.log line once the birthday hook wrote the neutral date (Ruling
@@ -152,7 +166,10 @@ pub(in crate::runtime) fn service_scope() -> ServiceScope {
     }
     // Nintendo's row requires a finished check that found the retail path not redirected: a
     // redirected, pending or unknown path stays closed. Pando never opens Stock (its own route).
+    // Rulings 1319/1321: and only while Nintendo is the SELECTED service; a private choice keeps
+    // it closed from the start, through every failed arm, until the player picks Nintendo.
     if destination() == Some(ServiceId::Nintendo) && !private_owner_present() && pando::retail_open()
+        && selection::nintendo_selected()
         && park::owner().is_some_and(|b| b.service == ServiceId::Nintendo && park::allows(b)) {
         ServiceScope::Stock
     } else {
@@ -178,7 +195,13 @@ pub(in crate::runtime) fn needs_stock_reference() -> bool {
 
 pub(in crate::runtime) fn freeze_stock_reference() {
     teardown_native::STOCK_HISTORY.freeze();
+    // R1319 e: the first settled Main, with the reference the Nintendo park needs frozen: the
+    // stored private choice is taken up now. Stays due if it cannot be posted yet.
+    let _ = switch::auto_request();
 }
+
+/// SSC worker only: writes the choice file after a change and gives its events.log line.
+pub(in crate::runtime) fn selection_line() -> Option<&'static str> { selection::worker_turn() }
 
 /// Only OpenSmash's own lobbies have regions.
 pub(in crate::runtime) fn on_opensmash() -> bool {
@@ -205,6 +228,12 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
         if matches!(mode, BannerMode::Refused) { return refused(); }
         return mode;
     }
+    // R1321: a private choice not in charge yet. Nintendo's row is closed by the choice, not by
+    // the check: the switch's own banner ("Parking and switching...") until a cause is known,
+    // then that cause.
+    if destination() == Some(ServiceId::Nintendo) && !selection::nintendo_selected() {
+        return if switch::cause().is_none() { BannerMode::Pending } else { refused() };
+    }
     // Nintendo's row while no private visit owns it: a seen redirect, or a check without a
     // definite answer (`Cause::nintendo_check_banner`).
     if destination() == Some(ServiceId::Nintendo) && !private_owner_present() {
@@ -228,6 +257,14 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
 
 /// Authorize the genuine Online decision before the Main script consumes it.
 pub(super) fn allow_online_decision(owns_input: bool) -> bool {
+    let open = online_decision(owns_input);
+    // R1319 a: a press that finds the chosen service not in charge is turned away (its texts as
+    // before) and takes the choice up again. Never a fall back to Nintendo.
+    if !open && selection::needs_take_up() { let _ = switch::request(); }
+    open
+}
+
+fn online_decision(owns_input: bool) -> bool {
     match switch::banner() {
         None => (),
         // A switch that was refused before it cut anything leaves the private visit
@@ -248,7 +285,9 @@ pub(super) fn allow_online_decision(owns_input: bool) -> bool {
             if !private_owner_present() { pando::note_turned_away(); }
             false
         }
-        Some(_) => owns_input && take_native_for(NativeProfile::OpenSmash),
+        // Only the chosen service opens: a private service left in charge by another choice
+        // does not (R1321-1).
+        Some(route) => route == selection::selected() && owns_input && take_native_for(NativeProfile::OpenSmash),
         None => false,
     }
 }
@@ -311,6 +350,25 @@ pub(super) fn install(boot: Boot) {
         // restriction: INTERNAL-ONLINE
         super::event("Private Online recovery stopped: required hooks unavailable");
         std::process::exit(1);
+    }
+    let fenceable = prepared && warm_preinstalled();
+    FENCEABLE.store(fenceable, Ordering::Release);
+    // Rulings 1319/1321: the stored choice, read here on the plugin thread before the game's own
+    // code runs. A private choice closes Nintendo from the first game instruction: the fence, as
+    // `fence_recovery` sets it, and the Stock rule in `service_scope`. Without the hooks SSC
+    // cannot close Nintendo, so the choice is Nintendo for this start and the file stays.
+    let stored = selection::read_stored();
+    if stored != ServiceId::Nintendo {
+        if fenceable {
+            PRIVATE_BOOT.store(true, Ordering::Release);
+            selection::adopt(stored);
+        } else {
+            // restriction: INTERNAL-ONLINE
+            switch::note("Private Online unavailable");
+            // The file stays as it is (R1321-3): Nintendo's status does not write over it.
+            selection::keep_file();
+            super::event("stored service not taken up: hooks unavailable");
+        }
     }
 }
 

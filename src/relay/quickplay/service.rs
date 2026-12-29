@@ -1,6 +1,9 @@
 //! Stable destination and visit identity shared by the native Online adapters.
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) mod switching;
+/// The player's choice, its file and the rows' statuses (Rulings 1319, 1321).
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) mod selection;
 mod config;
 use std::{fs::File, io::Read, net::Ipv4Addr, num::NonZeroU32, path::Path, sync::{atomic::{AtomicBool, Ordering}, OnceLock}};
 
@@ -443,13 +446,6 @@ fn file_service_in(boot: &[FileRow], token: &str) -> Option<ServiceId> {
 pub struct EnabledServices(u16);
 const _: () = assert!(SERVICES.len() <= u16::BITS as usize);
 
-/// The L3 order. Pando follows Nintendo, so one press from Nintendo lands on it with no
-/// OpenSmash account involved; the other rows keep the order they had before Pando.
-const CYCLE: [ServiceId; SERVICES.len()] = [
-    ServiceId::Nintendo, ServiceId::Pando, ServiceId::EdenNso, ServiceId::Internal,
-    ServiceId::OpenSmash, ServiceId::File1, ServiceId::File2, ServiceId::File3, ServiceId::File4,
-];
-
 /// Bit per row, in table order: every built-in row, plus each development row whose bit is in
 /// `named`. The only place that turns `origin` into the enabled set.
 fn enabled_mask(origins: impl Iterator<Item = Origin>, named: u16) -> u16 {
@@ -491,18 +487,17 @@ impl EnabledServices {
         }
     }
 
-    fn includes(self, id: ServiceId) -> bool { self.0 & (1 << id as u8) != 0 }
+    /// The row is offered (Rulings 1319, 1321: the picker lists exactly these rows).
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn includes(self, id: ServiceId) -> bool { self.0 & (1 << id as u8) != 0 }
 
-    /// The next enabled row after `current` in `CYCLE`; Nintendo for a row not in the set.
-    pub fn next(self, current: ServiceId) -> ServiceId {
-        if let Some(at) = CYCLE.iter().position(|id| *id == current).filter(|_| self.includes(current)) {
-            for step in 1..CYCLE.len() {
-                let id = CYCLE[(at + step) % CYCLE.len()];
-                if self.includes(id) { return id; }
-            }
-        }
-        ServiceId::Nintendo
-    }
+    /// The mask, kept in one atomic for the picker.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn mask(self) -> u16 { self.0 }
+
+    /// A mask published earlier by `mask`. Nintendo is always in it.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn from_mask(mask: u16) -> Self { Self(mask | 1 << ServiceId::Nintendo as u8) }
 }
 
 #[cfg(test)]
@@ -593,46 +588,47 @@ mod tests {
             assert_eq!(id.descriptor().private, private_writer(id).is_some(), "{id:?}");
         }
     }
+    // Rulings 1319/1321: the L3 cycle (`EnabledServices::next`, `CYCLE`) is gone; the picker lists
+    // the enabled rows and the player picks one. The tests that walked the cycle now check the
+    // enabled set itself, through `rows` below, which lists it in the order the old cycle used,
+    // so every expected list stays as it was written.
+
+    /// Was `selecting_cycles_the_built_ins_and_the_named_development_services`: the same lists,
+    /// as the set of enabled rows instead of the steps of a cycle.
     #[test]
-    fn selecting_cycles_the_built_ins_and_the_named_development_services() {
+    fn the_built_ins_and_the_named_development_services_are_enabled() {
         use ServiceId::*;
         let all = EnabledServices::read(&b"opensmash-official\r\nnintendo\r\nopensmash-mock\r\neden-nso"[..]);
-        for pair in [Nintendo, Pando, EdenNso, Internal, OpenSmash, Nintendo].windows(2) {
-            assert_eq!(all.next(pair[0]), pair[1]);
-        }
+        assert_eq!(rows(all), [Nintendo, Pando, EdenNso, Internal, OpenSmash]);
         let private = EnabledServices::read(&b"opensmash-mock\n"[..]);
-        assert_eq!(private.next(Nintendo), Pando);
-        assert_eq!(private.next(Pando), Internal);
-        assert_eq!(private.next(Internal), OpenSmash); // was Nintendo before OpenSmash became a built-in
-        assert_eq!(private.next(OpenSmash), Nintendo);
-        assert_eq!(private.next(EdenNso), Nintendo);
-        assert_eq!(EnabledServices::default().next(Nintendo), Pando); // was OpenSmash before Pando
-        assert_eq!(EnabledServices::default().next(Pando), OpenSmash);
-        assert_eq!(EnabledServices::default().next(OpenSmash), Nintendo);
+        assert_eq!(rows(private), [Nintendo, Pando, Internal, OpenSmash]);
+        assert!(!private.includes(EdenNso));
+        assert_eq!(rows(EnabledServices::default()), [Nintendo, Pando, OpenSmash]);
         for entry in &SERVICES { assert_eq!(entry.id.descriptor().id, entry.id); }
     }
 
+    /// Was `the_next_press_reads_a_new_list_but_keeps_the_old_request_snapshot`: each load reads
+    /// the list again and an earlier set keeps what it read.
     #[test]
-    fn the_next_press_reads_a_new_list_but_keeps_the_old_request_snapshot() {
+    fn each_load_reads_the_list_again_and_an_earlier_set_keeps_its_rows() {
         let path = std::env::temp_dir().join(format!("ssc-enabled-services-{}.txt", std::process::id()));
         std::fs::write(&path, b"opensmash-mock").unwrap();
         let first = EnabledServices::load(&path);
         std::fs::write(&path, b"eden-nso").unwrap();
         let second = EnabledServices::load(&path);
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(first.next(ServiceId::Pando), ServiceId::Internal);
-        assert_eq!(second.next(ServiceId::Pando), ServiceId::EdenNso);
-        // No file: the built-ins only (was Nintendo only).
-        assert_eq!(EnabledServices::load(&path).next(ServiceId::Pando), ServiceId::OpenSmash);
+        assert!(first.includes(ServiceId::Internal) && !first.includes(ServiceId::EdenNso));
+        assert!(second.includes(ServiceId::EdenNso) && !second.includes(ServiceId::Internal));
+        // No file: the built-ins only.
+        assert_eq!(EnabledServices::load(&path).0, EnabledServices::default().0);
     }
 
     #[test]
     fn invalid_service_list_discards_every_development_entry() {
-        // Every one of these used to give Nintendo only and now gives the two built-ins.
+        // Every one of these gives the built-ins only.
         for bytes in [&b"opensmash-mock\nunknown"[..], b"eden-nso\neden-nso",
                       b"eden-nso\n\nopensmash-mock", b"eden-nso\n\xff", &[b'x'; 256], &[b'n'; 4096]] {
             let set = EnabledServices::read(bytes);
-            assert_eq!(set.next(ServiceId::Pando), ServiceId::OpenSmash, "{bytes:?}");
             assert_eq!(set.0, EnabledServices::default().0, "{bytes:?}");
         }
         struct InterruptedFile;
@@ -641,18 +637,22 @@ mod tests {
                 Err(std::io::ErrorKind::PermissionDenied.into())
             }
         }
-        assert_eq!(EnabledServices::read(InterruptedFile).next(ServiceId::Pando), ServiceId::OpenSmash);
+        assert_eq!(EnabledServices::read(InterruptedFile).0, EnabledServices::default().0);
     }
 
-    /// The cycle from Nintendo, following `next` until it returns.
-    fn cycle(set: EnabledServices) -> Vec<ServiceId> {
-        let mut order = vec![ServiceId::Nintendo];
-        loop {
-            let next = set.next(*order.last().unwrap());
-            if next == ServiceId::Nintendo { return order; }
-            order.push(next);
-        }
+    /// The order the old L3 cycle used; only the tests list the enabled rows in it.
+    const ORDER: [ServiceId; SERVICES.len()] = [
+        ServiceId::Nintendo, ServiceId::Pando, ServiceId::EdenNso, ServiceId::Internal,
+        ServiceId::OpenSmash, ServiceId::File1, ServiceId::File2, ServiceId::File3, ServiceId::File4,
+    ];
+
+    /// The enabled rows, in `ORDER`.
+    fn rows(set: EnabledServices) -> Vec<ServiceId> {
+        ORDER.into_iter().filter(|id| set.includes(*id)).collect()
     }
+
+    /// The rows enabled; the old name, kept for the tests written against it.
+    fn cycle(set: EnabledServices) -> Vec<ServiceId> { rows(set) }
 
     #[test]
     fn the_enabled_set_is_the_built_ins_plus_the_named_development_rows_in_table_order() {
@@ -685,11 +685,14 @@ mod tests {
         assert_eq!(cycle(EnabledServices::read(&b"eden-nso\nlab = nso, Lab"[..])), [Nintendo, Pando, OpenSmash]);
     }
 
+    /// Was `a_service_not_in_the_set_returns_to_nintendo` (the cycle's answer for a row not in the
+    /// set). The picker does not offer such a row, and a stored choice of it is Nintendo
+    /// (`selection::tests::a_removed_file_row_or_a_row_the_list_no_longer_enables_is_nintendo`).
     #[test]
-    fn a_service_not_in_the_set_returns_to_nintendo() {
-        let set = EnabledServices::default();
-        assert_eq!(set.next(ServiceId::Internal), ServiceId::Nintendo);
-        assert_eq!(set.next(ServiceId::EdenNso), ServiceId::Nintendo);
+    fn a_service_not_in_the_set_is_not_offered() {
+        let offered = selection::Offered::of(EnabledServices::default());
+        assert!(!offered.contains(ServiceId::Internal) && !offered.contains(ServiceId::EdenNso));
+        assert!(offered.contains(ServiceId::Nintendo));
     }
 
     #[test]
@@ -773,45 +776,32 @@ mod tests {
             want.extend([File1, File2, File3, File4].into_iter().take(count));
             assert_eq!(cycle_of(&text, &text), want, "{count} rows");
         }
-        // The cycle wraps from the last file row back to Nintendo and every row is reachable.
+        // Every enabled file row is offered in the picker, after OpenSmash and Pando; one the
+        // list does not enable is not (was: the cycle's steps OpenSmash, File1, File2, Nintendo).
         let set = EnabledServices::read_with(lines(&[row("aa", 1), row("bb", 2)]).as_bytes(),
                                              &file_rows(lines(&[row("aa", 1), row("bb", 2)]).as_bytes()));
-        assert_eq!(set.next(OpenSmash), File1);
-        assert_eq!(set.next(File1), File2);
-        assert_eq!(set.next(File2), Nintendo);
-        assert_eq!(set.next(File3), Nintendo); // not enabled: back to Nintendo
+        assert_eq!(selection::Offered::of(set).as_slice(), [OpenSmash, Pando, File1, File2, Nintendo]);
+        assert!(!set.includes(File3));
     }
 
+    /// Was `a_return_to_nintendo_does_not_hide_the_rest_of_the_l3_cycle`: it kept the cycle going
+    /// past a failed row (`after_fallback`). There is no cycle: the choice stays on the failed row
+    /// (`selection::tests::a_signed_out_or_unreachable_choice_stays_selected`), and a reload that
+    /// removes the chosen row makes the choice Nintendo.
     #[test]
-    fn a_return_to_nintendo_does_not_hide_the_rest_of_the_l3_cycle() {
+    fn a_reload_that_removes_the_chosen_row_makes_the_choice_nintendo() {
         use ServiceId::*;
         let text = lines(&[row("aa", 1), row("bb", 2), row("cc", 3), row("dd", 4)]);
         let boot = file_rows(text.as_bytes());
         let enabled = EnabledServices::read_with(text.as_bytes(), &boot);
-        let mut request = switching::Request::new();
-        // Each failed open returns the real route to Nintendo. Using only
-        // that route as the starting point would repeat OpenSmash forever.
-        // The first press lands on Pando; one it did not admit continues past it.
-        assert_eq!(request.next_service(Nintendo, enabled), Pando);
-        request.after_fallback = Some(Pando);
-        for target in [OpenSmash, File1, File2, File3, File4, Pando] {
-            assert_eq!(request.next_service(Nintendo, enabled), target);
-            assert_eq!(request.after_fallback, None);
-            request.after_fallback = Some(target);
-        }
-        // A reload can remove the next row, or the failed row itself.
+        let choice = selection::Selection::new();
+        choice.publish_offered(enabled);
+        assert_eq!(choice.choose(File2), Some(Nintendo));
+        assert_eq!(choice.target(enabled), File2);
         let changed = lines(&[row("aa", 1), row("cc", 3)]);
         let reduced = EnabledServices::read_with(changed.as_bytes(), &boot);
-        request.after_fallback = Some(File1);
-        assert_eq!(request.next_service(Nintendo, reduced), File3);
-        request.after_fallback = Some(File2);
-        assert_eq!(request.next_service(Nintendo, reduced), Pando);
-        request.after_fallback = Some(OpenSmash);
-        assert_eq!(request.next_service(Nintendo, EnabledServices::default()), Pando);
-        // If the return itself failed, use the actual private route.
-        request.after_fallback = Some(File1);
-        assert_eq!(request.next_service(File4, enabled), Nintendo);
-        assert_eq!(request.next_service(Nintendo, enabled), Pando);
+        assert_eq!(choice.target(reduced), Nintendo);
+        assert_eq!(choice.selected(), Nintendo);
     }
 
     #[test]
@@ -1129,25 +1119,27 @@ mod tests {
         }
     }
 
+    /// Was `one_press_from_nintendo_lands_on_pando_and_the_next_on_opensmash_with_or_without_development_rows`:
+    /// the picker offers OpenSmash and Pando first, with or without development rows.
     #[test]
-    fn one_press_from_nintendo_lands_on_pando_and_the_next_on_opensmash_with_or_without_development_rows() {
+    fn the_picker_offers_opensmash_and_pando_first_with_or_without_development_rows() {
         use ServiceId::*;
         for bytes in [&b""[..], b"opensmash-mock", b"eden-nso", b"opensmash-mock\neden-nso",
                       b"aa = opensmash, A, 10.0.0.7, 1, c", b"pando", b"pando\nnintendo"] {
             let set = EnabledServices::read_with(bytes, &file_rows(bytes));
-            assert_eq!(set.next(Nintendo), Pando, "{bytes:?}");
-            let order = cycle(set);
-            assert_eq!(order[..2], [Nintendo, Pando], "{bytes:?}");
-            assert!(order.contains(&OpenSmash), "{bytes:?}");
+            let offered = selection::Offered::of(set);
+            assert_eq!(offered.as_slice()[..2], [OpenSmash, Pando], "{bytes:?}");
+            assert_eq!(offered.as_slice().last(), Some(&Nintendo), "{bytes:?}");
         }
-        assert_eq!(EnabledServices::default().next(Pando), OpenSmash);
         // A defining line cannot take the built-in token.
         assert_eq!(cycle(EnabledServices::read(&b"pando = opensmash, P, 10.0.0.7, 1, c"[..])), [Nintendo, Pando, OpenSmash]);
     }
 
+    /// Was `the_cycle_lists_every_row_once_and_starts_at_nintendo`: the listing order of these
+    /// tests holds every row once.
     #[test]
-    fn the_cycle_lists_every_row_once_and_starts_at_nintendo() {
-        assert_eq!(CYCLE[0], ServiceId::Nintendo);
-        for entry in &SERVICES { assert_eq!(CYCLE.iter().filter(|id| **id == entry.id).count(), 1, "{:?}", entry.id); }
+    fn the_listing_order_holds_every_row_once() {
+        assert_eq!(ORDER[0], ServiceId::Nintendo);
+        for entry in &SERVICES { assert_eq!(ORDER.iter().filter(|id| **id == entry.id).count(), 1, "{:?}", entry.id); }
     }
 }

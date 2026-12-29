@@ -25,7 +25,8 @@ pub(super) unsafe fn prepare_station(station: *mut u8, private_owner: bool, mut 
 #[cfg(target_os = "switch")]
 mod hooks {
     use super::{prepare_station, source_operand};
-    use crate::runtime::quickplay::{private_owner_present, save_native};
+    // R1321 b: also while a private service is chosen but not in charge yet.
+    use crate::runtime::quickplay::{nintendo_fenced, save_native};
     use skyline::hooks::InlineCtx;
 
     // CBZ takes the no-local-user continuation. The earlier display-name copy
@@ -33,7 +34,7 @@ mod hooks {
     #[skyline::hook(offset = 0x19388c, inline)]
     unsafe fn ssc_local_history_user(ctx: &mut InlineCtx) {
         if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-        let operand = source_operand(ctx.registers[8].x(), private_owner_present());
+        let operand = source_operand(ctx.registers[8].x(), nintendo_fenced());
         ctx.registers[8].set_x(operand);
     }
 
@@ -45,7 +46,7 @@ mod hooks {
         if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         type Clear = unsafe extern "C" fn(*mut u8);
         unsafe {
-            prepare_station(ctx.registers[1].x() as *mut u8, private_owner_present(), |slot| {
+            prepare_station(ctx.registers[1].x() as *mut u8, nintendo_fenced(), |slot| {
                 let vtable = slot.cast::<*const Clear>().read();
                 (*vtable.add(3))(slot);
             });
@@ -57,7 +58,7 @@ mod hooks {
     #[skyline::hook(offset = 0x14abb0, inline)]
     unsafe fn ssc_peer_history_source(ctx: &mut InlineCtx) {
         if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-        let operand = source_operand(ctx.registers[8].x(), private_owner_present());
+        let operand = source_operand(ctx.registers[8].x(), nintendo_fenced());
         ctx.registers[8].set_x(operand);
     }
 

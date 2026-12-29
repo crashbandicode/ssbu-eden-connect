@@ -247,13 +247,21 @@ unsafe fn login_job_delete(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = LOGIN_ACCOUNT)]
 unsafe fn login_account(job: *mut u8) -> u32 {
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { original!()(job) }; }
+    // R1321 f: on Nintendo's own route the stock step's result is Nintendo's last status (an
+    // atomic store; 2 and 3 are its failure and no-account ends, 0 only moves the job on).
+    if !crate::runtime::quickplay::private_selected_this_boot() {
+        let result = unsafe { original!()(job) };
+        crate::runtime::quickplay::selection::stock_login(result);
+        return result;
+    }
     const LOGIN_FAILED: u32 = 2;
     let live = account_scope();
     let job_key = job as usize;
     let Some((slot, binding)) = LOGINS.find(job_key) else { return LOGIN_FAILED };
     if matches!((binding, live), (Scope::Stock, Scope::Stock)) {
-        return unsafe { original!()(job) };
+        let result = unsafe { original!()(job) };
+        crate::runtime::quickplay::selection::stock_login(result);
+        return result;
     }
     let (Scope::Internal(visit), Scope::Internal(current)) = (binding, live) else {
         return LOGIN_FAILED;
