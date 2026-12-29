@@ -155,8 +155,11 @@ impl TunnelCounts {
     /// R1265 D: one count-only trace line for side when a count other than the throughput
     /// changed, or at most every 256 datagrams carried each way; was is the last one logged.
     pub(crate) fn line(self, side: &str, was: &mut Self) -> Option<String> {
-        let quiet = |c: Self| (c.unopened, c.oversize, c.unsealed, c.unsent, c.dropped, c.renewal_unsent, c.foreign, c.game_dropped);
-        let moved = self.opened >= was.opened.saturating_add(256) || self.sealed >= was.sealed.saturating_add(256);
+        let quiet = |c: Self| (c.unopened, c.oversize, c.unsealed, c.unsent, c.dropped, c.renewal_unsent, c.foreign);
+        // Dropped game packets come on most passes of an overloaded tunnel, and the room worker
+        // writes this line to the log file: the first one, then as the throughput.
+        let moved = self.opened >= was.opened.saturating_add(256) || self.sealed >= was.sealed.saturating_add(256)
+            || (was.game_dropped == 0 && self.game_dropped != 0) || self.game_dropped >= was.game_dropped.saturating_add(256);
         if quiet(self) == quiet(*was) && !moved { return None; }
         *was = self;
         Some(format!("p2p admission tunnel side={side} read={} opened={} unopened={} sealed={} oversize={} unsealed={} unsent={} dropped={} renewals={} renewal_unsent={} renewal_acks={} foreign={} game_admitted={} game_dropped={}",

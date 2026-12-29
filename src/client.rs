@@ -15,10 +15,12 @@ pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:cr
 /// `Client::game_gate`: asked with a room packet's length.
 pub type GameGate = Box<dyn FnMut(usize) -> bool + Send>;
 
-/// Ruling 1333 C: whether the room packet `message` (kinds 5 and 6, the game's own data) may go to
-/// ENet. Anything else (control, pair frames) is never asked.
+/// Ruling 1333 C: whether the room packet `message` (kind 5, the game's own datagrams, which it
+/// repeats itself) may go to ENet. Anything else is never asked: control, pair frames, and the
+/// Local Wireless messages (kind 6: Connect, Sync, Disconnect, Destroy), which are sent once.
+/// As Eden, which asks for its proxy packets only.
 fn game_admits(gate:&mut Option<GameGate>, message:&[u8]) -> bool {
-    !matches!(message.first(),Some(5|6)) || gate.as_mut().is_none_or(|gate| gate(message.len()))
+    message.first()!=Some(&5) || gate.as_mut().is_none_or(|gate| gate(message.len()))
 }
 
 /// The order of member control against admission (Ruling 732). ENet orders each channel
@@ -983,8 +985,8 @@ impl<S: Socket> Client<S> {
         let mut plain = Client::new(UdpSocket::bind("127.0.0.1:0").unwrap(), to, "Other", "").unwrap();
         assert!(!plain.part());
     }
-    /// Ruling 1333 C: over a tunnel only the game's room packets (kinds 5 and 6) are asked for
-    /// game room; member control and pair frames never are. A refused room packet is dropped.
+    /// Ruling 1333 C: over a tunnel only the game's room packets (kind 5) are asked for game
+    /// room; member control and pair frames never are. A refused room packet is dropped.
     #[test]
     fn only_room_packets_ask_the_tunnels_game_room() {
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -993,7 +995,7 @@ impl<S: Socket> Client<S> {
         assert!(game_admits(&mut gate, &[model::CONTROL_MESSAGE, 1, 2]));
         assert!(game_admits(&mut gate, &[model::PAIR_MESSAGE, 1, 2]));
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
-        assert!(!game_admits(&mut gate, &[5, 0, 0]) && !game_admits(&mut gate, &[6, 0, 0]));
+        assert!(!game_admits(&mut gate, &[5, 0, 0]) && !game_admits(&mut gate, &[5, 1, 0]));
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert!(game_admits(&mut None, &[5, 0, 0]), "no tunnel: nothing asked");
     }

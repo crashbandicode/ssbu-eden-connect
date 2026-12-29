@@ -301,7 +301,7 @@ pub struct Server<S: Socket> {
     retiring: bool,
     /// Frames between two members that a retiring room did not forward.
     unforwarded: u64,
-    /// 0.3.2 admission (Ruling 1333 C): asked for each room packet to a member whose room
+    /// 0.3.2 admission (Ruling 1333 C): asked for each game packet (kind 5) to a member whose room
     /// connection runs in a carrier's tunnel (only such a member's address answers): whether the
     /// tunnel's window has game room for it. False: that member's copy is dropped before ENet,
     /// so the room's control to it keeps its room. None: no member is ever asked.
@@ -950,9 +950,11 @@ impl<S: Socket> Server<S> {
         for m in self.members.iter().filter(|m|m.peer!=source && (all || m.ip==to)) {
             if let Some(id)=m.peer {
                 // Ruling 1333 C: a member's copy its tunnel's window has no game room for is
-                // dropped here, as a lost datagram; it is neither sent nor a failure.
+                // dropped here, as a lost datagram; it is neither sent nor a failure. Only the
+                // game's own datagrams (kind 5) are asked: a Local Wireless message (kind 6)
+                // is sent once and must arrive.
                 let gate=&mut self.game_gate;
-                if gate.as_mut().is_some_and(|gate| self.host.peer_mut(id).address().is_some_and(|to| !gate(&to, wire.len()))) {dropped+=1;continue;}
+                if wire[0]==5 && gate.as_mut().is_some_and(|gate| self.host.peer_mut(id).address().is_some_and(|to| !gate(&to, wire.len()))) {dropped+=1;continue;}
                 if pkt.as_ref().is_some_and(|p|self.host.peer_mut(id).send(0,p).is_ok()) {sent+=1;} else {failed+=1;}
             } else {local=true;}
         }
