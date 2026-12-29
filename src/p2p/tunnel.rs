@@ -22,11 +22,13 @@ pub(crate) struct GuestTunnel {
     endpoint: Box<AdmissionEndpoint>,
     carrier: SocketAddrV4,
     wire: Box<[u8; ADMISSION_WIRE_MAX]>,
+    /// The core was told of the Join once.
+    joined: bool,
 }
 
 impl GuestTunnel {
     pub(crate) fn new(endpoint: Box<AdmissionEndpoint>, carrier: SocketAddrV4) -> Box<Self> {
-        Box::new(Self { endpoint, carrier, wire: Box::new([0; ADMISSION_WIRE_MAX]) })
+        Box::new(Self { endpoint, carrier, wire: Box::new([0; ADMISSION_WIRE_MAX]), joined: false })
     }
 
     /// The carrier's proved tuple: the room connection's only peer. Never a pair candidate.
@@ -53,8 +55,12 @@ impl GuestTunnel {
         }
     }
 
-    /// The ordinary application Join completed on this connection.
-    pub(crate) fn attached(&mut self, now: u64) -> bool { self.endpoint.attached(now) }
+    /// The ordinary application Join completed on this connection: the core is told once.
+    /// Whether this call told it.
+    pub(crate) fn joined(&mut self, now: u64) -> bool {
+        if std::mem::replace(&mut self.joined, true) { return false; }
+        self.endpoint.attached(now)
+    }
 }
 
 const _: () = assert!(ADMISSION_DATAGRAM_MAX == crate::model::ADMISSION_MTU as usize);

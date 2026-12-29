@@ -250,10 +250,11 @@ fn block_direct(mut pairs: Pairs) -> Pairs {
 }
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
-pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4) -> Box<dyn crate::client::Links> {
+pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, tunneled: bool) -> Box<dyn crate::client::Links> {
     let mut pairs = Pairs::new(control);
     // Ruling 1250 Goal A: a link to the creator uses this room connection's address only.
-    pairs.set_host(host);
+    // 0.3.2 (R1260 A): through a carrier that address is the carrier's: no direct leg at all.
+    if tunneled { pairs.set_tunneled(); } else { pairs.set_host(host); }
     pairs.set_local_interface(local);
     // Offer to forward within this room, including when its coordinator speaks the older protocol.
     pairs.relay_consent(true);
@@ -759,6 +760,9 @@ fn end_of(error: &io::Error) -> End {
 pub(super) struct Connected {
     pub(super) peer: SocketAddrV4,
     pub(super) seat: Authenticated,
+    /// 0.3.2 admission: the join went through a carrying member; `peer` is the carrier's
+    /// proved tuple, and the room connection runs in this tunnel for its lifetime.
+    pub(super) tunnel: Option<Box<crate::p2p::tunnel::GuestTunnel>>,
 }
 
 /// What the helper thread prepared for a host's admission.
@@ -1757,7 +1761,9 @@ impl Attempt {
             // room transport alone and frees the workspace now.
             self.room = None;
             connected(peer);
-            return Ok(Some(Box::new(Connected { peer, seat: handoff.authenticated })));
+            let mut seat = handoff.authenticated;
+            let tunnel = seat.take_admission_endpoint().map(|endpoint| crate::p2p::tunnel::GuestTunnel::new(endpoint, peer));
+            return Ok(Some(Box::new(Connected { peer, seat, tunnel })));
         }
         if let Some(end) = state::ended(false, availability, false, progress.peer_record_seen, self.answered, self.worked) {
             return Err(crate::p2p::lan_online::ending(state::guest_end(end, room.guest_full(), room.incompatible_frames()), self.visit));

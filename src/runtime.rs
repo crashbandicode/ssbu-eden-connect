@@ -101,7 +101,8 @@ pub(crate) fn room_queued(wire: &[u8]) {
 }
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
 struct BoundUdp(i32, Option<crate::relay::park_transport::ManagedSocket<'static>>);
-struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>, p2p::Gate, crate::p2p::gate::Budget);
+/// `.6`: 0.3.2 admission, a guest's room connection through a carrying member (its tunnel).
+struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>, p2p::Gate, crate::p2p::gate::Budget, Option<Box<crate::p2p::tunnel::GuestTunnel>>);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
@@ -263,7 +264,7 @@ impl BoundUdp {
 impl Udp {
     fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
         if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
-        Ok(Self(std::sync::Arc::new(BoundUdp::bind_socket(port)?), visit, None, None, p2p::Gate::Open, Default::default()))
+        Ok(Self(std::sync::Arc::new(BoundUdp::bind_socket(port)?), visit, None, None, p2p::Gate::Open, Default::default(), None))
     }
     fn local_endpoint(&self) -> SocketAddrV4 { self.0.local_endpoint() }
     fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { self.0.write(to, bytes) }
@@ -294,8 +295,18 @@ impl Udp {
         // A hosted room by code: discovery shares the socket, and its datagrams go to the
         // adapter, whoever sent them.
         if self.4.discovery(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
+        // 0.3.2 admission: the carrier's tunnel datagrams are the room connection's.
+        if let Some(tunnel) = self.6.as_deref_mut() {
+            match tunnel.receive(mode_provider::now_ms(), from, &wire[..n.min(wire.len())], &mut buf[..]) {
+                crate::p2p::tunnel::TunnelRead::Deliver(len) => return Ok(Some(SocketRead::Deliver((from, PacketReceived::Complete(len))))),
+                crate::p2p::tunnel::TunnelRead::Skip => return Ok(Some(SocketRead::Skip)),
+                crate::p2p::tunnel::TunnelRead::NotMine => {}
+            }
+        }
         // Pair and relay frames share one classification before standby and ENet.
         if self.4.pair_or_relay(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
+        // Nothing else from a carrier reaches ENet: its room connection is the tunnel.
+        if self.6.as_deref().is_some_and(|tunnel| tunnel.carrier() == from) { return Ok(Some(SocketRead::Skip)); }
         // A hand-over with members that follow: the datagrams of this guest's replacement
         // legs are its standby host's, on the same pass and the same budget (stage 3b).
         if self.4.standby(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
@@ -330,6 +341,12 @@ impl Socket for Udp {
     type Error = io::Error;
     fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
         if matches!(self.4, p2p::Gate::Retiring { .. }) { return self.send_retiring(to, bytes); }
+        // 0.3.2 admission: the room connection through a carrier is sealed for the tunnel.
+        if let Some(tunnel) = self.6.as_deref_mut() {
+            if !(normal_io() && local_scene::MODE.permits(Some(self.1))) { return Err(io::ErrorKind::NotConnected.into()); }
+            let socket = &self.0;
+            return Ok(tunnel.send(mode_provider::now_ms(), bytes, &mut |at, wire| socket.write(at, wire).is_ok_and(|n| n == wire.len())));
+        }
         let mut terminal=[0;12];
         let bytes=if let Some(closing)=&mut self.2 {
             if !local_scene::MODE.permits(Some(self.1)) && !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
@@ -655,7 +672,7 @@ fn took(client: &mut Client<Udp>, taking: Box<dyn std::any::Any>, own: Ipv4Addr,
     };
     let mut host = match promoted {
         Some(host) => { event("p2p standby host promoted role=candidate"); host }
-        None => crate::server::Server::handed_over(Udp(socket, visit, None, None, p2p::Gate::Rendezvous, crate::p2p::gate::Budget::handed_off()), port, nick, search.capacity(), own.octets())?,
+        None => crate::server::Server::handed_over(Udp(socket, visit, None, None, p2p::Gate::Rendezvous, crate::p2p::gate::Budget::handed_off(), None), port, nick, search.capacity(), own.octets())?,
     };
     host.profile = Profile::Eden;
     for (seat, room) in search.kept() { host.reserve(seat, room.octets()); }
@@ -688,7 +705,7 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
             let standby = standby_of(client);
             let next = standby.as_deref().map_or(Ok("no_standby"), StandbyHost::follow).and_then(|cause| {
                 event(&format!("p2p succession return=new_connection cause={cause}"));
-                Client::returning(Udp(socket, visit, None, None, gate, crate::p2p::gate::Budget::handed_off()), peer, nick, own)
+                Client::returning(Udp(socket, visit, None, None, gate, crate::p2p::gate::Budget::handed_off(), None), peer, nick, own)
             });
             // Only now: see `StandbyHost::follow`.
             drop(standby);
@@ -984,7 +1001,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             // is the only reader, and it hears only that host.
             let (socket, visit) = (search.socket(), search.visit());
             *attempt = None;
-            let p2p::Connected { peer, mut seat } = *done;
+            let p2p::Connected { peer, mut seat, tunnel } = *done;
             let Some((report, local)) = p2p::local_report(&mut seat, &socket) else {
                 crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
                 room_error("p2p_socket"); local_scene::clear();
@@ -994,10 +1011,17 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             let (control, linked) = (seat.take_member_control(), socket.clone());
             match session {
                 Some(_) => (),
-                None => match Client::by_code_with_report(Udp(socket, visit, None, None, p2p::Gate::host(peer), crate::p2p::gate::Budget::handed_off()), peer, nick, Box::new(move |challenge, join| seat.attach_proof(challenge, join)), report) {
+                None => match {
+                    // 0.3.2 admission: through a carrier, ENet offers the tunnel's size before CONNECT.
+                    let tunneled = tunnel.is_some();
+                    let udp = Udp(socket, visit, None, None, p2p::Gate::host(peer), crate::p2p::gate::Budget::handed_off(), tunnel);
+                    let prove: crate::client::Prove = Box::new(move |challenge, join| seat.attach_proof(challenge, join));
+                    if tunneled { Client::by_code_tunneled(udp, peer, nick, prove, report) } else { Client::by_code_with_report(udp, peer, nick, prove, report) }
+                } {
                     Ok(mut guest) => {
                         guest.profile = Profile::Eden;
-                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer)); }
+                        let tunneled = guest.socket_mut().6.is_some();
+                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer, tunneled)); }
                         *session = Some(Session::Guest(guest, peer));
                     }
                     Err(reason) => {
@@ -1091,7 +1115,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
                 // room transport before proving the code: the gate passes no address until
                 // the adapter holds a seat for it.
                 let room: Result<_, &'static str> = (|| {
-                    let socket = Udp(search.socket(), search.visit(), None, None, p2p::Gate::Rendezvous, Default::default());
+                    let socket = Udp(search.socket(), search.visit(), None, None, p2p::Gate::Rendezvous, Default::default(), None);
                     let port = socket.0.bound_address().map_or(0, |bound| bound.port());
                     let mut host = crate::server::Server::by_code(socket, port, nick, crate::model::RoomSeats::BY_CODE)?;
                     host.profile = Profile::Eden;
@@ -1344,6 +1368,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 }
                 Session::Guest(client,to)=>{
                     client.tick_room(normal_io, receive);
+                    // 0.3.2 admission: a room connection through a carrier tells the core of its Join once.
+                    if matches!(client.state, State::Joined(_)) {
+                        if let Some(tunnel) = client.socket_mut().6.as_deref_mut() { tunnel.joined(mode_provider::now_ms()); }
+                    }
                     let ending = match client.state { State::End(reason) => Some(reason), _ => None };
                     let permitted = local_scene::MODE.permits(Some(client.socket_mut().1));
                     // As for the host below: the next pass runs end_visit.
