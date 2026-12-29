@@ -270,7 +270,7 @@ fn long_names_are_cut_and_no_row_overflows() {
     // Control characters never reach a pane; a name is never longer than its buffer.
     assert_eq!(Name::new("a\nb\u{7}c").as_str(), "abc");
     assert!(Name::new(&"é".repeat(200)).as_str().len() <= NAME_BYTES);
-    assert!(format!("{:?}", Name::new("Secret")).find("Secret").is_none(), "a name is never printed");
+    assert!(!format!("{:?}", Name::new("Secret")).contains("Secret"), "a name is never printed");
     v.room_type = RoomType::YuzuRoom;
     v.region = "Auto (South America)";
     v.message = "";
