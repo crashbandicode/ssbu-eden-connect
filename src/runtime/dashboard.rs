@@ -205,8 +205,11 @@ unsafe fn lan_qr(status: *mut Pane, text: &str) {
 /// The panel status line's own geometry while a main-menu sign-in moves it: position, size,
 /// font size (f32 bits) and its two alignment bytes with the alignment bits.
 static PANEL_IDLE: [std::sync::atomic::AtomicU32; 7] = [const { std::sync::atomic::AtomicU32::new(0) }; 7];
-/// The user-data byte that marks the panel's status line as moved for a sign-in.
-const PANEL_MOVED: usize = 3;
+/// The status pane a sign-in moved and whose idle geometry `PANEL_IDLE` holds; 0 when none. Never the
+/// pane's user data: the game copies the layout's user data only up to its first NUL, so its other
+/// bytes are stale heap and read as "moved" on some starts (boot ssc032-text-sfB: x, width and font
+/// width restored to zero, the message line invisible).
+static MOVED_PANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The sign-in text's width per line at 17 x 24 inside the 580-unit box, in hundredths of an em.
 const SIGN_IN_EM: u32 = 3_400;
@@ -223,7 +226,7 @@ unsafe fn menu_qr(status: *mut Pane, text: &str, lines: usize) {
     let Some(backing) = qr_backing(status) else { return };
     let url = qr_url(text);
     let tb = &mut *status.cast::<TextBox>();
-    let moved = tb.user_data[PANEL_MOVED] != 0;
+    let moved = MOVED_PANE.load(Relaxed) == status as usize;
     let extra = lines.saturating_sub(2) as f32 * SIGN_IN_LINE;
     if url.is_some() && !moved {
         let saved = [tb.pos_x, tb.pos_y, tb.size_x, tb.size_y, tb.font_size_x, tb.font_size_y];
@@ -236,7 +239,7 @@ unsafe fn menu_qr(status: *mut Pane, text: &str, lines: usize) {
         tb.size_x = STATUS_SIZE.0;
         tb.font_size_x = 17.0;
         tb.font_size_y = 24.0;
-        tb.user_data[PANEL_MOVED] = 1;
+        MOVED_PANE.store(status as usize, Relaxed);
     } else if url.is_none() && moved {
         let [x, y, w, h, fx, fy] = std::array::from_fn(|i| f32::from_bits(PANEL_IDLE[i].load(Relaxed)));
         let packed = PANEL_IDLE[6].load(Relaxed);
@@ -244,7 +247,7 @@ unsafe fn menu_qr(status: *mut Pane, text: &str, lines: usize) {
         tb.base_position = packed as u8;
         tb.text_position = (packed >> 8) as u8;
         tb.bits = (tb.bits & !3) | ((packed >> 16) & 3) as u16;
-        tb.user_data[PANEL_MOVED] = 0;
+        MOVED_PANE.store(0, Relaxed);
         (*backing).pos_y = PANEL_QR.1;
         tb.flags |= 1 << 4;
         tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;

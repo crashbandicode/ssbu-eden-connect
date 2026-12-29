@@ -668,8 +668,6 @@ mod qr_tests {
         let at = at + FORM_STATUS_SIZE;
         row_picture(&mut buffer, at, b"eden_msg_bg", (ROW_X, STATUS_Y), (ROW_WIDTH, STATUS_SIZE.1));
         assert!(buffer[at + 36..at + 44].iter().all(|b| *b == 0), "picture user data");
-        let runtime = include_str!("runtime/dashboard.rs");
-        assert!(runtime.contains("const PANEL_MOVED: usize = 3;"), "the flag lies inside the cleared range");
     }
 
     /// Boot ssc032-text-sfB (Surface, aa5df7d), the failing view read from memory: the status pane had
