@@ -1211,6 +1211,36 @@ fn the_game_is_told_the_relay_address_only_inside_that_relay_visit() {
 }
 
 #[test]
+fn the_disconnect_notice_on_a_private_service_needs_a_battle_cut_in_this_start() {
+    const NOTICE: u32 = -993i32 as u32;
+    let leaves = game_view::Leaves::new();
+    // Nintendo (no relay visit): never touched, cut or not.
+    assert!(!leaves.drop_notice(NOTICE, 6, 0x16823c4));
+    leaves.arm(true);
+    // A private visit with no battle cut in this start: the notice from state 14 goes.
+    assert!(leaves.drop_notice(NOTICE, 6, 0x16823c4));
+    // Not the notice: other codes, types and places stay.
+    assert!(!leaves.drop_notice(-992i32 as u32, 0, 0x1682374));
+    assert!(!leaves.drop_notice(NOTICE, 1, 0x16823c4));
+    assert!(!leaves.drop_notice(NOTICE, 6, 0x16cd3e4));
+    // A search error before any battle is no cut.
+    leaves.note(LeaveSource::Queue, NOTICE, 0, 0x1682e10);
+    assert!(leaves.drop_notice(NOTICE, 6, 0x16823c4));
+    // A battle drop (-989 at .16cfc44, recorded at the 16:44Z and 17:46Z cuts) keeps the notice for the rest of
+    // this start, after a service switch (disarm, arm) and after a second battle.
+    leaves.note(LeaveSource::Queue, -989i32 as u32, 0, 0x16cfc44);
+    assert!(!leaves.drop_notice(NOTICE, 6, 0x16823c4));
+    leaves.arm(false);
+    leaves.arm(true);
+    assert!(!leaves.drop_notice(NOTICE, 6, 0x16823c4));
+    // During Nintendo a drop is not noted (the existing rule), so it does not count.
+    let nintendo = game_view::Leaves::new();
+    nintendo.note(LeaveSource::Queue, -989i32 as u32, 0, 0x16cfc44);
+    nintendo.arm(true);
+    assert!(nintendo.drop_notice(NOTICE, 6, 0x16823c4));
+}
+
+#[test]
 fn a_leave_reason_is_written_once_with_its_code_place_and_phase() {
     let leaves = game_view::Leaves::new();
     let mut shown = game_view::Shown::default();
