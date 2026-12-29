@@ -307,9 +307,6 @@ uint32_t eden_room_m2_open_addresses(eden_room_m2_control*, const uint8_t*, size
     eden_room_m2_roster_addresses*);
 size_t eden_room_m2_seal_intro(eden_room_m2_control*, const eden_room_m2_intro_info*,
     const uint8_t secret[32], uint8_t*, size_t);
-/* On a routing-capable admitted control, issue the usual introduction to a
-   member and return the chair's local pair. The ordinary proof exchange and
-   budgets apply. The member opens it with eden_room_m2_open_intro. */
 uint32_t eden_room_m2_open_intro(eden_room_m2_control*, const uint8_t*, size_t, uint64_t now_ms,
     const uint8_t challenge[16], eden_room_m2_intro_info*, eden_room_m2_pair**);
 void eden_room_m2_pair_stop(eden_room_m2_pair*);

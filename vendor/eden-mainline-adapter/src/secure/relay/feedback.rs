@@ -18,6 +18,7 @@ const RELEASE_BURST: usize = 6;
 // Each path's RTT sum represents a round trip over two legs. A one-frame
 // one-way allowance is 33 ms on the round-trip totals.
 const EXTRA_RELAY_RTT_MS: u32 = 33;
+const ROUTE_ROW_LIFETIME_MS: u64 = 2 * MIN_INTERVAL_MS;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -111,6 +112,10 @@ impl RelayLegSample {
         self.loss_basis_points != UNKNOWN_LOSS && self.loss_basis_points > LOSS_CEILING_BASIS_POINTS
     }
 
+    /// Known limit: the receiver's ACK delay is its own report and the
+    /// detoured stream has no end-to-end timing to check it against, so an
+    /// admitted member that misreports can make up to two pairs' links
+    /// slower; it can never read or redirect them.
     pub(in crate::secure) fn cost(self, receiver_delay_ms: u16) -> Option<u32> {
         if receiver_delay_ms > MAX_ACK_DELAY_MS || self.srtt_ms == 0 {
             return None;
@@ -449,8 +454,11 @@ impl AllocationPool {
         (row.revision == self.consent.revision).then_some((stamp, row))
     }
 
+    /// A row stays valid for two report slots, so a report that arrives a
+    /// little after its slot does not leave a gap. A decision still needs
+    /// advancing stamps: an old row never qualifies a switch by itself.
     pub(super) fn sampled_route_row(&self, index: usize, now: u64) -> Option<(u64, RouteReportV2)> {
-        self.route_row_within(index, now, MIN_INTERVAL_MS)
+        self.route_row_within(index, now, ROUTE_ROW_LIFETIME_MS)
     }
 
     pub(super) fn route_row_within(&self, index: usize, now: u64, window: u64) -> Option<(u64, RouteReportV2)> {
@@ -502,10 +510,17 @@ impl AllocationPool {
                 .unwrap_or(row);
             // This read uses the same effective row allocation would promote.
             (now >= received && row.revision == self.consent.revision
-                && row.spare != 0 && row.rtt[left] != 0 && row.rtt[right] != 0).then_some(row)
+                && row.spare != 0 && row.rtt[left] != 0 && row.rtt[right] != 0)
+                .then_some((row.rtt[left], row.rtt[right], row.spare))
+        }).or_else(|| {
+            // A routing-capable volunteer sends only the extended row. Its
+            // round trips rank it, and bound it, as an old row would.
+            let (_, row) = self.current_route_row(relay, now)?;
+            let (first, second) = (row.legs[left].srtt_ms, row.legs[right].srtt_ms);
+            (row.spare != 0 && first != 0 && second != 0).then_some((first, second, row.spare))
         });
         match report {
-            Some(row) => (0, u32::from(row.rtt[left]) + u32::from(row.rtt[right]), Reverse(row.spare), member),
+            Some((first, second, spare)) => (0, u32::from(first) + u32::from(second), Reverse(spare), member),
             None => (1, 0, Reverse(0), member),
         }
     }
@@ -643,6 +658,54 @@ mod tests {
         (AllocationPool::new(roster, ROOM, 1, capacity).unwrap(), controls, active)
     }
 
+    fn synchronize(hub: &mut MemberControl, guest: &mut MemberControl, roster: Roster) {
+        let mut wire = [0; 256];
+        let size = hub.seal_roster(roster, &mut wire).unwrap();
+        assert_eq!(guest.open_roster(&wire[..size]), Some(roster));
+    }
+
+    fn permit(pool: &mut AllocationPool, controls: &mut Controls, allow: bool) {
+        let mut wire = [0; 64];
+        let size = controls.guest.seal_relay_intent(allow, &mut wire).unwrap();
+        assert_eq!(pool.record_intent(controls.hub.open_relay_intent(&wire[..size]).unwrap()), Some(true));
+    }
+
+    fn consent(pool: &AllocationPool, controls: &mut Controls) -> super::super::Consent {
+        let mut wire = [0; 64];
+        let size = controls.hub.seal_relay_consent(pool.consent(), &mut wire).unwrap();
+        controls.guest.open_relay_consent(&wire[..size]).unwrap()
+    }
+
+    fn rtt(a: u16, b: u16) -> [u16; 8] {
+        [0, a, b, 0, 0, 0, 0, 0]
+    }
+
+    fn sample(pool: &mut AllocationPool, controls: &mut Controls, a: u16, b: u16, spare: u16) {
+        let snapshot = consent(pool, controls);
+        let mut wire = [0; ROUTE_REPORT_BYTES];
+        assert_eq!(controls.guest.seal_route_report(snapshot, rtt(a, b), spare, 0, &mut wire), Some(wire.len()));
+        assert!(pool.accept_route_report(&mut controls.hub, &wire, 0));
+    }
+
+    fn routes() -> [RouteOption; 2] {
+        // These numbers are never used to rank the reported choice.
+        [RouteOption { relay: C, leg_rtt_ms: [1; 2], spare_bytes_per_second: u16::MAX },
+         RouteOption { relay: D, leg_rtt_ms: [0; 2], spare_bytes_per_second: 0 }]
+    }
+
+    fn entropy(out: &mut [u8]) -> io::Result<()> {
+        out.fill(7);
+        Ok(())
+    }
+
+    fn selected(pool: &mut AllocationPool, options: &[RouteOption], now: u64) -> MemberId {
+        let slot = pool.allocate_reported(ENDPOINTS, options, None, now, &mut entropy).unwrap();
+        let allocation = pool.allocations[usize::from(slot)].as_ref().unwrap();
+        let scope = allocation.scope;
+        assert!(pool.release(scope.serial));
+        scope.relay
+    }
+
     #[test]
     fn delay_normalized_route_reports_choose_a_proved_detour_after_three_windows() {
         use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
@@ -683,7 +746,102 @@ mod tests {
         stranded.proved[2] = 1 << 3;
         stranded.proved[3] = (1 << 1) | (1 << 2);
         assert_eq!(pool.relay_route_step(&stranded, current).unwrap().relay, C);
-        assert!(pool.relay_route_step(&stranded, current + MIN_INTERVAL_MS + 1).is_none());
+        // A report one slot late leaves no gap; two slots without one do.
+        assert_eq!(pool.relay_route_step(&stranded, current + MIN_INTERVAL_MS + 1).unwrap().relay, C);
+        assert!(pool.relay_route_step(&stranded, current + ROUTE_ROW_LIFETIME_MS + 1).is_none());
+    }
+
+    #[test]
+    fn a_member_whose_route_was_lost_is_not_asked_again_for_that_pair_within_the_bar() {
+        use super::super::RelayRouteEvidence;
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let now: u64 = 0;
+        let delay = [0, 12, 47, 18];
+        let path = [[0, 0, 0, 0], [0, 0, 90, 10], [0, 90, 0, 12], [0, 10, 12, 0]];
+        for (index, control) in controls.iter_mut().enumerate() {
+            let own = index + 1;
+            let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+            for (other, &rtt) in path[own].iter().enumerate() {
+                if rtt != 0 { legs[other].srtt_ms = rtt + delay[other]; }
+            }
+            let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+            assert_eq!(control.guest.seal_route_report_v2(
+                pool.consent(), legs, 2_048, delay[own], now, now, &mut wire,
+            ), Some(wire.len()));
+            assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+        }
+        // A and B have no direct route; both reach C.
+        let mut stranded = RelayRouteEvidence {
+            roster_generation: 4, capable: 0b1111, ..RelayRouteEvidence::default()
+        };
+        stranded.stranded[1] = 1 << 2;
+        stranded.stranded[2] = 1 << 1;
+        stranded.proved[1] = 1 << 3;
+        stranded.proved[2] = 1 << 3;
+        stranded.proved[3] = (1 << 1) | (1 << 2);
+        let decision = pool.relay_route_step(&stranded, now).unwrap();
+        assert_eq!(decision.relay, C);
+        let slot = pool.allocate_room_route(&stranded, decision, now, &mut entropy).unwrap();
+        let serial = pool.allocation_serial(slot).unwrap();
+
+        let mut carried = stranded;
+        carried.stranded = [0; MAX_ROOM_MEMBERS];
+        carried.forwarding[1] = 1 << 2;
+        carried.forwarding[2] = 1 << 1;
+        assert_eq!(pool.relay_route_step(&carried, now + 100), None);
+
+        // The route is lost: the grant goes and the pair is on the hub again.
+        assert!(pool.release(serial));
+        assert_eq!(pool.relay_route_step(&stranded, now + 400), None, "C is barred for this pair");
+        assert_eq!(pool.relay_route_step(&stranded, now + 3_000), None);
+    }
+
+    #[test]
+    fn a_lossy_detour_returns_after_three_loss_reports_and_never_on_one_stale_report() {
+        use super::super::{RelayRouteEvidence, ROUTE_RETURN_DIRECT};
+        for fresh_loss_reports in [false, true] {
+            let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+            let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, &mut entropy).unwrap();
+            let serial = pool.allocation_serial(slot).unwrap();
+            let mut evidence = RelayRouteEvidence {
+                roster_generation: 4, capable: 0b0111, ..RelayRouteEvidence::default()
+            };
+            evidence.forwarding[1] = 1 << 2;
+            evidence.forwarding[2] = 1 << 1;
+            let mut returned = Vec::new();
+            for round in 0..3 {
+                let now = round * MIN_INTERVAL_MS;
+                if round == 0 || fresh_loss_reports {
+                    let mut chair_legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                    chair_legs[1] = RelayLegSample {
+                        srtt_ms: 15, loss_basis_points: 110, ..RelayLegSample::default()
+                    };
+                    chair_legs[2].srtt_ms = 15;
+                    assert!(pool.observe_local_route_report(chair_legs, 2_048, 0, now, now));
+                }
+                // The direct path is healthy and reported in every slot.
+                for (reporter, remote) in [(0, 2), (1, 1)] {
+                    let control = &mut controls[reporter];
+                    let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+                    legs[remote].srtt_ms = 90;
+                    let mut sealed = [0; ROUTE_REPORT_V2_BYTES];
+                    assert_eq!(control.guest.seal_route_report_v2(
+                        pool.consent(), legs, 2_048, 0, now, now, &mut sealed,
+                    ), Some(sealed.len()));
+                    assert!(pool.accept_route_report_v2(&mut control.hub, &sealed, now));
+                }
+                returned.push(pool.relay_route_step(&evidence, now));
+            }
+            assert_eq!(returned[..2], [None, None]);
+            if fresh_loss_reports {
+                let decision = returned[2].unwrap();
+                assert_eq!((decision.action, decision.endpoints, decision.relay, decision.serial),
+                           (ROUTE_RETURN_DIRECT, ENDPOINTS, CHAIR, serial));
+            } else {
+                // One loss report, still valid at 4000 ms, is one sample.
+                assert_eq!(returned[2], None);
+            }
+        }
     }
 
     #[test]
@@ -909,6 +1067,33 @@ mod tests {
             assert!(pool.accept_route_report(&mut peer.hub, &report, 0));
         }
         assert_eq!(selected(&mut pool, &options, 60_000), D);
+    }
+
+    #[test]
+    fn a_routing_capable_volunteer_ranks_and_is_bounded_by_its_extended_row() {
+        let (mut pool, mut peers, _active) = fixture_with_routing(6, true);
+        permit(&mut pool, &mut peers[2], true);
+        permit(&mut pool, &mut peers[3], true);
+        assert_eq!(selected(&mut pool, &routes(), 0), C);
+        for (peer, first) in peers[2..4].iter_mut().zip([45, 20]) {
+            let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+            legs[1].srtt_ms = first;
+            legs[2].srtt_ms = 25;
+            let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+            assert_eq!(peer.guest.seal_route_report_v2(
+                pool.consent(), legs, 2_048, 0, 0, 0, &mut wire,
+            ), Some(wire.len()));
+            assert!(pool.accept_route_report_v2(&mut peer.hub, &wire, 0));
+        }
+        assert_eq!(selected(&mut pool, &routes(), 60_000), D);
+
+        // Hub round trips 6 + 6 + 33: D at 45 is exactly allowed, C at 70 is not.
+        let mut measured = RelayHubRtt { hub_rtt_ms: [6, 6], ..RelayHubRtt::default() };
+        let slot = pool.allocate_reported_with_hub_rtt(
+            ENDPOINTS, &routes(), None, 60_000, &mut measured, &mut entropy,
+        ).unwrap();
+        assert_eq!(pool.allocations[usize::from(slot)].as_ref().unwrap().scope.relay, D);
+        assert_eq!((measured.rejected_sum_ms, measured.selected_sum_ms), (70, 45));
     }
 
     #[test]

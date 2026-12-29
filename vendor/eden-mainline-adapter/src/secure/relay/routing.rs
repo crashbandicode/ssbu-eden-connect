@@ -7,6 +7,7 @@ const FORWARDING_COST_MS: u32 = 4;
 const DIRECT_RETURN_MS: u32 = 5;
 const QUALIFY_REPORTS: u8 = 3;
 const LATENCY_SWITCH_MS: u64 = 30_000;
+const RELAY_BAR_MS: u64 = crate::secure::timing::STEADY_WINDOW_MS;
 pub const ROUTE_REQUEST_DETOUR: u32 = 1;
 pub const ROUTE_RETURN_DIRECT: u32 = 2;
 
@@ -82,10 +83,19 @@ struct Qualification {
     latest_report: u64,
     qualifying_reports: u8,
     last_switch: Option<u64>,
+    /// Roster index plus one of the member carrying this pair's detour; zero for none.
+    carrier: u8,
+    /// This policy itself asked for the way back that is under way.
+    returning: bool,
+    /// By roster index: until when a member whose route for this pair was
+    /// lost may not carry the pair again. Other members stay eligible.
+    barred_until: [u64; MAX_ROOM_MEMBERS],
 }
 
 impl Qualification {
-    fn sample(&mut self, next: Option<MemberId>, latest_report: u64, now: u64) -> bool {
+    /// `starts_detour`: the choice begins another detour. Only that waits
+    /// for the latency interval; the way back to direct never does.
+    fn sample(&mut self, next: Option<MemberId>, latest_report: u64, now: u64, starts_detour: bool) -> bool {
         let Some(next) = next else {
             self.choice = None;
             self.qualifying_reports = 0;
@@ -95,18 +105,50 @@ impl Qualification {
             self.choice = Some(next);
             self.latest_report = latest_report;
             self.qualifying_reports = 1;
-        } else if latest_report > self.latest_report {
+        } else if latest_report >= self.latest_report.saturating_add(MIN_INTERVAL_MS) {
+            // The stamp is the oldest of several members' rows, which refresh at
+            // different moments. One report slot counts once, however many of
+            // those rows were replaced inside it.
             self.latest_report = latest_report;
             self.qualifying_reports = (self.qualifying_reports + 1).min(QUALIFY_REPORTS);
         }
         self.qualifying_reports == QUALIFY_REPORTS
-            && self.last_switch.is_none_or(|last| now.saturating_sub(last) >= LATENCY_SWITCH_MS)
+            && (!starts_detour
+                || self.last_switch.is_none_or(|last| now.saturating_sub(last) >= LATENCY_SWITCH_MS))
     }
 
     fn switched(&mut self, now: u64) {
         self.choice = None;
         self.qualifying_reports = 0;
         self.last_switch = Some(now);
+    }
+
+    /// The pair's stream began to travel through `carrier` (a roster index).
+    fn started(&mut self, carrier: Option<usize>, now: u64) {
+        self.carrier = carrier.map_or(0, |index| index as u8 + 1);
+        self.returning = false;
+        self.switched(now);
+    }
+
+    /// The pair's stream left its detour. When this policy did not ask for
+    /// that, the route was lost: its member is barred for this pair. A lost
+    /// route does not restart the latency interval, so the pair may take
+    /// another member meanwhile.
+    fn ended(&mut self, now: u64) {
+        let carrier = std::mem::take(&mut self.carrier);
+        if std::mem::take(&mut self.returning) {
+            self.switched(now);
+            return;
+        }
+        if let Some(until) = self.barred_until.get_mut(usize::from(carrier).wrapping_sub(1)) {
+            *until = now.saturating_add(RELAY_BAR_MS);
+        }
+        self.choice = None;
+        self.qualifying_reports = 0;
+    }
+
+    fn barred(&self, relay: usize, now: u64) -> bool {
+        self.barred_until.get(relay).is_some_and(|&until| now < until)
     }
 }
 
@@ -198,9 +240,14 @@ impl AllocationPool {
             state.forwarding[left] & (1 << right) != 0
         });
         if previous != on_relay {
+            let carrier = active.and_then(|(relay, _)| self.roster.members().binary_search(&relay).ok());
             let state = self.routing.get_or_insert_with(|| Box::new(RoutePolicy::default()));
             state.forwarding[left] ^= 1 << right;
-            state.pairs[pair].switched(now);
+            if on_relay {
+                state.pairs[pair].started(carrier, now);
+            } else {
+                state.pairs[pair].ended(now);
+            }
         }
         if let Some((relay, serial)) = active.filter(|_| direct && on_relay) {
             let index = self.roster.members().binary_search(&relay).ok()?;
@@ -223,12 +270,18 @@ impl AllocationPool {
         let proposed = sample.and_then(|(direct_cost, direct_stamp)| {
             if let Some((id, serial)) = active.filter(|_| on_relay) {
                 let index = self.roster.members().binary_search(&id).ok()?;
-                let relay_loss = self.detour_high_loss(left, right, index, now);
+                let relay_loss = self.detour_loss_stamp(left, right, index, now);
                 let faster = self.detour_cost(left, right, index, now).and_then(|relay| {
                     direct_is_comparable(direct_cost, relay.sum).then_some(relay.stamp)
                 });
                 (!direct_loss).then_some(())?;
-                let stamp = if relay_loss { direct_stamp } else { direct_stamp.min(faster?) };
+                // Each reason is qualified by the rows that give it. A loss
+                // counts again only when a row reporting it has advanced, so
+                // one loss report beside fresh direct reports is one sample.
+                let stamp = match relay_loss {
+                    Some(loss_stamp) => direct_stamp.min(loss_stamp),
+                    None => direct_stamp.min(faster?),
+                };
                 Some((RelayRouteDecision { action: ROUTE_RETURN_DIRECT, endpoints, relay: id, serial }, stamp))
             } else {
                 let best = next_route?;
@@ -244,7 +297,14 @@ impl AllocationPool {
         } else {
             decision.relay
         });
-        state.pairs[pair].sample(next, stamp, now).then_some(choice).flatten()
+        let starts_detour = choice.is_some_and(|decision| decision.action == ROUTE_REQUEST_DETOUR);
+        let pair_state = &mut state.pairs[pair];
+        let decided = pair_state.sample(next, stamp, now, starts_detour).then_some(choice).flatten();
+        if decided.is_some_and(|decision| decision.action == ROUTE_RETURN_DIRECT) {
+            // The end of this detour is then no route loss.
+            pair_state.returning = true;
+        }
+        decided
     }
 
     fn mutually_reported(&self, left: usize, right: usize, now: u64) -> bool {
@@ -262,18 +322,32 @@ impl AllocationPool {
     }
 
     fn leg_high_loss(&self, left: usize, right: usize, now: u64) -> bool {
+        self.leg_loss_stamp(left, right, now).is_some()
+    }
+
+    /// The stamp of the newest valid row that reports high loss on this leg.
+    fn leg_loss_stamp(&self, left: usize, right: usize, now: u64) -> Option<u64> {
         // Receiver row, indexed by the remote sender. Unknown is neutral.
-        self.sampled_route_row(left, now).is_some_and(|(_, row)| row.legs[right].high_loss())
-            || self.sampled_route_row(right, now).is_some_and(|(_, row)| row.legs[left].high_loss())
+        let reported = |receiver: usize, sender: usize| {
+            self.sampled_route_row(receiver, now)
+                .and_then(|(stamp, row)| row.legs[sender].high_loss().then_some(stamp))
+        };
+        reported(left, right).max(reported(right, left))
     }
 
     fn detour_high_loss(&self, left: usize, right: usize, index: usize, now: u64) -> bool {
+        self.detour_loss_stamp(left, right, index, now).is_some()
+    }
+
+    /// The stamp of the newest valid row that reports high loss on a leg of
+    /// the detour through `index`.
+    fn detour_loss_stamp(&self, left: usize, right: usize, index: usize, now: u64) -> Option<u64> {
         if self.roster.members()[index] == self.roster.coordinator() {
-            return self.sampled_route_row(index, now).is_some_and(|(_, row)| {
-                row.legs[left].high_loss() || row.legs[right].high_loss()
+            return self.sampled_route_row(index, now).and_then(|(stamp, row)| {
+                (row.legs[left].high_loss() || row.legs[right].high_loss()).then_some(stamp)
             });
         }
-        self.leg_high_loss(left, index, now) || self.leg_high_loss(right, index, now)
+        self.leg_loss_stamp(left, index, now).max(self.leg_loss_stamp(right, index, now))
     }
 
     fn detour_cost(&self, left: usize, right: usize, index: usize, now: u64) -> Option<RankedDetour> {
@@ -298,8 +372,10 @@ impl AllocationPool {
         &self, evidence: &RelayRouteEvidence, left: usize, right: usize, now: u64, on_hub: bool,
     ) -> Option<RankedDetour> {
         use std::cmp::Reverse;
+        let pair = pair_index(left, right);
         self.roster.members().iter().enumerate().filter_map(|(relay, id)| {
             if relay == left || relay == right || !evidence.includes(relay)
+                || self.routing.as_ref().is_some_and(|state| state.pairs[pair].barred(relay, now))
                 || on_hub && *id == self.roster.coordinator()
                 || evidence.hub_fallback(left, relay) || evidence.hub_fallback(right, relay)
                 || on_hub && (!evidence.direct(left, relay) || !evidence.direct(right, relay))
@@ -336,14 +412,58 @@ mod tests {
         assert!(direct_is_comparable(34, 26));
         let relay = Some([3; 16]);
         let mut policy = Qualification::default();
-        assert!(!policy.sample(relay, 0, 0));
-        assert!(!policy.sample(relay, 0, 2_000));
-        assert!(!policy.sample(relay, 2_000, 2_000));
-        assert!(policy.sample(relay, 4_000, 4_000));
+        assert!(!policy.sample(relay, 0, 0, true));
+        assert!(!policy.sample(relay, 0, 2_000, true));
+        assert!(!policy.sample(relay, 2_000, 2_000, true));
+        assert!(policy.sample(relay, 4_000, 4_000, true));
         policy.switched(4_000);
-        assert!(!policy.sample(relay, 6_000, 6_000));
-        assert!(!policy.sample(relay, 8_000, 8_000));
-        assert!(!policy.sample(relay, 10_000, 10_000));
-        assert!(policy.sample(relay, 10_000, 34_000));
+        assert!(!policy.sample(relay, 6_000, 6_000, true));
+        assert!(!policy.sample(relay, 8_000, 8_000, true));
+        assert!(!policy.sample(relay, 10_000, 10_000, true));
+        assert!(policy.sample(relay, 10_000, 34_000, true));
+    }
+
+    #[test]
+    fn the_way_back_needs_three_reports_and_never_waits_for_the_latency_interval() {
+        let direct = Some([0; 16]);
+        let mut policy = Qualification::default();
+        policy.switched(10_000);
+        assert!(!policy.sample(direct, 12_000, 12_000, false));
+        assert!(!policy.sample(direct, 14_000, 14_000, false));
+        assert!(policy.sample(direct, 16_000, 16_000, false));
+        assert!(!policy.sample(direct, 16_000, 16_000, true), "another detour still waits");
+    }
+
+    #[test]
+    fn a_lost_route_bars_its_member_for_the_pair_and_a_requested_way_back_does_not() {
+        let mut policy = Qualification::default();
+        policy.started(Some(3), 1_000);
+        policy.ended(5_000);
+        assert!(policy.barred(3, 5_000) && policy.barred(3, 5_000 + RELAY_BAR_MS - 1));
+        assert!(!policy.barred(3, 5_000 + RELAY_BAR_MS));
+        assert!((0..MAX_ROOM_MEMBERS).all(|member| member == 3 || !policy.barred(member, 5_000)));
+        assert_eq!(policy.last_switch, Some(1_000), "a lost route does not restart the latency interval");
+
+        policy.started(Some(2), 6_000);
+        policy.returning = true;
+        policy.ended(9_000);
+        assert!(!policy.barred(2, 9_000));
+        assert_eq!(policy.last_switch, Some(9_000));
+        // Without a known carrier nothing is barred.
+        policy.started(None, 10_000);
+        policy.ended(11_000);
+        assert!((0..MAX_ROOM_MEMBERS).all(|member| member == 3 || !policy.barred(member, 11_000)));
+    }
+
+    #[test]
+    fn staggered_rows_inside_one_report_slot_count_as_one_report() {
+        let relay = Some([3; 16]);
+        let mut policy = Qualification::default();
+        // Three members' rows 700 ms apart: the oldest stamp moves three times in 2 s.
+        assert!(!policy.sample(relay, 0, 1_400, true));
+        assert!(!policy.sample(relay, 700, 2_000, true));
+        assert!(!policy.sample(relay, 1_400, 2_700, true));
+        assert!(!policy.sample(relay, 2_000, 3_400, true));
+        assert!(policy.sample(relay, 4_000, 5_400, true));
     }
 }
