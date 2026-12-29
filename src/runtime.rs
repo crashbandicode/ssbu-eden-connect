@@ -10,6 +10,8 @@ mod editor;
 mod menu_view;
 mod local_scene;
 mod room_status;
+/// The Bridge's take exports (take.rs, Ruling 1328).
+mod take_exports;
 pub(crate) mod https_probe;
 mod public_address;
 mod p2p;
@@ -1166,6 +1168,51 @@ fn volunteer_turn(state: &mut VolunteerState, session: &mut Option<Session>, sea
     if let Some(line) = worker.counts.line(logged) { event(&line); }
 }
 
+/// What the take exports may see of this worker's room (take.rs). Worker only.
+#[inline(never)]
+fn take_facts(session: &mut Option<Session>, attempt: &Option<Box<p2p::Attempt>>, forwarding: bool) -> crate::take::Facts {
+    use crate::take::Room;
+    let room = match session {
+        None if attempt.is_some() => Room::CodeSearch,
+        None => Room::None,
+        Some(Session::OfficialEntry { .. } | Session::AccountVisit { .. } | Session::Private(_)) => Room::Service,
+        Some(room) => match (room.by_code(), matches!(room, Session::Host(..))) {
+            (true, true) => Room::CodeHost,
+            (true, false) => Room::CodeGuest,
+            (false, _) => Room::Other,
+        },
+    };
+    crate::take::Facts { visit: local_scene::MODE.visit(), online: forwarding, room }
+}
+
+/// A take operation the Bridge posted, checked again against this pass's facts and handed to `dispatch` like the
+/// menu's Join and Leave. The code goes to dispatch only, is wiped after, and no line here holds it. Worker only.
+#[inline(never)]
+fn take_op(op: crate::take::Op, facts: &crate::take::Facts, dispatch: impl FnOnce(Command<'_>)) {
+    use crate::take::Op;
+    match op {
+        Op::Join(mut code) => {
+            match crate::take::gate_join(facts) {
+                Ok(()) => {
+                    event("take join");
+                    if let Ok(text) = std::str::from_utf8(&code) {
+                        dispatch(Command::CodeJoin(text));
+                    }
+                }
+                Err(result) => event(&format!("take join dropped cause={}", crate::take::token(result))),
+            }
+            crate::take::wipe(&mut code);
+        }
+        Op::Leave => match crate::take::gate_leave(facts) {
+            Ok(()) => {
+                event("take leave");
+                dispatch(Command::Leave);
+            }
+            Err(result) => event(&format!("take leave dropped cause={}", crate::take::token(result))),
+        },
+    }
+}
+
 fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<Box<p2p::Attempt>>, routing: &mut Routing) {
     // An occupied room by code already renews its invitation in the lobby. Create there
     // leaves its room, members and socket in place. Other rooms follow the usual Create path.
@@ -1407,6 +1454,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host,&mut attempt,&mut routing));
+        // Take exports (take.rs, Ruling 1328): what the Bridge's take verbs may see, then what they posted, through
+        // this worker's own dispatch.
+        let facts = take_facts(&mut session, &attempt, editor.forwarding());
+        crate::take::CONTEXT.publish(&facts);
+        if let Some(op) = crate::take::MAILBOX.take() {
+            take_op(op, &facts, |cmd| dispatch(cmd,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing));
+        }
         }
         // Refill only a socket already owned by ENet at the start of the pass.
         // A guest handing off below has already given the adapter this pass's reads.
