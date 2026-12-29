@@ -8,7 +8,7 @@ Watch: a Switch, two computers and a phone join one room by code, then fight.
 
 **[Download Smash Switch Connect 0.3.2](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.2)**
 
-New in 0.3.2: join a room through a player when you cannot reach its creator, a simpler menu, and a list to pick your online service.
+New in 0.3.2: join a room through another player or a volunteer when a direct join is blocked, a simpler menu, and a list to pick your online service.
 
 ## What you need
 
@@ -46,7 +46,7 @@ A room made by this plugin holds four players. You can also join a room made in 
 
 Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down.
 
-Cannot reach the room's creator? A player already in the room can let you in through their connection. [How it works](docs/ROOMS.md#if-you-cannot-reach-the-creator)
+Cannot reach the room's creator? Another player in the room or a volunteer can let you in through their connection. [How it works](docs/ROOMS.md#if-you-cannot-reach-the-creator)
 
 Each community online service keeps its own save. Your Nintendo save is not written.
 

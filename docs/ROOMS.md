@@ -30,12 +30,12 @@ Watch: the timer ends and a new code appears.
 
 ## If you cannot reach the creator
 
-A player already in the room passes your request on and carries your connection. You do nothing extra: type the code as usual. The creator still decides who gets in.
+Another player in the room, or a volunteer, passes your request on and carries your connection. You do nothing extra: type the code as usual. The creator still decides who gets in.
 
 | Good to know | Detail |
 | --- | --- |
-| Versions | The new player, the creator and the player in between all need 0.3.2. |
-| That player leaves | You see **Connection lost**. Join again. |
+| Versions | The new player, the creator and whoever is in between all need 0.3.2. |
+| Whoever carries you leaves | You see **Connection lost**. Join again. |
 | After an Eden creator hands the room over | Joining through a player is off until the room is made again. |
 
 *Clip follows*
