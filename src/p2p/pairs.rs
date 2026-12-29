@@ -1648,7 +1648,9 @@ impl Hub {
                 })
             }));
             Self::reach(&mut self.seats, coordinator, budget, entropy, send);
-            done.grants = u8::try_from(Self::relay_grants(&mut self.seats, coordinator, budget, entropy, send)).unwrap_or(u8::MAX);
+        }
+        if let Some(party) = self.participant.as_deref_mut().filter(|party| party.coordinator.is_some()) {
+            done.grants = u8::try_from(Self::relay_grants(&mut self.seats, party, budget, entropy, send)).unwrap_or(u8::MAX);
         }
         done
     }
@@ -1688,7 +1690,8 @@ impl Hub {
     /// scoped to. A grant is charged to the room's reliable allowance like every control and
     /// waits for the next pass when it does not fit. How many grants went out.
     #[inline(never)]
-    fn relay_grants(seats: &mut [Seat], coordinator: &mut consent::Coordinator, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
+    fn relay_grants(seats: &mut [Seat], party: &mut Participant, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
+        let Some(coordinator) = party.coordinator.as_deref_mut() else { return 0 };
         let consent = coordinator.pool().consent();
         let current = |seat: &Seat| !seat.retired && !seat.away && seat.consent == Some(consent);
         let (mut message, mut told) = (None::<Box<[u8]>>, 0);
@@ -1708,6 +1711,13 @@ impl Hub {
         // Selection first: a grant it drops that a member holds is released in the pool and
         // leaves a notice for all three of its members (the coordinator's own release).
         coordinator.select(&seated[..count], &rtt[..count], entropy);
+        // Ruling 1250 Goal A: a healthy return of a route the creator is an end of. Its own
+        // end drains from the receipt now; the other two are told like any return, below.
+        if let Some(receipt) = coordinator.take_own_return() {
+            party.own_return(&receipt);
+            if let Some(coordinator) = party.coordinator.as_deref_mut() { coordinator.own_returned(receipt); }
+        }
+        let Some(coordinator) = party.coordinator.as_deref_mut() else { return 0 };
         // Step S7: the releases the pool applied (a member's, told to the grant's other two;
         // the coordinator's, told to all three), sealed before any grant of this pass, so on
         // each ordered control a release comes before any newer grant. A notice that does not
@@ -1998,6 +2008,9 @@ struct Link {
     trace: AckTrace,
     /// Ruling 1002 C6: this link's game broadcast stream counts.
     stream: StreamTrace,
+    /// Ruling 1250 Goal A: a link between the creator and a guest. Its one candidate is the
+    /// room connection's own address, and no other source or destination is ever used.
+    room_only: bool,
 }
 
 /// The sequence of a pair frame this end sealed, from the core's clear-header view.
@@ -2006,7 +2019,14 @@ fn sequence_of(frame: &[u8]) -> u64 {
 }
 
 impl Link {
+    #[allow(clippy::too_many_arguments)]
+    fn new(member: Id, address: Option<Ipv4Addr>, session: PairSession, candidates: [Option<SocketAddrV4>; PAIR_CANDIDATES_MAX], local: Option<super::local_pair::Hint>, now: u64, proof_until: u64, room_only: bool) -> Self {
+        Self { member, address, session, chair_stream: None, chair_drain: None, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default(), room_only }
+    }
+
     fn permits(&self, to: SocketAddrV4, recovering: bool) -> bool {
+        // The core cannot know the room address: SSC holds a creator link to it (R1251).
+        if self.room_only { return self.candidates[0] == Some(to); }
         self.local.as_ref().is_none_or(|hint| hint.permits(to, recovering))
     }
 
@@ -3207,17 +3227,21 @@ impl Pairs {
             return Ok(());
         };
         let (identity, mut candidates, proof_until) = (introduction.identity(), *introduction.candidates(), introduction.until_ms());
-        let local = self.local.zip(candidates[1].take().filter(|candidate| Some(*candidate) != candidates[0]))
-            .map(|(interface, endpoint)| super::local_pair::Hint::new(interface, endpoint));
         let own = self.control.grant().member;
         let member = identity.members[usize::from(identity.members[0] == own)];
+        // Ruling 1250 Goal A: an introduction naming the creator carries no candidates; the
+        // link's only one is where the room connection reaches the creator, no local hint.
+        let room_only = self.roster.is_some_and(|roster| roster.coordinator() == member);
+        if room_only { candidates = [None; PAIR_CANDIDATES_MAX]; candidates[0] = self.host; }
+        let local = self.local.filter(|_| !room_only).zip(candidates[1].take().filter(|candidate| Some(*candidate) != candidates[0]))
+            .map(|(interface, endpoint)| super::local_pair::Hint::new(interface, endpoint));
         // The host introduces a pair once and the other guest has its end by now.
         let mut challenge = [0; 16];
         let Some(session) = entropy(&mut challenge).then(|| introduction.into_session(now, challenge)).flatten() else { return Err("link_setup") };
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, chair_stream: None, chair_drain: None, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default() });
+            self.links.push(Link::new(member, address, session, candidates, local, now, proof_until, room_only));
         }
         self.watch();
         Ok(())
@@ -4213,7 +4237,9 @@ impl Pairs {
         self.links.iter().any(|link| {
             let on_route = (link.direct && !link.ended) || self.control.room_routing()
                 && self.participant.as_deref().and_then(|party| party.carrying(&link.member)).is_some();
-            on_route && link.member != creator && roster.members().contains(&link.member)
+            // Ruling 1250 Goal A: a link to the creator exists only with creator links; it
+            // splits the broadcast like any other.
+            on_route && roster.members().contains(&link.member)
         }).then_some(roster)
     }
 
@@ -4240,7 +4266,7 @@ impl Pairs {
         };
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
-        let (me, creator) = (self.member(), roster.coordinator());
+        let me = self.member();
         // Ruling 1006 A2: a volunteer carries only outside a hand-over and a leave (the fence).
         let fenced = self.handing_over() || self.leaving;
         let Self { links, map, frame, packet, stream, participant: party, control, .. } = self;
@@ -4250,7 +4276,7 @@ impl Pairs {
             let (Some(address), Some(copy)) = (address_of(map, member), packet.get_mut(..wire.len())) else { return Some(false) };
             copy.copy_from_slice(wire);
             if !RoomAddressing::readdress(copy, address, false) { return Some(false); }
-            let Some(index) = links.iter().position(|link| link.member == *member && *member != creator) else {
+            let Some(index) = links.iter().position(|link| link.member == *member) else {
                 if !send(Path::Room, copy) { return Some(false); }
                 bump(&mut stream.counts.hub);
                 continue;
@@ -5010,7 +5036,7 @@ mod tests {
             };
             let done = self.hub.announce(&crate::reliable::Budget::default(), Some(self.generation), HOST, &mut |bytes| { fill(&mut seed, bytes); true }, &mut send);
             // Ruling 1250 Goal A: the creator's own introductions follow on the same pass.
-            self.hub.own_introductions(self.now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut send);
+            self.hub.own_introductions(self.now, HOST, &mut |bytes| { fill(&mut seed, bytes); true }, &mut send);
             (self.seed, self.mute) = (seed, mute);
             self.retired.extend(retired);
             for (to, message) in messages {

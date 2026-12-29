@@ -14,7 +14,7 @@ use std::net::SocketAddrV4;
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster},
     pair_session::PairSession,
-    relay::{Consent, EndpointPath, FrameClass, ReleaseKey, ReturnNotice, Standby, MAX_FRAME, RELAY_RELEASE_BYTES},
+    relay::{Consent, EndpointPath, FrameClass, ReleaseKey, ReleaseReceipt, ReturnNotice, Standby, MAX_FRAME, RELAY_RELEASE_BYTES},
     wire_view,
 };
 
@@ -130,6 +130,22 @@ impl ParticipantCarrier {
         let taken = self.path.as_deref_mut().is_some_and(|path| path.begin_return_drain(notice));
         if taken { self.drain_until = Some(notice.deadline_ms()); }
         taken
+    }
+
+    /// Ruling 1250 Goal A: the creator's own end of a room route, opened from its own pool.
+    pub(crate) fn own(member: &Id, path: EndpointPath) -> Self {
+        let mut carrier = Self::default();
+        carrier.hold(member, path);
+        carrier
+    }
+
+    /// A healthy return of the creator's own route: the creator applies its end locally from
+    /// the return receipt (it is told no notice). Whether this route took it.
+    pub(crate) fn begin_own_return_drain(&mut self, receipt: &ReleaseReceipt) -> bool {
+        if self.release_only || self.drain_until.is_some() { return false; }
+        let Some(until) = self.path.as_deref_mut().and_then(|path| path.begin_own_return_drain(receipt)) else { return false };
+        self.drain_until = Some(until);
+        true
     }
 
     /// Receiving only, until the drain's deadline.

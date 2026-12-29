@@ -308,6 +308,22 @@ impl Participant {
         slot
     }
 
+    /// Ruling 1250 Goal A: the creator's own end of a room route with `member`, opened from
+    /// its own pool, into the pair's current slot. Whether a slot took it.
+    pub(crate) fn own_grant(&mut self, member: &Id, path: relay::EndpointPath) -> bool {
+        let Some(slot) = self.grant_slot(member, true) else { return false };
+        self.carriers[slot] = Some(Box::new(ParticipantCarrier::own(member, path)));
+        true
+    }
+
+    /// Ruling 1250 Goal A: a healthy return of the creator's own route, applied from the
+    /// pool's receipt. The route's slot, if one took it; counted like a return told.
+    pub(crate) fn own_return(&mut self, receipt: &relay::ReleaseReceipt) -> Option<usize> {
+        let slot = current_slots().find(|&slot| self.carriers[slot].as_deref_mut().is_some_and(|carrier| carrier.begin_own_return_drain(receipt)));
+        self.released = self.released.saturating_add(u32::from(slot.is_some()));
+        slot
+    }
+
     /// A current route carries gameplay once it proves both ways; never one that drains.
     pub(crate) fn carrying(&self, member: &Id) -> Option<usize> {
         current_slots().find(|&slot| {

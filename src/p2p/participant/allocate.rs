@@ -57,7 +57,7 @@ use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_GRANT_BYTES},
     pair_session::{PairSession, PAIR_OVERHEAD},
     reachability::{Collection, Reports, CONTEXT_BYTES, REPORT_BYTES},
-    relay::{Consent, RelayHubRtt, RelayLegSample, RelayRouteEvidence, RelayStreamSample, ReleaseReceipt, RouteOption,
+    relay::{Consent, EndpointPath, RelayHubRtt, RelayLegSample, RelayRouteEvidence, RelayStreamSample, ReleaseReceipt, RouteOption,
         RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, ROUTE_REPORT_V2_BYTES, ROUTE_REQUEST_DETOUR, ROUTE_RETURN_DIRECT,
         UNKNOWN_ACK_DELAY_MS},
     wire_view::{self, FrameView, MemberKind, PairKind},
@@ -223,6 +223,13 @@ pub(crate) struct Granted {
 
 pub(crate) const RELAY_BIT: u8 = 0b100;
 
+/// The members of `granted` the coordinator tells by notice: all three but the coordinator
+/// itself, whether it carries (the chair) or is an endpoint (Ruling 1250 Goal A).
+fn recipients(granted: &Granted, coordinator: Id) -> u8 {
+    let ends = granted.endpoints.iter().filter(|id| **id == coordinator).count();
+    3 - u8::from(ends != 0 || granted.relay == Some(coordinator))
+}
+
 /// The spare figure of the chair's own route row. The core takes a row only up to its
 /// forward limit (16 KiB/s): a member's sealed row is clamped to it by the core, the
 /// chair's local row is not, and one above it is dropped whole.
@@ -306,6 +313,9 @@ pub(crate) struct Routes {
     pub(crate) rtt_sums: (u32, u32),
     /// The sums last written to the log (Ruling 1011 C3).
     rtt_shown: (u32, u32),
+    /// Ruling 1250 Goal A: the receipt of a healthy return of a route the creator is an end
+    /// of, until the hub applied its own end; its notice goes to the other two after that.
+    own_return: Option<ReleaseReceipt>,
 }
 
 /// The open reachability collection (Ruling 814): the core's reports for it, and which
@@ -323,7 +333,7 @@ impl Routes {
         Self {
             evidence: Evidence::default(), capable: 0, fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
             reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, opened: None, asking: None, collections: 0, asked: 0, reached: 0,
-            released: 0, unreleased: 0, notices: [None, None, None], untold: 0, hub_rtt: [([0; 16], 0); MEMBERS], rtt_refused: 0, rtt_sums: (0, 0), rtt_shown: (0, 0),
+            released: 0, unreleased: 0, notices: [None, None, None], untold: 0, hub_rtt: [([0; 16], 0); MEMBERS], rtt_refused: 0, rtt_sums: (0, 0), rtt_shown: (0, 0), own_return: None,
         }
     }
 
@@ -377,8 +387,9 @@ impl consent::Coordinator {
         let removed = before.iter().position(|entry| entry.is_some_and(|grant| {
             self.pool.allocation_serial(grant.slot) != Some(grant.serial)
         }));
+        // The creator applies its own end locally (Ruling 1250 Goal A): one notice fewer.
         let chair = removed.and_then(|at| self.routes.granted[at].take())
-            .is_some_and(|grant| grant.relay == Some(self.roster.coordinator()));
+            .is_some_and(|grant| recipients(&grant, self.roster.coordinator()) < 3);
         match self.routes.notices.iter_mut().find(|place| place.is_none()) {
             Some(place) => *place = Some((receipt, if chair { 1 } else { 2 })),
             None => self.routes.untold = self.routes.untold.saturating_add(1),
@@ -628,7 +639,8 @@ impl consent::Coordinator {
             let held = if granted.room_route {
                 granted.relay.is_some_and(|relay| relay == roster.coordinator() || seated.contains(&relay))
             } else { legs };
-            if live && held && granted.endpoints.iter().all(|id| seated.contains(id)) { continue; }
+            // Ruling 1250 Goal A: the creator is an endpoint of its own pairs.
+            if live && held && granted.endpoints.iter().all(|id| seated.contains(id) || *id == roster.coordinator()) { continue; }
             if live && granted.told != 0 {
                 // A grant a member holds: the issuing pool's own release, and the core's
                 // notice to each of its three members, told in control order before any
@@ -637,7 +649,7 @@ impl consent::Coordinator {
                 let Some(place) = self.routes.notices.iter().position(Option::is_none) else { continue };
                 let (room, term, generation) = granted.issued;
                 if let Some(receipt) = self.pool.release_with_notice(room, term, generation, granted.serial) {
-                    self.routes.notices[place] = Some((receipt, if granted.relay == Some(roster.coordinator()) { 2 } else { 3 }));
+                    self.routes.notices[place] = Some((receipt, recipients(&granted, roster.coordinator())));
                     self.routes.released = self.routes.released.saturating_add(1);
                 }
             } else if live {
@@ -722,12 +734,16 @@ impl consent::Coordinator {
             })) else { return 0; };
             let Some(notice) = self.routes.notices.iter_mut().find(|notice| notice.is_none()) else { return 0; };
             let grant = self.routes.granted[at].expect("selected live grant");
+            // One creator return at a time: the hub applies its own end before the next.
+            let own = grant.endpoints.contains(&roster.coordinator());
+            if own && self.routes.own_return.is_some() { return 0; }
             let (room, term, generation) = grant.issued;
             // Ruling 1250 Goal B: a qualified healthy return keeps the scope draining in its
             // slot (EDMI 21 to its members); any other return releases at once (EDMI 16). The
             // same clock sample as the decision.
             if let Some(released) = self.pool.return_room_route(room, term, generation, grant.serial, now) {
-                *notice = Some((released, if decision.relay == roster.coordinator() { 2 } else { 3 }));
+                // The creator's own end drains from this receipt first (`take_own_return`).
+                if own { self.routes.own_return = Some(released); } else { *notice = Some((released, recipients(&grant, roster.coordinator()))); }
                 self.routes.released = self.routes.released.saturating_add(1);
                 self.routes.granted[at] = None;
             }
@@ -800,6 +816,83 @@ impl consent::Coordinator {
     pub(crate) fn hub_rtt_kept(&mut self) -> Option<(u32, u32)> {
         let sums = self.routes.rtt_sums;
         (sums != (0, 0) && sums != self.routes.rtt_shown).then(|| { self.routes.rtt_shown = sums; sums })
+    }
+
+    /// The roster this pool is for.
+    pub(crate) fn roster(&self) -> Roster { self.roster }
+
+    /// Ruling 1250 Goal A: the far end of allocation `at` when the creator is one of its
+    /// endpoints and has not opened its own end yet.
+    pub(crate) fn own_untold(&self, at: usize) -> Option<Id> {
+        let granted = self.routes.granted.get(at).copied().flatten().filter(|granted| granted.room_route)?;
+        let end = granted.endpoints.iter().position(|id| *id == self.roster.coordinator())?;
+        (granted.told & (1 << end) == 0).then_some(granted.endpoints[1 - end])
+    }
+
+    /// The creator opens its own end of allocation `at` from material it owns, on the pair
+    /// session it shares with the far end. Its endpoint bit is told on success.
+    pub(crate) fn open_own(&mut self, at: usize, pair: &mut PairSession, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> Option<EndpointPath> {
+        let granted = self.routes.granted.get_mut(at)?.as_mut()?;
+        let end = granted.endpoints.iter().position(|id| *id == self.roster.coordinator())?;
+        if self.pool.allocation_serial(granted.slot) != Some(granted.serial) { return None; }
+        let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
+        let path = self.pool.own_endpoint_path(granted.slot, pair, now, &mut fill)?;
+        granted.told |= 1 << end;
+        Some(path)
+    }
+
+    /// Whether the pool still holds a room route between the creator and `far`.
+    pub(crate) fn own_live(&self, far: &Id) -> bool {
+        let creator = self.roster.coordinator();
+        self.routes.granted.iter().flatten().any(|granted| granted.room_route && granted.endpoints.contains(&creator) && granted.endpoints.contains(far))
+    }
+
+    /// The creator's own end of its route with `far` failed (`failed`: its carrier, barred
+    /// for the pair) or is let go: the pool releases it and the other two are told. Whether
+    /// a release was applied; with every notice place taken it waits for the next pass.
+    pub(crate) fn release_own(&mut self, far: &Id, failed: bool) -> bool {
+        let creator = self.roster.coordinator();
+        let Some(at) = self.routes.granted.iter().position(|entry| entry.is_some_and(|granted| {
+            granted.room_route && granted.endpoints.contains(&creator) && granted.endpoints.contains(far)
+        })) else { return false };
+        let Some(place) = self.routes.notices.iter().position(Option::is_none) else { return false };
+        let Some(granted) = self.routes.granted[at].take() else { return false };
+        let now = self.routes.now();
+        if let Some(receipt) = self.pool.release_own(granted.serial, failed, now) {
+            self.routes.notices[place] = Some((receipt, 2));
+            self.routes.released = self.routes.released.saturating_add(1);
+        }
+        true
+    }
+
+    /// A healthy return of a creator route, for the hub to apply its own end first.
+    pub(crate) fn take_own_return(&mut self) -> Option<ReleaseReceipt> { self.routes.own_return.take() }
+
+    /// After the hub applied its own end: the return's notice for the other two members.
+    pub(crate) fn own_returned(&mut self, receipt: ReleaseReceipt) {
+        match self.routes.notices.iter_mut().find(|place| place.is_none()) {
+            Some(place) => *place = Some((receipt, 2)),
+            None => self.routes.untold = self.routes.untold.saturating_add(1),
+        }
+    }
+
+    /// The creator's own pair samples for its endpoint links (not the chair's carrier row).
+    pub(crate) fn creator_pairs(&mut self, pairs: &mut dyn Iterator<Item = (Id, RelayStreamSample)>) -> bool {
+        let mut legs = [RelayLegSample::default(); MEMBERS];
+        let (mut ack_sum, mut count, mut any) = (0u32, 0u32, false);
+        for (id, sample) in pairs {
+            let Ok(at) = self.roster.members().binary_search(&id) else { continue };
+            legs[at] = sample.leg;
+            any = true;
+            if sample.mean_ack_delay_ms != UNKNOWN_ACK_DELAY_MS {
+                ack_sum += u32::from(sample.mean_ack_delay_ms);
+                count += 1;
+            }
+        }
+        if !any { return false; }
+        let delay = ack_sum.checked_div(count).map_or(UNKNOWN_ACK_DELAY_MS, |ms| ms as u16);
+        let now = self.routes.now();
+        self.pool.observe_creator_pair_report(legs, delay, now, now)
     }
 }
 
