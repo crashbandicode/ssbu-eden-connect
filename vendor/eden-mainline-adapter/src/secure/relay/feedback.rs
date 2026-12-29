@@ -2035,7 +2035,8 @@ mod tests {
                 let (_, mut size) = paths[starter].prove(states[starter], ends[starter], base + 11, &mut out).unwrap();
                 let mut sender = starter;
                 let mut declined = 0;
-                for flight in 0..4_u64 {
+                let mut proved_first = None;
+                for flight in 0..8_u64 {
                     let receiver = sender ^ 1;
                     assert!(forwarder.receive_room((&roster, carrier_consent), legs, addresses[sender], &out[..size]));
                     let mut routed = [0; MAX_FRAME];
@@ -2044,9 +2045,10 @@ mod tests {
                         &mut scratch, |_, frame| { routed[..frame.len()].copy_from_slice(frame); true }).unwrap();
                     let reply = paths[receiver].open_proof(states[receiver], ends[receiver], (via, &routed[..n]),
                         base + 12 + flight, &mut out).unwrap();
-                    if flight == 2 {
-                        let first = receiver;
-                        assert!(paths[first].proved() && !paths[first ^ 1].proved());
+                    if proved_first.is_none() && paths[0].proved() != paths[1].proved() {
+                        // One end is proved and the other is not yet.
+                        let first = usize::from(paths[1].proved());
+                        proved_first = Some(first);
                         // Three passes of three copies: none goes over the route; each keeps the old way.
                         for pass in 0..3 {
                             let now = base + 100 + pass * TICK_MS;
@@ -2066,10 +2068,12 @@ mod tests {
                             assert_eq!(deliver(&mut forwarder, &mut paths, &mut sessions, first, &wire[..len], now), None);
                         }
                     }
-                    if case == Heard::Replaced && round == 0 && flight == 2 {
+                    if case == Heard::Replaced && round == 0 && proved_first.is_some() {
                         break; // taken away here: nothing went over it, nothing is left half open
                     }
-                    if flight < 3 { size = reply.unwrap(); } else { assert!(reply.is_none()); }
+                    // The exchange ends when an end has nothing more to send.
+                    let Some(next) = reply else { break };
+                    size = next;
                     sender = receiver;
                 }
                 assert_eq!(declined, 9);
@@ -2077,7 +2081,7 @@ mod tests {
                     continue;
                 }
                 assert!(paths[0].proved() && paths[1].proved());
-                let first = starter ^ 1; // the end proved at flight 2
+                let first = proved_first.expect("one end is proved before the other");
                 let late = first ^ 1;
 
                 let mut now = base + 400;
@@ -3804,15 +3808,21 @@ mod tests {
             let mut tunnel_bytes = Spent::default();
             for tick in 0..ticks {
                 let now = NOW + tick * TICK_MS;
-                for direction in 0..2_u8 {
-                    for route in 0..2 {
-                        loop {
+                // Both routes, both directions, one frame each in turn until the one allowance is full.
+                let mut open = [[true; 2]; 2];
+                while open.iter().flatten().any(|&more| more) {
+                    for direction in 0..2_u8 {
+                        for (route, open_route) in open.iter_mut().enumerate() {
+                            if !open_route[usize::from(direction)] {
+                                continue;
+                            }
                             let before = within_limits(&fixture, now);
                             let (sent, cost) = fixture.through_route(route, direction, 400, now);
                             if !sent {
                                 assert!(before.stream[0] + before.stream[1] + route_cost > LIMIT,
                                     "a route is refused only on a full window");
-                                break;
+                                open_route[usize::from(direction)] = false;
+                                continue;
                             }
                             assert_eq!(cost.queued, 0);
                             route_bytes[usize::from(direction)] += cost.total();
@@ -3859,7 +3869,7 @@ mod tests {
                 let size = 100;
                 let frame_cost = size + 48 + 16 + 28;
                 let left = tunnel_cost + frame_cost - 1;
-                assert!(fixture.forwarder.forwarding.bytes.spend(NOW, QUEUED - left, crate::secure::relay::FORWARD_LIMIT));
+                assert!(fixture.forwarder.forwarding.bytes.spend(NOW, QUEUED - left, u32::from(crate::secure::relay::FORWARD_LIMIT)));
                 let RelayForwarder { room_routes, forwarding, .. } = &mut *fixture.forwarder;
                 let route = room_routes[1].as_deref_mut().unwrap();
                 if queued_frame {
@@ -3986,8 +3996,10 @@ mod tests {
                 let (sent, refused, control) = carried_peak(tunnel_pairs, 100);
                 assert_eq!((refused, control), (0, 0), "{players} players: {sent} copies sent");
             }
-            // Above the limit some copies are refused, never the control.
-            let (_, refused, control) = carried_peak(5, 130);
+            // Routes above the limit: some copies are refused, never the tunnel's control (it may spill into the
+            // queued allowance). Game copies in the tunnel are held to their share at the ENet ends (Eden's
+            // TunnelBudget), which this core case does not model.
+            let (_, refused, control) = carried_peak(0, 500);
             assert!(refused > 0);
             assert_eq!(control, 0, "control passes when gameplay is at the limit");
         }

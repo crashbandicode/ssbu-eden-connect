@@ -2102,8 +2102,13 @@ mod tests {
             assert!(a_path.stream_ack(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
                 23, &mut outbound).is_none());
 
-            let max_payload = [0; 1016];
-            for _ in 0..27 {
+            // The sender's allowance (Ruling 1346): what is left after the first copy, in large copies. 990 B leaves a
+            // remainder under one copy but enough for the five probes and the resumed copy below.
+            let max_payload = [0; 990];
+            let left = crate::secure::relay::STREAM_FORWARD_LIMIT as usize - (4 + 156);
+            let fills = left / (990 + 156);
+            assert!(left % (990 + 156) >= 5 * 156 + 7 + 156);
+            for _ in 0..fills {
                 assert!(a_path.seal_stream(&mut a_pair, a_state, a_c.relay_leg().unwrap(),
                     &max_payload, 30, &mut outbound).is_some());
             }
@@ -2128,8 +2133,8 @@ mod tests {
             let len = forward(a, 719, &outbound[..size], &mut forwarded).unwrap();
             assert_eq!(b_path.open_stream(&mut b_pair, b_state, b_c.relay_leg().unwrap(),
                 (c, &forwarded[..len], 720), (&mut inner, &mut plaintext)), Some(0));
-            // 1 DATA + 27 DATA + 5 probes. A declined seal consumed no sequence.
-            assert_eq!(u64::from_be_bytes(inner[24..32].try_into().unwrap()), 33);
+            // 1 DATA + `fills` DATA + 5 probes. A declined seal consumed no sequence.
+            assert_eq!(u64::from_be_bytes(inner[24..32].try_into().unwrap()), 1 + fills as u64 + 5);
             let (_, size) = b_path.stream_ack(&mut b_pair, b_state, b_c.relay_leg().unwrap(),
                 721, &mut outbound).unwrap();
             let len = forward(b, 721, &outbound[..size], &mut forwarded).unwrap();
@@ -2144,7 +2149,7 @@ mod tests {
             prove_direct(&mut a_pair, &mut b_pair, a, b);
             assert!(b_pair.open_at(Transport::Direct(a), &inner[..size - 64], &mut plaintext, 724).is_none());
             let (_, size) = a_pair.seal_stream(b"direct", &mut outbound, 725).unwrap();
-            assert_eq!(u64::from_be_bytes(outbound[24..32].try_into().unwrap()), 35);
+            assert_eq!(u64::from_be_bytes(outbound[24..32].try_into().unwrap()), 1 + fills as u64 + 7);
             assert_eq!(b_pair.open_at(Transport::Direct(a), &outbound[..size], &mut plaintext, 726),
                 Some(PairPacket::Stream(6)));
             assert!(a_path.seal_stream(&mut a_pair, (&roster, crate::secure::relay::Consent::disabled()),

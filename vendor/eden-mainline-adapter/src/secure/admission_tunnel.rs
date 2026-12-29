@@ -12,7 +12,7 @@ use super::admission_wire::{
     Datagram, Header, Kind, EDRA_BYTES_MAX, EDRA_HEADER_BYTES as OUTER_HEADER,
     EDRA_TAIL_BYTES as TAG,
 };
-use super::relay::{stream_wire_cost, Bytes, FORWARD_LIMIT, STREAM_FORWARD_LIMIT};
+use super::relay::{stream_wire_cost, Bytes, FORWARD_LIMIT};
 use super::replay::Replay;
 
 pub(super) const DATAGRAM_MAX: usize = 1_024;
@@ -860,6 +860,7 @@ impl Carrier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::relay::STREAM_FORWARD_LIMIT;
     use std::sync::Arc;
 
     const GUEST: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1001);
