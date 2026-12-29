@@ -1062,6 +1062,24 @@ pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_install_room(
     OK
 }
 
+/// The existing release (EDMI 16) for a grant naming this member as relay that
+/// it did not install. NO_RESULT for a forged, replayed, held or foreign grant.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_refusal_seal(
+    relay: *mut RelayForwarder, control: *mut MemberControl, consent: *const Consent,
+    frame: *const [u8; RELAY_GRANT_BYTES], now: u64, out: *mut [u8; RELAY_RELEASE_BYTES],
+) -> u32 {
+    let (Some(relay), Some(control), Some(consent), Some(frame)) = (
+        unsafe { relay.as_mut() }, unsafe { control.as_mut() }, unsafe { consent.as_ref() },
+        unsafe { frame.as_ref() },
+    ) else { return INVALID; };
+    if out.is_null() { return INVALID; }
+    let mut sealed = [0; RELAY_RELEASE_BYTES];
+    if relay.seal_refusal(control, *consent, frame, now, &mut sealed).is_none() { return NO_RESULT; }
+    unsafe { out.write(sealed) };
+    OK
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_has_room(
     relay: *const RelayForwarder, nonce: *const [u8; 16],

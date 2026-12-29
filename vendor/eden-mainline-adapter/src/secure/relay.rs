@@ -1538,6 +1538,8 @@ pub struct RelayForwarder {
     last_grant: (u64, u64, u64),
     last_standby: (u64, u64, u64),
     last_admitted_leg: (u64, u64, u64),
+    /// The newest grant this relay refused and released (seal_refusal).
+    last_refusal: (u64, u64, u64),
 }
 
 impl RelayForwarder {
@@ -1547,6 +1549,7 @@ impl RelayForwarder {
             local, admission: None, permitted: false, current: None, standby: None,
             room_routes: std::array::from_fn(|_| None),
             forwarding: Forwarding::default(), last_grant: (0, 0, 0), last_standby: (0, 0, 0), last_admitted_leg: (0, 0, 0),
+            last_refusal: (0, 0, 0),
         })
     }
 
