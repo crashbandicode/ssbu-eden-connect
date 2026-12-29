@@ -153,6 +153,24 @@ mod tests {
         assert_eq!(page.line(), None);
     }
 
+    /// Ruling 1322, point 4: B on the page ends only the page's own sign-in job (its visit is
+    /// no longer open). The shared sign-in serial stays, so a selected service's account jobs
+    /// in flight are not ended with it.
+    #[test]
+    fn closing_the_page_leaves_the_shared_sign_in_serial() {
+        let frame = include_str!("runtime/dashboard.rs");
+        let hook = &frame[frame.find("unsafe fn eden_connect_dashboard_frame(").unwrap()..];
+        let branch = &hook[hook.find("nav.page==Page::Account && super::https_probe::MENU.is_open()").unwrap()..];
+        let branch = &branch[..branch.find("} else if").unwrap()];
+        assert!(branch.contains("if edge&B!=0 { super::https_probe::MENU.cancel(); }"));
+        assert!(!branch.contains("cancel_and_is_busy"));
+        // The job ends through its own visit: a closed page has no live visit.
+        let page = MenuSignIn::new();
+        let visit = page.open(1);
+        assert!(page.cancel());
+        assert!(!page.holds(visit));
+    }
+
     #[test]
     fn a_menu_visit_is_never_a_local_wireless_one() {
         let local = Visit { scene: NonZeroU64::new(7).unwrap(), admission: NonZeroU64::new(1).unwrap() };

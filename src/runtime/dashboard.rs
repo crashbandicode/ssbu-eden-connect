@@ -501,10 +501,11 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         // The native decision was already submitted; wait for the observed scene entry.
     } else if nav.page==Page::Account && super::https_probe::MENU.is_open() {
         // Ruling 1307 B2: while a sign-in is open on this page, B closes it and the page stays;
-        // no other press is taken. Atomics only: the account helper sees its visit end.
+        // no other press is taken. Atomics only: the account helper sees its visit end. The
+        // shared sign-in serial stays (Ruling 1322): other account jobs are not ended with it.
         stock=false;
         decided.write(-1);
-        if edge&B!=0 && super::https_probe::MENU.cancel() { super::https_probe::cancel_and_is_busy(); }
+        if edge&B!=0 { super::https_probe::MENU.cancel(); }
     } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::SoloSettings|Page::Account|Page::Code) && edge&B!=0 {
         editor::close();
         nav.page=match nav.page{Page::Menu=>Page::Button,Page::PrivateJoin|Page::PrivateHost|Page::Official|Page::SoloSettings=>Page::Private,_=>Page::Menu};
