@@ -983,7 +983,12 @@ impl<S: Socket> Server<S> {
     /// room channel, as the host forwards one member's frame to another. A frame that cannot
     /// be queued sends that member away, as for a forwarded frame: it can join again.
     pub fn send_pair(&mut self, from: &[u8; MEMBER_ID], to: &[u8; MEMBER_ID], frame: &[u8]) -> bool {
-        let Some(peer) = self.identities.iter().find(|(_, member)| member == to).map(|(peer, _)| *peer) else { return false };
+        // A member that is gone has no connection to queue on. As for the host's own room
+        // packet to an address nobody holds: counted, never a failed send.
+        let Some(peer) = self.identities.iter().find(|(_, member)| member == to).map(|(peer, _)| *peer) else {
+            self.delivery.unknown_dst += 1;
+            return true;
+        };
         if self.retiring || frame.is_empty() || frame.len() > PAIR_FRAME_MAX { return false; }
         let mut message = Vec::with_capacity(1 + MEMBER_ID + frame.len());
         message.push(PAIR_MESSAGE);
@@ -1878,6 +1883,16 @@ mod tests {
         assert_eq!(relayed(&server, 1, &message(b, b"sealed")), None);
         assert_eq!(relayed(&server, 2, &message(a, b"sealed")), None);
     }
+    #[test]
+    fn a_pair_frame_for_a_member_that_left_is_no_failed_send() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
+        let (creator, gone) = ([0xc0; MEMBER_ID], [0xa0; MEMBER_ID]);
+        // The creator's game still sends to a member whose connection just ended.
+        assert!(server.send_pair(&creator, &gone, b"sealed"));
+        assert_eq!((server.delivery.unknown_dst, server.delivery.failures), (1, 0));
+    }
+
     #[test]
     fn a_retiring_room_carries_the_hand_over_and_nothing_else() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
