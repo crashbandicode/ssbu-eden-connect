@@ -213,9 +213,6 @@ impl Jobs {
     /// Run `write` only while the tables are lent to visit `key`. The visit lock is held
     /// throughout, so no claim or retire runs beside the write.
     fn with_lent<T>(&self, key: u64, write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        if true {
-            // red: the behaviour comes in the next commit
-            let _ = write; return Err(io::ErrorKind::PermissionDenied.into()); }
         let visit = self.visit.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
         if key == 0 || visit.key != key || visit.closing || self.fault.load(Acquire) {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -452,9 +449,6 @@ impl NoticeWord {
 
     /// Worker: true once for each handed-over disconnect notice.
     fn take_notice(&self) -> bool {
-        if true {
-            // red: the behaviour comes in the next commit
-            let _ = self.0.swap(0, Relaxed); return false; }
         let word = self.0.swap(0, Relaxed) as u64;
         word & NOTICE_HELD != 0
             && word as u32 == NOTICE_CODE
@@ -463,6 +457,8 @@ impl NoticeWord {
     }
 }
 
+// Read and written only by the Switch hook and worker.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
 pub(crate) static NOTICE: NoticeWord = NoticeWord::new();
 
 /// What one worker pass did with a notice.
@@ -515,9 +511,6 @@ impl NoticeGate {
         write: impl FnOnce(Option<u64>) -> io::Result<Option<u8>>,
         line: &mut dyn FnMut(&str),
     ) -> NoticeStep {
-        if true {
-            // red: the behaviour comes in the next commit
-            let _ = (&notice, &visit, &network, &user, &newest, &write, &line); return NoticeStep::Idle; }
         if self.pending.as_ref().is_some_and(|p| Some(p.visit) != visit) {
             self.pending = None; // switched away: nothing is written for the old visit
         }

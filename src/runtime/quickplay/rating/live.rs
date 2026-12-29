@@ -168,9 +168,6 @@ fn newest_kind(history: &[u8; HISTORY_SIZE]) -> Option<u8> {
 /// Only while the newest record is a disconnect (kind 5 or 6); returns that kind. The time is
 /// the user clock, but always newer than the newest record. The data id is left alone.
 fn insert_clean_record(history: &mut [u8; HISTORY_SIZE], user: Option<u64>) -> Option<u8> {
-    if true {
-            // red: the behaviour comes in the next commit
-            let _ = (&history, &user); return None; }
     let kind = newest_kind(history).filter(|&kind| kind == 5 || kind == 6)?;
     let newest = u64::from_le_bytes(history[..8].try_into().ok()?);
     let time = user.filter(|&t| t > newest).unwrap_or(newest.checked_add(1)?);
@@ -188,6 +185,7 @@ unsafe fn add_clean_record(owner: usize, user: Option<u64>) -> io::Result<Option
 }
 
 /// The live block's newest kind, for the log line only.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
 unsafe fn live_newest_kind(owner: usize) -> Option<u8> {
     if owner == 0 {
         return None;
