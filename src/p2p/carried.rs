@@ -64,6 +64,20 @@ impl CarriedSeats {
         self.outside.retain(|held| *held != seat);
     }
 
+    /// The creator's held places after its tick: a place whose seat the core let go (its guest
+    /// never attached, or it timed out) is freed, and with it that seat's carried address, hint
+    /// and outside mark (a0d9 47db60a): an outside seat whose volunteer tuple was never learned
+    /// would otherwise keep the gate open to tunnel datagrams from anyone.
+    pub(crate) fn free_dead<A>(&mut self, held: &mut [Option<(SeatId, A)>], live: &mut dyn FnMut(SeatId) -> bool) {
+        for slot in held.iter_mut() {
+            let Some(seat) = slot.as_ref().map(|(seat, _)| *seat) else { continue };
+            if !live(seat) {
+                self.release(seat.get());
+                *slot = None;
+            }
+        }
+    }
+
     /// Whether `seat` joined through an outside volunteer.
     pub(crate) fn outside(&self, seat: u64) -> bool { self.outside.contains(&seat) }
 
@@ -356,6 +370,29 @@ mod tests {
         assert!(seats.queues.take_for_enet(&mut enet).is_none());
         seats.release(4);
         assert!(!seats.outside(4) && !seats.queues.outside_from(volunteer));
+    }
+
+    /// a0d9 47db60a, defect 1: a held place whose seat the core let go frees its carried entry.
+    /// A dead outside seat whose volunteer tuple was never learned then no longer opens the gate
+    /// to anyone, and its local address is free; a live member-carried seat keeps its own.
+    #[test]
+    fn a_dead_seats_place_frees_its_carried_entry_and_closes_the_gate() {
+        let mut seats = CarriedSeats::default();
+        let stranger = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 9);
+        let (outside, member) = (SeatId::from_raw(4).unwrap(), SeatId::from_raw(5).unwrap());
+        let mut held = [None; 3];
+        held[0] = seats.attach(outside.get(), None, true, true).map(|local| (outside, local));
+        held[2] = seats.attach(member.get(), None, true, false).map(|local| (member, local));
+        assert!(seats.queues.outside_from(stranger), "an outside seat without its tuple yet");
+        // The core keeps the member-carried seat and lets the outside one go.
+        seats.free_dead(&mut held, &mut |seat| seat == member);
+        assert!(held[0].is_none() && held[2].is_some_and(|(seat, _)| seat == member));
+        assert!(!seats.holds(4) && !seats.outside(4) && seats.holds(5));
+        assert!(!seats.queues.outside_from(stranger), "the gate is closed to strangers again");
+        assert_eq!(seats.queues.seat_of(local_address(0)), None, "its local address is free");
+        // Every place's seat gone: nothing carried is left.
+        seats.free_dead(&mut held, &mut |_| false);
+        assert!(held.iter().all(Option::is_none) && !seats.active(false));
     }
 
     /// While an outside seat's volunteer tuple is not known yet, anyone's tunnel datagram

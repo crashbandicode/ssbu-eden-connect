@@ -1287,8 +1287,8 @@ impl Attempt {
         // to a seat by the core, takes its place as a carried seat does (the held place first).
         while let Some(attachment) = room.next_outside_attachment(now) {
             let slot = held.iter().position(Option::is_none);
-            let Some(local) = carried.attach(attachment.seat.get(), attachment.observed, slot.is_some(), true) else { continue };
-            let Some(slot) = slot else { continue };
+            // No held place or no local address: the core is told, as on the direct path.
+            let (Some(slot), Some(local)) = (slot, carried.attach(attachment.seat.get(), attachment.observed, slot.is_some(), true)) else { room.release(attachment.seat); continue };
             held[slot] = Some((attachment.seat, local));
         }
         // Ruling 1284: a room with no carrier and no carried seat makes the calls of 0.3.1 and
@@ -1299,8 +1299,8 @@ impl Attempt {
             // The held place first: a carried address taken for a seat that then finds no
             // place would stay taken.
             let slot = held.iter().position(Option::is_none);
-            let Some(local) = carried.attach(attachment.seat.get(), attachment.observed, slot.is_some(), false) else { continue };
-            let Some(slot) = slot else { continue };
+            // No held place or no local address: the core is told, as on the direct path.
+            let (Some(slot), Some(local)) = (slot, carried.attach(attachment.seat.get(), attachment.observed, slot.is_some(), false)) else { room.release(attachment.seat); continue };
             held[slot] = Some((attachment.seat, local));
         }
         let (socket, visit) = (socket.clone(), *visit);
@@ -1972,14 +1972,10 @@ impl Attempt {
                     _ => { room.release(arrival.seat); }
                 }
             }
-            for slot in &mut self.held {
-                // A seat the adapter let go (its guest never attached, or it timed out) frees its
-                // carried address, hint and outside mark too: nothing else releases them, and an
-                // outside seat without a known tuple would keep the gate open to anyone.
-                if let Some((seat, _)) = *slot {
-                    if !room.seat_live(seat, now) { self.carried.release(seat.get()); *slot = None; }
-                }
-            }
+            // A seat the adapter let go (its guest never attached, or it timed out) frees its
+            // carried address, hint and outside mark too: nothing else releases them, and an
+            // outside seat without a known tuple would keep the gate open to anyone.
+            self.carried.free_dead(&mut self.held, &mut |seat| room.seat_live(seat, now));
             let occupied = self.held.iter().any(Option::is_some);
             self.hosted |= occupied;
             let kept = if availability == state::Room::Expired {
