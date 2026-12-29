@@ -21,23 +21,9 @@ fn stamp(bound: BoundService) -> u64 {
     ((1 + bound.service as u64) << 32) | u64::from(bound.generation.get())
 }
 
-// Both operations run on the settled Main frame under the save owner.
-static KEPT: HistoryKeep = HistoryKeep::new();
-
-/// The lent visit, its service and account scope, and whether its history block is to be
-/// kept at its return: it started from a kept block, or SSC added a kind-0 record in it.
-struct LentHistory {
-    visit: u64,
-    service: u64,
-    scope: [u8; 32],
-    keep: bool,
-}
-
-static LENT: std::sync::Mutex<Option<LentHistory>> = std::sync::Mutex::new(None);
-
-fn lent() -> std::sync::MutexGuard<'static, Option<LentHistory>> {
-    LENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+// The kept history blocks and the lent visit. `claim` and `retire` run on the settled Main
+// frame under the save owner (the game's thread): they only try its locks and allocate nothing.
+static KEEPING: HistoryKeeping = HistoryKeeping::new();
 
 // Both operations run on the settled Main frame under the save owner.
 pub(in crate::runtime::quickplay) fn claim(
@@ -49,14 +35,13 @@ pub(in crate::runtime::quickplay) fn claim(
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let visit = stamp(bound);
-    let service = bound.service as u64;
-    let kept = KEPT.find(service, &scope);
-    JOBS.claim(visit, || {
-        let owner = unsafe { ordinary.claim(base(), visit, BIRTH.load(Acquire), kept.as_deref()) }?;
-        BIRTH.store(owner, Release);
-        Ok(())
+    KEEPING.claim(visit, bound.service as u64, scope, |kept| {
+        JOBS.claim(visit, || {
+            let owner = unsafe { ordinary.claim(base(), visit, BIRTH.load(Acquire), kept) }?;
+            BIRTH.store(owner, Release);
+            Ok(())
+        })
     })?;
-    *lent() = Some(LentHistory { visit, service, scope, keep: kept.is_some() });
     Ok(visit)
 }
 
@@ -64,23 +49,12 @@ pub(in crate::runtime::quickplay) fn retire(
     key: u64,
     ordinary: &mut OrdinaryRatings,
 ) -> io::Result<()> {
-    let mut slot = lent();
-    let keep_it = slot.as_ref().is_some_and(|l| l.visit == key && l.keep);
-    let mut block = keep_it.then(|| Box::new([0u8; super::live::HISTORY_SIZE]));
-    JOBS.retire(key, || unsafe { ordinary.retire(base(), key, block.as_deref_mut()) })?;
-    if let Some(l) = slot.take_if(|l| l.visit == key) {
-        if let Some(block) = block {
-            KEPT.keep(l.service, l.scope, block);
-        }
-    }
-    Ok(())
+    KEEPING.retire(key, |keep| JOBS.retire(key, || unsafe { ordinary.retire(base(), key, keep) }))
 }
 
 /// The worker added a kind-0 record in visit `visit`: keep its block at the return.
 fn mark_added(visit: u64) {
-    if let Some(l) = lent().as_mut().filter(|l| l.visit == visit) {
-        l.keep = true;
-    }
+    KEEPING.mark_added(visit);
 }
 
 #[skyline::hook(offset = 0x1703304, inline)]

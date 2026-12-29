@@ -585,6 +585,74 @@ impl HistoryKeep {
     }
 }
 
+/// One history block: the 100 records and the data id.
+pub(crate) type HistoryBlock = [u8; live::HISTORY_SIZE];
+
+/// The lent visit, its service and account scope, and whether its history block is to be
+/// kept at its return: it started from a kept block, or SSC added a kind-0 record in it.
+struct LentHistory {
+    visit: u64,
+    service: u64,
+    scope: [u8; 32],
+    keep: bool,
+}
+
+/// The kept blocks and the visit they are lent to. `claim` and `retire` are the save hook's
+/// side (the game's thread, under the game's file mutex); `mark_added` is the worker's.
+pub(crate) struct HistoryKeeping {
+    lent: Mutex<Option<LentHistory>>,
+    kept: HistoryKeep,
+}
+
+impl HistoryKeeping {
+    pub(crate) const fn new() -> Self {
+        Self { lent: Mutex::new(None), kept: HistoryKeep::new() }
+    }
+
+    /// Save hook: lend to `visit`, starting from the block kept for this service and account,
+    /// if any. `attach` does the lend with that block.
+    pub(crate) fn claim(
+        &self,
+        visit: u64,
+        service: u64,
+        scope: [u8; 32],
+        attach: impl FnOnce(Option<&HistoryBlock>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let kept = self.kept.find(service, &scope);
+        attach(kept.as_deref())?;
+        *self.lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(LentHistory { visit, service, scope, keep: kept.is_some() });
+        Ok(())
+    }
+
+    /// Save hook: return visit `key`'s blocks; `restore` does it and copies the visit's
+    /// history into the block it is given, when the visit's block is to be kept.
+    pub(crate) fn retire(
+        &self,
+        key: u64,
+        restore: impl FnOnce(Option<&mut HistoryBlock>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut slot = self.lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keep_it = slot.as_ref().is_some_and(|l| l.visit == key && l.keep);
+        let mut block = keep_it.then(|| Box::new([0u8; live::HISTORY_SIZE]));
+        restore(block.as_deref_mut())?;
+        if let Some(l) = slot.take_if(|l| l.visit == key) {
+            if let Some(block) = block {
+                self.kept.keep(l.service, l.scope, block);
+            }
+        }
+        Ok(())
+    }
+
+    /// Worker: a kind-0 record was added in visit `visit`: keep its block at the return.
+    pub(crate) fn mark_added(&self, visit: u64) {
+        let mut lent = self.lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(l) = lent.as_mut().filter(|l| l.visit == visit) {
+            l.keep = true;
+        }
+    }
+}
+
 #[path = "rating/live.rs"]
 mod live;
 #[cfg(target_os = "switch")]
@@ -708,6 +776,75 @@ mod tests {
         assert!(lines.is_empty());
         let (step, calls, _) = pass(&mut gate, false, None, CLOCK_MISMATCH, Ok(Some(6)));
         assert_eq!((step, calls), (NoticeStep::Idle, [0, 0, 0]));
+    }
+
+    /// One call of the save hook's side on its own thread: its answer, or None when it had not
+    /// come back after two seconds (it waited for a lock).
+    fn on_the_hook<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = done.send(call()); });
+        wait.recv_timeout(std::time::Duration::from_secs(2)).ok()
+    }
+
+    /// Review of c9f6520: `claim` and `retire` run on the game's thread under the game's file
+    /// mutex. While the worker holds either lock they must come back at once with WouldBlock,
+    /// without lending or returning anything, and go through on the next frame.
+    #[test]
+    fn the_save_hook_never_waits_for_the_worker() {
+        static KEEPING: HistoryKeeping = HistoryKeeping::new();
+        const SCOPE: [u8; 32] = [4; 32];
+        let would_block = |answer: Option<io::Result<bool>>| answer.map(|answer| answer.map_err(|error| error.kind()));
+        let claim = || {
+            let mut ran = false;
+            KEEPING.claim(PANDO_VISIT, 2, SCOPE, |_| { ran = true; Ok(()) }).map(|()| ran)
+        };
+        let retire = || {
+            let mut ran = false;
+            KEEPING.retire(PANDO_VISIT, |_| { ran = true; Ok(()) }).map(|()| ran)
+        };
+        // The worker holds the visit's word (as in `mark_added`).
+        let worker = KEEPING.lent.lock().unwrap();
+        assert_eq!(would_block(on_the_hook(claim)), Some(Err(io::ErrorKind::WouldBlock)), "claim waited for the worker");
+        drop(worker);
+        // The worker holds the slots (as while it makes one).
+        let worker = KEEPING.kept.slots.lock().unwrap();
+        assert_eq!(would_block(on_the_hook(claim)), Some(Err(io::ErrorKind::WouldBlock)), "claim waited for the slots");
+        drop(worker);
+        // The next frame: it goes through.
+        assert_eq!(would_block(on_the_hook(claim)), Some(Ok(true)));
+        KEEPING.mark_added(PANDO_VISIT);
+        let worker = KEEPING.lent.lock().unwrap();
+        assert_eq!(would_block(on_the_hook(retire)), Some(Err(io::ErrorKind::WouldBlock)), "retire waited for the worker");
+        drop(worker);
+        let worker = KEEPING.kept.slots.lock().unwrap();
+        assert_eq!(would_block(on_the_hook(retire)), Some(Err(io::ErrorKind::WouldBlock)), "retire waited for the slots");
+        drop(worker);
+        assert_eq!(would_block(on_the_hook(retire)), Some(Ok(true)));
+    }
+
+    /// A slot is made by the worker and only when a visit needs one; a visit with a working
+    /// clock (nothing added) keeps nothing and makes none.
+    #[test]
+    fn a_slot_is_made_by_the_worker_only_when_a_record_was_added() {
+        let keeping = HistoryKeeping::new();
+        const SCOPE: [u8; 32] = [4; 32];
+        let slots = |keeping: &HistoryKeeping| keeping.kept.slots.lock().unwrap().len();
+        keeping.claim(PANDO_VISIT, 2, SCOPE, |kept| { assert!(kept.is_none()); Ok(()) }).unwrap();
+        keeping.retire(PANDO_VISIT, |keep| { assert!(keep.is_none()); Ok(()) }).unwrap();
+        assert_eq!(slots(&keeping), 0, "a working clock keeps nothing");
+        keeping.claim(PANDO_VISIT, 2, SCOPE, |kept| { assert!(kept.is_none()); Ok(()) }).unwrap();
+        assert_eq!(slots(&keeping), 0, "the hook's side makes no slot");
+        keeping.mark_added(PANDO_VISIT);
+        assert_eq!(slots(&keeping), 1, "the worker made it");
+        keeping.retire(PANDO_VISIT, |keep| { keep.expect("the visit's block is kept")[0] = 7; Ok(()) }).unwrap();
+        // The next visit of the same service and account starts from it; another does not.
+        keeping.claim(OTHER_VISIT, 3, SCOPE, |kept| { assert!(kept.is_none()); Ok(()) }).unwrap();
+        keeping.retire(OTHER_VISIT, |keep| { assert!(keep.is_none()); Ok(()) }).unwrap();
+        keeping.claim(PANDO_VISIT + 1, 2, SCOPE, |kept| { assert_eq!(kept.map(|block| block[0]), Some(7)); Ok(()) }).unwrap();
+        // A return that fails leaves the kept block as it was, and the visit lent.
+        assert!(keeping.retire(PANDO_VISIT + 1, |_| Err(io::ErrorKind::WouldBlock.into())).is_err());
+        keeping.retire(PANDO_VISIT + 1, |keep| { keep.expect("kept again")[0] = 8; Ok(()) }).unwrap();
+        assert_eq!(slots(&keeping), 1);
     }
 
     #[test]
