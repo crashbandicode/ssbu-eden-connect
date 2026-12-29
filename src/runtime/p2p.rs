@@ -1492,7 +1492,8 @@ impl Attempt {
         room.enable_creator_links(true);
         // 0.3.2 admission (R1260): joining through a directly joined member, offered by a new
         // room and by a guest alike; an older peer simply does not agree it.
-        room.enable_member_admission(true);
+        // A refused enable (no discovery target free) leaves the join as without it; counted.
+        if !room.enable_member_admission(true) { event("p2p member admission off"); }
         // A creator outside the LAN can still broker a pair's two reports.
         if LOCAL_ENDPOINT_REPORTS && (self.host || (self.lan.is_some() && report_interface(&self.socket).is_some())) {
             room.enable_local_endpoint_reports();
