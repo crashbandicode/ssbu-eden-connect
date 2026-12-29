@@ -171,6 +171,9 @@ pub(crate) struct View {
     pub(crate) entry_count: u8,
     /// The service Online uses, an index into `entries`.
     pub(crate) selected: Option<u8>,
+    /// A private choice is held without a row this start (Ruling 1330 C): nothing is marked and
+    /// Selected Service says so; never Nintendo.
+    pub(crate) unnamed: bool,
     pub(crate) message: &'static str,
 }
 
@@ -432,6 +435,8 @@ pub(crate) fn text<'a>(row: Row, v: &View, g: Glyphs, buf: &'a mut [u8]) -> &'a 
         Row::Password => { line.push(if v.has_password { "Password: ••••" } else { "Password" }); }
         Row::Create => { line.push("Create"); }
         Row::Join => { line.push("Join"); }
+        // restriction: INTERNAL-ONLINE
+        Row::SelectedService if v.unnamed => { line.push("Selected Service:\nPrivate Online unavailable"); }
         Row::SelectedService => match v.selected_entry() {
             Some(entry) => {
                 line.push("Selected Service: ").push(entry.name);
@@ -487,6 +492,7 @@ fn port(line: &mut Line<'_>, port: u16) {
 /// The dot's status on a row, if the row has one: Selected Service and the picker's entries.
 pub(crate) fn dot(row: Row, v: &View) -> Option<Status> {
     match row {
+        Row::SelectedService if v.unnamed => None,
         Row::SelectedService => Some(v.selected_entry().map_or(Status::Checking, |e| e.status)).filter(|s| *s != Status::NoSignIn),
         Row::Entry(i) => v.entries().get(usize::from(i)).map(|e| e.status).filter(|s| *s != Status::NoSignIn),
         _ => None,

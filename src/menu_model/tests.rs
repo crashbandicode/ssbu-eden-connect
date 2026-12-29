@@ -424,3 +424,17 @@ fn a_switch_under_open_settings_keeps_the_page() {
     let open = &editor[editor.find("fn open_settings(&mut self, opening: bool)").unwrap()..];
     assert!(open[..open.find("\n    }\n").unwrap()].contains("_ if !opening => (),"));
 }
+
+/// Ruling 1330 C: a private choice held without a row this start: the picker marks nothing and
+/// Selected Service says "Private Online unavailable" with no dot; never Nintendo.
+#[test]
+fn an_unnamed_private_choice_is_never_shown_as_nintendo() {
+    let mut v = view();
+    v.selected = None;
+    v.unnamed = true;
+    let mut buf = [0; 128];
+    assert_eq!(text(Row::SelectedService, &v, Glyphs::FULL, &mut buf), "Selected Service:\nPrivate Online unavailable");
+    assert_eq!(dot(Row::SelectedService, &v), None);
+    assert!((0..3).all(|i| !marked(Row::Entry(i), &v)));
+    assert_eq!(start(Page::Picker, &v), 0);
+}

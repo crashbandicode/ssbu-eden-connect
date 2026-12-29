@@ -53,7 +53,9 @@ pub(super) fn entries(v: &mut View) {
         *slot = Entry { name: short_name(*id), status: status(*id) };
     }
     v.entry_count = n as u8;
-    v.selected = offered.position(selection::selected()).filter(|i| *i < n).map(|i| i as u8);
+    // Ruling 1330 C: an unnamed private choice marks no row (`selected` reads Nintendo for it).
+    v.unnamed = selection::unnamed();
+    v.selected = offered.position(selection::selected()).filter(|i| *i < n && !v.unnamed).map(|i| i as u8);
 }
 
 /// Whether `id`'s account is signed in, from service-select's status (no store read).
@@ -71,5 +73,5 @@ pub(super) fn choose(index: usize) -> bool {
 /// A short stamp of what the picker shows, so the editor republishes when it changes.
 pub(super) fn stamp() -> u64 {
     let offered = selection::offered();
-    offered.as_slice().iter().fold(selection::selected() as u64, |acc, id| acc.wrapping_mul(31).wrapping_add(((*id as u64) << 4) | status(*id) as u64))
+    offered.as_slice().iter().fold(selection::selected() as u64 | u64::from(selection::unnamed()) << 8, |acc, id| acc.wrapping_mul(31).wrapping_add(((*id as u64) << 4) | status(*id) as u64))
 }
