@@ -220,7 +220,8 @@ impl Forward {
         for (nonce, members) in self.room_slots().into_iter().flatten() {
             let state = roster.zip(self.consent);
             if let (Some((roster, consent)), Some(legs)) = (state, links.legs(members)) {
-                for _ in sent..PER_PASS {
+                let remaining = PER_PASS.saturating_sub(sent);
+                for _ in 0..remaining {
                     if self.relay.dispatch_room(nonce, (&roster, consent), legs, now, &mut self.out[..],
                         |to, frame| send(Path::Via(to), frame)).is_none() { break; }
                     sent += 1;
