@@ -559,29 +559,59 @@ pub(crate) struct HistoryKeep {
 struct Kept {
     service: u64,
     scope: [u8; 32],
-    block: Box<[u8; live::HISTORY_SIZE]>,
+    /// A visit's block was copied in: the next visit starts from it.
+    filled: bool,
+    block: Box<HistoryBlock>,
 }
 
-/// More services than any card has rows for; the oldest goes first.
+/// Two private services for each of a console's eight users (the coordinator's word on the
+/// review of c9f6520). Each slot is made only when a visit needs it; the oldest goes first.
 const KEEP_SLOTS: usize = 16;
+
+/// A lock taken or left alone, never waited for: the save hook's side.
+fn try_locked<T>(lock: &Mutex<T>) -> io::Result<std::sync::MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+    }
+}
 
 impl HistoryKeep {
     pub(crate) const fn new() -> Self {
         Self { slots: Mutex::new(Vec::new()) }
     }
 
-    fn find(&self, service: u64, scope: &[u8; 32]) -> Option<Box<[u8; live::HISTORY_SIZE]>> {
-        let slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots.iter().find(|k| k.service == service && k.scope == *scope).map(|k| k.block.clone())
-    }
-
-    fn keep(&self, service: u64, scope: [u8; 32], block: Box<[u8; live::HISTORY_SIZE]>) {
+    /// Worker only: the slot for this service and account, made now if there is none. The
+    /// only place a slot is allocated, and the only one that waits for the lock.
+    fn reserve(&self, service: u64, scope: &[u8; 32]) {
         let mut slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots.retain(|k| !(k.service == service && k.scope == scope));
+        if slots.iter().any(|k| k.service == service && k.scope == *scope) {
+            return;
+        }
         if slots.len() >= KEEP_SLOTS {
             slots.remove(0);
         }
-        slots.push(Kept { service, scope, block });
+        slots.push(Kept { service, scope: *scope, filled: false, block: Box::new([0; live::HISTORY_SIZE]) });
+    }
+
+    /// Save hook's side: `with` the slot of this service and account, if one exists. The lock
+    /// is only tried (WouldBlock: the next frame tries again); nothing is allocated.
+    fn try_slot<T>(
+        &self,
+        service: u64,
+        scope: &[u8; 32],
+        with: impl FnOnce(Option<&mut Kept>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut slots = try_locked(&self.slots)?;
+        with(slots.iter_mut().find(|k| k.service == service && k.scope == *scope))
+    }
+
+    /// The block kept for this service and account (tests).
+    #[cfg(test)]
+    fn find(&self, service: u64, scope: &[u8; 32]) -> Option<Box<HistoryBlock>> {
+        let slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.iter().find(|k| k.filled && k.service == service && k.scope == *scope).map(|k| k.block.clone())
     }
 }
 
@@ -618,10 +648,14 @@ impl HistoryKeeping {
         scope: [u8; 32],
         attach: impl FnOnce(Option<&HistoryBlock>) -> io::Result<()>,
     ) -> io::Result<()> {
-        let kept = self.kept.find(service, &scope);
-        attach(kept.as_deref())?;
-        *self.lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(LentHistory { visit, service, scope, keep: kept.is_some() });
+        // Both locks are only tried, and the lend copies straight from the slot into the live
+        // block: no wait and no allocation on the game's thread.
+        let mut lent = try_locked(&self.lent)?;
+        let keep = self.kept.try_slot(service, &scope, |slot| {
+            let kept = slot.filter(|slot| slot.filled).map(|slot| &*slot.block);
+            attach(kept).map(|()| kept.is_some())
+        })?;
+        *lent = Some(LentHistory { visit, service, scope, keep });
         Ok(())
     }
 
@@ -632,23 +666,40 @@ impl HistoryKeeping {
         key: u64,
         restore: impl FnOnce(Option<&mut HistoryBlock>) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut slot = self.lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let keep_it = slot.as_ref().is_some_and(|l| l.visit == key && l.keep);
-        let mut block = keep_it.then(|| Box::new([0u8; live::HISTORY_SIZE]));
-        restore(block.as_deref_mut())?;
-        if let Some(l) = slot.take_if(|l| l.visit == key) {
-            if let Some(block) = block {
-                self.kept.keep(l.service, l.scope, block);
-            }
+        // As `claim`: tried locks only, and the copy goes straight from the live block into the
+        // slot the worker made (or the one this visit started from).
+        let mut lent = try_locked(&self.lent)?;
+        let kept = lent.as_ref().filter(|l| l.visit == key && l.keep).map(|l| (l.service, l.scope));
+        match kept {
+            Some((service, scope)) => self.kept.try_slot(service, &scope, |slot| match slot {
+                Some(slot) => {
+                    restore(Some(&mut *slot.block))?;
+                    slot.filled = true;
+                    Ok(())
+                }
+                None => restore(None),
+            })?,
+            None => restore(None)?,
+        }
+        if lent.as_ref().is_some_and(|l| l.visit == key) {
+            *lent = None;
         }
         Ok(())
     }
 
-    /// Worker: a kind-0 record was added in visit `visit`: keep its block at the return.
+    /// The block kept for this service and account (tests).
+    #[cfg(test)]
+    fn kept(&self, service: u64, scope: &[u8; 32]) -> Option<Box<HistoryBlock>> {
+        self.kept.find(service, scope)
+    }
+
+    /// Worker: a kind-0 record was added in visit `visit`: keep its block at the return. The
+    /// slot it will be copied into is made here, on the worker, so the hook's side finds it.
     pub(crate) fn mark_added(&self, visit: u64) {
         let mut lent = self.lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(l) = lent.as_mut().filter(|l| l.visit == visit) {
             l.keep = true;
+            self.kept.reserve(l.service, &l.scope);
         }
     }
 }

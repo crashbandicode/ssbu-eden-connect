@@ -131,10 +131,11 @@ impl OrdinaryRatings {
         keep: Option<&mut [u8; HISTORY_SIZE]>,
     ) -> io::Result<()> {
         let (table, history) = unsafe { owner_blocks(owner) }?;
-        let visit_block = *history;
         self.give_back(key, owner, table)?;
+        // Straight from the live block, before the home block goes back over it: no copy of
+        // it on this (the game's) thread's stack.
         if let Some(keep) = keep {
-            keep.copy_from_slice(&visit_block);
+            keep.copy_from_slice(history);
         }
         history.copy_from_slice(&self.history);
         self.history.fill(0);
@@ -839,7 +840,7 @@ mod tests {
     /// again at the return when it started from one or SSC added a record in it.
     fn visit(
         home: &mut Owner,
-        keep: &super::super::HistoryKeep,
+        keep: &super::super::HistoryKeeping,
         service: u64,
         entries: usize,
         server: &[(u64, u8)],
@@ -848,22 +849,18 @@ mod tests {
         const SCOPE: [u8; 32] = [4; 32];
         let owner = home.address();
         let mut saved = OrdinaryRatings::new();
-        let kept = keep.find(service, &SCOPE);
-        unsafe { saved.lend_from(9, owner, kept.as_deref()) }.unwrap();
+        // The save hook's side lends straight from the kept slot, if there is one.
+        keep.claim(9, service, SCOPE, |kept| unsafe { saved.lend_from(9, owner, kept) }).unwrap();
         let mut notices = 0;
-        let mut added = false;
         for _ in 0..entries {
             if online_entry(home, server, id) {
                 notices += 1;
-                added = true;
+                // The worker, after it added the record: it makes the slot.
+                keep.mark_added(9);
             }
         }
-        let mut block = Box::new([0u8; HISTORY_SIZE]);
-        let keep_it = kept.is_some() || added;
-        unsafe { saved.return_keeping(9, owner, keep_it.then_some(&mut *block)) }.unwrap();
-        if keep_it {
-            keep.keep(service, SCOPE, block);
-        }
+        // The save hook's side copies the live block straight into the slot.
+        keep.retire(9, |block| unsafe { saved.return_keeping(9, owner, block) }).unwrap();
         notices
     }
 
@@ -872,7 +869,7 @@ mod tests {
 
     #[test]
     fn out_and_in_three_times_on_one_service_shows_one_notice() {
-        let keep = super::super::HistoryKeep::new();
+        let keep = super::super::HistoryKeeping::new();
         let mut home = Owner::new();
         let pando = [(1100, 6), (900, 0)];
         // Back to Main and in again inside one visit, then three separate visits.
@@ -884,7 +881,7 @@ mod tests {
 
     #[test]
     fn a_switch_to_another_private_service_and_back_shows_no_second_notice() {
-        let keep = super::super::HistoryKeep::new();
+        let keep = super::super::HistoryKeeping::new();
         let mut home = Owner::new();
         let pando = [(1100, 6), (900, 0)];
         let opensmash = [(700, 0)];
@@ -895,19 +892,19 @@ mod tests {
         }
         assert_eq!(notices, 1);
         // OpenSmash never saw Pando's records: nothing of OpenSmash was kept at all.
-        assert!(keep.find(OPENSMASH, &[4; 32]).is_none());
+        assert!(keep.kept(OPENSMASH, &[4; 32]).is_none());
     }
 
     #[test]
     fn a_new_disconnect_after_that_shows_one_more_notice() {
-        let keep = super::super::HistoryKeep::new();
+        let keep = super::super::HistoryKeeping::new();
         let mut home = Owner::new();
         let pando = [(1100, 6), (900, 0)];
         assert_eq!(visit(&mut home, &keep, PANDO, 1, &pando, PANDO_ID), 1);
         // A new disconnect record lands in Pando's block (other time), then the entries go on.
         let owner = home.address();
         let mut saved = OrdinaryRatings::new();
-        let kept = keep.find(PANDO, &[4; 32]).unwrap();
+        let kept = keep.kept(PANDO, &[4; 32]).unwrap();
         unsafe { saved.lend_from(9, owner, Some(&kept)) }.unwrap();
         let mut block = *kept;
         block.copy_within(..99 * 16, 16);
@@ -926,7 +923,7 @@ mod tests {
 
     #[test]
     fn nintendo_keeps_its_own_history_through_all_of_it() {
-        let keep = super::super::HistoryKeep::new();
+        let keep = super::super::HistoryKeeping::new();
         let mut home = Owner::new();
         home.load(&[(500, 6), (400, 0)], NINTENDO_ID);
         let before = home.history();
