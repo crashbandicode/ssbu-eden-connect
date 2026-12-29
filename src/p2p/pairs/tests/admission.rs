@@ -1,0 +1,108 @@
+//! 0.3.2: joining through a room member (CONTRACT-admission-through-member.md, Rulings
+//! 1259–1261), the SSC parts that need no new core call:
+//! - a room connection through a carrier has no direct leg: neither end of the creator link
+//!   takes the room transport's address (the carrier's) as a candidate, and the pair starts
+//!   on the room connection, blocked (R1260 A);
+//! - the creator's control buffer holds an admission flight (R1259 F);
+//! - an optional control that the room connection's queue cannot take is not sealed, and the
+//!   member keeps its seat and its control order (R1259 E).
+
+use super::secure_room::TUNNELED_HINT;
+use super::*;
+
+fn creator(room: &Room) -> Id { room.hub.creator.unwrap() }
+
+fn guest_link(room: &Room, at: usize) -> Option<&Link> {
+    let creator = creator(room);
+    room.members[at].pairs.links.iter().find(|link| link.member == creator)
+}
+
+fn own_link(room: &Room, at: usize) -> Option<&Link> {
+    let member = room.members[at].id;
+    room.hub.own.as_deref().and_then(|own| own.links.iter().find(|link| link.member == member))
+}
+
+fn link_to(room: &Room, at: usize, to: usize) -> Option<&Link> {
+    let member = room.members[to].id;
+    room.members[at].pairs.links.iter().find(|link| link.member == member)
+}
+
+/// B joined through a carrier. The creator link has no candidate on either end, never takes
+/// the transport address (the carrier's), sends nothing straight and starts on the room
+/// connection. The other members get B's observed hint, never that address. Packets between
+/// the creator and B still arrive once, on the room connection.
+#[test]
+fn a_tunneled_member_has_no_direct_leg_and_never_the_carriers_address() {
+    let mut room = Room::secure_tunneled(3, (1 << B) | (1 << C) | (1 << D), (1 << B) | (1 << C) | (1 << D), 1 << B);
+    room.settle();
+    let (host, b_socket) = (room.host_socket, room.members[B].socket);
+    let none = [None; PAIR_CANDIDATES_MAX];
+    let (own, guest) = (own_link(&room, B).expect("the creator holds its link to B"), guest_link(&room, B).expect("B holds its link to the creator"));
+    assert_eq!(own.candidates, none, "the creator takes no address for B: its transport is the carrier's");
+    assert_eq!(guest.candidates, none, "B takes no address for the creator: its room connection is the carrier's");
+    assert!(own.on_host() && guest.on_host(), "a pair with no direct leg starts on the room connection");
+    for (link, address) in [(own, b_socket), (guest, host)] {
+        for recovering in [false, true] { assert!(!link.permits(address, recovering)); }
+    }
+    // C and D are introduced to B with B's observed hint, never its transport address.
+    for at in [C, D] {
+        let link = link_to(&room, at, B).expect("introduced to B");
+        assert_eq!(link.candidates[0], Some(TUNNELED_HINT));
+        assert!(!link.candidates.contains(&Some(b_socket)));
+    }
+    // Passes over the proof's lifetime and past it: still nothing straight between them.
+    for _ in 0..40 {
+        room.now += PROBE_EVERY_MS;
+        let (now, mut sent) = (room.now, Vec::new());
+        room.hub.own_tick(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        room.hub.own_recover(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        room.members[B].pairs.tick(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        room.members[B].pairs.recover(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        assert!(sent.iter().all(|wire| !matches!(wire, Wire::Direct(to, _) if *to == b_socket || *to == host)), "nothing straight between the creator and B");
+        room.deliver(B, Vec::new());
+    }
+    let one = room.host_packet(B, b"through the room connection");
+    assert_eq!(room.host_send(&one), Some(true));
+    assert_eq!(room.members[B].got.iter().filter(|got| **got == one).count(), 1);
+    let back = room.packet_to_host(B, b"and back");
+    assert!(room.send(B, &back));
+    assert_eq!(room.host_got.iter().filter(|got| **got == back).count(), 1);
+    assert!(room.retired.is_empty() && room.ended.is_empty());
+}
+
+/// The control the creator seals for a carrying member: up to an admission flight, 196 B.
+#[test]
+fn the_hubs_control_buffer_holds_an_admission_flight() {
+    let message = [0u8; 1 + CONTROL_FRAME];
+    assert!(message.len() > ADMISSION_FRAME_MAX, "{} B buffer for a {} B flight", message.len(), ADMISSION_FRAME_MAX);
+}
+
+/// An optional control that the room connection's reliable queue cannot take is not sealed:
+/// nothing is sent, the member is not sent away, and its control order is whole, so the next
+/// control it is told still opens. With room it is sealed and sent once.
+#[test]
+fn an_optional_control_without_room_costs_no_seat_and_no_sequence() {
+    let mut room = Room::secure_with_routing(3, &[], (1 << B) | (1 << C) | (1 << D));
+    room.settle();
+    let member = room.members[B].id;
+    let at = room.hub.seats.iter().position(|seat| seat.member == member).unwrap();
+    let budget = crate::reliable::Budget::default();
+    let full = budget.packet(&vec![0; 1024 * 1024]).expect("the queue fills");
+    let mut message = [0; 1 + CONTROL_FRAME];
+    message[0] = CONTROL_MESSAGE;
+    let (mut sealed, mut sent) = (false, Vec::new());
+    let told = Hub::tell_if_room(&mut room.hub.seats[at], &budget, ADMISSION_FRAME_MAX, &mut message, &mut |to, frame| { sent.push((*to, frame.map(<[u8]>::to_vec))); true }, |_, _| { sealed = true; None });
+    assert!(!told && !sealed && sent.is_empty(), "nothing sealed or sent without room");
+    assert!(!room.hub.seats[at].retired, "the member keeps its seat");
+    drop(full);
+    // With room: the next real control seals and the member opens it (its order is whole).
+    let generation = room.generation;
+    let roster = room.members[B].pairs.roster.unwrap();
+    let told = Hub::tell_if_room(&mut room.hub.seats[at], &budget, ADMISSION_FRAME_MAX, &mut message, &mut |to, frame| { sent.push((*to, frame.map(<[u8]>::to_vec))); true }, |control, out| control.seal_roster(roster, out));
+    assert!(told && sent.len() == 1);
+    let frame = sent[0].1.clone().unwrap();
+    let (own, now) = (room.members[B].room, room.now);
+    assert!(room.members[B].pairs.control(&frame[1..], own, now, &mut noise, &mut |_, _| true).is_ok());
+    assert_eq!(room.members[B].pairs.roster.map(|roster| roster.generation()), Some(generation));
+    assert!(room.ended.is_empty());
+}

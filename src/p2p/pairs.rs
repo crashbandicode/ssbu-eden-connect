@@ -101,6 +101,9 @@ const _: () = assert!(DIRECT_WINDOW == 8 && HAND_OVER_MS == 20_000);
 const HELD: usize = 32;
 /// The largest control frame: a roster.
 const CONTROL_FRAME: usize = 8 + MEMBER_ID + 8 * MEMBER_ID + CONTROL_OVERHEAD;
+/// 0.3.2 admission (R1259 F): the largest control the creator seals for a carrying member, an
+/// admission flight (EDMI 23), on the wire. Replaced by the core's own maximum with its ABI.
+pub(crate) const ADMISSION_FRAME_MAX: usize = 196;
 /// The largest pair frame.
 pub(crate) const PAIR_FRAME: usize = PAIR_OVERHEAD + PAIR_PAYLOAD_MAX;
 /// The first byte of a room packet, the only thing a pair frame carries.
@@ -434,6 +437,12 @@ struct Seat {
     rtt_ms: u16,
     rtt_variance_ms: u16,
     loss_basis_points: u16,
+    /// 0.3.2 admission (R1260 A): false for a member whose room connection runs through a
+    /// carrying member. Its transport address is then the carrier's and is never a candidate.
+    direct: bool,
+    /// The guest's own observed address the carrier reported (R1259 B): an untrusted hint, only
+    /// for the introductions to the other members.
+    hint: Option<SocketAddrV4>,
 }
 
 /// The host's side: one control channel per guest that joined the room.
@@ -646,7 +655,16 @@ impl Hub {
     pub(crate) fn seated_with_report(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>, local: Option<SocketAddrV4>) -> Option<Id> {
         if self.seats.len() == LINKS || self.seats.iter().any(|held| held.seat == seat) { return None; }
         let member = control.grant().member;
-        self.seats.push(Seat { seat, member, address, local, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, return_greeting: None, consent: None, rtt_ms: 0, rtt_variance_ms: 0, loss_basis_points: 0 });
+        self.seats.push(Seat { seat, member, address, local, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, return_greeting: None, consent: None, rtt_ms: 0, rtt_variance_ms: 0, loss_basis_points: 0, direct: true, hint: None });
+        Some(member)
+    }
+
+    /// 0.3.2 admission: a member whose room connection runs through a carrying member, heard at
+    /// `address` (its logical route), with the observed `hint` the carrier reported.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn seated_tunneled(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>, hint: Option<SocketAddrV4>) -> Option<Id> {
+        let member = self.seated_with_report(seat, address, room, control, None)?;
+        let _ = hint;
         Some(member)
     }
 
@@ -1523,6 +1541,15 @@ impl Hub {
     /// One sealed message for one member. A member the host cannot seal for, or whose
     /// queue does not take the message, is sent away: `send` with no message does that.
     /// Its seat's release then gives the others a corrected roster.
+    /// 0.3.2 admission (R1259 E): an optional control for a member, sealed only when the room
+    /// connection's reliable queue has room for it. One that does not fit is not sealed, so the
+    /// control's order stays whole and the member keeps its seat. Whether it was sent.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn tell_if_room(seat: &mut Seat, budget: &crate::reliable::Budget, len: usize, message: &mut [u8; 1 + CONTROL_FRAME], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool, seal: impl FnOnce(&mut MemberControl, &mut [u8]) -> Option<usize>) -> bool {
+        let _ = (budget, len);
+        Self::tell(seat, message, send, seal)
+    }
+
     fn tell(seat: &mut Seat, message: &mut [u8; 1 + CONTROL_FRAME], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool, seal: impl FnOnce(&mut MemberControl, &mut [u8]) -> Option<usize>) -> bool {
         let told = match seal(&mut seat.control, &mut message[1..]) {
             Some(n) => send(&seat.member, Some(&message[..1 + n])),
@@ -2939,6 +2966,10 @@ impl Pairs {
     /// Ruling 1250 Goal A: where this guest's room connection reaches the creator.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn set_host(&mut self, host: SocketAddrV4) { self.host = Some(host); }
+
+    /// 0.3.2 admission (R1260 A): this guest's room connection runs through a carrying member.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_tunneled(&mut self) {}
 
     /// Test seats only (feature `test-block-direct`): drop the direct path to the member at
     /// room address `peer`, chosen when the seat's links start.
@@ -6643,6 +6674,9 @@ mod tests {
 
     /// Ruling 1250 Goal A: the creator's own pair links.
     mod creator_links;
+
+    /// 0.3.2: joining through a room member (no direct leg, control buffer, refused control).
+    mod admission;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

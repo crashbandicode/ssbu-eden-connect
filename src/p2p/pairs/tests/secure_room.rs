@@ -48,6 +48,9 @@ impl DatagramSocket for GuestSocket {
 
 pub(super) const UTC: u64 = 24 * 3600 + 900;
 
+/// 0.3.2 admission: the observed address a carrier reported for a tunneled guest.
+pub(super) const TUNNELED_HINT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 40_007);
+
 /// The real host of a `Room::secure` and its creator's voter.
 pub(super) struct Secure {
     pub(super) worker: Box<SecureRendezvous>,
@@ -83,16 +86,23 @@ impl Room {
     }
 
     pub(super) fn secure_with_routing(guests: u8, apart: &[(usize, usize)], routing: u8) -> Self {
-        Self::secure_with_links(guests, apart, routing, 0)
+        Self::secure_with_links(guests, apart, routing, 0, 0)
     }
 
     /// Ruling 1250 Goal A: as `secure_with_routing`; the host and the guests in `creator` also
     /// enable creator links (bit 3), and every guest knows where its room connection reaches the host.
     pub(super) fn secure_with_creator_links(guests: u8, routing: u8, creator: u8) -> Self {
-        Self::secure_with_links(guests, &[], routing, creator)
+        Self::secure_with_links(guests, &[], routing, creator, 0)
     }
 
-    fn secure_with_links(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8) -> Self {
+    /// 0.3.2 admission: as `secure_with_creator_links`; the guests in `tunneled` joined through a
+    /// carrying member, so their room connection has no direct leg. The creator holds their
+    /// observed address `TUNNELED_HINT` as a hint only.
+    pub(super) fn secure_tunneled(guests: u8, routing: u8, creator: u8, tunneled: u8) -> Self {
+        Self::secure_with_links(guests, &[], routing, creator, tunneled)
+    }
+
+    fn secure_with_links(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8, tunneled: u8) -> Self {
         let sent: Sent = Arc::default();
         let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
         let referral = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003);
@@ -212,10 +222,16 @@ impl Room {
             room.hub.committed(seat.get());
             let socket = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, number), 4000 + u16::from(number));
             let address = Ipv4Addr::new(10, 0, 0, 1 + number);
-            let id = room.hub.seated(seat.get(), socket, address, worker.take_seat_control(seat, now).unwrap()).unwrap();
+            let carried = tunneled & (1 << (number - 1)) != 0;
+            let control = worker.take_seat_control(seat, now).unwrap();
+            let id = if carried {
+                room.hub.seated_tunneled(seat.get(), socket, address, control, Some(TUNNELED_HINT)).unwrap()
+            } else {
+                room.hub.seated(seat.get(), socket, address, control).unwrap()
+            };
             room.seats.push(seat.get());
             let mut pairs = Pairs::new(admitted.take_member_control().unwrap());
-            pairs.set_host(room.host_socket);
+            if carried { pairs.set_tunneled(); } else { pairs.set_host(room.host_socket); }
             room.members.push(Member { id, socket, room: address, pairs, got: Vec::new() });
             room.announce();
         }
