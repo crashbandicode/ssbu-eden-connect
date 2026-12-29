@@ -5209,6 +5209,8 @@ mod tests {
         dice: u32,
         /// Ruling 1250 Goal A: where the guests' room connections reach the host's socket.
         host_socket: SocketAddrV4,
+        /// R1332 5: one member's room connection through a carrier's tunnel, with its limits.
+        tunnel: Option<Box<tunnel_limits::Tunnel>>,
     }
 
     /// The host as the sender of what `carry` carries (its own links' frames and datagrams).
@@ -5246,7 +5248,7 @@ mod tests {
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
-                topology: None, recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(), lag: 0, jitter: 0, loss: 0, late: Vec::new(), dice: 0x2545_f491,
+                topology: None, tunnel: None, recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(), lag: 0, jitter: 0, loss: 0, late: Vec::new(), dice: 0x2545_f491,
                 host_socket: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 200), 4_000),
             };
             for number in 1..=guests { room.join(number); }
@@ -5334,6 +5336,8 @@ mod tests {
             self.retired.extend(retired);
             for (to, message) in messages {
                 assert_eq!(message[0], CONTROL_MESSAGE);
+                // R1332 5: room control for a tunneled member waits in its tunnel.
+                let Some(message) = self.tunnel_control(to, message) else { continue };
                 if let Some((_, held)) = self.held.as_mut().filter(|(member, _)| *member == to) {
                     held.push(message);
                     continue;
@@ -5389,6 +5393,8 @@ mod tests {
             let (id, socket) = self.origin(from);
             let mut next = Vec::new();
             for sent in sent {
+                // R1332 5: what crosses a tunneled member's room connection waits for the tunnel.
+                let Some(sent) = self.tunnel_take(from, sent) else { continue };
                 let mut replies = Vec::new();
                 match sent {
                     Wire::Host(frame) => { self.hub.heard(&id, &frame); }
@@ -5514,6 +5520,7 @@ mod tests {
         /// Every member's worker pass at this moment. Whether none had anything to send.
         fn pass(&mut self) -> bool {
             self.land();
+            self.tunnel_turn();
             let mut quiet = true;
             for index in 0..self.members.len() { quiet &= self.turn(index); }
             quiet &= self.host_turn();
@@ -5581,11 +5588,14 @@ mod tests {
         /// `route` does: flagged to everybody else, named to the host's own game, or named to
         /// the member that holds the address.
         fn routed(&mut self, from: usize, packet: Vec<u8>) {
+            // R1332 5: a tunneled member's room packets cross its tunnel both ways.
+            let Some(packet) = self.tunnel_routed(from, packet) else { return };
             let route = RoomAddressing::endpoints(&packet).unwrap();
             if route.broadcast {
                 if from != CREATOR { self.host_got.push(packet.clone()); }
+                let tunneled = self.tunnel.as_deref().filter(|tunnel| !tunnel.releasing).map(|tunnel| tunnel.member);
                 for (at, member) in self.members.iter_mut().enumerate() {
-                    if at != from { member.got.push(packet.clone()); }
+                    if at != from && Some(at) != tunneled { member.got.push(packet.clone()); }
                 }
             } else if *route.to.ip() == HOST {
                 self.host_got.push(packet);
@@ -6933,6 +6943,9 @@ mod tests {
 
     /// 0.3.2: joining through a room member (no direct leg, control buffer, refused control).
     mod admission;
+
+    /// R1332 5: a tunneled member's room connection with the tunnel's limits.
+    mod tunnel_limits;
 
     /// 0.3.2 volunteering: the pass's outside places, nominations after a full room, reclaim.
     mod volunteer;
