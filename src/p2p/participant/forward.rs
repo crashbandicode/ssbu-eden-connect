@@ -138,8 +138,19 @@ impl Forward {
         [legacy(false).or_else(|| current.next()), legacy(true), current.next()]
     }
 
-    /// How many players this member relays for: the status line's N (0 or 2).
-    pub(crate) fn relaying(&self) -> u8 { if self.members().is_some() { 2 } else { 0 } }
+    /// How many players this member routes for: the status line's N, the distinct players of
+    /// the grants held (0, 2, or 3 or 4 with two room grants; a standby grant names the same pair).
+    pub(crate) fn relaying(&self) -> u8 {
+        let mut seen: [Option<Id>; 2 * FORWARD_SLOTS] = [None; 2 * FORWARD_SLOTS];
+        let mut count = 0;
+        for id in self.slots().into_iter().flatten().flat_map(|(_, members)| members) {
+            if !seen[..count].contains(&Some(id)) {
+                seen[count] = Some(id);
+                count += 1;
+            }
+        }
+        count as u8
+    }
 
     /// A release the coordinator told this member (EDMI 16, step S7): the grant it names
     /// exactly, current or standby, ends with its queue. Whether one did; an older grant's

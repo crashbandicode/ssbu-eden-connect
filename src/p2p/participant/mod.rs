@@ -170,7 +170,7 @@ impl Participant {
         self.forward.as_deref().map_or([None; FORWARD_SLOTS], Forward::slots)
     }
 
-    /// How many players this member relays for (0 or 2): `Status::Relaying(N)`.
+    /// How many distinct players this member routes for (0, or 2 to 4): `Status::Relaying(N)`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn relaying(&self) -> u8 { self.forward.as_deref().map_or(0, Forward::relaying) }
 
