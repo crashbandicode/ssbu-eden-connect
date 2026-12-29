@@ -56,6 +56,55 @@ pub(crate) struct Note {
     pub(crate) code: Code,
 }
 
+/// No console running this build has a correct clock before this day (2026-12-29 00:00 UTC).
+/// Raise it with each release.
+pub(crate) const CLOCK_FLOOR_UNIX: i64 = 1_798_502_400;
+
+/// The operator's approved text for a sign-in whose certificate check failed on the date
+/// (2026-12-29), for Pando and OpenSmash.
+pub(crate) const CONSOLE_DATE_TEXT: &str = "The console's date is wrong. Set it in System Settings, then try again.";
+
+/// Why a sign-in failed, as far as the player is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// The TLS handshake failed while the console's clock read a day before this build: the
+    /// certificate check failed on the date (a certificate not valid yet at that date).
+    ConsoleDate,
+    /// Anything else: today's texts.
+    Other,
+}
+
+/// The cause of a failure noted at `note`, with the console's clock (`None`: not readable).
+/// Only a failed handshake under a clock before `CLOCK_FLOOR_UNIX` is the date; other TLS,
+/// lookup and network failures are not.
+pub(crate) fn cause(note: Note, clock: Option<i64>) -> Cause {
+    if note.step == Step::Handshake && clock.is_some_and(|now| now < CLOCK_FLOOR_UNIX) { Cause::ConsoleDate } else { Cause::Other }
+}
+
+/// The mark a sign-in's error carries when its cause is the console's date. Its kind stays.
+#[derive(Debug)]
+struct ConsoleDate;
+impl std::fmt::Display for ConsoleDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("console date") }
+}
+impl std::error::Error for ConsoleDate {}
+
+/// The job's error with its cause: marked for the console's date, unchanged otherwise.
+pub(crate) fn classify(cause: Cause, error: io::Error) -> io::Error {
+    match cause { Cause::ConsoleDate => io::Error::new(error.kind(), ConsoleDate), Cause::Other => error }
+}
+
+/// Whether a job's error was the console's date.
+pub(crate) fn is_console_date(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<ConsoleDate>())
+}
+
+/// What the player is shown for a failed sign-in: the date text for that cause, otherwise the
+/// text the service shows today (`ended`).
+pub(crate) fn shown(ended: &'static str, error: &io::Error) -> &'static str {
+    if is_console_date(error) { CONSOLE_DATE_TEXT } else { ended }
+}
+
 /// The words of an error kind the sign-in paths give.
 fn kind(error: &io::Error) -> &'static str {
     use io::ErrorKind::*;
@@ -77,7 +126,8 @@ fn kind(error: &io::Error) -> &'static str {
     }
 }
 
-/// `<service> sign-in failed step=<step> <code> kind=<kind>`: class words and one number.
+/// `<service> sign-in failed step=<step> <code> kind=<kind> [cause=console_date]`: class words
+/// and one number.
 pub(crate) fn line(service: &str, note: Note, error: &io::Error) -> String {
     let mut out = format!("{service} sign-in failed step={}", note.step.word());
     let _ = match note.code {
@@ -88,6 +138,7 @@ pub(crate) fn line(service: &str, note: Note, error: &io::Error) -> String {
         Code::Status(status) => write!(out, " status={status}"),
     };
     let _ = write!(out, " kind={}", kind(error));
+    if is_console_date(error) { out.push_str(" cause=console_date"); }
     out
 }
 
@@ -120,5 +171,45 @@ mod tests {
         }
         assert_eq!(line("opensmash", Note { step: Step::Exchange, code: Code::Sdk(0x2a7b) }, &e(io::ErrorKind::Interrupted)),
             "opensmash sign-in failed step=exchange sdk=0x2a7b kind=interrupted");
+    }
+
+    /// The operator's emuMMC (2026-12-29): the console shows 17 July 2026, Pando's certificate
+    /// is valid only from 2026-12-16, so its TLS check fails "not yet valid". Both sign-ins name
+    /// the date in events.log and show the approved text; today's text stays for the rest.
+    #[test]
+    fn a_certificate_not_valid_yet_at_the_console_date_is_named_and_shown_for_both_services() {
+        const CONSOLE: i64 = 1_784_289_600; // 2026-07-17 12:00 UTC
+        const PANDO_NOT_BEFORE: i64 = 1_797_379_200; // 2026-12-16 00:00 UTC
+        assert!(CONSOLE < PANDO_NOT_BEFORE && PANDO_NOT_BEFORE < CLOCK_FLOOR_UNIX);
+        let handshake = Note { step: Step::Handshake, code: Code::Sdk(0x5e7b) };
+        for (service, today) in [("pando", "Pando unreachable"), ("opensmash", "Sign-in ended")] {
+            let error = classify(cause(handshake, Some(CONSOLE)), io::Error::from(io::ErrorKind::NotConnected));
+            assert_eq!(error.kind(), io::ErrorKind::NotConnected, "the kind stays");
+            assert_eq!(shown(today, &error), CONSOLE_DATE_TEXT, "{service}");
+            assert_eq!(line(service, handshake, &error),
+                format!("{service} sign-in failed step=handshake sdk=0x5e7b kind=not_connected cause=console_date"));
+        }
+    }
+
+    #[test]
+    fn other_failures_keep_todays_text() {
+        let today = "Pando unreachable";
+        let console_date = 1_784_289_600;
+        for (note, clock) in [
+            // A handshake failure under a right clock: another TLS failure.
+            (Note { step: Step::Handshake, code: Code::Sdk(0x5e7b) }, Some(CLOCK_FLOOR_UNIX + 86_400)),
+            // The clock could not be read.
+            (Note { step: Step::Handshake, code: Code::Sdk(0x5e7b) }, None),
+            // A wrong clock, but the failure was not the certificate check.
+            (Note { step: Step::Lookup, code: Code::Lookup(-2) }, Some(console_date)),
+            (Note { step: Step::Connect, code: Code::Errno(65) }, Some(console_date)),
+            (Note { step: Step::Setup, code: Code::Sdk(0x1c87b) }, Some(console_date)),
+            (Note { step: Step::Answer, code: Code::Status(503) }, Some(console_date)),
+        ] {
+            assert_eq!(cause(note, clock), Cause::Other, "{note:?} {clock:?}");
+            let error = classify(cause(note, clock), io::Error::from(io::ErrorKind::NotConnected));
+            assert_eq!(shown(today, &error), today);
+            assert!(!line("pando", note, &error).contains("cause="));
+        }
     }
 }

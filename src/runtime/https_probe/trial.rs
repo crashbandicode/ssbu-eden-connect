@@ -284,6 +284,8 @@ impl Trial {
         if self.job.is_finished() {
             use crate::relay::quickplay::service::switching::Cause;
             let result = self.job.join();
+            // The certificate check failed on the console's date: the approved text (2026-12-29).
+            let failed = match &result { Some(Err(error)) => https::failure::shown("Sign-in ended", error), _ => "Sign-in ended" };
             let ended = match &result {
                 Some(Ok(_)) => None,
                 Some(Err(error)) => Some(Cause::of_sign_in(Some(error.kind()))),
@@ -295,7 +297,8 @@ impl Trial {
             // Without a readable device key the record lives in memory only:
             // say so here as the Account status line already does.
             let kept = ok && self.saved.lock().unwrap().persistent(Path::new(STORE));
-            self.message=Some(if kept { "Signed in" } else if ok { "Signed in for this boot" } else { "Sign-in ended" });
+            self.message=Some(if kept { "Signed in" } else if ok { "Signed in for this boot" }
+                else { failed });
         }
     }
     /// True while a sign-in job is running.
@@ -370,7 +373,13 @@ impl Trial {
                     )
                 });
                 // Ruling 1308 B: the step and number it ended at, never an address, code or body.
-                if let Err(error) = &result { crate::runtime::event(&https::failure::line("opensmash", sdk::take_note(), error)); }
+                // A failed handshake under a clock before this build is the console's date.
+                let result = result.map_err(|error| {
+                    let note = sdk::take_note();
+                    let error = https::failure::classify(https::failure::cause(note, unix_seconds().ok()), error);
+                    crate::runtime::event(&https::failure::line("opensmash", note, &error));
+                    error
+                });
                 BUSY.store(false, Ordering::Release);
                 result
             });

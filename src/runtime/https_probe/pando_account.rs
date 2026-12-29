@@ -138,7 +138,11 @@ impl PandoAccount {
         let unreachable = matches!(&result, Some(Err(e)) if e.kind() == io::ErrorKind::NotConnected);
         let kept = ok && self.saved.lock().unwrap().persistent(Path::new(ROOT));
         self.message = Some(if kept { text::STATUS_SIGNED_IN } else if ok { text::STATUS_THIS_BOOT }
-            else if unreachable { text::UNREACHABLE } else { text::SIGN_IN_ENDED });
+            else {
+                // The certificate check failed on the console's date: the approved text (2026-12-29).
+                let today = if unreachable { text::UNREACHABLE } else { text::SIGN_IN_ENDED };
+                match &result { Some(Err(error)) => https::failure::shown(today, error), _ => today }
+            });
         crate::runtime::event(if ok { "pando sign-in saved" } else { "pando sign-in ended" });
     }
 
@@ -173,7 +177,13 @@ impl PandoAccount {
             sdk::take_note();
             let result = run(visit, serial, path, device, sign_in, saved, generation);
             // Ruling 1308 B: the step and number it ended at, never an address, code or body.
-            if let Err(error) = &result { crate::runtime::event(&https::failure::line("pando", sdk::take_note(), error)); }
+            // A failed handshake under a clock before this build is the console's date.
+            let result = result.map_err(|error| {
+                let note = sdk::take_note();
+                let error = https::failure::classify(https::failure::cause(note, unix_seconds().ok()), error);
+                crate::runtime::event(&https::failure::line("pando", note, &error));
+                error
+            });
             BUSY.store(false, Ordering::Release);
             result
         });
