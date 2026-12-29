@@ -198,20 +198,23 @@ impl Selection {
     }
 
     /// Put back a choice whose switch could not be started.
-    /// A later choice is never overwritten.
+    /// A later choice is never overwritten. The worker may already have written the choice
+    /// that is taken back here, so the file is written once more.
     pub(crate) fn restore(&self, previous: ServiceId, chosen: ServiceId) {
-        let _ = self.choice.compare_exchange(chosen as u8, previous as u8, AcqRel, Acquire);
+        if self.choice.compare_exchange(chosen as u8, previous as u8, AcqRel, Acquire).is_ok() {
+            self.dirty.store(true, Release);
+        }
     }
 
-    /// The row a switch goes to: the choice while the console offers it; otherwise the choice
-    /// becomes Nintendo, as a service that no longer exists does at start.
-    pub(crate) fn target(&self, enabled: EnabledServices) -> ServiceId {
+    /// The row a switch goes to: `Ok` with the choice while the list offers it. A choice the
+    /// list does not offer now (the row was taken out, or the list could not be read this time,
+    /// which reads as the built-in rows only) is `Err` with that choice: it stays chosen and the
+    /// switch does not open it. The choice never becomes Nintendo by itself (Ruling 1319): only
+    /// the player's pick moves it.
+    pub(crate) fn target(&self, enabled: EnabledServices) -> Result<ServiceId, ServiceId> {
         self.publish_offered(enabled);
         let choice = self.selected();
-        if self.offered().contains(choice) { return choice; }
-        self.choice.store(ServiceId::Nintendo as u8, Release);
-        self.dirty.store(true, Release);
-        ServiceId::Nintendo
+        if self.offered().contains(choice) { Ok(choice) } else { Err(choice) }
     }
 
     pub(crate) fn publish_offered(&self, enabled: EnabledServices) { self.offered.store(enabled.mask(), Release); }
@@ -343,15 +346,46 @@ mod tests {
         assert_eq!(selection.choose(Pando), Some(Nintendo));
         assert!(selection.take_dirty() && !selection.take_dirty());
         // The switch toward it is refused (no account, or not reachable): nothing moves the choice.
-        assert_eq!(selection.target(EnabledServices::default()), Pando);
+        assert_eq!(selection.target(EnabledServices::default()), Ok(Pando));
         assert_eq!(selection.selected(), Pando);
         assert!(!selection.nintendo_selected());
         // Not offered: not taken.
         assert_eq!(selection.choose(EdenNso), None);
         assert_eq!(selection.selected(), Pando);
-        // Only a list that drops the row moves the choice, to Nintendo.
-        assert_eq!(selection.target(EnabledServices::from_mask(1)), Nintendo);
-        assert!(selection.nintendo_selected() && selection.take_dirty());
+    }
+
+    /// Ruling 1319: nothing goes to Nintendo until the player picks Nintendo. A list that does
+    /// not offer the chosen row at a switch (the row was taken out, or the file could not be
+    /// read this once and so reads as the built-in rows) leaves the choice where it is: the
+    /// switch gets no target, nothing is written, and Nintendo is not selected.
+    #[test]
+    fn a_choice_the_list_does_not_offer_now_stays_chosen() {
+        let selection = Selection::new();
+        let with_row = EnabledServices::from_mask(EnabledServices::default().mask() | 1 << File1 as u8);
+        selection.publish_offered(with_row);
+        assert_eq!(selection.choose(File1), Some(Nintendo));
+        assert!(selection.take_dirty());
+        // The list read as the built-in rows only.
+        assert_eq!(selection.target(EnabledServices::default()), Err(File1));
+        assert_eq!(selection.selected(), File1);
+        assert!(!selection.nintendo_selected() && !selection.take_dirty(), "not moved, not written");
+        assert!(!selection.offered().contains(File1), "the picker lists what the list offers now");
+        // The list is back: the same choice opens, with no new pick.
+        assert_eq!(selection.target(with_row), Ok(File1));
+        // Nintendo is always offered, and only the player's pick selects it.
+        assert_eq!(selection.choose(Nintendo), Some(File1));
+        assert_eq!(selection.target(EnabledServices::default()), Ok(Nintendo));
+
+        // The switch holds such a choice with the existing text and never targets Nintendo's
+        // open row for it.
+        let switch = include_str!("../../../runtime/quickplay/switch.rs");
+        let begin = &switch[switch.find("pub(in crate::runtime) fn begin(").unwrap()..switch.find("fn pando_admitted(").unwrap()];
+        let hold = begin.find("if !offered {").expect("the hold");
+        assert!(begin.find("Err(row) => (row, false),").unwrap() < hold);
+        assert!(hold < begin.find("} else if !session {").unwrap());
+        let held = &begin[hold..begin.find("} else if !session {").unwrap()];
+        assert!(held.contains("held = Some(\"Private Online unavailable\");") && !held.contains("ServiceId::Nintendo"));
+        assert!(begin.contains("_ if !offered => true,"), "no account store is read for a row that is not offered");
     }
 
     #[test]
@@ -385,7 +419,7 @@ mod tests {
         selection.set_status(Nintendo, Status::SignedOut);
         assert!(!selection.take_dirty());
         // A switch that reads the list changes nothing either.
-        assert_eq!(selection.target(EnabledServices::default()), Nintendo);
+        assert_eq!(selection.target(EnabledServices::default()), Ok(Nintendo));
         assert!(!selection.take_dirty());
         // The player chooses, here the row already in effect: that is written, with the status.
         assert_eq!(selection.choose(Nintendo), Some(Nintendo));
@@ -429,13 +463,18 @@ mod tests {
     fn a_choice_whose_switch_could_not_start_is_put_back() {
         let selection = Selection::new();
         let previous = selection.choose(Pando).unwrap();
+        // The worker wrote the choice before it was taken back.
+        assert!(selection.take_dirty());
         selection.restore(previous, Pando);
         assert_eq!(selection.selected(), Nintendo);
+        assert!(selection.take_dirty(), "the file is written again, with the choice that stands");
         // A later choice is not overwritten by an older restore.
         let previous = selection.choose(Pando).unwrap();
         selection.choose(OpenSmash);
+        assert!(selection.take_dirty());
         selection.restore(previous, Pando);
         assert_eq!(selection.selected(), OpenSmash);
+        assert!(!selection.take_dirty(), "a restore that changed nothing writes nothing");
     }
 
     #[test]

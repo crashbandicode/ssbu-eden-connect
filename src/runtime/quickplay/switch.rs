@@ -247,21 +247,31 @@ impl Change {
         let from = route;
         // Neutral list I/O runs outside the state lock, on the editor only.
         let enabled = crate::relay::quickplay::service::EnabledServices::load(SERVICE_LIST.as_ref());
-        let chosen = {
+        let (chosen, offered) = {
             let s = worker();
             if !s.working(id) { return Err(CLOSED); }
-            super::selection::SELECTION.target(enabled)
+            match super::selection::SELECTION.target(enabled) {
+                Ok(row) => (row, true),
+                Err(row) => (row, false),
+            }
         };
         // This can load and recover a saved account. Each row reads only its own store,
         // only when it is the choice, and the switch guard has already been dropped.
         let session = match chosen {
+            _ if !offered => true,
             ServiceId::OpenSmash => opensmash_session(),
             ServiceId::Pando => pando_session(),
             _ => true,
         };
         // Why the choice cannot open now; the choice stays (R1321 a).
         let mut held: Option<&'static str> = None;
-        if !session {
+        if !offered {
+            // The list does not offer the chosen row now (taken out, or not readable this time).
+            // It stays chosen and is not opened; Nintendo's row stays closed by the choice.
+            CAUSE.store(Cause::row_bits(file_row(Some(chosen))), Release);
+            // restriction: INTERNAL-ONLINE
+            held = Some("Private Online unavailable");
+        } else if !session {
             // The existing texts: "No Pando account" or "No OpenSmash account".
             held = Some(if chosen == ServiceId::Pando { crate::relay::quickplay::pando::text::SIGN_IN_FIRST }
                         else { "Sign in from Account first" });
