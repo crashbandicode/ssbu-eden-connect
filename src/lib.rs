@@ -21,7 +21,7 @@ pub mod state_event;
 mod verbs;
 #[cfg(target_os = "switch")]
 mod runtime;
-#[cfg(target_os = "switch")]
+#[cfg(any(test, target_os = "switch"))]
 mod site_guard;
 /// SSC's version line on the title screen (Ruling 1016 A).
 #[cfg(any(test, target_os = "switch"))]
@@ -102,5 +102,10 @@ mod websocket_owners;
 #[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/quickplay/account/mod.rs"]
 mod native_account;
+#[cfg(all(test, not(target_os = "switch")))]
+// The rating table and penalty history lending; its native half stays on the Switch.
+#[allow(dead_code, unused_imports)]
+#[path = "runtime/quickplay/rating.rs"]
+mod rating;
 #[cfg(any(test, target_os = "switch"))]
 pub mod compatibility;

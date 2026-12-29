@@ -121,8 +121,16 @@ const TABLE_AT: usize = 0xc0;
 const HISTORY_AT: usize = 0xd30;
 const HISTORY_SIZE: usize = 0x1378 - HISTORY_AT;
 
-/// The native busy word: set by every DataStore job the owner starts (.1704eec, .1705b94)
-/// and cleared by its callback only after the callback's last write (.16ff524, .16ffe70, .16ffeb8).
+/// The native busy word: the id of the job the owner started last. The history loader stores it
+/// at .1705114 (.1704eec stores 0: the job could not start) and the append at .1705b94, each
+/// after its job is running; the history callbacks clear it only after their last write
+/// (.16ff524, .16ffe70, .16ffeb8).
+///
+/// It is ONE word for all of the owner's jobs (some 29 stores in .16fe000-.170d000) and no starter
+/// reads it first. It covers a late history callback only while no second owner job runs beside
+/// the history job: another job's callback clears the word too. The history jobs are not the
+/// job class `check_rating_jobs` first looked for (+0x509e018 is set at .1704230 and .17046b4 only).
+/// So `check_rating_jobs` also finds this owner's history jobs themselves in the job lists.
 unsafe fn owner_idle(owner: usize) -> io::Result<()> {
     if owner == 0 {
         return Err(io::ErrorKind::InvalidData.into());
@@ -192,8 +200,33 @@ unsafe fn owned_rating_manager(base: usize, root: usize, expected: usize) -> io:
     Ok(owner)
 }
 
-// Only read the two native job collections while their own locks are held.
-unsafe fn check_rating_jobs(base: usize, scheduler: usize) -> io::Result<()> {
+/// The DataStore job class the history loader (.1704fb8) and the append (.1705690, .1705948)
+/// enqueue. Other DataStore work uses it too (.16c2954, .370e67c, .370e71c).
+const DATASTORE_JOB: usize = 0x523c1b0;
+/// The owner's member callback: [+0] this class, [+0x10] the owner, [+0x18] the method.
+const OWNER_CALLBACK: usize = 0x509ca08;
+/// The two history methods: load reply (.16ff350, closure built at .1704e74) and upload reply
+/// (.16ffe60, closures built at .17053a4 and .170553c).
+const HISTORY_METHODS: [usize; 2] = [0x16ff350, 0x16ffe60];
+/// A queued job's callback, as the append stores it at .17056f8 (job + 0x88).
+const QUEUED_CALLBACK_AT: usize = 0x88;
+
+/// This owner's history load or upload. Only a queued job's callback cell is known; a running
+/// job is matched by its class alone (see `check_rating_jobs`).
+unsafe fn history_callback(base: usize, owner: usize, callback: usize) -> bool {
+    callback != 0
+        && callback & 7 == 0
+        && owner != 0
+        && unsafe { load(callback, 0) } == base + OWNER_CALLBACK
+        && unsafe { load(callback, 0x10) } == owner
+        && HISTORY_METHODS
+            .iter()
+            .any(|&method| unsafe { load(callback, 0x18) } == base + method)
+}
+
+// Only read the two native job collections while their own locks are held. The owner's busy
+// word is shared by all its jobs, so a history job still out is found here, in the lists.
+unsafe fn check_rating_jobs(base: usize, scheduler: usize, owner: usize) -> io::Result<()> {
     let mut node = unsafe { load(scheduler, 0x30) };
     let start = unsafe { load(scheduler, 0x10) };
     let end = unsafe { load(scheduler, 0x18) };
@@ -202,7 +235,11 @@ unsafe fn check_rating_jobs(base: usize, scheduler: usize) -> io::Result<()> {
         if remaining == 0 || node & 7 != 0 || node < start || node > end.saturating_sub(0x18) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if unsafe { load(node, 0x10) } == base + 0x509e018 {
+        let class = unsafe { load(node, 0x10) };
+        if class == base + 0x509e018
+            || (class == base + DATASTORE_JOB
+                && unsafe { history_callback(base, owner, load(node, QUEUED_CALLBACK_AT)) })
+        {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         remaining -= 1;
@@ -210,8 +247,10 @@ unsafe fn check_rating_jobs(base: usize, scheduler: usize) -> io::Result<()> {
     }
     for index in 0..16 {
         let slot = scheduler + 0x60 + index * 0x208;
+        // Where a running slot keeps the job's callback is not established, so any running
+        // DataStore job holds the switch until it has finished. That only waits longer.
         if unsafe { (slot as *const u8).read_volatile() } != 0
-            && unsafe { load(slot, 8) } == base + 0x509e018
+            && matches!(unsafe { load(slot, 8) }, c if c == base + 0x509e018 || c == base + DATASTORE_JOB)
         {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -265,7 +304,11 @@ mod game {
         }
     }
 
-    unsafe fn idle_scheduler(base: usize, system: usize) -> io::Result<Option<(Held, Held)>> {
+    unsafe fn idle_scheduler(
+        base: usize,
+        system: usize,
+        owner: usize,
+    ) -> io::Result<Option<(Held, Held)>> {
         let scheduler = unsafe { load(system, 0x30) };
         if scheduler == 0 {
             // +22b8ee8 starts it null. A rating job cannot enqueue without it.
@@ -275,7 +318,7 @@ mod game {
         // (+22de3fc..+22de4b4). Its separate fixed slots have their own mutex.
         let list = unsafe { Held::acquire(scheduler + 0x40) }?;
         let fixed = unsafe { Held::acquire(scheduler + 0x20e0) }?;
-        unsafe { check_rating_jobs(base, scheduler) }?;
+        unsafe { check_rating_jobs(base, scheduler, owner) }?;
         Ok(Some((list, fixed)))
     }
 
@@ -323,7 +366,7 @@ mod game {
         if system == 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let _guards = unsafe { idle_scheduler(base, system) }?;
+        let _guards = unsafe { idle_scheduler(base, system, owner) }?;
         if unsafe { ((owner + 0x10) as *const u32).read_volatile() } != 0 {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -412,7 +455,7 @@ mod tests {
         scheduler[0x18 / 8] = ptr + std::mem::size_of_val(&node);
         scheduler[0x30 / 8] = ptr;
         let scheduler_ptr = scheduler.as_ptr() as usize;
-        let check = || unsafe { check_rating_jobs(base, scheduler_ptr) };
+        let check = || unsafe { check_rating_jobs(base, scheduler_ptr, 0x7000) };
         node[2] = base + 0x509e018;
         assert_eq!(check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
         node[2] = base + 0x509cd00;
@@ -423,6 +466,48 @@ mod tests {
         scheduler[0x60 / 8] = 0;
         assert!(check().is_ok());
         std::hint::black_box((&node, &scheduler));
+    }
+
+    /// Another owner job's callback clears the shared busy word while a history upload is still
+    /// queued or running. The switch must still wait, so the late answer cannot store its id or
+    /// records into the other service's block.
+    #[test]
+    fn a_history_job_still_out_holds_the_switch_after_another_job_cleared_the_busy_word() {
+        let base = 0x1000;
+        let mut home = Owner::new();
+        let owner = home.address();
+        let mut scheduler = vec![0usize; 0x20e8 / 8];
+        let mut job = [0usize; 0x98 / 8];
+        let job_ptr = job.as_mut_ptr() as usize;
+        scheduler[0x10 / 8] = job_ptr;
+        scheduler[0x18 / 8] = job_ptr + std::mem::size_of_val(&job);
+        let scheduler_ptr = scheduler.as_ptr() as usize;
+        let mut callback = [0usize; 5];
+        callback[0] = base + 0x509ca08;
+        callback[2] = owner;
+        callback[3] = base + 0x16ffe60; // upload reply
+        job[0x10 / 8] = base + 0x523c1b0;
+        job[0x88 / 8] = callback.as_ptr() as usize;
+        let check = || unsafe { check_rating_jobs(base, scheduler_ptr, owner) };
+        home.set_busy(0); // cleared by another job's callback
+        assert!(check().is_ok(), "nothing queued yet");
+        scheduler[0x30 / 8] = job_ptr; // the upload is queued
+        assert_eq!(check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        callback[3] = base + 0x16ff350; // a load reply holds it the same way
+        assert_eq!(check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        callback[2] = owner + 0x2000; // another owner's job does not
+        assert!(check().is_ok());
+        callback[2] = owner;
+        callback[3] = base + 0x1700000; // nor another method of this owner
+        assert!(check().is_ok());
+        // Running: the class alone holds it, because a slot's callback cell is not established.
+        scheduler[0x30 / 8] = 0;
+        scheduler[0x60 / 8] = 1;
+        scheduler[0x68 / 8] = base + 0x523c1b0;
+        assert_eq!(check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        scheduler[0x60 / 8] = 0;
+        assert!(check().is_ok());
+        std::hint::black_box((&job, &callback, &scheduler));
     }
 
     #[test]
