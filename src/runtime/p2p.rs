@@ -1578,7 +1578,8 @@ impl Attempt {
     /// One adapter tick in its own frame, then the snapshot SSC shows, counts and marks.
     #[inline(never)]
     fn tick(&mut self, utc: u64, now: u64, routing: &mut Routing, code_screen: bool) -> Result<Option<Box<Connected>>, End> {
-        let admitting = code_screen && self.eligible && !self.frozen();
+        let screen = code_screen && !self.frozen();
+        let admitting = screen && self.eligible;
         let room = self.room.as_mut().ok_or(End::Stopped)?;
         let mut fill = entropy;
         let ticked = room.tick(utc, now, &mut fill);
@@ -1638,7 +1639,7 @@ impl Attempt {
             let occupied = self.held.iter().any(Option::is_some);
             self.hosted |= occupied;
             let kept = if availability == state::Room::Expired {
-                admission::keep_expired(admitting, occupied, self.hosted)
+                admission::keep_expired(self.permit.renewal_can_wait(screen, admitting), occupied, self.hosted)
             } else {
                 occupied
             };
