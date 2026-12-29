@@ -40,7 +40,8 @@ fn live(now_ms: u64) -> Live {
     Live {
         service: service.map_or("none", ServiceId::token),
         // Rulings 1319, 1321: the chosen service beside the one in charge.
-        selected: super::quickplay::selection::selected().token(),
+        // An unnamed private choice held at start (Ruling 1330 C) is no row: `none`, never `nintendo`.
+        selected: if super::quickplay::selection::unnamed() { "none" } else { super::quickplay::selection::selected().token() },
         route: match service {
             None => Route::None,
             // A Pando visit (P2) is routed and private, as the companion is.

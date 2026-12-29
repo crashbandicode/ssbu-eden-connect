@@ -357,11 +357,20 @@ pub(super) fn install(boot: Boot) {
     // code runs. A private choice closes Nintendo from the first game instruction: the fence, as
     // `fence_recovery` sets it, and the Stock rule in `service_scope`. Without the hooks SSC
     // cannot close Nintendo, so the choice is Nintendo for this start and the file stays.
-    let stored = selection::read_stored();
-    if stored != ServiceId::Nintendo {
+    // Ruling 1330 C: only "hooks not ready" reads Nintendo. A stored row the list does not offer
+    // stays the choice (its switch holds it); a private choice that is no row this start, or a
+    // file that could not be read (`held`), is held unnamed with the fence up and its file kept.
+    let (stored, held) = selection::read_stored();
+    if stored != ServiceId::Nintendo || held {
         if fenceable {
             PRIVATE_BOOT.store(true, Ordering::Release);
-            selection::adopt(stored);
+            if held {
+                selection::hold_unnamed();
+                // restriction: INTERNAL-ONLINE
+                switch::note("Private Online unavailable");
+            } else {
+                selection::adopt(stored);
+            }
         } else {
             // restriction: INTERNAL-ONLINE
             switch::note("Private Online unavailable");

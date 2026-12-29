@@ -75,7 +75,9 @@ token. No account data, address, port, code, id or name is ever published.
 - `selected`: the token of the service the player SELECTED in the picker
   (Rulings 1319, 1321), kept across starts. It differs from `service` while a
   switch runs, before the start-up take-up, and while the chosen service
-  cannot open (signed out, unreachable); Nintendo's row is closed then.
+  cannot open (signed out, unreachable); Nintendo's row is closed then. `none`
+  while a stored private choice that is no row this start is held (Ruling
+  1330 C): still private, Nintendo's row closed.
 - `route`: how that service's traffic leaves: `native` is the title's own
   stack (Nintendo), `relay` is SSC's relay and forwarder, `none` when no
   service holds the route.

@@ -87,10 +87,12 @@ pub(crate) fn parse(bytes: &[u8], enabled: EnabledServices, by_token: impl Fn(&s
     parse_kept(bytes, enabled, by_token).0
 }
 
-/// `parse`, and whether the file names a service this start does not take: a well-formed file
-/// whose token is not a row the console offers now (a removed file row, a list without it).
-/// Such a file is the player's choice and is left as it is until the player chooses again
-/// (`Selection::keep_file`); a damaged file is not kept.
+/// `parse`, and whether the file names a private service that is no row this start (a file row
+/// the boot table does not hold, e.g. a list that could not be read at boot). Such a file is the
+/// player's choice: it is left as it is until the player chooses again (`Selection::keep_file`),
+/// and the runtime holds it as an unnamed private choice when it can fence (Ruling 1330 C). A
+/// row the list does not offer now is returned as the choice itself; it stays selected and its
+/// switch holds it. A damaged file is not kept.
 pub(crate) fn parse_kept(bytes: &[u8], enabled: EnabledServices, by_token: impl Fn(&str) -> Option<ServiceId>) -> (Stored, bool) {
     const DAMAGED: (Stored, bool) = (Stored::NONE, false);
     if bytes.len() > MAX_FILE_BYTES { return DAMAGED; }
@@ -106,11 +108,11 @@ pub(crate) fn parse_kept(bytes: &[u8], enabled: EnabledServices, by_token: impl 
         }
     }
     let Some(token) = service else { return DAMAGED };
-    let offered = Offered::of(enabled);
-    // A row the console no longer offers (a removed file row, a list without it): Nintendo.
-    let taken = by_token(token).filter(|id| offered.contains(*id));
-    let stored = Stored { service: taken.unwrap_or(ServiceId::Nintendo), nintendo: nintendo.unwrap_or(Status::Unknown) };
-    (stored, taken.is_none() && !token.is_empty())
+    // Ruling 1330 C: a row the list does not offer now stays the choice (its switch holds it).
+    let _ = enabled;
+    let named = by_token(token);
+    let stored = Stored { service: named.unwrap_or(ServiceId::Nintendo), nintendo: nintendo.unwrap_or(Status::Unknown) };
+    (stored, named.is_none() && !token.is_empty())
 }
 
 /// The file's text for a choice. Nintendo's status is kept as in/out only; unknown is left out.
@@ -155,7 +157,12 @@ pub(crate) struct Selection {
     /// row is not offered; the file could not be read): nothing is written over it until the
     /// player chooses.
     kept: AtomicBool,
+    /// The choice that `choose` replaced was the unnamed private one: `restore` puts that back.
+    unnamed_before: AtomicBool,
 }
+
+/// The choice byte of a stored private choice that names no row this start (Ruling 1330 C).
+const UNNAMED: u8 = u8::MAX;
 
 impl Selection {
     pub(crate) const fn new() -> Self {
@@ -166,7 +173,8 @@ impl Selection {
         let status = [AtomicU8::new(U), AtomicU8::new(U), AtomicU8::new(U), AtomicU8::new(C), AtomicU8::new(C),
                       AtomicU8::new(U), AtomicU8::new(U), AtomicU8::new(U), AtomicU8::new(U)];
         Self { choice: AtomicU8::new(ServiceId::Nintendo as u8), offered: AtomicU16::new(0), status,
-               dirty: AtomicBool::new(false), take_up: AtomicBool::new(false), kept: AtomicBool::new(false) }
+               dirty: AtomicBool::new(false), take_up: AtomicBool::new(false), kept: AtomicBool::new(false),
+               unnamed_before: AtomicBool::new(false) }
     }
 
     /// The file's choice was not taken at this start: it stays untouched (Ruling 1321-3) until
@@ -177,7 +185,20 @@ impl Selection {
         SERVICES.get(usize::from(self.choice.load(Acquire))).map_or(ServiceId::Nintendo, |row| row.id)
     }
 
-    pub(crate) fn nintendo_selected(&self) -> bool { self.selected() == ServiceId::Nintendo }
+    /// Nintendo itself is chosen: never while an unnamed private choice is held.
+    pub(crate) fn nintendo_selected(&self) -> bool { self.choice.load(Acquire) == ServiceId::Nintendo as u8 }
+
+    /// `install` with the fence up: the file names a private service that is no row this start, or
+    /// could not be read. It stays a private choice: Nintendo's row stays closed, the file is kept,
+    /// and nothing is opened until the player chooses (Ruling 1330 C). `selected` reads Nintendo
+    /// for it; `unnamed` tells the two apart.
+    pub(crate) fn hold_unnamed(&self) {
+        self.choice.store(UNNAMED, Release);
+        self.kept.store(true, Release);
+    }
+
+    /// An unnamed private choice is held (`hold_unnamed`).
+    pub(crate) fn unnamed(&self) -> bool { self.choice.load(Acquire) == UNNAMED }
 
     /// The stored choice, taken up at start. Not written back: it came from the file.
     pub(crate) fn adopt(&self, stored: ServiceId) {
@@ -189,7 +210,8 @@ impl Selection {
     pub(crate) fn choose(&self, id: ServiceId) -> Option<ServiceId> {
         if !self.offered().contains(id) { return None; }
         let previous = self.selected();
-        self.choice.store(id as u8, Release);
+        let before = self.choice.swap(id as u8, AcqRel);
+        self.unnamed_before.store(before == UNNAMED, Release);
         // A kept file gives way to the player's own choice, also when that is the row already
         // in effect (Nintendo, on a start that did not take the file's choice).
         let kept = self.kept.swap(false, AcqRel);
@@ -200,9 +222,12 @@ impl Selection {
     /// Put back a choice whose switch could not be started.
     /// A later choice is never overwritten. The worker may already have written the choice
     /// that is taken back here, so the file is written once more.
+    /// An unnamed private choice comes back as itself, its file kept again: never as Nintendo.
     pub(crate) fn restore(&self, previous: ServiceId, chosen: ServiceId) {
-        if self.choice.compare_exchange(chosen as u8, previous as u8, AcqRel, Acquire).is_ok() {
-            self.dirty.store(true, Release);
+        let unnamed = self.unnamed_before.load(Acquire);
+        let back = if unnamed { UNNAMED } else { previous as u8 };
+        if self.choice.compare_exchange(chosen as u8, back, AcqRel, Acquire).is_ok() {
+            if unnamed { self.kept.store(true, Release); } else { self.dirty.store(true, Release); }
         }
     }
 
@@ -214,6 +239,8 @@ impl Selection {
     pub(crate) fn target(&self, enabled: EnabledServices) -> Result<ServiceId, ServiceId> {
         self.publish_offered(enabled);
         let choice = self.selected();
+        // An unnamed private choice is no row: held, never opened (and never Nintendo's row).
+        if self.unnamed() { return Err(choice); }
         if self.offered().contains(choice) { Ok(choice) } else { Err(choice) }
     }
 
@@ -325,18 +352,64 @@ mod tests {
         assert_eq!(parse(long.as_bytes(), set, built_in), Stored::NONE);
     }
 
+    /// Was `a_removed_file_row_or_a_row_the_list_no_longer_enables_is_nintendo`. Ruling 1330 C: at
+    /// start, a stored row the list does not offer stays the choice (its switch holds it with
+    /// "Private Online unavailable"); a token that names no row this start is kept, and the runtime
+    /// holds it as an unnamed private choice. Neither reads Nintendo.
     #[test]
-    fn a_removed_file_row_or_a_row_the_list_no_longer_enables_is_nintendo() {
+    fn a_stored_row_the_list_does_not_offer_stays_the_choice() {
         let both = EnabledServices::from_mask(EnabledServices::default().mask() | 1 << File1 as u8 | 1 << File2 as u8);
         assert_eq!(parse(b"service=bb", both, file_rows).service, File2);
-        // The row is gone from the boot table (the token no longer resolves).
-        assert_eq!(parse(b"service=cc", both, file_rows).service, Nintendo);
-        // The row is defined but the list no longer enables it; the status line is kept.
+        // The row is gone from the boot table (the token names no row): kept, not taken.
+        assert_eq!(parse_kept(b"service=cc", both, file_rows), (Stored::NONE, true));
+        // The row is defined but the list no longer enables it: still the choice, status kept.
         let first = EnabledServices::from_mask(EnabledServices::default().mask() | 1 << File1 as u8);
-        assert_eq!(parse(b"service=bb\nnintendo=out", first, file_rows), Stored { service: Nintendo, nintendo: Status::SignedOut });
-        // A development row the list does not name.
-        assert_eq!(parse(b"service=opensmash-mock", EnabledServices::default(), built_in).service, Nintendo);
+        assert_eq!(parse_kept(b"service=bb\nnintendo=out", first, file_rows),
+                   (Stored { service: File2, nintendo: Status::SignedOut }, false));
+        // A development row the list does not name: still the choice.
+        assert_eq!(parse(b"service=opensmash-mock", EnabledServices::default(), built_in).service, Internal);
         assert_eq!(parse(b"service=opensmash-mock", enabled("opensmash-mock"), built_in).service, Internal);
+    }
+
+    /// Ruling 1330 C: an unnamed private choice held at start is private (Nintendo's row stays
+    /// closed), is never opened, keeps its file, and comes back as itself when a pick is put back.
+    #[test]
+    fn an_unnamed_stored_choice_is_held_private_and_never_becomes_nintendo() {
+        let selection = Selection::new();
+        selection.publish_offered(EnabledServices::default());
+        selection.hold_unnamed();
+        assert!(selection.unnamed() && !selection.nintendo_selected());
+        assert_eq!(selection.target(EnabledServices::default()), Err(Nintendo), "held, not opened");
+        assert!(!selection.nintendo_selected());
+        // Nintendo's status does not write over the file.
+        selection.set_status(Nintendo, Status::SignedIn);
+        assert!(!selection.take_dirty());
+        // A pick whose switch could not be posted is put back: the unnamed choice again.
+        let previous = selection.choose(Pando).unwrap();
+        assert!(!selection.unnamed() && selection.take_dirty());
+        selection.restore(previous, Pando);
+        assert!(selection.unnamed() && !selection.nintendo_selected() && !selection.take_dirty());
+        // The player's own pick of Nintendo is the only way to Nintendo.
+        assert_eq!(selection.choose(Nintendo), Some(Nintendo));
+        assert!(selection.nintendo_selected() && !selection.unnamed() && selection.take_dirty());
+    }
+
+    /// Ruling 1330 C, in the Switch-only sources: at start only "hooks not ready" reads Nintendo;
+    /// any stored private choice, offered or not, named or not, raises the fence first.
+    #[test]
+    fn at_start_only_hooks_not_ready_reads_nintendo() {
+        let entry = include_str!("../../../runtime/quickplay.rs");
+        let install = &entry[entry.find("pub(super) fn install(").unwrap()..entry.find("\nfn warm_preinstalled(").unwrap()];
+        let private = &install[install.find("if stored != ServiceId::Nintendo || held {").expect("held counts as private")..];
+        let fence = private.find("PRIVATE_BOOT.store(true, Ordering::Release);").unwrap();
+        let hold = private.find("selection::hold_unnamed();").expect("the unnamed choice is held");
+        let adopt = private.find("selection::adopt(stored);").unwrap();
+        assert!(fence < hold && fence < adopt);
+        assert!(private[hold..].contains("switch::note(\"Private Online unavailable\");") || private[..hold].contains("switch::note(\"Private Online unavailable\");"));
+        let runtime = include_str!("../../../runtime/quickplay/selection.rs");
+        assert!(runtime.contains("File::Unreadable => (rules::Stored::NONE, true),"), "an unreadable file is held, not Nintendo");
+        let mode = include_str!("../../../runtime/mode_provider.rs");
+        assert!(mode.contains("selection::unnamed()"), "the Bridge does not report an unnamed choice as nintendo");
     }
 
     #[test]
@@ -436,7 +509,7 @@ mod tests {
         let set = EnabledServices::default();
         for (text, kept) in [
             ("service=cc\n", true),                         // a file row that is gone
-            ("service=opensmash-mock\nnintendo=in\n", true), // a row the list does not enable
+            ("service=opensmash-mock\nnintendo=in\n", false), // a row the list does not enable: the choice (R1330 C)
             ("service=pando\n", false),                     // taken
             ("service=nintendo\nnintendo=out\n", false),    // Nintendo itself
             ("", false), ("service=", false), ("service=pando\nextra=1", false), ("pando", false), // damaged
@@ -455,7 +528,8 @@ mod tests {
         let entry = include_str!("../../../runtime/quickplay.rs");
         let install = &entry[entry.find("pub(super) fn install(").unwrap()..entry.find("\nfn warm_preinstalled(").unwrap()];
         let unfenced = &install[install.find("if fenceable {").unwrap()..];
-        let unfenced = &unfenced[unfenced.find("} else {").unwrap()..];
+        // The outer `else` of `if fenceable` (eight spaces in), not the one that holds an unnamed choice.
+        let unfenced = &unfenced[unfenced.find("\n        } else {").unwrap()..];
         assert!(unfenced.contains("selection::keep_file();") && !unfenced.contains("selection::adopt("));
     }
 
@@ -545,8 +619,8 @@ mod tests {
         let install = between(entry, "pub(super) fn install(", "\nfn warm_preinstalled(");
         let fence = install.rfind("PRIVATE_BOOT.store(true, Ordering::Release);").expect("the start fence");
         let adopt = install.find("selection::adopt(stored);").expect("the stored choice");
-        assert!(install.find("let stored = selection::read_stored();").unwrap() < fence && fence < adopt);
-        assert!(between(install, "if stored != ServiceId::Nintendo {", "\n    }\n").contains("if fenceable {"),
+        assert!(install.find("let (stored, held) = selection::read_stored();").unwrap() < fence && fence < adopt);
+        assert!(between(install, "if stored != ServiceId::Nintendo || held {", "\n    }\n").contains("if fenceable {"),
                 "without the hooks no private choice (R1321-3)");
         // Reports and mesh history: closed while a private service is chosen, not only owned.
         let fenced = between(entry, "fn nintendo_fenced()", "\n}\n");
