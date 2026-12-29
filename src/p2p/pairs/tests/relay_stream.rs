@@ -253,6 +253,9 @@ fn expired_room_relay_stops_while_its_release_waits_behind_older_control() {
     pairs.outbox.push_back(Box::from(&b"older control"[..]));
     pairs.tick(now, &mut |_, _| false);
     assert!(pairs.participant.as_deref_mut().unwrap().withdrawn(slot).is_some());
+    // A consent change meanwhile ends no room grant at the chair: the release is still owed.
+    drop_routes(pairs.participant.as_deref_mut().unwrap(), &mut pairs.links, None, &mut |_, _| false);
+    assert!(pairs.participant.as_deref_mut().unwrap().withdrawn(slot).is_some());
     let is_release = |frame: &[u8]| frame.starts_with(participant::RELEASE);
     let mut releases = 0;
     let mut send = |_: Path<'_>, frame: &[u8]| { releases += usize::from(is_release(frame)); true };

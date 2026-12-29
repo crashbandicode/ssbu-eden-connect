@@ -2319,6 +2319,8 @@ fn drop_routes(party: &mut Participant, links: &mut [Link], kept: Option<&Roster
             relay_lost(party, slot, links.iter_mut().find(|link| link.member == far), send);
         }
         if let Some(carrier) = party.withdrawn(slot) {
+            // A room grant outlives a consent change (above): its release is still owed.
+            if kept.is_none() && carrier.room_route() { continue; }
             carrier.invalidate();
         }
     }
