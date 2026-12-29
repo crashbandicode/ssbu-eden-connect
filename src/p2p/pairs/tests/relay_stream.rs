@@ -161,6 +161,20 @@ fn route_sample(room: &mut Room, as_guest: usize, to: usize, rtt: u16, loss: u16
 }
 
 #[test]
+fn the_chairs_own_route_row_is_one_the_core_stores() {
+    let mut room = Room::secure_with_routing(3, &[], (1 << B) | (1 << D));
+    room.settle();
+    room.announce();
+    let legs = [room.members[B].id, room.members[D].id]
+        .map(|id| (id, RelayLegSample { srtt_ms: 20, rttvar_ms: 3, loss_basis_points: 10 }));
+    // A fresh report slot: nothing the room's own passes stored is within it.
+    let now = room.now + 10_000;
+    let coordinator = super::release::coordinator_mut(&mut room);
+    coordinator.at(now);
+    assert!(coordinator.chair_legs(legs.into_iter()), "a row above the core's spare limit is dropped whole");
+}
+
+#[test]
 fn room_routes_choose_the_chair_only_after_three_reports_and_return_to_direct_on_loss() {
     // C is a published-build-style member (no room-routing capability).
     let mut room = Room::secure_with_routing(3, &[], (1 << B) | (1 << D));

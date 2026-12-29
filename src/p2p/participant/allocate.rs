@@ -223,6 +223,11 @@ pub(crate) struct Granted {
 
 pub(crate) const RELAY_BIT: u8 = 0b100;
 
+/// The spare figure of the chair's own route row. The core takes a row only up to its
+/// forward limit (16 KiB/s): a member's sealed row is clamped to it by the core, the
+/// chair's local row is not, and one above it is dropped whole.
+const CHAIR_SPARE: u16 = 16 * 1024;
+
 /// Seal the existing report slot with current gameplay measurements in roster order.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -476,14 +481,17 @@ impl consent::Coordinator {
         self.routes.capable = mask;
     }
 
-    pub(crate) fn chair_legs(&mut self, legs: impl Iterator<Item = (Id, RelayLegSample)>) {
-        if self.routes.capable.count_ones() < 3 { return; }
+    /// The chair's own row for the core. Whether the core stored it as the current row
+    /// (not when it is kept for the next report slot, or the room has no third capable
+    /// member).
+    pub(crate) fn chair_legs(&mut self, legs: impl Iterator<Item = (Id, RelayLegSample)>) -> bool {
+        if self.routes.capable.count_ones() < 3 { return false; }
         let mut row = [RelayLegSample::default(); MEMBERS];
         for (id, sample) in legs {
             if let Ok(index) = self.roster.members().binary_search(&id) { row[index] = sample; }
         }
         let now = self.routes.now();
-        self.pool.observe_local_route_report(row, u16::MAX, 0, now, now);
+        self.pool.observe_local_route_report(row, CHAIR_SPARE, 0, now, now)
     }
 
     /// Whether some stranded pair of `seated` members (never the coordinator) has a
