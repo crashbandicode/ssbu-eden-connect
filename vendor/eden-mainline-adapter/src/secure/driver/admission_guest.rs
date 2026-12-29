@@ -54,6 +54,14 @@ impl Visit {
         })
     }
 
+    pub(super) fn quiet_hello_schedule_ended(&self) -> bool {
+        self.guest.quiet_hello_schedule_ended()
+    }
+
+    pub(super) fn reply_in_progress(&self, now: u64) -> bool {
+        self.guest.verified_session_key(now).is_some()
+    }
+
     pub(super) fn expired(&self, now: u64) -> bool {
         self.guest.expired(now)
     }
@@ -199,7 +207,7 @@ impl super::SecureRendezvous {
         }
         if !self.admission_tried
             && self.selected.is_none()
-            && self.candidates.len() < super::CANDIDATES - usize::from(!self.provisional_used)
+            && self.candidates.len() + self.outside_slot() < super::CANDIDATES - usize::from(!self.provisional_used && self.outside_slot() == 0)
             && (self.candidates.is_empty()
                 || now.saturating_sub(self.started) >= super::AUTH_RECOVERY_MS)
         {

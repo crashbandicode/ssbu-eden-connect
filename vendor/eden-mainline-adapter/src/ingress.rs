@@ -54,7 +54,8 @@ impl IngressQueue {
     }
 
     pub fn ingest(&self, from: SocketAddrV4, bytes: &[u8]) -> Ingress {
-        let control = [b"EDP2", b"EDP3", b"EDMC", b"EDRA"].iter().any(|magic| bytes.starts_with(*magic));
+        // EDVT: the volunteer ticket's control between a creator and a volunteer.
+        let control = [b"EDP2", b"EDP3", b"EDMC", b"EDRA", b"EDVT"].iter().any(|magic| bytes.starts_with(*magic));
         if !control && !mainline::is_krpc_datagram(bytes) {
             return Ingress::NotMine;
         }
@@ -174,6 +175,16 @@ mod tests {
         assert_eq!(queues.ingest(from, control), Ingress::Consumed);
         assert_eq!(queues.drops().control_full, 1);
         assert_eq!(queues.drops().malformed, 3);
+
+        // A caller that owns the socket hands volunteer ticket control to the
+        // adapter too: without it no registration, readiness or carried flight
+        // ever reaches a creator or a volunteer in a product.
+        let tickets = IngressQueue::new().unwrap();
+        let mut ticket = [0; 64];
+        ticket[..6].copy_from_slice(b"EDVT\x01\x01");
+        assert_eq!(tickets.ingest(from, &ticket), Ingress::Queued);
+        assert_eq!(tickets.ingest(from, &ticket[..63]), Ingress::Consumed);
+        assert_eq!(tickets.drops().malformed, 1);
 
         let mut buffer = [0; MAX_BYTES];
         for _ in 0..MAX_CONTROL {

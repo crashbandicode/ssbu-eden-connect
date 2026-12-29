@@ -1,0 +1,727 @@
+//! Integrate volunteer admission on the existing worker and admission clocks.
+use std::{io, net::SocketAddrV4};
+
+use zeroize::Zeroizing;
+
+pub use super::volunteer_worker::VolunteerActivity;
+use super::{
+    super::{
+        SeatId,
+        admission_tunnel::INNER_MAX,
+        admission_wire::{Flight, FlightDirection},
+        host::OutsideAttachment,
+        relay::RelayForwarder,
+        volunteer_creator::VolunteerCreator,
+        volunteer_ticket::{CONTROL_BODY_MAX, Kind, is_ticket_wire, readiness_id},
+    },
+    CANDIDATES, Entropy, EpochWindow, JOIN_WINDOW_MS, RendezvousEvent, SecureRendezvous, Side,
+    admission_guest::Outcome,
+    volunteer_discovery::{CreatorDiscovery, Invitation, Target},
+    volunteer_guest::Visit,
+    volunteer_join::{Action, Join, Path, Reply},
+    volunteer_worker::Volunteering,
+};
+use crate::{Rendezvous, room::public};
+
+#[derive(Default)]
+pub(super) struct OutsideJoin {
+    schedule: Join,
+    saw_silence: bool,
+    had_progress: bool,
+    issued: bool,
+    targets: [Option<(Target, u64)>; 2],
+    hint: Option<(SocketAddrV4, [u8; 20], u64)>,
+    visit: Option<Box<Visit>>,
+}
+
+impl OutsideJoin {
+    fn stop(&mut self, dht: &mut Rendezvous) {
+        for (target, _) in self.targets.iter_mut().filter_map(Option::take) {
+            target.stop(dht);
+        }
+        self.visit = None;
+        self.hint = None;
+    }
+
+    fn lookup(
+        &mut self,
+        dht: &mut Rendezvous,
+        epochs: [Option<([u8; 20], u64)>; 2],
+        generation: u64,
+    ) {
+        let next = epochs.map(|item| item.map(|(id, epoch)| (Target::new(id, generation), epoch)));
+        for (target, epoch) in self.targets.into_iter().flatten() {
+            if !next.contains(&Some((target, epoch))) {
+                target.stop(dht);
+            }
+        }
+        self.targets = next;
+        for (target, _) in next.into_iter().flatten() {
+            target.start(dht, false);
+        }
+    }
+
+    fn record(&mut self, event: &RendezvousEvent, allow: impl Fn(SocketAddrV4) -> bool) {
+        if self.hint.is_some() || self.issued {
+            return;
+        }
+        let Some((target, epoch)) = self
+            .targets
+            .into_iter()
+            .flatten()
+            .find(|(target, _)| target.matches(event))
+        else {
+            return;
+        };
+        self.hint = event
+            .values
+            .iter()
+            .copied()
+            .find(|&peer| allow(peer))
+            .map(|peer| (peer, target.id, epoch));
+    }
+}
+
+pub(super) struct OutsideCreator {
+    discovery: CreatorDiscovery,
+    tunnel: VolunteerCreator,
+}
+
+impl OutsideCreator {
+    fn new(now: u64) -> Self {
+        Self {
+            discovery: CreatorDiscovery::new(now),
+            tunnel: VolunteerCreator::default(),
+        }
+    }
+}
+
+impl SecureRendezvous {
+    /// Enable the outside client and host transport hooks before the first tick.
+    /// This does not offer a volunteering place.
+    pub fn enable_volunteer_admission(&mut self, enabled: bool) -> bool {
+        if self.ticked || self.volunteer_only || enabled && !self.member_admission {
+            return false;
+        }
+        self.outside_guest = (enabled && matches!(self.side, Side::Guest)).then(Box::default);
+        self.outside_creator =
+            (enabled && self.host.is_some()).then(|| Box::new(OutsideCreator::new(self.monotonic)));
+        true
+    }
+
+    /// Apply consent, local eligibility and the existing refresh opportunity.
+    pub fn volunteer_service(
+        &mut self,
+        now: u64,
+        activity: VolunteerActivity,
+        entropy: &mut impl Entropy,
+    ) -> io::Result<()> {
+        // The worker's own clock can be a little ahead of the time the caller
+        // read before its tick. The carrier treats time that goes back as a
+        // restart and revokes itself for good, so it never sees one.
+        let now = now.max(self.monotonic);
+        self.volunteer_refresh |= activity.refresh;
+        if !activity.opted_in {
+            self.stop_volunteering();
+            return Ok(());
+        }
+        if self.volunteering.is_none() {
+            let generation = self
+                .volunteer_generation
+                .checked_add(1)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            match Volunteering::new(now, generation, entropy) {
+                Ok(worker) => {
+                    self.volunteering = Some(Box::new(worker));
+                    self.volunteer_generation = generation;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(worker) = &mut self.volunteering {
+            worker.service(&mut self.dht, now, activity);
+        }
+        Ok(())
+    }
+
+    pub(super) fn stop_volunteering(&mut self) {
+        if let Some(mut worker) = self.volunteering.take() {
+            worker.stop(&mut self.dht);
+            let counts = worker.counts();
+            self.volunteer_counts.0 = self.volunteer_counts.0.saturating_add(counts.busy);
+            self.volunteer_counts.1 = self
+                .volunteer_counts
+                .1
+                .saturating_add(counts.unused_tickets);
+        }
+    }
+
+    pub fn volunteer_counts(&self) -> (u64, u64) {
+        let mut counts = self.volunteer_counts;
+        if let Some(worker) = &self.volunteering {
+            let live = worker.counts();
+            counts.0 = counts.0.saturating_add(live.busy);
+            counts.1 = counts.1.saturating_add(live.unused_tickets);
+        }
+        counts
+    }
+
+    pub fn volunteer_forward(
+        &mut self,
+        relay: &mut RelayForwarder,
+        now: u64,
+        input: (SocketAddrV4, &[u8]),
+        output: &mut [u8],
+        send_udp: impl FnMut(SocketAddrV4, &[u8]) -> bool,
+    ) -> Option<usize> {
+        let now = now.max(self.monotonic);
+        self.volunteering
+            .as_mut()?
+            .forward(relay, now, input, output, send_udp)
+    }
+
+    pub(super) fn outside_targets(&mut self, event: &RendezvousEvent) {
+        let own = self.bound();
+        let observed = self.observed;
+        let allow = |peer: SocketAddrV4| {
+            peer != own
+                && Some(peer) != observed
+                && (public(peer) || own.ip().is_loopback() && peer.ip().is_loopback())
+        };
+        if let Some(state) = &mut self.outside_creator {
+            state.discovery.record(event, allow);
+        }
+        if let Some(guest) = &mut self.outside_guest {
+            guest.record(event, allow);
+        }
+    }
+
+    pub(super) fn outside_incoming(
+        &mut self,
+        now: u64,
+        window: EpochWindow,
+        source: SocketAddrV4,
+        wire: &[u8],
+        entropy: &mut impl Entropy,
+    ) -> io::Result<bool> {
+        if self.outside_creator.is_none()
+            && self.outside_guest.is_none()
+            && self.volunteering.is_none()
+        {
+            return Ok(false);
+        }
+        let own = self.bound();
+        if source == own || !(public(source) || own.ip().is_loopback() && source.ip().is_loopback())
+        {
+            return Ok(false);
+        }
+        if is_ticket_wire(wire) {
+            if self.creator_ticket(now, window, source, wire, entropy)? {
+                return Ok(true);
+            }
+            if let Some(worker) = &mut self.volunteering {
+                worker.control(&mut self.dht, now, source, wire, entropy)?;
+            }
+            return Ok(true);
+        }
+        if !wire.starts_with(b"EDRA") {
+            return Ok(false);
+        }
+        if self
+            .outside_guest
+            .as_ref()
+            .and_then(|join| join.visit.as_ref())
+            .is_some_and(|visit| visit.matches(source, wire))
+        {
+            self.outside_guest_reply(now, window, wire, entropy);
+            return Ok(true);
+        }
+        if let Some(worker) = &mut self.volunteering {
+            return Ok(worker.guest(&mut self.dht, now, source, wire));
+        }
+        Ok(false)
+    }
+}
+
+impl SecureRendezvous {
+    pub(super) fn outside_probe(
+        &mut self,
+        now: u64,
+        window: EpochWindow,
+        entropy: &mut impl Entropy,
+    ) -> io::Result<()> {
+        let offer = self.optional_offer();
+        let Some(outside) = &mut self.outside_guest else {
+            return Ok(());
+        };
+        outside.saw_silence |= self
+            .candidates
+            .iter()
+            .filter_map(|c| c.guest.as_ref())
+            .any(super::Guest::quiet_hello_schedule_ended)
+            || self
+                .admission_visit
+                .as_ref()
+                .is_some_and(|visit| visit.quiet_hello_schedule_ended());
+        let progress = self
+            .candidates
+            .iter()
+            .filter_map(|c| c.guest.as_ref())
+            .any(|g| g.verified_session_key(now).is_some())
+            || self
+                .admission_visit
+                .as_ref()
+                .is_some_and(|visit| visit.reply_in_progress(now));
+        let reply = if progress {
+            Reply::Progress
+        } else if outside.had_progress {
+            Reply::RetryableFailure
+        } else {
+            Reply::None
+        };
+        outside.had_progress = progress;
+        let mut schedules = self
+            .candidates
+            .iter()
+            .filter_map(|c| c.guest.as_ref())
+            .map(super::Guest::quiet_hello_schedule_ended)
+            .chain(
+                self.admission_visit
+                    .as_ref()
+                    .map(|visit| visit.quiet_hello_schedule_ended()),
+            )
+            .chain(
+                self.admission_hint
+                    .filter(|_| !self.admission_tried)
+                    .map(|_| false),
+            )
+            .chain(self.queued.front().map(|_| false));
+        let complete = outside.saw_silence && schedules.all(|done| done);
+        if outside.schedule.poll(self.started, now, [complete], reply) == Action::Cancel {
+            outside.stop(&mut self.dht);
+        }
+        if !outside.schedule.active() {
+            return Ok(());
+        }
+        if outside
+            .visit
+            .as_ref()
+            .is_some_and(|visit| visit.expired(now) || !window.accepts(visit.epoch))
+        {
+            outside.stop(&mut self.dht);
+        }
+        if !outside.issued
+            && self.candidates.len() + usize::from(self.admission_visit.is_some()) < CANDIDATES
+        {
+            if let Some((peer, id, epoch)) = outside.hint {
+                let keys = if self.current.epoch() == epoch {
+                    Some(&self.current)
+                } else {
+                    self.guest_edge
+                        .as_ref()
+                        .map(|edge| &edge.keys)
+                        .filter(|keys| keys.epoch() == epoch)
+                };
+                if let Some(keys) = keys.filter(|keys| window.accepts(keys.epoch())) {
+                    outside.visit = Some(Box::new(Visit::new(
+                        peer,
+                        keys,
+                        id,
+                        self.join_group,
+                        now,
+                        entropy,
+                        offer,
+                    )?));
+                    outside.hint = None;
+                    outside.issued = true;
+                    for (target, _) in outside.targets.iter_mut().filter_map(Option::take) {
+                        target.stop(&mut self.dht);
+                    }
+                } else {
+                    outside.hint = None;
+                }
+            }
+        }
+        if !outside.issued {
+            let readiness = |keys: &super::EpochSecret| {
+                window
+                    .accepts(keys.epoch())
+                    .then(|| (readiness_id(keys.volunteer_readiness_seed()), keys.epoch()))
+            };
+            let targets = [
+                readiness(&self.current),
+                self.guest_edge
+                    .as_ref()
+                    .and_then(|edge| readiness(&edge.keys)),
+            ];
+            outside.lookup(&mut self.dht, targets, self.generation);
+        }
+        if let Some(visit) = &mut outside.visit {
+            visit.send(&mut self.dht, now);
+        }
+        Ok(())
+    }
+
+    fn outside_guest_reply(
+        &mut self,
+        now: u64,
+        window: EpochWindow,
+        wire: &[u8],
+        entropy: &mut impl Entropy,
+    ) {
+        if now.saturating_sub(self.started) >= JOIN_WINDOW_MS {
+            return;
+        }
+        let Some(join) = &mut self.outside_guest else {
+            return;
+        };
+        let Some(visit) = &mut join.visit else {
+            return;
+        };
+        if !window.accepts(visit.epoch) {
+            return;
+        }
+        let keys = if self.current.epoch() == visit.epoch {
+            &self.current
+        } else {
+            let Some(edge) = self
+                .guest_edge
+                .as_ref()
+                .filter(|edge| edge.keys.epoch() == visit.epoch)
+            else {
+                return;
+            };
+            &edge.keys
+        };
+        match visit.receive(wire, keys, now, entropy) {
+            Outcome::Pending => {}
+            Outcome::Full => {
+                self.guest_full = true;
+                self.retire();
+            }
+            Outcome::Admitted(authenticated) => {
+                if join
+                    .schedule
+                    .poll(self.started, now, [], Reply::OutsideConfirmed)
+                    != Action::Accept
+                {
+                    return;
+                }
+                self.observer.push(super::mark::CONFIRMED, now);
+                self.handoff = Some(super::Handoff {
+                    authenticated: *authenticated,
+                    final_reply: None,
+                });
+                self.retire();
+            }
+        }
+    }
+
+    pub(super) fn stop_outside_guest(&mut self, now: u64) {
+        let Some(outside) = &mut self.outside_guest else {
+            return;
+        };
+        let reply = if self.guest_full {
+            Reply::FinalRefusal
+        } else if self
+            .handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.authenticated.admission_tunneled())
+        {
+            Reply::Preferred(Path::Member)
+        } else {
+            Reply::Preferred(Path::Direct)
+        };
+        let _ = outside.schedule.poll(self.started, now, [], reply);
+        outside.stop(&mut self.dht);
+    }
+
+    pub(super) fn outside_slot(&self) -> usize {
+        usize::from(
+            self.outside_guest
+                .as_ref()
+                .is_some_and(|join| join.visit.is_some()),
+        )
+    }
+}
+
+impl SecureRendezvous {
+    pub(super) fn stop_outside_creator(&mut self) {
+        if let Some(mut state) = self.outside_creator.take() {
+            let now = self.monotonic;
+            if let Some(host) = &mut self.host {
+                let peer = state.discovery.ticket.as_ref().map(|ticket| ticket.peer());
+                state
+                    .tunnel
+                    .cancel(host, state.discovery.ticket.as_mut(), now, |packet| {
+                        peer.is_some_and(|peer| self.dht.send_raw(peer, packet).is_ok())
+                    });
+            }
+            state.discovery.stop(&mut self.dht, now);
+        }
+    }
+
+    pub(super) fn outside_service(
+        &mut self,
+        now: u64,
+        window: EpochWindow,
+        dispatch: bool,
+        entropy: &mut impl Entropy,
+    ) -> io::Result<()> {
+        let opportunity = std::mem::take(&mut self.volunteer_refresh);
+        if self.authority_retired {
+            self.stop_outside_creator();
+            return Ok(());
+        }
+        let (Some(state), Some(host)) = (&mut self.outside_creator, &mut self.host) else {
+            return Ok(());
+        };
+        let member_tunnel = self.admission_creator.as_ref().is_some_and(|member| {
+            let mut ids = [[0; 16]; super::MAX_ROOM_PEERS];
+            member.carried_members(host, now, &mut ids) != 0
+        });
+        let active = state.tunnel.carried_member(host, now).is_some();
+        let allowed = dispatch && !self.paused && self.waiting_eligible && self.advertised;
+        let invite = if !active
+            && !member_tunnel
+            && allowed
+            && host.tick(now) == super::Availability::Open
+        {
+            Self::host_invites(
+                self.rotation.as_deref(),
+                &self.current,
+                self.current.epoch(),
+                window,
+                now,
+            )[0]
+            .map(|invite| Invitation {
+                serial: invite.serial,
+                epoch: invite.keys.epoch(),
+                term: host.coordinator_generation(),
+                seed: invite.keys.volunteer_readiness_seed(),
+                until: invite.until,
+            })
+        } else {
+            None
+        };
+        let peer = state.discovery.ticket.as_ref().map(|ticket| ticket.peer());
+        state.tunnel.service(
+            host,
+            state.discovery.ticket.as_mut(),
+            (allowed, now),
+            |packet| peer.is_some_and(|peer| self.dht.send_raw(peer, packet).is_ok()),
+        );
+        let keep_ticket = state
+            .tunnel
+            .control_deadline(host, now)
+            .is_some_and(|deadline| {
+                state
+                    .discovery
+                    .ticket
+                    .as_mut()
+                    .is_some_and(|ticket| ticket.keep_route_until(now, Some(deadline)))
+            });
+        state.discovery.service(
+            &mut self.dht,
+            now,
+            invite,
+            active || keep_ticket,
+            opportunity,
+            entropy,
+        )
+    }
+
+    fn creator_ticket(
+        &mut self,
+        now: u64,
+        window: EpochWindow,
+        source: SocketAddrV4,
+        wire: &[u8],
+        entropy: &mut impl Entropy,
+    ) -> io::Result<bool> {
+        let (Some(state), Some(host)) = (&mut self.outside_creator, &mut self.host) else {
+            return Ok(false);
+        };
+        if self.authority_retired {
+            return Ok(false);
+        }
+        if state
+            .discovery
+            .registration_reply(&mut self.dht, now, source, wire, entropy)?
+        {
+            return Ok(true);
+        }
+        let Some(ticket) = &mut state.discovery.ticket else {
+            return Ok(false);
+        };
+        let mut plaintext = Zeroizing::new([0; CONTROL_BODY_MAX]);
+        let Some(opened) = ticket.open(now, source, wire, &mut plaintext[..]) else {
+            return Ok(false);
+        };
+        let body = &plaintext[..opened.length];
+        match opened.kind {
+            Kind::ReadyAck | Kind::Busy => state.discovery.acknowledge(now, opened.kind, body),
+            Kind::Flight if !self.paused && self.waiting_eligible => {
+                let Some(flight) = Flight::decode_volunteer(body, FlightDirection::GuestToCreator)
+                else {
+                    return Ok(true);
+                };
+                let rotation = self.rotation.as_deref();
+                let root = &self.current;
+                let clock = &self.clock;
+                let _ = state
+                    .tunnel
+                    .receive(
+                        host,
+                        ticket,
+                        &flight,
+                        state.discovery.nomination,
+                        (
+                            |epoch| Self::host_invites(rotation, root, epoch, window, now),
+                            now,
+                        ),
+                        (entropy, || clock.now()),
+                        |packet| self.dht.send_raw(source, packet).is_ok(),
+                    )
+                    .map_err(super::entropy_error)?;
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+}
+
+impl SecureRendezvous {
+    pub fn next_outside_attachment(&mut self, now: u64) -> Option<OutsideAttachment> {
+        if self.paused || !self.admission_dispatch_allowed(now) {
+            return None;
+        }
+        let mut attach = self
+            .outside_creator
+            .as_mut()?
+            .tunnel
+            .next_attachment(self.host.as_mut()?, now)?;
+        attach.observed = attach.observed.filter(|&addr| self.permits(addr));
+        Some(attach)
+    }
+
+    pub fn verify_outside_attach(
+        &mut self,
+        seat: SeatId,
+        now: u64,
+        proof: (&[u8; 16], &[u8], &[u8; 32]),
+    ) -> bool {
+        if self.paused || !self.admission_dispatch_allowed(now) {
+            return false;
+        }
+        let (Some(host), Some(outside)) = (&mut self.host, &mut self.outside_creator) else {
+            return false;
+        };
+        outside.tunnel.verify_attach(host, seat, now, proof)
+    }
+
+    pub fn commit_outside(&mut self, seat: SeatId, now: u64) -> bool {
+        if self.paused || !self.admission_dispatch_allowed(now) {
+            return false;
+        }
+        let (Some(host), Some(outside)) = (&mut self.host, &mut self.outside_creator) else {
+            return false;
+        };
+        if !outside.tunnel.commit(host, seat, now) {
+            return false;
+        }
+        let deadline = outside
+            .tunnel
+            .endpoint(host, seat, now)
+            .and_then(|endpoint| endpoint.volunteer_deadline(now));
+        if let (Some(ticket), Some(deadline)) = (&mut outside.discovery.ticket, deadline) {
+            outside.tunnel.keep_route_control(ticket, now, deadline);
+        }
+        self.certification_changed();
+        true
+    }
+
+    pub fn seal_outside(
+        &mut self,
+        seat: SeatId,
+        now: u64,
+        plain: &[u8],
+        out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        if self.authority_retired {
+            return None;
+        }
+        self.outside_creator
+            .as_mut()?
+            .tunnel
+            .endpoint(self.host.as_mut()?, seat, now)?
+            .seal(now, plain, out)
+    }
+
+    pub fn open_outside(
+        &mut self,
+        source: SocketAddrV4,
+        now: u64,
+        wire: &[u8],
+        scratch: &mut [u8],
+        out: &mut [u8],
+    ) -> Option<(SeatId, usize)> {
+        if self.authority_retired || scratch.len() < INNER_MAX {
+            return None;
+        }
+        let (seat, endpoint) = self.outside_creator.as_mut()?.tunnel.inbound_endpoint(
+            self.host.as_mut()?,
+            source,
+            wire,
+            now,
+        )?;
+        Some((seat, endpoint.open(now, source, wire, scratch, out)?))
+    }
+
+    pub fn seal_outside_renewal(
+        &mut self,
+        seat: SeatId,
+        now: u64,
+        opportunity: bool,
+        out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        if self.authority_retired {
+            return None;
+        }
+        let outside = self.outside_creator.as_mut()?;
+        outside
+            .tunnel
+            .endpoint(self.host.as_mut()?, seat, now)?
+            .seal_renewal(now, opportunity, out)
+    }
+
+    pub fn open_outside_renewal(&mut self, source: SocketAddrV4, now: u64, wire: &[u8]) -> bool {
+        if self.authority_retired {
+            return false;
+        }
+        let (Some(host), Some(outside)) = (&mut self.host, &mut self.outside_creator) else {
+            return false;
+        };
+        let Some((_, endpoint)) = outside.tunnel.inbound_endpoint(host, source, wire, now) else {
+            return false;
+        };
+        if !endpoint.open_renewal_ack(now, source, wire) {
+            return false;
+        }
+        if let (Some(ticket), Some(deadline)) = (
+            &mut outside.discovery.ticket,
+            endpoint.volunteer_deadline(now),
+        ) {
+            outside.tunnel.keep_route_control(ticket, now, deadline);
+        }
+        true
+    }
+
+    pub(super) fn outside_carried_member(&mut self, now: u64) -> Option<[u8; 16]> {
+        self.outside_creator
+            .as_mut()?
+            .tunnel
+            .carried_member(self.host.as_mut()?, now)
+    }
+}

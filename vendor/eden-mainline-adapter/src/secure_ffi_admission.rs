@@ -175,9 +175,9 @@ const CONTROL_MIN: usize = 32;
 #[derive(Default)]
 #[repr(C)]
 pub struct AdmissionAttachment {
-    seat: u64,
-    until_ms: u64,
-    observed: Endpoint,
+    pub(super) seat: u64,
+    pub(super) until_ms: u64,
+    pub(super) observed: Endpoint,
 }
 
 #[unsafe(no_mangle)]

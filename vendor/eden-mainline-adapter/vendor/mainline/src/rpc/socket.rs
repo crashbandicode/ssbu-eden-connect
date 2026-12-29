@@ -48,6 +48,8 @@ pub struct KrpcSocket {
     received_datagram: bool,
     #[cfg(feature = "eden")]
     eden_visit_order: u64,
+    #[cfg(feature = "eden")]
+    eden_outside: Vec<crate::Id>,
 }
 
 // Keep DHT referrals on public unicast even when LAN discovery is enabled.
@@ -167,6 +169,8 @@ impl KrpcSocket {
             received_datagram: false,
             #[cfg(feature = "eden")]
             eden_visit_order: 0,
+            #[cfg(feature = "eden")]
+            eden_outside: Vec::new(),
         }
     }
 
@@ -266,11 +270,20 @@ impl KrpcSocket {
             crate::common::RequestTypeSpecific::GetPeers(args) => Some(args.info_hash),
             _ => None,
         };
+        #[cfg(feature = "eden")]
+        let outside = target.or_else(|| match &request.request_type {
+            crate::common::RequestTypeSpecific::Put(put) => match &put.put_request_type {
+                crate::common::PutRequestSpecific::AnnouncePeer(args) => Some(args.info_hash),
+                _ => None,
+            },
+            _ => None,
+        }).filter(|id| self.eden_outside.contains(id));
         let message = self.request_message(request);
         let tid = message.transaction_id;
         #[cfg(feature = "eden")]
         if self.eden && (self.inflight_requests.len() >= 256 ||
-            self.inflight_requests.overlaps_fast_query(address, _fast))
+            self.inflight_requests.overlaps_fast_query(address, _fast)
+            || (outside.is_some() && self.eden_outside_must_yield(address)))
         {
             return (tid, Err(std::io::Error::from(ErrorKind::WouldBlock)));
         }
@@ -283,12 +296,44 @@ impl KrpcSocket {
                 if let Some(target) = target {
                     self.inflight_requests.mark_get_peers(tid, target, _fast);
                 }
+                if let Some(target) = outside {
+                    self.inflight_requests.mark_outside(tid, target);
+                } else if _fast {
+                    // A lower-priority transaction must not hold this tuple
+                    // until its timeout. Drop its late reply after the fast
+                    // request has secured a real send, not on WouldBlock.
+                    self.inflight_requests.retire_outside_at(address);
+                }
             }
         }
         (tid, result.map_err(|error| match error {
             SendMessageError::IO(error) => error,
             SendMessageError::BencodeError(error) => std::io::Error::new(ErrorKind::InvalidData, error),
         }))
+    }
+
+    #[cfg(feature = "eden")]
+    fn eden_outside_must_yield(&self, address: SocketAddrV4) -> bool {
+        let now = crate::eden_now();
+        let recent = self.eden_krpc_window.iter().rev()
+            .take_while(|(sent, _)| now.saturating_duration_since(*sent) < Duration::from_secs(1));
+        // Leave the shared scheduler a full ordinary destination turn
+        // globally and its final per-destination slot within this window.
+        self.inflight_requests.len() >= EDEN_KRPC_PER_SECOND - EDEN_KRPC_PER_IP_SECOND
+            || recent.clone().count() >= EDEN_KRPC_PER_SECOND - EDEN_KRPC_PER_IP_SECOND
+            || recent.filter(|(_, ip)| ip == address.ip()).count() >= EDEN_KRPC_PER_IP_SECOND - 1
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn set_outside(&mut self, target: crate::Id, enabled: bool) {
+        if enabled {
+            if !self.eden_outside.contains(&target) {
+                self.eden_outside.push(target);
+            }
+        } else {
+            self.eden_outside.retain(|id| *id != target);
+            self.inflight_requests.retire_outside(target);
+        }
     }
 
     #[cfg(feature = "eden")]
@@ -439,7 +484,7 @@ impl KrpcSocket {
                 }
 
                 match Message::from_bytes(bytes) {
-                    Ok(message) => {
+                    Ok(mut message) => {
                         let should_return = match message.message_type {
                             MessageType::Request(_) => {
                                 trace!(
@@ -457,7 +502,7 @@ impl KrpcSocket {
                                     ?from,
                                     "Received response message"
                                 );
-                                self.is_expected_response(&message, &from)
+                                self.is_expected_response(&mut message, &from)
                             }
                             MessageType::Error(_) => {
                                 trace!(
@@ -466,7 +511,7 @@ impl KrpcSocket {
                                     ?from,
                                     "Received error message"
                                 );
-                                self.is_expected_response(&message, &from)
+                                self.is_expected_response(&mut message, &from)
                             }
                         };
 
@@ -505,11 +550,16 @@ impl KrpcSocket {
 
     // === Private Methods ===
 
-    fn is_expected_response(&mut self, message: &Message, from: &SocketAddrV4) -> bool {
+    fn is_expected_response(&mut self, message: &mut Message, from: &SocketAddrV4) -> bool {
         // Find and remove the matching inflight request
         if let Some(_request) = self.inflight_requests.remove(message.transaction_id, from) {
             #[cfg(feature = "eden")]
             if self.eden && _request.to == *from {
+                if _request.outside.is_some() {
+                    // Exclude outside-target observations from both the raw
+                    // room event and the iterative query's mapping vote.
+                    message.requester_ip = None;
+                }
                 self.eden_packet = Some(EdenPacket::Reply(EdenReply::new(
                     *from, message, _request.get_peers_target, _request.sent_at,
                 )));

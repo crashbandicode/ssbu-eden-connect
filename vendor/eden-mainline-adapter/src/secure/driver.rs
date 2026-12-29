@@ -23,6 +23,14 @@ use crate::{
 mod admission_guest;
 mod admission_paths;
 mod lan_words;
+mod volunteer;
+mod volunteer_discovery;
+#[cfg(test)]
+mod volunteer_fixtures;
+mod volunteer_guest;
+mod volunteer_join;
+mod volunteer_worker;
+pub use volunteer::VolunteerActivity;
 use lan_words::LanWords;
 
 const CANDIDATES: usize = 4;
@@ -417,6 +425,13 @@ pub struct SecureRendezvous {
     admission_creator: Option<Box<super::admission_creator::CreatorAdmission>>,
     admission_tried: bool,
     admission_publications: [Option<([u8; 20], u64)>; 2],
+    outside_guest: Option<Box<volunteer::OutsideJoin>>,
+    outside_creator: Option<Box<volunteer::OutsideCreator>>,
+    volunteering: Option<Box<volunteer_worker::Volunteering>>,
+    volunteer_only: bool,
+    volunteer_refresh: bool,
+    volunteer_generation: u64,
+    volunteer_counts: (u64, u64),
     discovered: bool,
     monotonic: u64,
     incompatible_frames: u32,
@@ -447,6 +462,18 @@ impl SecureRendezvous {
         entropy: &mut impl Entropy,
     ) -> io::Result<Box<Self>> {
         Self::open(dht, (side, None), Some(code), lan, utc_seconds, clock, entropy)
+    }
+
+    /// Open a worker with no room code, room targets or KDF workspace.
+    /// The volunteer service remains disabled until explicitly opted in.
+    pub fn new_volunteer(
+        dht: Rendezvous, utc_seconds: u64, now_ms: u64, entropy: &mut impl Entropy,
+    ) -> io::Result<Box<Self>> {
+        let mut worker = Self::open(
+            dht, (Side::Guest, None), None, None, utc_seconds, WorkerClock::new(now_ms), entropy,
+        )?;
+        worker.volunteer_only = true;
+        Ok(worker)
     }
 
     /// Start persistent host admission on the same transport as the room.
@@ -810,6 +837,13 @@ impl SecureRendezvous {
             admission_creator: None,
             admission_tried: false,
             admission_publications: [None; 2],
+            outside_guest: None,
+            outside_creator: None,
+            volunteering: None,
+            volunteer_only: false,
+            volunteer_refresh: false,
+            volunteer_generation: 0,
+            volunteer_counts: (0, 0),
             discovered: false,
             monotonic: now_ms,
             incompatible_frames: 0,
@@ -1893,6 +1927,8 @@ impl SecureRendezvous {
     }
 
     pub fn close(&mut self) {
+        self.stop_volunteering();
+        self.stop_outside_creator();
         self.withdraw_admission_publications();
         self.admission_creator = None;
         if let Some(host) = &mut self.host {
@@ -1923,15 +1959,18 @@ impl SecureRendezvous {
         self.ticked = true;
         let now = self.monotonic.max(self.clock.observe(now_ms));
         self.monotonic = now;
+        if self.volunteer_only && self.volunteering.is_none() { return Ok(()); }
+        let epoch = EpochWindow::at(utc_seconds);
         if !self.admission_dispatch_allowed(now) {
+            self.outside_service(now, epoch, false, entropy)?;
             return Ok(());
         }
         if self.paused {
             self.availability(now);
+            self.outside_service(now, epoch, false, entropy)?;
             return Ok(());
         }
         self.update_admission(now);
-        let epoch = EpochWindow::at(utc_seconds);
         if self.advertised && self.host.is_some() {
             self.prepare_host_rotation(epoch, utc_seconds, now, entropy)?;
         } else if self.advertised && (!epoch.accepts(self.current.epoch())
@@ -1962,9 +2001,9 @@ impl SecureRendezvous {
             self.dht.0.plan_preview(due_in, preview);
         }
         let now = self.sample();
-        if !self.admission_dispatch_allowed(now) {
-            return Ok(());
-        }
+        let dispatch = self.admission_dispatch_allowed(now);
+        self.outside_service(now, epoch, dispatch, entropy)?;
+        if !dispatch { return Ok(()); }
         self.dht.tick();
         let now = self.sample();
         if self.advertised {
@@ -1998,10 +2037,15 @@ impl SecureRendezvous {
             let had_peer = self.progress.peer_record_seen;
             match event.kind {
                 OBSERVED if self.advertised => self.observe(&event, now)?,
-                PEERS if self.advertised => self.offer_values(event, now),
+                PEERS => {
+                    self.outside_targets(&event);
+                    if self.advertised { self.offer_values(event, now); }
+                }
                 RAW => {
                     if let Some(source) = event.address {
-                        self.incoming(source, &event.bytes, epoch, now, entropy)?;
+                        if !self.outside_incoming(now, epoch, source, &event.bytes, entropy)? {
+                            self.incoming(source, &event.bytes, epoch, now, entropy)?;
+                        }
                     }
                 }
                 _ => {}
@@ -2443,6 +2487,7 @@ impl SecureRendezvous {
     }
 
     fn retire(&mut self) {
+        self.stop_outside_guest(self.monotonic);
         if self.advertised {
             self.dht.cancel(self.generation);
         }
@@ -3019,7 +3064,7 @@ impl SecureRendezvous {
         // A correlated reply to the borrowed Hello can start a provisional
         // exchange. Correlation alone cannot replace the original flight.
         if frame.kind == Message::Challenge && self.selected.is_none()
-            && !self.provisional_used && self.candidates.len() < CANDIDATES
+            && !self.provisional_used && self.candidates.len() + self.outside_slot() < CANDIDATES
         {
             if let Some(turn) = self.ready_turn.as_ref().filter(|turn| {
                 turn.sent && turn.route == route && turn.hello.guest == frame.context.guest
@@ -3047,7 +3092,7 @@ impl SecureRendezvous {
         if frame.kind == Message::Challenge && exact.is_none() {
             // At most one alternate Challenge per join, sharing the existing
             // candidate cap. No extra previous-slot retry or PAKE admission.
-            if !self.provisional_used && self.candidates.len() < CANDIDATES {
+            if !self.provisional_used && self.candidates.len() + self.outside_slot() < CANDIDATES {
                 let normal = self.candidates.iter().filter_map(|candidate| candidate.guest.as_ref())
                     .filter(|original| {
                         let destination = original.peer();
@@ -3241,7 +3286,9 @@ impl SecureRendezvous {
         // Reserve one of four active guest slots for one correlated
         // Challenge from a changed endpoint. Never evict a live exchange or
         // restart a Hello budget to admit it. Hosts keep all four slots.
-        let limit = CANDIDATES - usize::from(self.host.is_none() && !self.provisional_used)
+        let outside_slot = self.outside_slot();
+        let limit = CANDIDATES - usize::from(self.host.is_none() && !self.provisional_used && outside_slot == 0)
+            - outside_slot
             - usize::from(self.admission_visit.is_some());
         let mut demand = self.queued.len().min(limit)
             .saturating_sub(limit.saturating_sub(self.candidates.len()));
@@ -3354,6 +3401,7 @@ impl SecureRendezvous {
                 }
             }
             self.send_member_admission(window, now, entropy)?;
+            self.outside_probe(now, window, entropy)?;
         }
         Ok(())
     }

@@ -156,7 +156,7 @@ impl Seats {
         let seat = self.guests.iter().find(|seat| seat.id == id && matches!(seat.phase, Phase::Active))?;
         match seat.peer? {
             VisitPeer::Direct(endpoint) => Some(endpoint),
-            VisitPeer::Carried(_) => None,
+            VisitPeer::Carried(_) | VisitPeer::Outside(_) => None,
         }
     }
 

@@ -34,6 +34,25 @@ pub(super) fn encode_datagram(
     tail: &[u8; EDRA_TAIL_BYTES],
     out: &mut [u8],
 ) -> Option<usize> {
+    encode_plain_datagram(header, body, tail, out, false)
+}
+
+pub(super) fn encode_volunteer_datagram(
+    header: Header,
+    body: &[u8],
+    tail: &[u8; EDRA_TAIL_BYTES],
+    out: &mut [u8],
+) -> Option<usize> {
+    encode_plain_datagram(header, body, tail, out, true)
+}
+
+fn encode_plain_datagram(
+    header: Header,
+    body: &[u8],
+    tail: &[u8; EDRA_TAIL_BYTES],
+    out: &mut [u8],
+    volunteer: bool,
+) -> Option<usize> {
     if header.kind == Kind::Sealed || body.len() > PACKET_LEN {
         return None;
     }
@@ -42,7 +61,11 @@ pub(super) fn encode_datagram(
     wire[..EDRA_HEADER_BYTES].copy_from_slice(&header.encode()?);
     wire[EDRA_HEADER_BYTES..end].copy_from_slice(body);
     wire[end..].copy_from_slice(tail);
-    Datagram::decode(wire)?;
+    if volunteer {
+        Datagram::decode_volunteer(wire)?;
+    } else {
+        Datagram::decode(wire)?;
+    }
     Some(wire.len())
 }
 
@@ -89,21 +112,21 @@ impl CookieScope {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Step {
+pub(super) enum Step {
     Hello,
     Share,
     Confirm,
 }
 
-struct Visit {
-    nomination: u64,
-    route: [u8; 16],
-    guest: SocketAddrV4,
-    until: u64,
+pub(super) struct Visit {
+    pub(super) nomination: u64,
+    pub(super) route: [u8; 16],
+    pub(super) guest: SocketAddrV4,
+    pub(super) until: u64,
     hello: Context,
     context: Context,
     cookie: [u8; 8],
-    step: Step,
+    pub(super) step: Step,
     last_guest: Packet,
     guest_sends: u8,
     // Challenge, HostShare, HostConfirm, EDMC decision. The last two can arrive in either order.
@@ -112,7 +135,29 @@ struct Visit {
 }
 
 impl Visit {
-    fn matches(&self, header: Header, guest: SocketAddrV4) -> bool {
+    pub(super) fn new(
+        datagram: &Datagram<'_>,
+        guest: SocketAddrV4,
+        until: u64,
+        context: Context,
+    ) -> Self {
+        Self {
+            nomination: datagram.header.nomination,
+            route: datagram.header.route,
+            guest,
+            until,
+            hello: context,
+            context,
+            cookie: datagram.header.cookie,
+            step: Step::Hello,
+            last_guest: datagram.body.try_into().expect("parsed EDP3 packet"),
+            guest_sends: 0,
+            creator_sends: [0; 4],
+            tunnel: None,
+        }
+    }
+
+    pub(super) fn matches(&self, header: Header, guest: SocketAddrV4) -> bool {
         self.nomination == header.nomination && self.route == header.route && self.guest == guest
     }
 
@@ -123,7 +168,7 @@ impl Visit {
             && context.guest_offer == self.hello.guest_offer
     }
 
-    fn guest_step(&self, datagram: &Datagram<'_>) -> Option<(Step, Context)> {
+    pub(super) fn guest_step(&self, datagram: &Datagram<'_>) -> Option<(Step, Context)> {
         let packet = datagram.body;
         let frame = Frame::parse(packet)?;
         let step = match frame.kind {
@@ -166,7 +211,11 @@ impl Visit {
         if !flight_permitted(packet, FlightDirection::CreatorToGuest) {
             return None;
         }
-        let index = if packet.starts_with(b"EDMC") {
+        self.creator_step_index(packet, packet.starts_with(b"EDMC"))
+    }
+
+    pub(super) fn creator_step_index(&self, packet: &[u8], decision: bool) -> Option<usize> {
+        let index = if decision {
             (self.step == Step::Confirm).then_some(3)?
         } else {
             let frame = Frame::parse(packet)?;
@@ -190,6 +239,20 @@ impl Visit {
             }
         };
         (self.creator_sends[index] < self.guest_sends).then_some(index)
+    }
+
+    pub(super) fn record_creator(&mut self, index: usize) {
+        self.creator_sends[index] += 1;
+    }
+
+    pub(super) fn record_guest(&mut self, step: Step, context: Context, packet: &[u8]) {
+        if step != self.step {
+            self.context = context;
+            self.last_guest.copy_from_slice(packet);
+            self.step = step;
+            self.guest_sends = 0;
+        }
+        self.guest_sends += 1;
     }
 }
 
@@ -414,7 +477,7 @@ impl Carrier {
                 if !send_udp(visit.guest, &packet[..len]) {
                     return false;
                 }
-                visit.creator_sends[index] += 1;
+                visit.record_creator(index);
                 true
             }
             _ => false,
@@ -519,20 +582,7 @@ impl Carrier {
         // While a visit owns the place no cookies are issued. Retire all
         // previously issued tokens, including later cookies for this same route.
         self.spent_through = Some(now);
-        self.visit = Some(Box::new(Visit {
-            nomination: header.nomination,
-            route: header.route,
-            guest: source,
-            until,
-            hello: frame.context,
-            context: frame.context,
-            cookie: header.cookie,
-            step: Step::Hello,
-            last_guest: datagram.body.try_into().expect("parsed EDP3 packet"),
-            guest_sends: 0,
-            creator_sends: [0; 4],
-            tunnel: None,
-        }));
+        self.visit = Some(Box::new(Visit::new(datagram, source, until, frame.context)));
         true
     }
 
@@ -581,13 +631,7 @@ impl Carrier {
             }
             return false;
         }
-        if changed {
-            visit.context = context;
-            visit.last_guest.copy_from_slice(datagram.body);
-            visit.step = step;
-            visit.guest_sends = 0;
-        }
-        visit.guest_sends += 1;
+        visit.record_guest(step, context, datagram.body);
         true
     }
 

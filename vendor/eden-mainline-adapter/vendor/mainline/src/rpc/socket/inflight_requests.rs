@@ -10,6 +10,8 @@ pub struct InflightRequest {
     pub get_peers_target: Option<crate::Id>,
     #[cfg(feature = "eden")]
     fast_get_peers: bool,
+    #[cfg(feature = "eden")]
+    pub(super) outside: Option<crate::Id>,
 }
 
 impl InflightRequest {
@@ -69,6 +71,8 @@ impl InflightRequests {
                 get_peers_target: None,
                 #[cfg(feature = "eden")]
                 fast_get_peers: false,
+                #[cfg(feature = "eden")]
+                outside: None,
             },
         );
     }
@@ -81,13 +85,30 @@ impl InflightRequests {
         }
     }
 
-    /// An accelerated query and any other live request to the same endpoint cannot overlap.
+    #[cfg(feature = "eden")]
+    pub(super) fn mark_outside(&mut self, transaction_id: u32, target: crate::Id) {
+        if let Some(request) = self.requests.get_mut(&transaction_id) {
+            request.outside = Some(target);
+        }
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn retire_outside(&mut self, target: crate::Id) {
+        self.requests.retain(|_, request| request.outside != Some(target));
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn retire_outside_at(&mut self, address: SocketAddrV4) {
+        self.requests.retain(|_, request| request.to != address || request.outside.is_none());
+    }
+
+    /// An accelerated query and an ordinary request to the same endpoint cannot overlap.
     #[cfg(feature = "eden")]
     pub fn overlaps_fast_query(&self, address: SocketAddrV4, fast: bool) -> bool {
         let now = self.now();
         self.requests.values().any(|request| request.to == address &&
             now.saturating_duration_since(request.sent_at) < self.timeout &&
-            (fast || request.fast_get_peers))
+            ((fast && request.outside.is_none()) || request.fast_get_peers))
     }
 
     #[cfg(feature = "eden")]

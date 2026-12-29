@@ -164,6 +164,12 @@ impl EpochSecret {
         id
     }
 
+    pub(super) fn volunteer_readiness_seed(&self) -> [u8; 20] {
+        let mut id = [0; 20];
+        self.expand(&[b"DHT route", b"volunteer readiness seed"], &mut id);
+        id
+    }
+
     pub fn lan_ids(&self, side: Side) -> [[u8; 20]; 3] {
         std::array::from_fn(|index| self.route(b"LAN word", side, index as u8))
     }

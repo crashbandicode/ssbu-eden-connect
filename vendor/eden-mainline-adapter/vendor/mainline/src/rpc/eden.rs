@@ -170,8 +170,24 @@ fn admission_relay_shape(bytes: &[u8]) -> bool {
     match kind {
         1 | 3 => body_len == EDEN_V3_PACKET_LEN,
         2 => body_len == 0,
-        4 => matches!(body_len, 99 | EDEN_V3_PACKET_LEN),
+        4 => matches!(body_len, 99 | EDEN_V3_PACKET_LEN)
+            || (body_len == 123 && bytes[48..].starts_with(b"EDVD\x01\0\0\0")),
+        6 => body_len == 20,
         5 => (1..=TRANSPORT_MAX).contains(&body_len),
+        _ => false,
+    }
+}
+
+fn volunteer_ticket_shape(bytes: &[u8]) -> bool {
+    let [b'E', b'D', b'V', b'T', 1, kind, 0, 0, ..] = bytes else { return false };
+    match kind {
+        1 | 2 => bytes.len() == 64,
+        3 => bytes.len() == 97,
+        4 => bytes.len() == 81,
+        22 => bytes.len() == 92,
+        23 => (69..=204).contains(&bytes.len()),
+        24 => bytes.len() == 148,
+        25 | 26 => bytes.len() == 48,
         _ => false,
     }
 }
@@ -183,6 +199,7 @@ pub(super) fn outbound_room_shape(bytes: &[u8]) -> bool {
         || matches!(bytes, [b'E', b'D', b'M', b'C', 6, 1 | 2, 0, 3 | 7, ..]
             if bytes.len() == 99)
         || admission_relay_shape(bytes)
+        || volunteer_ticket_shape(bytes)
 }
 
 // The previous guest sees this exact unicast-only marker as a version
@@ -452,16 +469,30 @@ impl EdenRpc {
     /// visit learned from a real reply can overtake once per destination window.
     /// Everything else uses first-round priority and FIFO within each class.
     pub fn advance_traversals(&mut self, main: Option<Id>, paused: &[Id], secondary: &[Id]) {
-        self.dispatch_visits(main, paused, secondary, false);
+        self.dispatch_visits(main, paused, secondary, false, None);
     }
 
     /// Dispatch only the preview's preferred visit per destination IP,
     /// sharing the main traversal's rolling overtake and wire limits.
     pub fn advance_preview(&mut self, target: Id) {
-        self.dispatch_visits(Some(target), &[], &[], true);
+        self.dispatch_visits(Some(target), &[], &[], true, None);
     }
 
-    fn dispatch_visits(&mut self, main: Option<Id>, paused: &[Id], secondary: &[Id], preview: bool) {
+    /// Mark the origin of requests so optional work neither consumes ordinary
+    /// reserved turns nor contributes an observation to public mapping.
+    pub fn set_outside(&mut self, target: Id, enabled: bool) {
+        self.rpc.socket.set_outside(target, enabled);
+    }
+
+    /// Give outside targets a turn only after all ordinary work was offered.
+    pub fn advance_outside_traversals(&mut self, outside: &[Id]) {
+        if !outside.is_empty() {
+            self.dispatch_visits(None, &[], &[], false, Some(outside));
+        }
+    }
+
+    fn dispatch_visits(&mut self, main: Option<Id>, paused: &[Id], secondary: &[Id],
+                       preview: bool, outside: Option<&[Id]>) {
         let socket = &mut self.rpc.socket;
         let queries = &mut self.rpc.iterative_queries;
         let now = crate::eden_now();
@@ -472,7 +503,11 @@ impl EdenRpc {
         let mut waiting = Vec::new();
         let mut priority = HashMap::new();
         for (&target, query) in queries.iter_mut() {
-            if paused.contains(&target) || (preview && Some(target) != main) { continue; }
+            if paused.contains(&target) || (preview && Some(target) != main)
+                || outside.is_some_and(|ids| !ids.contains(&target))
+            {
+                continue;
+            }
             query.queue_closest(socket, false);
             for &visit in query.eden_waiting() {
                 if Some(target) == main && (preview || !visit.first_round)
@@ -522,7 +557,7 @@ impl EdenRpc {
                 super::iterative_query::EdenDispatch::Rejected => {}
             }
         }
-        if !preview {
+        if !preview && outside.is_none() {
             if let Some(cache) = &mut self.routing_cache {
                 let target = cache.startup_target;
                 if !paused.contains(&target) {

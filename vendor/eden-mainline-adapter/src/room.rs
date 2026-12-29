@@ -17,6 +17,7 @@ const MAX_INFLIGHT: usize = 8;
 const REPLICAS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const TOKEN_AGE: Duration = Duration::from_secs(30);
+pub(crate) const PUBLICATION_REFRESH: Duration = Duration::from_secs(TOKEN_AGE.as_secs() - TIMEOUT.as_secs());
 const LOOKUP_RECOVERY: Duration = Duration::from_secs(2);
 const PEER_LOOKUP_COUNT: usize = 2;
 const ORDINARY_QUERIES_PER_SECOND: usize = 8;
@@ -92,6 +93,7 @@ struct Target {
     ordinary: Option<OrdinaryLookup>,
     sustain_lookup: bool,
     lan_word: bool,
+    outside: bool,
     has_value: bool,
     usable_route: bool,
     requested: bool,
@@ -339,6 +341,33 @@ impl Room {
         self.register(id, generation, publish, true, false)
     }
 
+    /// Start an optional public directory or readiness traversal, keyed by
+    /// its exact scope. Ordinary room targets always own an overlapping ID.
+    pub fn start_outside(&mut self, id: Id, generation: u64, publish: bool) -> bool {
+        if let Some(target) = self.targets.iter().find(|target| target.id == id) {
+            return target.outside && target.generation == generation
+                && target.publish.is_some() == publish;
+        }
+        if self.targets.len() == MAX_TARGETS {
+            return false;
+        }
+        self.targets.push(Target::new(id, generation, publish.then_some(None), false, true));
+        self.rpc.set_outside(id, true);
+        true
+    }
+
+    pub fn outside_live(&self, id: Id, generation: u64) -> bool {
+        self.targets.iter().any(|target| {
+            target.outside && target.id == id && target.generation == generation
+        })
+    }
+
+    pub fn stop_outside(&mut self, id: Id, generation: u64) {
+        if self.outside_live(id, generation) {
+            self.stop_target(id, generation);
+        }
+    }
+
     pub(crate) fn stage_publication(&mut self, id: Id, generation: u64) -> bool {
         self.register(id, generation, Some(None), false, false)
     }
@@ -396,8 +425,11 @@ impl Room {
         let Some(index) = self.targets.iter().position(|target| {
             target.id == id && target.generation == generation
         }) else { return; };
-        self.targets.remove(index);
+        let target = self.targets.remove(index);
         self.rpc.cancel(id);
+        if target.outside {
+            self.rpc.set_outside(id, false);
+        }
         self.events.retain(|event| event.target != Some(id) || event.generation != generation);
         self.pending.retain(|_, pending| pending.target != id || pending.generation != generation);
         self.fast_pending.retain(|_, pending| pending.target != id || pending.generation != generation);
@@ -438,6 +470,19 @@ impl Room {
         &mut self, id: Id, generation: u64, publish: Option<Option<u16>>, foreground: bool,
         lan_word: bool,
     ) -> bool {
+        // Optional work never prevents staging an invite or another ordinary
+        // target. Cancel an alias first so tokens and replies cannot migrate.
+        let existing = self.targets.iter().find(|target| target.id == id);
+        let optional = match existing {
+            Some(target) if target.outside => Some(target),
+            None if self.targets.len() == MAX_TARGETS => {
+                self.targets.iter().find(|target| target.outside)
+            }
+            _ => None,
+        }.map(|target| (target.id, target.generation));
+        if let Some((id, generation)) = optional {
+            self.stop_outside(id, generation);
+        }
         if let Some(target) = self.targets.iter_mut().find(|t| t.id == id) {
             if target.generation != generation {
                 self.pending.retain(|_, pending| pending.target != id);
@@ -488,14 +533,7 @@ impl Room {
             if self.targets.len() == MAX_TARGETS {
                 return false;
             }
-            let now = mainline::eden_now();
-            self.targets.push(Target {
-                id, generation, since: now, queried: now,
-                fast: publish.is_none().then(|| FastLookup::new(now)), ordinary: None,
-                sustain_lookup: false, lan_word, has_value: false, usable_route: false,
-                requested: true, traversed: false, publish: publish.map(Publication::new),
-                candidates: Vec::new(),
-            });
+            self.targets.push(Target::new(id, generation, publish, lan_word, false));
         }
         if foreground && publish == Some(None) {
             self.main = Some((id, generation));
@@ -522,6 +560,7 @@ impl Room {
         let mut peer_lookups = usize::from(self.targets[main_index].shared_reader());
         self.targets.iter().enumerate().filter_map(|(index, target)| {
             if index == main_index { return None; }
+            if target.outside { return Some(target.id); }
             if target.lan_word {
                 return (target.generation != generation).then_some(target.id);
             }
@@ -534,7 +573,7 @@ impl Room {
     fn start_traversals(&mut self, now: Instant, paused: &[Id], main_first_pass: Option<Id>) {
         let mut peer_index = 0;
         for target in &mut self.targets {
-            if target.reads_peers() {
+            if !target.outside && target.reads_peers() {
                 let index = peer_index;
                 peer_index += usize::from(!target.lan_word);
                 let foreground = !target.lan_word && index < PEER_LOOKUP_COUNT;
@@ -568,11 +607,14 @@ impl Room {
                 !target.has_value
             };
             let missing = missing_publication || (target.reads_peers() && missing_lookup);
-            let recovery = missing && now.duration_since(target.queried) >= LOOKUP_RECOVERY
+            // Outside readers take one bounded sample on explicit start.
+            // Optional publications use the normal token refresh lifecycle.
+            let recovery = (!target.outside || target.publish.is_some()) && missing
+                && now.duration_since(target.queried) >= LOOKUP_RECOVERY
                 && main_first_pass.is_none_or(|id| id == target.id);
             let refresh_publication = !missing && target.publish.is_some()
-                && now.duration_since(target.queried) >= TOKEN_AGE - TIMEOUT;
-            let requested_lookup = target.requested && target.publish.is_none()
+                && now.duration_since(target.queried) >= PUBLICATION_REFRESH;
+            let requested_lookup = !target.outside && target.requested && target.publish.is_none()
                 && target.ordinary.is_none() && target.has_value;
             if (initial || recovery || refresh_publication || requested_lookup)
                 && self.rpc.get_peers(target.id)
@@ -580,7 +622,7 @@ impl Room {
                 target.requested = false;
                 target.queried = now;
                 target.traversed = true;
-                if initial && target.reads_peers() {
+                if initial && !target.outside && target.reads_peers() {
                     target.fast = Some(FastLookup::new(now));
                 }
             }
@@ -608,13 +650,19 @@ impl Room {
             self.main = None;
         }
         self.targets.retain(|target| {
-            if target.generation == generation {
+            if target.generation == generation && !target.outside {
                 self.rpc.cancel(target.id);
                 false
             } else { true }
         });
-        self.events.retain(|event| event.target.is_none() || event.generation != generation);
-        self.pending.retain(|_, pending| pending.generation != generation);
+        let targets = &self.targets;
+        let keep = |id| targets.iter().any(|target| {
+            target.outside && target.id == id && target.generation == generation
+        });
+        self.events.retain(|event| {
+            event.generation != generation || event.target.is_none_or(keep)
+        });
+        self.pending.retain(|_, pending| pending.generation != generation || keep(pending.target));
         self.fast_pending.retain(|_, pending| pending.generation != generation);
     }
 
@@ -720,10 +768,10 @@ impl Room {
         } else if self.prefer_peer_issuers {
             // A fast read would occupy this tuple until its reply or timeout.
             // Give an already-tokened shared write the available turn first.
-            self.dispatch_publication_turn(true);
+            self.dispatch_publication_turn(true, false);
         }
         let waiting = self.waiting_for_close_ack();
-        let paused = waiting.map_or_else(Vec::new, |index| self.optional_targets(index));
+        let mut paused = waiting.map_or_else(Vec::new, |index| self.optional_targets(index));
         let main = waiting.map(|index| self.targets[index].id);
         let main_first_pass = waiting.filter(|&index| self.targets[index].publish.as_ref()
             .is_some_and(|publication| !publication.traversal_completed)).map(|index| self.targets[index].id);
@@ -748,7 +796,18 @@ impl Room {
             self.targets.iter().filter(|target| target.lan_word && target.generation == generation)
                 .map(|target| target.id).collect()
         });
+        let outside: Vec<_> = self.targets.iter().filter(|target| target.outside)
+            .map(|target| target.id).collect();
+        for id in &outside {
+            if !paused.contains(id) {
+                paused.push(*id);
+            }
+        }
         self.rpc.advance_traversals(main, &paused, &secondary);
+        if !urgent && !outside.is_empty() {
+            self.dispatch_publication_turn(false, true);
+            self.rpc.advance_outside_traversals(&outside);
+        }
     }
 
     // Spend at most one existing accelerated lookup credit per foreground
@@ -768,7 +827,8 @@ impl Room {
         }
         let id = target.id;
         let mut close = self.targets.iter()
-            .filter(|t| t.id != id && t.generation == target.generation && t.publish.is_none() && !t.lan_word)
+            .filter(|t| t.id != id && t.generation == target.generation
+                && t.publish.is_none() && !t.lan_word && !t.outside)
             .flat_map(|t| t.ranked(now).map(|(_, node)| node))
             .filter(|node| node.lookup_ready(now))
             .map(|node| (distance(id, node.id), node.address))
@@ -1081,18 +1141,22 @@ impl Room {
                     candidate.cooldown = None;
                     candidate.reacquired = false;
                 }
-                self.event(Event { kind: ANNOUNCE_ACK, generation: pending.generation,
-                    target: Some(pending.target), issuer: Some(pending.issuer), address: Some(reply.from),
-                    transaction: reply.transaction, ..Event::default() });
+                if !target.outside {
+                    self.event(Event { kind: ANNOUNCE_ACK, generation: pending.generation,
+                        target: Some(pending.target), issuer: Some(pending.issuer), address: Some(reply.from),
+                        transaction: reply.transaction, ..Event::default() });
+                }
                 return;
             }
             if !pending.refresh && reply.error {
                 if let Some(candidate) = target.candidates.iter_mut().find(|c| c.address == pending.address && c.id == pending.issuer) {
                     candidate.token.clear();
                 }
-                self.event(Event { kind: ANNOUNCE_ERROR, generation: pending.generation,
-                    target: Some(pending.target), issuer: Some(pending.issuer), address: Some(reply.from),
-                    transaction: reply.transaction, ..Event::default() });
+                if !target.outside {
+                    self.event(Event { kind: ANNOUNCE_ERROR, generation: pending.generation,
+                        target: Some(pending.target), issuer: Some(pending.issuer), address: Some(reply.from),
+                        transaction: reply.transaction, ..Event::default() });
+                }
                 return;
             }
             if !pending.refresh || !correct { return; }
@@ -1122,14 +1186,15 @@ impl Room {
                 publication.token_seen = true;
             }
         }
-        if !reply.values.is_empty() {
+        let outside = target.outside;
+        if !reply.values.is_empty() && (!outside || target.reads_peers()) {
             self.event(Event { kind: PEERS, generation, target: Some(id),
                 issuer: Some(issuer), address: Some(reply.from), transaction: reply.transaction,
                 observed: reply.observed,
                 values: reply.values, ..Event::default() });
             self.targets[index].has_value = true;
         }
-        if new_token {
+        if new_token && !outside {
             self.event(Event { kind: TOKEN, generation, target: Some(id), issuer: Some(issuer),
                 address: Some(reply.from), transaction: reply.transaction, ..Event::default() });
         }
@@ -1168,15 +1233,15 @@ impl Room {
     }
 
     fn dispatch_publications(&mut self) {
-        self.dispatch_publication_turn(false);
+        self.dispatch_publication_turn(false, false);
     }
 
     pub(crate) fn set_publication_enabled(&mut self, enabled: bool) {
         self.publication_enabled = enabled;
     }
 
-    fn dispatch_publication_turn(&mut self, ready_peer_writes_only: bool) {
-        if !self.publication_enabled {
+    fn dispatch_publication_turn(&mut self, ready_peer_writes_only: bool, outside: bool) {
+        if !self.publication_enabled && !outside {
             return;
         }
         let now = mainline::eden_now();
@@ -1201,8 +1266,14 @@ impl Room {
         };
         let mut paced = Vec::new();
         while self.pending.len() < MAX_INFLIGHT && self.credit >= CREDIT {
+            if outside && (self.credit < SETTLED_PUBLISH_RESERVE + CREDIT
+                    || self.pending.len() >= MAX_INFLIGHT - usize::from(EARLY_PUBLISH_CREDITS))
+            {
+                return;
+            }
             let mut best = None;
             for (target_index, target) in self.targets.iter().enumerate() {
+                if target.outside != outside { continue; }
                 let Some(publication) = &target.publish else { continue; };
                 if preview != Some(target_index) && self.credit < reserve + CREDIT {
                     continue;
@@ -1349,15 +1420,19 @@ impl Room {
                     });
                     if !refresh {
                         publication.announce_sent = true;
-                        self.event(Event { kind: ANNOUNCE_SENT, generation, target: Some(id), issuer: Some(issuer),
-                            address: Some(address), transaction, detail: rank as u32, ..Event::default() });
+                        if !outside {
+                            self.event(Event { kind: ANNOUNCE_SENT, generation, target: Some(id), issuer: Some(issuer),
+                                address: Some(address), transaction, detail: rank as u32, ..Event::default() });
+                        }
                     }
                 }
                 Err(_) => {
                     paced.push((id, address));
                     self.deferred = self.deferred.saturating_add(1);
-                    self.event(Event { kind: ANNOUNCE_ERROR, generation, target: Some(id), issuer: Some(issuer),
-                        address: Some(address), ..Event::default() });
+                    if !outside {
+                        self.event(Event { kind: ANNOUNCE_ERROR, generation, target: Some(id), issuer: Some(issuer),
+                            address: Some(address), ..Event::default() });
+                    }
                 }
             }
         }
@@ -1443,6 +1518,17 @@ impl Candidate {
 }
 
 impl Target {
+    fn new(id: Id, generation: u64, publish: Option<Option<u16>>, lan_word: bool, outside: bool) -> Self {
+        let now = mainline::eden_now();
+        Self {
+            id, generation, since: now, queried: now,
+            fast: (publish.is_none() && !outside).then(|| FastLookup::new(now)), ordinary: None,
+            sustain_lookup: false, lan_word, outside, has_value: false, usable_route: false,
+            requested: true, traversed: false, publish: publish.map(Publication::new),
+            candidates: Vec::new(),
+        }
+    }
+
     fn shared_reader(&self) -> bool {
         self.sustain_lookup && !self.lan_word
     }
@@ -1630,6 +1716,124 @@ mod tests {
         bytes.extend(transaction.to_be_bytes());
         bytes.extend(b"1:y1:re");
         bytes
+    }
+
+    #[test]
+    fn outside_lookup_has_no_foreground_slot_and_is_exact_scope() {
+        let (mut room, _) = buffered_room();
+        let outside = Id::from([1; 20]);
+        let room_id = Id::from([2; 20]);
+        let symmetric = Id::from([3; 20]);
+        assert!(room.start_outside(outside, 1, false));
+        assert!(room.start(room_id, 1, None));
+        assert!(room.start(symmetric, 1, None));
+        assert!(!room.start_outside(room_id, 1, false));
+        assert!(!room.start_outside(outside, 2, true));
+        room.stop_outside(outside, 2);
+        assert!(room.outside_live(outside, 1));
+        room.start_traversals(Instant::now(), &[], None);
+        assert!(room.targets[0].ordinary.is_none() && room.targets[0].fast.is_none());
+        assert!(room.targets[1..].iter().all(|target| {
+            target.ordinary.as_ref().is_some_and(|ordinary| ordinary.foreground)
+        }));
+        room.stop_outside(outside, 1);
+        assert!(!room.outside_live(outside, 1));
+        room.stop_outside(room_id, 1);
+        assert!(room.targets.iter().any(|target| target.id == room_id));
+    }
+
+    #[test]
+    fn outside_target_cannot_block_the_next_room_target() {
+        let (mut room, _) = buffered_room();
+        let outside = Id::from([0; 20]);
+        assert!(room.start_outside(outside, 1, false));
+        for index in 1..=MAX_TARGETS {
+            assert!(room.start(Id::from([index as u8; 20]), 1, None));
+        }
+        assert!(!room.outside_live(outside, 1));
+        assert_eq!(room.targets.len(), MAX_TARGETS);
+    }
+
+    #[test]
+    fn outside_reply_does_not_vote_and_late_reply_is_discarded() {
+        let (mut room, queue) = buffered_room();
+        let outside = Id::from([1; 20]);
+        let issuer = Id::from([2; 20]);
+        let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let observed = SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 1);
+        assert!(room.start_outside(outside, 1, false));
+        let tid = room.rpc.direct_get_peers(from, outside).unwrap();
+        queue.lock().unwrap().push_back((from, response(tid, issuer, observed, Some(from))));
+        let (_, packet) = room.rpc.poll();
+        let Some(EdenPacket::Reply(reply)) = packet else { panic!("matched fixture reply") };
+        assert_eq!(reply.observed, None);
+        room.reply(reply);
+        assert!(room.events.is_empty());
+
+        let tid = room.rpc.direct_get_peers(from, outside).unwrap();
+        room.stop_outside(outside, 1);
+        assert!(room.start(outside, 2, None));
+        queue.lock().unwrap().push_back((from, response(tid, issuer, observed, Some(from))));
+        let (received, packet) = room.rpc.poll();
+        assert!(received);
+        assert!(packet.is_none());
+    }
+
+    #[test]
+    fn outside_requests_leave_the_shared_destination_slot_available() {
+        let (mut room, _) = buffered_room();
+        let outside = Id::from([1; 20]);
+        let ordinary = Id::from([2; 20]);
+        let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        assert!(room.start_outside(outside, 1, false));
+        for _ in 0..3 {
+            assert!(room.rpc.direct_get_peers(from, outside).is_ok());
+        }
+        assert_eq!(
+            room.rpc.direct_get_peers(from, outside).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+        );
+        assert!(room.rpc.direct_get_peers(from, ordinary).is_ok());
+        assert_eq!(
+            room.rpc.direct_get_peers(from, ordinary).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+        );
+    }
+
+    #[test]
+    fn ordinary_fast_read_preempts_optional_transaction_on_same_tuple() {
+        let (mut room, queue) = buffered_room();
+        let outside = Id::from([1; 20]);
+        let ordinary = Id::from([2; 20]);
+        let issuer = Id::from([3; 20]);
+        let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let observed = SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 1);
+        assert!(room.start_outside(outside, 1, false));
+        let optional_tid = room.rpc.direct_get_peers(from, outside).unwrap();
+        let ordinary_tid = room.rpc.fast_get_peers(from, ordinary).unwrap();
+        queue.lock().unwrap().extend([
+            (from, response(optional_tid, issuer, observed, Some(from))),
+            (from, response(ordinary_tid, issuer, observed, Some(from))),
+        ]);
+        let (received, packet) = room.rpc.poll();
+        assert!(received);
+        assert!(packet.is_none());
+        let (_, packet) = room.rpc.poll();
+        let Some(EdenPacket::Reply(reply)) = packet else { panic!("ordinary reply") };
+        assert_eq!(reply.observed, Some(observed));
+        assert_eq!(reply.target, Some(ordinary));
+    }
+
+    #[test]
+    fn room_rotation_does_not_cancel_an_outside_scope_with_the_same_generation() {
+        let (mut room, _) = buffered_room();
+        let outside = Id::from([1; 20]);
+        let ordinary = Id::from([2; 20]);
+        assert!(room.start_outside(outside, 1, true));
+        assert!(room.start(ordinary, 1, Some(None)));
+        room.cancel(1);
+        assert!(room.outside_live(outside, 1));
+        assert!(!room.targets.iter().any(|target| target.id == ordinary));
     }
 
     #[test]

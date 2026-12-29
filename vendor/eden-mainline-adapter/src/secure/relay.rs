@@ -1532,6 +1532,10 @@ impl RelayForwarder {
         })
     }
 
+    pub(in crate::secure) fn volunteer_byte_window(&mut self) -> &mut [Bytes; 2] {
+        &mut self.forwarding.stream.bytes
+    }
+
     pub fn set_consent(&mut self, permit: bool) {
         self.permitted = permit;
         if !permit {

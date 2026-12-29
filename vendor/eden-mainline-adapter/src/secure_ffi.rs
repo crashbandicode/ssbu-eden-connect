@@ -11,6 +11,8 @@ mod private_transfer;
 mod wire_view;
 #[path = "secure_ffi_admission.rs"]
 mod admission;
+#[path = "secure_ffi_volunteer.rs"]
+mod volunteer;
 mod timing;
 
 use std::{

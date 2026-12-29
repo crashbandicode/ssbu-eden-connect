@@ -5,9 +5,15 @@ pub mod certification;
 mod admission;
 mod admission_wire;
 mod admission_tunnel;
+pub(crate) use admission_tunnel::RENEW_WIRE;
 mod admission_creator;
 mod admission_carrier;
 mod admission_endpoint;
+mod volunteer_decision;
+mod volunteer_ticket;
+mod volunteer_renewal;
+mod volunteer_carrier;
+mod volunteer_creator;
 pub use admission_endpoint::{AdmissionEndpoint, ADMISSION_DATAGRAM_MAX, ADMISSION_WIRE_MAX};
 /// Largest sealed EDMI authentication flight carried on a member control.
 pub const ADMISSION_CONTROL_MAX: usize =
@@ -45,7 +51,7 @@ pub(crate) mod routing;
 pub use admission::Availability;
 pub use control::{AttachProof, Grant, GRANT_BYTES, JOIN_FIELDS_MAX, TransferPolicy};
 pub use crypto::{Entropy, HandshakeError};
-pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostDerived, HostReopen, LanConfig, Progress, SecureRendezvous};
+pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostDerived, HostReopen, LanConfig, Progress, SecureRendezvous, VolunteerActivity};
 #[cfg(all(
     feature = "host-test-fixtures",
     debug_assertions,
@@ -60,7 +66,7 @@ pub use driver::witness_fixture;
 ))]
 pub use driver::admission_fixture;
 pub use guest::Guest;
-pub use host::{Attachment, Authenticated, CarriedAttachment, ConfirmationReplay, Host};
+pub use host::{Attachment, Authenticated, CarriedAttachment, ConfirmationReplay, Host, OutsideAttachment};
 pub use keys::{
     EpochSecret, EpochWindow, Side, Workspace, EPOCH_SECONDS, EPOCH_SKEW_SECONDS,
 };

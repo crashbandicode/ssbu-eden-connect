@@ -212,6 +212,17 @@ impl Guest {
         self.confirmation_sent
     }
 
+    pub(super) fn quiet_hello_schedule_ended(&self) -> bool {
+        self.waiting_for_challenge() && self.sent_any && self.sends == MAX_STEP_SENDS
+    }
+
+    pub(super) fn verified_session_key(&self, now: u64) -> Option<&[u8; 32]> {
+        if now >= self.until {
+            return None;
+        }
+        Some(self.control.as_ref()?.verified.as_ref()?.session_key())
+    }
+
     pub(super) fn waiting_for_challenge(&self) -> bool {
         matches!(self.step, Step::Challenge)
     }

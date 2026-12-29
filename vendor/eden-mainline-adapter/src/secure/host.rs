@@ -51,6 +51,7 @@ pub struct CarriedVisit {
 pub(super) enum VisitPeer {
     Direct(SocketAddrV4),
     Carried(CarriedVisit),
+    Outside(OutsideVisit),
 }
 
 impl From<SocketAddrV4> for VisitPeer {
@@ -64,6 +65,7 @@ impl VisitPeer {
         match self {
             Self::Direct(source) => *source.ip(),
             Self::Carried(visit) => visit.carrier_ip,
+            Self::Outside(visit) => *visit.endpoint.ip(),
         }
     }
 
@@ -522,6 +524,7 @@ impl Host {
     ) -> Option<Cookie> {
         match peer {
             VisitPeer::Direct(source) => Some(cookie(&self.cookie_key, source, context, serial, slot)),
+            VisitPeer::Outside(visit) => self.outside_cookie(visit, context, serial, slot),
             VisitPeer::Carried(visit) => {
                 let endpoint = self.carrier_endpoint(visit)?;
                 // The existing PAKE context and subsequent grant authenticate
@@ -854,7 +857,12 @@ impl Host {
             attach,
             proof_used: false,
             member_control,
-            observed,
+            // Carriers report one untrusted candidate. It must be publicly
+            // routable before an admitted seat can use it in an introduction.
+            observed: observed.filter(|address| {
+                crate::room::public(*address)
+                    || (cfg!(test) && address.ip().is_loopback() && address.port() != 0)
+            }),
         });
         Ok(Some(response))
     }
@@ -1261,9 +1269,13 @@ impl Host {
     }
 
     fn cancel_carried(&mut self, matches: impl Fn(CarriedVisit) -> bool) {
+        self.cancel_visits(|peer| matches!(peer, VisitPeer::Carried(visit) if matches(visit)));
+    }
+
+    fn cancel_visits(&mut self, matches: impl Fn(VisitPeer) -> bool) {
         let Some(seats) = &mut self.seats else { return; };
         self.pending.retain(|attempt| {
-            if !matches!(attempt.id.peer, VisitPeer::Carried(visit) if matches(visit)) {
+            if !matches(attempt.id.peer) {
                 return true;
             }
             if let Some(seat) = attempt.seat {
@@ -1272,7 +1284,7 @@ impl Host {
             false
         });
         self.completed.retain(|done| {
-            if !matches!(done.id.peer, VisitPeer::Carried(visit) if matches(visit)) {
+            if !matches(done.id.peer) {
                 return true;
             }
             // Active seats leave through the application's disconnect path.
@@ -1309,6 +1321,23 @@ mod seat_fixture;
 #[cfg(test)]
 #[test]
 fn carried_handshake_and_attach_require_the_same_live_route() {
+    carried_handshake_hint(Ipv4Addr::new(41, 23, 21, 19), true);
+}
+
+#[cfg(test)]
+#[test]
+fn carried_attachment_exposes_at_most_one_public_hint() {
+    for ip in [
+        Ipv4Addr::new(10, 0, 0, 3),
+        Ipv4Addr::new(169, 254, 10, 9),
+        Ipv4Addr::new(224, 1, 1, 1),
+    ] {
+        carried_handshake_hint(ip, false);
+    }
+}
+
+#[cfg(test)]
+fn carried_handshake_hint(hint: Ipv4Addr, accepted: bool) {
     use super::wire::{CURRENT, MEMBER_ADMISSION};
     use super::{Guest, RoomCode, Workspace};
 
@@ -1322,7 +1351,7 @@ fn carried_handshake_and_attach_require_the_same_live_route() {
     };
     let coordinator = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 10_000);
     let carrier_endpoint = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 10_001);
-    let observed = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 10_002);
+    let observed = SocketAddrV4::new(hint, 10_002);
     let mut host = Host::with_capacity(0, &mut entropy, 4).unwrap();
     host.enable_member_admission(true);
     let carrier = host.seats.as_mut().unwrap().restore_active(Some(carrier_endpoint)).unwrap();
@@ -1371,7 +1400,7 @@ fn carried_handshake_and_attach_require_the_same_live_route() {
     guest.receive(carrier_endpoint, decision, &keys, 0, &mut entropy).unwrap();
     let guest = guest.take_admitted().unwrap();
     let (attachment, _) = host.take_carried_attachment(visit, &response).unwrap();
-    assert_eq!(attachment.observed, Some(observed));
+    assert_eq!(attachment.observed, accepted.then_some(observed));
     assert!(host.take_carried_attachment(visit, &response).is_none());
     let challenge = [1; 16];
     let fields = b"authenticated carried attachment";
@@ -1384,3 +1413,7 @@ fn carried_handshake_and_attach_require_the_same_live_route() {
     assert!(!host.commit_seat(attachment.seat, 0));
     assert_eq!(host.occupancy(0), Some(SeatCounts { capacity: 4, members: 2, reserved: 0, attaching: 0 }));
 }
+
+mod volunteer;
+pub use volunteer::OutsideAttachment;
+pub(super) use volunteer::OutsideVisit;

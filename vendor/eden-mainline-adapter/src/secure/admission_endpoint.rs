@@ -41,6 +41,21 @@ impl AdmissionEndpoint {
             .open(now, source, wire, &mut self.scratch[..], out)
     }
 
+    /// Start one renewal on the existing refresh opportunity, and service its retries.
+    pub fn seal_volunteer_renewal(
+        &mut self,
+        now: u64,
+        opportunity: bool,
+        out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        self.inner.seal_renewal(now, opportunity, out)
+    }
+
+    /// Consume an authenticated acknowledgement on the bound volunteer tuple.
+    pub fn open_volunteer_renewal(&mut self, now: u64, source: SocketAddrV4, wire: &[u8]) -> bool {
+        self.inner.open_renewal_ack(now, source, wire)
+    }
+
     /// Call only after the ordinary authenticated application Join succeeds.
     pub fn attached(&mut self, now: u64) -> bool {
         self.inner.attached(now)

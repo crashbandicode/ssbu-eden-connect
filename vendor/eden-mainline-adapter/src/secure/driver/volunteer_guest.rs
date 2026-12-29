@@ -1,0 +1,213 @@
+//! The last admission path joins through a directory volunteer.
+use std::{io, net::SocketAddrV4, sync::Arc};
+
+use crate::Rendezvous;
+
+use super::{
+    super::{
+        AdmissionEndpoint, Guest,
+        admission::CONFIRM_MS,
+        admission_carrier::encode_volunteer_datagram,
+        admission_tunnel::{Endpoint, EndpointRole, Scope},
+        admission_wire::{Datagram, EDRA_HEADER_BYTES, EDRA_TAIL_BYTES, Header, Kind},
+        volunteer_decision::{self, Open, WRAPPED_BYTES},
+        wire::{CURRENT, Frame, LOCAL_ENDPOINT_REPORT, MEMBER_ADMISSION, Message, join_group},
+    },
+    Entropy, EpochSecret, PACKET_LEN,
+    admission_guest::Outcome,
+    entropy_error,
+};
+
+pub(super) struct Visit {
+    pub peer: SocketAddrV4,
+    pub epoch: u64,
+    readiness: [u8; 20],
+    route: [u8; 16],
+    cookie: Option<(u64, [u8; 8], [u8; EDRA_TAIL_BYTES])>,
+    guest: Guest,
+    selected: bool,
+    early_decision: Option<[u8; WRAPPED_BYTES]>,
+    decision: Open,
+}
+
+impl Visit {
+    pub(super) fn new(
+        peer: SocketAddrV4,
+        keys: &EpochSecret,
+        readiness: [u8; 20],
+        group: [u8; 8],
+        now: u64,
+        entropy: &mut impl Entropy,
+        offer: u32,
+    ) -> io::Result<Self> {
+        let guest = Guest::for_attempt(
+            peer,
+            keys,
+            CURRENT,
+            now,
+            group,
+            entropy,
+            (offer & !LOCAL_ENDPOINT_REPORT) | MEMBER_ADMISSION,
+        )
+        .map_err(entropy_error)?;
+        Ok(Self {
+            peer,
+            epoch: keys.epoch(),
+            readiness,
+            route: guest.nonce(),
+            cookie: None,
+            guest,
+            selected: false,
+            early_decision: None,
+            decision: Open::default(),
+        })
+    }
+
+    pub(super) fn expired(&self, now: u64) -> bool {
+        self.guest.expired(now)
+    }
+
+    pub(super) fn matches(&self, source: SocketAddrV4, wire: &[u8]) -> bool {
+        source == self.peer
+            && Datagram::decode_volunteer(wire).is_some_and(|frame| {
+                frame.header.route == self.route
+                    && matches!(frame.header.kind, Kind::Cookie | Kind::Flight)
+            })
+    }
+
+    pub(super) fn send(&mut self, dht: &mut Rendezvous, now: u64) {
+        if self.guest.awaiting_confirmation() && !std::mem::replace(&mut self.selected, true) {
+            self.guest.select(now);
+        }
+        let _ = self.guest.transmit(now, |packet| {
+            let hello = Frame::parse(packet).is_some_and(|frame| frame.kind == Message::Hello);
+            let zero = [0; EDRA_TAIL_BYTES];
+            let (kind, nomination, cookie, body, tail) = match (hello, self.cookie.as_ref()) {
+                (true, None) => (Kind::Selector, 0, [0; 8], &self.readiness[..], &zero),
+                (true, Some((nomination, cookie, tail))) => {
+                    (Kind::ReturnedHello, *nomination, *cookie, &packet[..], tail)
+                }
+                (false, Some((nomination, _, _))) => {
+                    (Kind::Flight, *nomination, [0; 8], &packet[..], &zero)
+                }
+                (false, None) => return Err(io::ErrorKind::WouldBlock.into()),
+            };
+            let mut out = [0; EDRA_HEADER_BYTES + PACKET_LEN + EDRA_TAIL_BYTES];
+            let len = encode_volunteer_datagram(
+                Header {
+                    kind,
+                    route: self.route,
+                    sequence: 0,
+                    nomination,
+                    cookie,
+                },
+                body,
+                tail,
+                &mut out,
+            )
+            .ok_or(io::ErrorKind::InvalidData)?;
+            dht.send_raw(self.peer, &out[..len])
+        });
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        wire: &[u8],
+        keys: &EpochSecret,
+        now: u64,
+        entropy: &mut impl Entropy,
+    ) -> Outcome {
+        let Some(frame) = Datagram::decode_volunteer(wire) else {
+            return Outcome::Pending;
+        };
+        if frame.header.route != self.route || self.expired(now) {
+            return Outcome::Pending;
+        }
+        if frame.header.kind == Kind::Cookie {
+            if self.cookie.is_none() && self.guest.waiting_for_challenge() && self.guest.sent_any()
+            {
+                self.cookie = Some((frame.header.nomination, frame.header.cookie, *frame.tail));
+            }
+            return Outcome::Pending;
+        }
+        let Some((nomination, _, _)) = self.cookie else {
+            return Outcome::Pending;
+        };
+        if frame.header.kind != Kind::Flight || frame.header.nomination != nomination {
+            return Outcome::Pending;
+        }
+        if volunteer_decision::is_wrapped(frame.body) && self.guest.sent_confirmation() {
+            if let Ok(wire) = frame.body.try_into() {
+                if self.guest.verified_session_key(now).is_some() {
+                    self.open_decision(nomination, wire, now);
+                } else if self.early_decision.is_none() {
+                    self.early_decision = Some(*wire);
+                }
+            }
+        } else {
+            if self
+                .guest
+                .receive(self.peer, frame.body, keys, now, entropy)
+                .is_err()
+            {
+                return Outcome::Pending;
+            }
+            if self.guest.verified_session_key(now).is_some() {
+                if let Some(wire) = self.early_decision.take() {
+                    self.open_decision(nomination, &wire, now);
+                }
+            }
+        }
+        if self.guest.full() {
+            return Outcome::Full;
+        }
+        let Some(mut authenticated) = self.guest.take_admitted() else {
+            return Outcome::Pending;
+        };
+        let Some(grant) = authenticated.grant().copied() else {
+            return Outcome::Pending;
+        };
+        if !authenticated.member_admission() {
+            return Outcome::Pending;
+        }
+        let Some(scope) = Scope::for_volunteer(
+            grant.room,
+            grant.coordinator_generation,
+            nomination,
+            self.route,
+            join_group(self.route),
+            self.readiness,
+        ) else {
+            return Outcome::Pending;
+        };
+        let owner = Arc::new(());
+        let hop = scope.guest_hop_key(authenticated.session_key());
+        let inner = scope.end_to_end_key(authenticated.session_key());
+        let Some(endpoint) = Endpoint::new(
+            scope,
+            EndpointRole::Guest,
+            self.peer,
+            (&hop, &inner),
+            (now, now.saturating_add(CONFIRM_MS)),
+            Arc::downgrade(&owner),
+        ) else {
+            return Outcome::Pending;
+        };
+        authenticated.install_admission_endpoint(AdmissionEndpoint::new(endpoint, Some(owner)));
+        Outcome::Admitted(Box::new(authenticated))
+    }
+
+    fn open_decision(&mut self, nomination: u64, wire: &[u8; WRAPPED_BYTES], now: u64) {
+        let Some(exporter) = self.guest.verified_session_key(now) else {
+            return;
+        };
+        let Some(scope) = volunteer_decision::Scope::new(nomination, self.route, self.readiness)
+        else {
+            return;
+        };
+        let Some(plain) = self.decision.open(scope, exporter, wire) else {
+            return;
+        };
+        self.guest.receive_control(self.peer, &plain[..], now);
+    }
+}

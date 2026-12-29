@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 use super::control::GRANT_BYTES;
 use super::driver::{DISPLAY_MS, GRACE_MS};
+use super::volunteer_decision;
 use super::wire::{Frame, Message, Packet, PACKET_LEN};
 
 pub(super) const NOMINATION_KIND: u8 = 22;
@@ -96,11 +97,21 @@ pub(super) enum FlightDirection {
 
 // Link the admission role table to the existing canonical EDP3 parser. EDMC
 // authentication stays with the guest receiving the transcript decision.
+pub(super) fn decision_permitted(bytes: &[u8]) -> bool {
+    bytes.len() == GRANT_BYTES && bytes.starts_with(b"EDMC\x06") && matches!(bytes[5], 1 | 2)
+}
+
 pub(super) fn flight_permitted(bytes: &[u8], direction: FlightDirection) -> bool {
-    let edmc = bytes.len() == GRANT_BYTES && bytes.starts_with(b"EDMC\x06");
-    if edmc {
-        return direction == FlightDirection::CreatorToGuest && matches!(bytes[5], 1 | 2);
-    }
+    (direction == FlightDirection::CreatorToGuest && decision_permitted(bytes))
+        || handshake_permitted(bytes, direction)
+}
+
+pub(super) fn volunteer_flight_permitted(bytes: &[u8], direction: FlightDirection) -> bool {
+    (direction == FlightDirection::CreatorToGuest && volunteer_decision::is_wrapped(bytes))
+        || handshake_permitted(bytes, direction)
+}
+
+fn handshake_permitted(bytes: &[u8], direction: FlightDirection) -> bool {
     let Some(frame) = Frame::parse(bytes) else { return false };
     match direction {
         FlightDirection::GuestToCreator => {
@@ -129,7 +140,30 @@ impl Flight {
         observed: Option<SocketAddrV4>,
         out: &mut [u8],
     ) -> Option<usize> {
-        if nomination == 0 || route == [0; 16] || !flight_permitted(inner, direction) {
+        Self::encode_scoped(nomination, route, direction, inner, observed, out, flight_permitted)
+    }
+
+    pub(super) fn encode_volunteer(
+        nomination: u64,
+        route: [u8; 16],
+        direction: FlightDirection,
+        inner: &[u8],
+        observed: Option<SocketAddrV4>,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        Self::encode_scoped(nomination, route, direction, inner, observed, out, volunteer_flight_permitted)
+    }
+
+    fn encode_scoped(
+        nomination: u64,
+        route: [u8; 16],
+        direction: FlightDirection,
+        inner: &[u8],
+        observed: Option<SocketAddrV4>,
+        out: &mut [u8],
+        permitted: fn(&[u8], FlightDirection) -> bool,
+    ) -> Option<usize> {
+        if nomination == 0 || route == [0; 16] || !permitted(inner, direction) {
             return None;
         }
         let len = if let Some(endpoint) = observed {
@@ -160,6 +194,18 @@ impl Flight {
     }
 
     pub(super) fn decode(body: &[u8], direction: FlightDirection) -> Option<Self> {
+        Self::decode_scoped(body, direction, flight_permitted)
+    }
+
+    pub(super) fn decode_volunteer(body: &[u8], direction: FlightDirection) -> Option<Self> {
+        Self::decode_scoped(body, direction, volunteer_flight_permitted)
+    }
+
+    fn decode_scoped(
+        body: &[u8],
+        direction: FlightDirection,
+        permitted: fn(&[u8], FlightDirection) -> bool,
+    ) -> Option<Self> {
         let prefix = body.get(..FLIGHT_PREFIX)?;
         let declared = u16::from_be_bytes(prefix[2..4].try_into().ok()?) as usize;
         let payload = &body[FLIGHT_PREFIX..];
@@ -188,7 +234,7 @@ impl Flight {
             }
             _ => return None,
         };
-        flight_permitted(&inner[..len], direction).then_some(Self { nomination, route, observed, inner, len })
+        permitted(&inner[..len], direction).then_some(Self { nomination, route, observed, inner, len })
     }
 
     pub(super) fn inner(&self) -> &[u8] {
@@ -263,6 +309,7 @@ pub(super) enum Kind {
     ReturnedHello,
     Flight,
     Sealed,
+    Selector,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +348,7 @@ impl Header {
                 3 => Kind::ReturnedHello,
                 4 => Kind::Flight,
                 5 => Kind::Sealed,
+                6 => Kind::Selector,
                 _ => return None,
             },
             route: header[8..24].try_into().ok()?,
@@ -312,7 +360,7 @@ impl Header {
     }
 
     fn valid(self) -> bool {
-        self.route != [0; 16] && (self.nomination == 0) == (self.kind == Kind::Hello)
+        self.route != [0; 16] && (self.nomination == 0) == matches!(self.kind, Kind::Hello | Kind::Selector)
             && (self.sequence != 0) == (self.kind == Kind::Sealed)
             && (matches!(self.kind, Kind::Cookie | Kind::ReturnedHello) || self.cookie == [0; 8])
     }
@@ -326,21 +374,35 @@ pub(super) struct Datagram<'a> {
 
 impl<'a> Datagram<'a> {
     pub(super) fn decode(packet: &'a [u8]) -> Option<Self> {
+        Self::decode_scoped(packet, false, flight_permitted)
+    }
+
+    pub(super) fn decode_volunteer(packet: &'a [u8]) -> Option<Self> {
+        Self::decode_scoped(packet, true, volunteer_flight_permitted)
+    }
+
+    fn decode_scoped(
+        packet: &'a [u8],
+        outside: bool,
+        permitted: fn(&[u8], FlightDirection) -> bool,
+    ) -> Option<Self> {
         if !(EDRA_HEADER_BYTES + EDRA_TAIL_BYTES..=EDRA_BYTES_MAX).contains(&packet.len()) {
             return None;
         }
         let header = Header::decode(&packet[..EDRA_HEADER_BYTES])?;
         let (body, tail) = packet[EDRA_HEADER_BYTES..].split_last_chunk::<EDRA_TAIL_BYTES>()?;
         let valid = match header.kind {
+            Kind::Hello if outside => false,
             Kind::Hello | Kind::ReturnedHello => {
                 Frame::parse(body).is_some_and(|frame| frame.kind == Message::Hello)
                     && (header.kind == Kind::ReturnedHello || *tail == [0; EDRA_TAIL_BYTES])
             }
             Kind::Cookie => body.is_empty(),
             Kind::Flight => *tail == [0; EDRA_TAIL_BYTES]
-                && (flight_permitted(body, FlightDirection::GuestToCreator)
-                    || flight_permitted(body, FlightDirection::CreatorToGuest)),
+                && (permitted(body, FlightDirection::GuestToCreator)
+                    || permitted(body, FlightDirection::CreatorToGuest)),
             Kind::Sealed => !body.is_empty(),
+            Kind::Selector => outside && body.len() == 20 && body != [0; 20] && *tail == [0; EDRA_TAIL_BYTES],
         };
         valid.then_some(Self { header, body, tail })
     }

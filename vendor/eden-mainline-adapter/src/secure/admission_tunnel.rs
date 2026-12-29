@@ -22,6 +22,16 @@ const INNER_HEADER: usize = 40;
 const _: () = assert!(INNER_MAX + OUTER_HEADER + TAG == WIRE_MAX);
 const INNER_MAGIC: &[u8; 8] = b"EDAT\x01\0\0\0";
 const INNER_MIN: usize = INNER_HEADER + TAG + 1;
+const VOLUNTEER_LEASE_MS: u64 = 60_000;
+const LEASE_OPPORTUNITY_MS: u64 = 28_000;
+const _: () = assert!(mainline::DEFAULT_REQUEST_TIMEOUT.as_millis() <= u64::MAX as u128);
+const RENEW_TIMEOUT_MS: u64 = mainline::DEFAULT_REQUEST_TIMEOUT.as_millis() as u64;
+const RENEW_COPIES: u8 = 3;
+const PROOF_CACHE_MS: u64 = RENEW_TIMEOUT_MS * RENEW_COPIES as u64;
+const RENEW_BODY: usize = 9;
+pub(crate) const RENEW_WIRE: usize = OUTER_HEADER + RENEW_BODY + TAG;
+const RENEW_PROOF: u8 = 1;
+const RENEW_ACK: u8 = 2;
 
 type Secret = Zeroizing<[u8; 32]>;
 
@@ -32,6 +42,7 @@ pub(super) struct Scope {
     nomination: u64,
     route: [u8; 16],
     join_group: [u8; 8],
+    readiness: Option<[u8; 20]>,
 }
 
 impl Scope {
@@ -48,7 +59,40 @@ impl Scope {
             nomination,
             route,
             join_group,
+            readiness: None,
         })
+    }
+
+    pub(super) fn for_volunteer(
+        room: [u8; 16],
+        term: u64,
+        nomination: u64,
+        route: [u8; 16],
+        join_group: [u8; 8],
+        readiness: [u8; 20],
+    ) -> Option<Self> {
+        let mut scope = Self::new(room, term, nomination, route, join_group)?;
+        scope.readiness = Some(readiness);
+        Some(scope)
+    }
+
+    pub(super) fn volunteer_forwarding(
+        nomination: u64,
+        route: [u8; 16],
+        readiness: [u8; 20],
+    ) -> Option<Self> {
+        (nomination != 0 && route != [0; 16]).then_some(Self {
+            room: [0; 16],
+            term: 0,
+            nomination,
+            route,
+            join_group: [0; 8],
+            readiness: Some(readiness),
+        })
+    }
+
+    fn inner_generation(self) -> u64 {
+        self.readiness.map_or(self.term, |_| self.nomination)
     }
 
     /// Derive this at the guest and creator from the confirmed PAKE exporter.
@@ -74,11 +118,32 @@ impl Scope {
                     &self.nomination.to_be_bytes(),
                     &self.route,
                     &self.join_group,
+                    self.readiness.as_ref().map_or(&[][..], |id| &id[..]),
                     role,
                 ],
                 &mut key[..],
             )
             .expect("fixed tunnel key length");
+        key
+    }
+
+    fn derive_hop(self, root: &[u8; 32], label: &[u8], role: u8) -> Secret {
+        let Some(id) = self.readiness else {
+            return self.derive(root, label, &[role]);
+        };
+        let mut key = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(Some(&id), root)
+            .expand_multi_info(
+                &[
+                    b"multi/v1/volunteer-tunnel/hop/",
+                    label,
+                    &self.nomination.to_be_bytes(),
+                    &self.route,
+                    &[role],
+                ],
+                &mut key[..],
+            )
+            .expect("fixed hop key length");
         key
     }
 
@@ -95,13 +160,13 @@ impl Scope {
         Some(())
     }
 
-    fn outer_sequence(self, packet: &[u8]) -> Option<u64> {
+    fn outer_sequence(self, packet: &[u8], body: std::ops::RangeInclusive<usize>) -> Option<u64> {
         let datagram = Datagram::decode(packet)?;
         let header = datagram.header;
         (header.kind == Kind::Sealed
             && header.route == self.route
             && header.nomination == self.nomination
-            && (INNER_MIN..=INNER_MAX).contains(&datagram.body.len()))
+            && body.contains(&datagram.body.len()))
         .then_some(header.sequence)
     }
 
@@ -109,14 +174,14 @@ impl Scope {
         out[..8].copy_from_slice(INNER_MAGIC);
         out[8..24].copy_from_slice(&self.route);
         out[24..32].copy_from_slice(&sequence.to_be_bytes());
-        out[32..40].copy_from_slice(&self.term.to_be_bytes());
+        out[32..40].copy_from_slice(&self.inner_generation().to_be_bytes());
     }
 
     fn inner_sequence(self, packet: &[u8]) -> Option<u64> {
         if !(INNER_MIN..=INNER_MAX).contains(&packet.len())
             || &packet[..8] != INNER_MAGIC
             || packet[8..24] != self.route
-            || packet[32..40] != self.term.to_be_bytes()
+            || packet[32..40] != self.inner_generation().to_be_bytes()
         {
             return None;
         }
@@ -192,6 +257,38 @@ struct Direction {
 }
 
 impl Direction {
+    fn hop(scope: Scope, root: &[u8; 32], label: &[u8], (send, receive): (u8, u8)) -> Self {
+        Self {
+            send: scope.derive_hop(root, label, send),
+            receive: scope.derive_hop(root, label, receive),
+            tx: 0,
+            rx: Replay::default(),
+        }
+    }
+
+    fn seal_renewal(
+        &mut self,
+        scope: Scope,
+        kind: u8,
+        round: u64,
+        output: &mut [u8],
+    ) -> Option<()> {
+        let wire = output.get_mut(..RENEW_WIRE)?;
+        wire[OUTER_HEADER] = kind;
+        wire[OUTER_HEADER + 1..OUTER_HEADER + RENEW_BODY].copy_from_slice(&round.to_be_bytes());
+        self.seal_outer(scope, wire)
+    }
+
+    fn open_renewal(&mut self, scope: Scope, kind: u8, wire: &[u8]) -> Option<u64> {
+        let sequence = scope.outer_sequence(wire, RENEW_BODY..=RENEW_BODY)?;
+        let mut body = [0; RENEW_BODY];
+        self.open_outer(sequence, wire, &mut body)?;
+        if body[0] != kind {
+            return None;
+        }
+        nonzero_sequence(&body[1..])
+    }
+
     fn new(scope: Scope, root: &[u8; 32], label: &[u8], (send, receive): (u8, u8)) -> Self {
         Self {
             send: scope.derive(root, label, &[send]),
@@ -224,6 +321,7 @@ struct Lifetime {
     owner: Weak<()>,
     last: u64,
     deadline: Option<u64>,
+    attached: bool,
 }
 
 impl Lifetime {
@@ -232,7 +330,20 @@ impl Lifetime {
             owner,
             last: now,
             deadline: Some(deadline),
+            attached: false,
         })
+    }
+
+    fn attach(&mut self, now: u64, outside: bool) -> Option<()> {
+        if !self.attached {
+            self.deadline = if outside {
+                Some(now.checked_add(VOLUNTEER_LEASE_MS)?)
+            } else {
+                None
+            };
+            self.attached = true;
+        }
+        Some(())
     }
 
     fn live(&mut self, now: u64) -> bool {
@@ -264,6 +375,20 @@ pub(super) struct Endpoint {
     member: SocketAddrV4,
     life: Lifetime,
     keys: Option<EndpointKeys>,
+    renewal: Option<EndpointRenewal>,
+}
+
+#[derive(Default)]
+struct EndpointRenewal {
+    attached_at: u64,
+    opened: u64,
+    pending: Option<RenewalFlight>,
+}
+
+struct RenewalFlight {
+    wire: [u8; RENEW_WIRE],
+    last_sent: u64,
+    copies: u8,
 }
 
 impl Endpoint {
@@ -275,16 +400,17 @@ impl Endpoint {
         clocks: (u64, u64),
         owner: Weak<()>,
     ) -> Option<Self> {
-        if !valid_tuple(observed_member) {
+        if !valid_tuple(observed_member) || scope.term == 0 {
             return None;
         }
-        let hop = Direction::new(scope, hop_root, role.hop_label(), (0, 1));
+        let hop = Direction::hop(scope, hop_root, role.hop_label(), (0, 1));
         let inner = Direction::new(scope, endpoint_root, b"inner", (role as u8, role.other()));
         Some(Self {
             scope,
             member: observed_member,
             life: Lifetime::new(owner, clocks)?,
             keys: Some(EndpointKeys { hop, inner }),
+            renewal: scope.readiness.map(|_| EndpointRenewal::default()),
         })
     }
 
@@ -296,12 +422,26 @@ impl Endpoint {
         if self.keys_at(now).is_none() {
             return false;
         }
-        self.life.deadline = None;
-        true
+        if !self.life.attached {
+            if let Some(renewal) = &mut self.renewal {
+                renewal.attached_at = now;
+                renewal.opened = now;
+            }
+        }
+        self.life
+            .attach(now, self.scope.readiness.is_some())
+            .is_some()
     }
 
     pub(super) fn revoke(&mut self) {
         self.keys = None;
+        self.renewal = None;
+    }
+
+    pub(super) fn volunteer_deadline(&mut self, now: u64) -> Option<u64> {
+        if self.renewal.is_none() || !self.life.attached { return None; }
+        self.keys_at(now)?;
+        self.life.deadline
     }
 
     fn keys_at(&mut self, now: u64) -> Option<&mut EndpointKeys> {
@@ -309,6 +449,78 @@ impl Endpoint {
             self.revoke();
         }
         self.keys.as_mut()
+    }
+
+    /// Service retries each worker tick. Only the existing mapping opportunity
+    /// can open a fresh exchange, and ACKs stop the cached flight immediately.
+    pub(super) fn seal_renewal(
+        &mut self,
+        now: u64,
+        opportunity: bool,
+        output: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        self.keys_at(now)?;
+        if !self.life.attached {
+            return None;
+        }
+        let output = output.get_mut(..RENEW_WIRE)?;
+        let renewal = self.renewal.as_mut()?;
+        if now.saturating_sub(renewal.opened) >= LEASE_OPPORTUNITY_MS {
+            if !opportunity {
+                return None;
+            }
+            let round = now.checked_sub(renewal.attached_at)?;
+            self.keys
+                .as_mut()?
+                .hop
+                .seal_renewal(self.scope, RENEW_PROOF, round, output)?;
+            renewal.opened = now;
+            renewal.pending = Some(RenewalFlight {
+                wire: (&*output).try_into().ok()?,
+                last_sent: now,
+                copies: 1,
+            });
+        } else {
+            let flight = renewal.pending.as_mut()?;
+            if flight.copies >= RENEW_COPIES
+                || now.saturating_sub(flight.last_sent) < RENEW_TIMEOUT_MS
+            {
+                return None;
+            }
+            output.copy_from_slice(&flight.wire);
+            flight.last_sent = now;
+            flight.copies += 1;
+        }
+        Some((self.member, RENEW_WIRE))
+    }
+
+    /// Consumes a relay ACK without delivering anything to ENet. The endpoint
+    /// never extends later than its own first proof send plus one lease.
+    pub(super) fn open_renewal_ack(&mut self, now: u64, source: SocketAddrV4, wire: &[u8]) -> bool {
+        self.accept_renewal_ack(now, source, wire).is_some()
+    }
+
+    fn accept_renewal_ack(&mut self, now: u64, source: SocketAddrV4, wire: &[u8]) -> Option<()> {
+        self.keys_at(now)?;
+        if !self.life.attached || source != self.member {
+            return None;
+        }
+        let renewal = self.renewal.as_mut()?;
+        renewal.pending.as_ref()?;
+        if now.saturating_sub(renewal.opened) >= LEASE_OPPORTUNITY_MS {
+            return None;
+        }
+        let round = self
+            .keys
+            .as_mut()?
+            .hop
+            .open_renewal(self.scope, RENEW_ACK, wire)?;
+        if round != renewal.opened.checked_sub(renewal.attached_at)? {
+            return None;
+        }
+        self.life.deadline = Some(renewal.opened.checked_add(VOLUNTEER_LEASE_MS)?);
+        renewal.pending = None;
+        Some(())
     }
 
     pub(super) fn seal(
@@ -350,7 +562,7 @@ impl Endpoint {
         if source != member {
             return None;
         }
-        let outer_sequence = scope.outer_sequence(wire)?;
+        let outer_sequence = scope.outer_sequence(wire, INNER_MIN..=INNER_MAX)?;
         let inner_len = wire.len() - OUTER_HEADER - TAG;
         let len = inner_len - INNER_HEADER - TAG;
         let plain = output.get_mut(..len)?;
@@ -373,6 +585,31 @@ pub(super) struct Carrier {
     endpoints: [SocketAddrV4; 2],
     life: Lifetime,
     hops: Option<[Direction; 2]>,
+    renewal: Option<CarrierRenewal>,
+}
+
+#[derive(Default)]
+struct CarrierRenewal {
+    attached_at: u64,
+    attach_slack: u64,
+    proofs: [Option<LeaseProof>; 2],
+    forwarded: bool,
+}
+
+struct LeaseProof {
+    round: u64,
+    received: u64,
+    deadline: u64,
+    wire: [u8; RENEW_WIRE],
+    copies: u8,
+    replies: u8,
+    ack: Option<[u8; RENEW_WIRE]>,
+}
+
+impl LeaseProof {
+    fn fresh(&self, now: u64) -> bool {
+        now < self.deadline
+    }
 }
 
 impl Carrier {
@@ -383,7 +620,10 @@ impl Carrier {
         clocks: (u64, u64),
         owner: Weak<()>,
     ) -> Option<Self> {
-        if endpoints[0] == endpoints[1] || !endpoints.into_iter().all(valid_tuple) {
+        if endpoints[0] == endpoints[1]
+            || !endpoints.into_iter().all(valid_tuple)
+            || (scope.readiness.is_some() && scope.term != 0)
+        {
             return None;
         }
         Some(Self {
@@ -392,9 +632,10 @@ impl Carrier {
             life: Lifetime::new(owner, clocks)?,
             hops: Some(
                 [EndpointRole::Guest, EndpointRole::Creator].map(|role| {
-                    Direction::new(scope, roots[role as usize], role.hop_label(), (1, 0))
+                    Direction::hop(scope, roots[role as usize], role.hop_label(), (1, 0))
                 }),
             ),
+            renewal: scope.readiness.map(|_| CarrierRenewal::default()),
         })
     }
 
@@ -402,12 +643,29 @@ impl Carrier {
         if self.hops_at(now).is_none() {
             return false;
         }
-        self.life.deadline = None;
-        true
+        if !self.life.attached {
+            if let (Some(renewal), Some(attach_deadline)) = (&mut self.renewal, self.life.deadline)
+            {
+                renewal.attached_at = now;
+                renewal.attach_slack = attach_deadline - now;
+            }
+        }
+        self.life
+            .attach(now, self.scope.readiness.is_some())
+            .is_some()
+    }
+
+    pub(super) fn volunteer_deadline(&mut self, now: u64) -> Option<u64> {
+        if self.scope.readiness.is_none() || !self.life.attached {
+            return None;
+        }
+        self.hops_at(now)?;
+        self.life.deadline
     }
 
     pub(super) fn revoke(&mut self) {
         self.hops = None;
+        self.renewal = None;
     }
 
     fn hops_at(&mut self, now: u64) -> Option<&mut [Direction; 2]> {
@@ -415,6 +673,119 @@ impl Carrier {
             self.revoke();
         }
         self.hops.as_mut()
+    }
+
+    /// A fresh proof is replay-checked under its bound hop key. Identical
+    /// copies within the same exchange can request the same cached ACK.
+    pub(super) fn renew(
+        &mut self,
+        now: u64,
+        (source, input): (SocketAddrV4, &[u8]),
+        output: &mut [u8],
+        windows: &mut [Bytes; 2],
+        mut submit: impl FnMut(SocketAddrV4, &[u8]) -> bool,
+    ) -> Option<usize> {
+        self.hops_at(now)?;
+        if !self.life.attached || input.len() != RENEW_WIRE {
+            return None;
+        }
+        let wire = output.get_mut(..RENEW_WIRE)?;
+        let renewal = self.renewal.as_mut()?;
+        let side = self.endpoints.iter().position(|&known| known == source)?;
+        let hops = self.hops.as_mut()?;
+        let slot = &mut renewal.proofs[side];
+        if let Some(proof) = slot.as_mut().filter(|proof| proof.wire.as_slice() == input) {
+            if !proof.fresh(now) || proof.copies >= RENEW_COPIES {
+                return None;
+            }
+            proof.copies += 1;
+        } else {
+            // A rejected early copy must remain answerable at the next tick.
+            if slot
+                .as_ref()
+                .is_some_and(|proof| now.saturating_sub(proof.received) < LEASE_OPPORTUNITY_MS)
+            {
+                return None;
+            }
+            let round = hops[side].open_renewal(self.scope, RENEW_PROOF, input)?;
+            if slot.as_ref().is_some_and(|proof| round <= proof.round) {
+                return None;
+            }
+            // A proof lost before its first receipt can still arrive late.
+            // Compare its authenticated offset with our own elapsed time,
+            // allowing only the original attach slack and retry horizon.
+            let deadline = renewal
+                .attached_at
+                .checked_add(round)?
+                .checked_add(renewal.attach_slack)?
+                .checked_add(PROOF_CACHE_MS)?
+                .min(now.checked_add(PROOF_CACHE_MS)?);
+            if now >= deadline {
+                return None;
+            }
+            *slot = Some(LeaseProof {
+                round,
+                received: now,
+                deadline,
+                wire: input.try_into().ok()?,
+                copies: 1,
+                replies: 0,
+                ack: None,
+            });
+        }
+
+        let completed = renewal.forwarded
+            && renewal.proofs.iter().all(|proof| {
+                proof
+                    .as_ref()
+                    .is_some_and(|proof| proof.ack.is_none() && proof.fresh(now))
+            });
+        if completed {
+            let deadline = now.checked_add(VOLUNTEER_LEASE_MS)?;
+            let mut acks = [[0; RENEW_WIRE]; 2];
+            for (peer, (hop, ack)) in hops.iter_mut().zip(&mut acks).enumerate() {
+                hop.seal_renewal(
+                    self.scope,
+                    RENEW_ACK,
+                    renewal.proofs[peer].as_ref()?.round,
+                    ack,
+                )?;
+            }
+            for (proof, ack) in renewal.proofs.iter_mut().zip(acks) {
+                proof.as_mut()?.ack = Some(ack);
+            }
+            self.life.deadline = Some(deadline);
+            renewal.forwarded = false;
+        }
+
+        let mut accepted = 0;
+        for (peer, proof) in renewal.proofs.iter_mut().enumerate() {
+            if !completed && peer != side {
+                continue;
+            }
+            let Some(proof) = proof
+                .as_mut()
+                .filter(|proof| proof.fresh(now) && proof.replies < proof.copies)
+            else {
+                continue;
+            };
+            let Some(ack) = &proof.ack else {
+                continue;
+            };
+            // The successful second proof can complete two requests. Each
+            // reply spends one received copy and its exact egress direction.
+            let mut budget = windows[peer ^ 1].clone();
+            if !budget.spend(now, stream_wire_cost(RENEW_BODY), STREAM_FORWARD_LIMIT) {
+                continue;
+            }
+            wire.copy_from_slice(ack);
+            if submit(self.endpoints[peer], wire) {
+                windows[peer ^ 1] = budget;
+                proof.replies += 1;
+                accepted += 1;
+            }
+        }
+        Some(accepted)
     }
 
     pub(super) fn forward(
@@ -430,7 +801,7 @@ impl Carrier {
         let hops = self.hops_at(now)?;
         let side = endpoints.iter().position(|&known| known == source)?;
         let peer = side ^ 1;
-        let sequence = scope.outer_sequence(input)?;
+        let sequence = scope.outer_sequence(input, INNER_MIN..=INNER_MAX)?;
         let wire = output.get_mut(..input.len())?;
         let size = wire.len() - OUTER_HEADER - TAG;
         let inner = &mut wire[OUTER_HEADER..OUTER_HEADER + size];
@@ -448,6 +819,9 @@ impl Carrier {
             return None;
         }
         windows[side] = budget;
+        if let Some(renewal) = &mut self.renewal {
+            renewal.forwarded |= self.life.attached;
+        }
         Some(wire.len())
     }
 }
@@ -805,5 +1179,373 @@ mod tests {
         );
         assert_eq!(guest.seal(BEGIN, b"clock moved", &mut input), None);
         assert_eq!(guest.seal(BEGIN + 1, b"old route", &mut input), None);
+    }
+
+    fn outside(readiness: [u8; 20], creator_term: u64) -> (Arc<()>, Endpoint, Carrier, Endpoint) {
+        let life = Arc::new(());
+        let owner = Arc::downgrade(&life);
+        let route = [7; 16];
+        let guest_scope = Scope::for_volunteer([1; 16], 2, 3, route, [4; 8], readiness).unwrap();
+        let creator_scope =
+            Scope::for_volunteer([1; 16], creator_term, 3, route, [4; 8], readiness).unwrap();
+        let hop = guest_scope.guest_hop_key(&[5; 32]);
+        let endpoint = guest_scope.end_to_end_key(&[5; 32]);
+        let creator_root = creator_scope.end_to_end_key(&[5; 32]);
+        let times = (BEGIN, DEADLINE);
+        let guest = Endpoint::new(
+            guest_scope,
+            EndpointRole::Guest,
+            MEMBER,
+            (&hop, &endpoint),
+            times,
+            owner.clone(),
+        )
+        .unwrap();
+        let creator = Endpoint::new(
+            creator_scope,
+            EndpointRole::Creator,
+            MEMBER,
+            (&[6; 32], &creator_root),
+            times,
+            owner.clone(),
+        )
+        .unwrap();
+        let carrier = Carrier::new(
+            Scope::volunteer_forwarding(3, route, readiness).unwrap(),
+            [GUEST, CREATOR],
+            [&hop, &[6; 32]],
+            times,
+            owner,
+        )
+        .unwrap();
+        (life, guest, carrier, creator)
+    }
+
+    #[test]
+    fn outside_tunnel_hides_room_term_and_binds_both_layers() {
+        for (term, expected) in [(2, Some(6)), (4, None)] {
+            let (_life, mut guest, mut carrier, mut creator) = outside([8; 20], term);
+            let mut input = [0; WIRE_MAX];
+            let mut forwarded = [0; WIRE_MAX];
+            let mut scratch = [0; INNER_MAX];
+            let mut data = [0; DATAGRAM_MAX];
+            let mut windows = [Bytes::default(), Bytes::default()];
+            let (_, n) = guest.seal(BEGIN, b"opaque", &mut input).unwrap();
+            let keys = carrier.hops.as_ref().unwrap();
+            let inner = &mut scratch[..n - OUTER_HEADER - TAG];
+            open(OUTER_HEADER, &keys[0].receive, 1, &input[..n], inner).unwrap();
+            assert_eq!(&inner[32..40], &3_u64.to_be_bytes());
+            let (_other_life, _, mut other_carrier, _) = outside([9; 20], term);
+            for wrong in [&mut other_carrier, &mut route(7).2] {
+                assert_eq!(
+                    wrong.forward(
+                        BEGIN,
+                        (GUEST, &input[..n]),
+                        &mut forwarded,
+                        &mut windows,
+                        |_, _| panic!("crossed tunnel scopes")
+                    ),
+                    None
+                );
+            }
+            assert_eq!(
+                carrier.forward(
+                    BEGIN,
+                    (GUEST, &input[..n]),
+                    &mut forwarded,
+                    &mut windows,
+                    |_, _| true
+                ),
+                Some(n)
+            );
+            assert_eq!(
+                creator.open(BEGIN, MEMBER, &forwarded[..n], &mut scratch, &mut data),
+                expected
+            );
+            assert_eq!(
+                creator.open(BEGIN, MEMBER, &forwarded[..n], &mut scratch, &mut data),
+                None
+            );
+            assert_eq!(
+                carrier.forward(
+                    BEGIN,
+                    (GUEST, &input[..n]),
+                    &mut forwarded,
+                    &mut windows,
+                    |_, _| panic!("replay forwarded")
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn outside_tunnel_attach_does_not_renew_and_cannot_restore_expired_route() {
+        let (_life, mut guest, mut carrier, mut creator) = outside([8; 20], 2);
+        assert!(guest.attached(BEGIN));
+        assert_eq!(carrier.volunteer_deadline(BEGIN), None);
+        assert!(carrier.attached(BEGIN));
+        assert!(creator.attached(BEGIN));
+        let expiry = BEGIN + 60_000;
+        assert_eq!(carrier.volunteer_deadline(BEGIN), Some(expiry));
+        assert!(guest.attached(expiry - 1));
+        assert!(carrier.attached(expiry - 1));
+        assert!(!guest.live(expiry));
+        assert_eq!(carrier.volunteer_deadline(expiry), None);
+        assert!(!carrier.attached(expiry));
+        assert!(!guest.attached(expiry - 1));
+        assert!(!carrier.attached(expiry - 1));
+        creator.revoke();
+        assert!(!creator.attached(BEGIN));
+    }
+
+    #[test]
+    fn outside_renewal_requires_both_hops_and_real_forwarding() {
+        let (_life, mut guest, mut carrier, mut creator) = outside([8; 20], 2);
+        let (mut input, mut output) = ([0; WIRE_MAX], [0; WIRE_MAX]);
+        let mut windows = [Bytes::default(), Bytes::default()];
+        assert!(guest.attached(BEGIN));
+        assert!(creator.attached(BEGIN));
+        assert!(carrier.attached(BEGIN));
+        let now = BEGIN + 30_000;
+        let (_, n) = guest.seal(now, b"declined", &mut input).unwrap();
+        assert_eq!(
+            carrier.forward(
+                now,
+                (GUEST, &input[..n]),
+                &mut output,
+                &mut windows,
+                |_, _| false
+            ),
+            None
+        );
+        for (endpoint, source) in [(&mut guest, GUEST), (&mut creator, CREATOR)] {
+            let (_, n) = endpoint.seal_renewal(now, true, &mut input).unwrap();
+            assert_eq!(
+                carrier.renew(
+                    now,
+                    (source, &input[..n]),
+                    &mut output,
+                    &mut windows,
+                    |_, _| panic!("renewed without forwarding")
+                ),
+                Some(0)
+            );
+        }
+
+        let (_, n) = guest.seal(now, b"forwarded", &mut input).unwrap();
+        assert!(carrier
+            .forward(
+                now,
+                (GUEST, &input[..n]),
+                &mut output,
+                &mut windows,
+                |_, _| true
+            )
+            .is_some());
+        let now = now + RENEW_TIMEOUT_MS;
+        let (_, n) = guest.seal_renewal(now, false, &mut input).unwrap();
+        assert_eq!(
+            carrier.renew(
+                now,
+                (CREATOR, &input[..n]),
+                &mut output,
+                &mut windows,
+                |_, _| panic!("mixed hop")
+            ),
+            None
+        );
+        let mut ack = Vec::new();
+        assert_eq!(
+            carrier.renew(
+                now,
+                (GUEST, &input[..n]),
+                &mut output,
+                &mut windows,
+                |to, wire| {
+                    ack.push((to, wire.to_vec()));
+                    true
+                }
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            carrier.renew(
+                now,
+                (GUEST, &input[..n]),
+                &mut output,
+                &mut windows,
+                |to, wire| {
+                    assert_eq!(to, GUEST);
+                    assert_eq!(wire, ack[0].1.as_slice());
+                    true
+                }
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            carrier.renew(
+                now,
+                (GUEST, &input[..n]),
+                &mut output,
+                &mut windows,
+                |_, _| panic!("renewal replay acknowledged")
+            ),
+            None
+        );
+        assert_eq!(ack[0].0, GUEST);
+        assert_eq!(ack[1].0, CREATOR);
+        assert!(!guest.open_renewal_ack(now, MEMBER, &ack[1].1));
+        assert!(!guest.open_renewal_ack(now, OTHER, &ack[0].1));
+        assert!(guest.open_renewal_ack(now, MEMBER, &ack[0].1));
+        assert!(!guest.open_renewal_ack(now, MEMBER, &ack[0].1));
+        let expiry = BEGIN + 60_000;
+        assert!(!creator.open_renewal_ack(expiry, MEMBER, &ack[1].1));
+        assert!(guest.live(expiry));
+        assert!(carrier.attached(expiry));
+
+        let (_, n) = guest.seal_renewal(expiry, true, &mut input).unwrap();
+        assert_eq!(
+            carrier.renew(
+                expiry,
+                (GUEST, &input[..n]),
+                &mut output,
+                &mut windows,
+                |_, _| panic!("renewed again without new forwarding")
+            ),
+            Some(0)
+        );
+        carrier.revoke();
+        guest.revoke();
+        assert!(guest.seal_renewal(expiry, true, &mut input).is_none());
+        assert_eq!(
+            carrier.renew(
+                expiry,
+                (GUEST, &input[..n]),
+                &mut output,
+                &mut windows,
+                |_, _| panic!("revoked route acknowledged")
+            ),
+            None
+        );
+    }
+
+    fn lease_probe(
+        endpoint: &mut Endpoint,
+        now: u64,
+        opportunity: bool,
+        output: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        endpoint.seal_renewal(now, opportunity, output)
+    }
+
+    #[test]
+    fn route_lease_survives_lost_first_ack_and_one_entire_opportunity() {
+        let (_life, mut guest, mut carrier, mut creator) = outside([8; 20], 2);
+        let mut windows = [Bytes::default(), Bytes::default()];
+        let mut output = [0; WIRE_MAX];
+        let mut proofs = [[0; 73]; 2];
+        let mut stale = [0; 73];
+        let mut acknowledgements = [[0; 73]; 2];
+        let mut replayed = [[0; 73]; 2];
+        let mut input = [0; WIRE_MAX];
+        assert!(guest.attached(BEGIN));
+        assert!(creator.attached(BEGIN));
+        assert!(carrier.attached(BEGIN));
+
+        for index in 1..=10 {
+            let now = BEGIN + index * 28_000;
+            let (_, n) = guest.seal(now, b"transport", &mut input).unwrap();
+            assert_eq!(
+                carrier.forward(
+                    now,
+                    (GUEST, &input[..n]),
+                    &mut output,
+                    &mut windows,
+                    |_, _| true
+                ),
+                Some(n)
+            );
+            if index > 1 {
+                assert!(carrier
+                    .renew(
+                        now,
+                        (GUEST, &stale),
+                        &mut output,
+                        &mut windows,
+                        |_, _| panic!("prior opportunity answered")
+                    )
+                    .is_none());
+            }
+
+            for retry in 0..3 {
+                let clock = now + retry * 2_000;
+                for (side, endpoint) in [&mut guest, &mut creator].into_iter().enumerate() {
+                    assert_eq!(
+                        lease_probe(endpoint, clock, retry == 0, &mut input),
+                        Some((MEMBER, 73))
+                    );
+                    if retry == 0 {
+                        proofs[side].copy_from_slice(&input[..73]);
+                    } else {
+                        assert_eq!(&input[..73], &proofs[side], "renewal retry changed bytes");
+                    }
+                    if index != 3 {
+                        let source = [GUEST, CREATOR][side];
+                        carrier
+                            .renew(
+                                clock,
+                                (source, &input[..73]),
+                                &mut output,
+                                &mut windows,
+                                |target, bytes| {
+                                    let slot = usize::from(target == CREATOR);
+                                    if retry == 0 {
+                                        acknowledgements[slot].copy_from_slice(bytes);
+                                    } else {
+                                        replayed[slot].copy_from_slice(bytes);
+                                    }
+                                    true
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+                if index != 3 && retry == 1 {
+                    assert_eq!(acknowledgements, replayed);
+                    assert!(guest.open_renewal_ack(clock, MEMBER, &replayed[0]));
+                    assert!(creator.open_renewal_ack(clock, MEMBER, &replayed[1]));
+                    assert!(lease_probe(&mut guest, clock, false, &mut input).is_none());
+                    break;
+                }
+            }
+            stale = proofs[0];
+        }
+        assert!(guest.live(BEGIN + 300_000));
+        assert!(creator.live(BEGIN + 300_000));
+        assert!(carrier.volunteer_deadline(BEGIN + 300_000).is_some());
+    }
+
+    #[test]
+    fn absent_carrier_cannot_extend_route_by_sending_only_proofs() {
+        let (_life, mut guest, _, _) = outside([8; 20], 2);
+        let mut output = [0; WIRE_MAX];
+        assert!(guest.attached(BEGIN));
+        for opportunity in [28_000, 56_000] {
+            assert_eq!(
+                lease_probe(&mut guest, BEGIN + opportunity, true, &mut output),
+                Some((MEMBER, 73))
+            );
+            assert!(
+                lease_probe(&mut guest, BEGIN + opportunity + 1_999, false, &mut output).is_none()
+            );
+            assert_eq!(
+                lease_probe(&mut guest, BEGIN + opportunity + 2_000, false, &mut output),
+                Some((MEMBER, 73))
+            );
+        }
+        assert!(guest.live(BEGIN + 59_999));
+        assert!(!guest.live(BEGIN + 60_000));
+        assert!(lease_probe(&mut guest, BEGIN + 60_000, false, &mut output).is_none());
     }
 }

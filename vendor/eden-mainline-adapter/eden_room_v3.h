@@ -858,6 +858,63 @@ uint32_t eden_room_m3b_admission_sync_publications(eden_room_v3_handle*,
 /* Returns 1 if the last synchronization left a nomination on the DHT worker,
    else 0. Synchronize before reading to apply expiry and revocation. */
 uint32_t eden_room_m3b_admission_publishing(const eden_room_v3_handle*);
+
+/* Outside admission and volunteering. Enable before the first tick to
+   discover and use an outside path. Forwarding for other rooms is controlled
+   separately by the activity flags and starts disabled. Call service on the
+   room worker as activity changes, including opt-out. For a joining guest,
+   use take_guest_with_admission and the usual guest_admission_take endpoint. */
+#define EDEN_ROOM_M3B_VOLUNTEER_OPTED_IN 1u
+#define EDEN_ROOM_M3B_VOLUNTEER_ALLOW_NEW 2u
+#define EDEN_ROOM_M3B_VOLUNTEER_RECLAIM 4u
+#define EDEN_ROOM_M3B_VOLUNTEER_REFRESH 8u
+#define EDEN_ROOM_M3B_VOLUNTEER_RENEWAL_WIRE 73u
+/* Code-free worker for a volunteer outside a room. The caller owns the UDP
+   socket; configure host=0 and use_lan=0, with a real bound port. Use the
+   existing ingress, routing start, tick and stop operations on the handle. */
+uint32_t eden_room_m3b_volunteer_open(const eden_room_v3_config*,
+    const eden_dht_endpoint* seeds, uint32_t count, eden_room_m1_send send_udp,
+    void* context, uint64_t utc_seconds, uint64_t now_ms, eden_room_v3_handle** out);
+uint32_t eden_room_m3b_volunteer_admission_enable(eden_room_v3_handle*, uint32_t enabled);
+uint32_t eden_room_m3b_volunteer_service(eden_room_v3_handle*, uint64_t now_ms, uint32_t activity);
+uint32_t eden_room_m3b_volunteer_counts(eden_room_v3_handle*, uint64_t* busy, uint64_t* unused);
+/* Call on the owning room worker. The send callback must not re-enter the
+   core. Pass the actual UDP receive source. Reuse the room's forwarder for its
+   byte window and pass a send callback backed by the existing queue. Service
+   local admission and gameplay first. Apply RECLAIM before granting a local
+   blocked pair. OK consumes the frame, possibly with no renewal reply. */
+uint32_t eden_room_m3b_volunteer_forward(eden_room_v3_handle*, eden_room_m3b_relay_forwarder*,
+    uint64_t now_ms, eden_dht_endpoint source, const uint8_t* wire, size_t length,
+    eden_room_m1_send send_udp, void* context);
+
+/* Outside seats use the same attachment record and Join proof contract as
+   member-carried seats. Use these entry points for the outside route. */
+uint32_t eden_room_m3b_next_outside_attachment(eden_room_v3_handle*, uint64_t now_ms,
+    eden_room_m3b_admission_attachment*);
+uint32_t eden_room_m3b_verify_outside_attach(eden_room_v3_handle*, uint64_t seat, uint64_t now_ms,
+    const uint8_t challenge[16], const uint8_t* fields, size_t length, const uint8_t proof[32]);
+uint32_t eden_room_m3b_commit_outside(eden_room_v3_handle*, uint64_t seat, uint64_t now_ms);
+uint32_t eden_room_m3b_seal_outside(eden_room_v3_handle*, uint64_t seat, uint64_t now_ms,
+    const uint8_t* plain, size_t length, uint8_t* wire, size_t capacity,
+    eden_dht_endpoint* target, size_t* written);
+uint32_t eden_room_m3b_open_outside(eden_room_v3_handle*, eden_dht_endpoint source, uint64_t now_ms,
+    const uint8_t* wire, size_t length, uint8_t* plain, size_t capacity, uint64_t* seat,
+    size_t* written);
+
+/* Send renewals on existing mapping maintenance opportunities. Keep the
+   monotonic room clock and use the actual receive source for ACKs. The open
+   functions consume a lease ACK and have no application-data output. */
+uint32_t eden_room_m3b_admission_endpoint_seal_volunteer_renewal(
+    eden_room_m3b_admission_endpoint*, uint64_t now_ms, uint32_t opportunity,
+    uint8_t* wire, size_t capacity, eden_dht_endpoint* target, size_t* written);
+uint32_t eden_room_m3b_admission_endpoint_open_volunteer_renewal(
+    eden_room_m3b_admission_endpoint*, uint64_t now_ms, eden_dht_endpoint source,
+    const uint8_t* wire, size_t length);
+uint32_t eden_room_m3b_seal_outside_renewal(eden_room_v3_handle*, uint64_t seat, uint64_t now_ms,
+    uint32_t opportunity, uint8_t* wire, size_t capacity, eden_dht_endpoint* target, size_t* written);
+uint32_t eden_room_m3b_open_outside_renewal(eden_room_v3_handle*, eden_dht_endpoint source,
+    uint64_t now_ms, const uint8_t* wire, size_t length);
+
 /* Use the admission-aware step and allocation together in a creator room.
    The handle supplies the live carried seats; callers cannot mark a pair.
    worker_now uses the worker clock for seat liveness. pool_now uses the
