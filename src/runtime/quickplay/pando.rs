@@ -142,7 +142,10 @@ pub(super) fn boot(now: u64) {
 /// again every `RETRY_TICKS`, at Main with Nintendo selected (`pando::retry_due`). Never waits for the lock.
 #[inline(never)]
 pub(in crate::runtime) fn service(now: u64) {
-    let nintendo = super::destination() == Some(super::ServiceId::Nintendo);
+    // Nintendo is the route AND the player's choice. After a failed private pick the route stays
+    // on Nintendo while the private service is chosen: no retry then (boot ssc032-int-sf1, B).
+    // The start check and a Pando pick's own check (Ruling 1330 D) are not retries.
+    let nintendo = super::destination() == Some(super::ServiceId::Nintendo) && super::selection::nintendo_selected();
     // A definite answer ends a turned-away press (the row is open or named redirected), and so
     // does another row: the text never comes back for a press made before a switch.
     if !REDIRECT.unknown() || !nintendo { TURNED_AWAY.store(false, Relaxed); }

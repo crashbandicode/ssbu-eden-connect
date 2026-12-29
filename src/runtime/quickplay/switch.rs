@@ -149,20 +149,30 @@ pub(in crate::runtime) fn auto_request() -> bool {
 /// posted; when it cannot be posted the choice is put back and nothing changed. UI pass only.
 pub(in crate::runtime) fn select(id: ServiceId) -> bool {
     use super::selection::SELECTION;
-    if super::interrupted_boot() || !local_scene::main_menu() || !ui_state().is_some_and(|s| s.idle())
-        || !SELECTION.offered().contains(id) {
+    if super::interrupted_boot() || !local_scene::main_menu() || !SELECTION.offered().contains(id) {
         return false;
     }
+    // Held from the idle check to the settle below, so a pick in charge always ends the latch.
+    let Some(mut state) = ui_state() else { return false };
+    if !state.idle() { return false; }
     if id != ServiceId::Nintendo {
         // Ruling 1321-3: without the hooks SSC cannot close Nintendo, so it claims no private choice.
         // restriction: INTERNAL-ONLINE
-        if !super::fenceable() { note("Private Online unavailable"); return false; }
+        if !super::fenceable() { drop(state); note("Private Online unavailable"); return false; }
         // From this moment nothing of the game goes to Nintendo (R1321 b): the fence, as at start.
         PRIVATE_BOOT.store(true, Release);
     }
     let Some(previous) = SELECTION.choose(id) else { return false };
     // Already in charge: nothing to switch (Nintendo opens at once when it is chosen again).
-    if !super::selection::needs_take_up() { return true; }
+    // An earlier pick's latched refusal and its cause end here, as a new request would end them,
+    // for every service: otherwise its text stays on the tile and Online stays closed (boot
+    // ssc032-int-sf1, finding A).
+    if !super::selection::needs_take_up() {
+        if state.settle(&CLOCK) { clear_cause(); }
+        return true;
+    }
+    // `start` takes the state again.
+    drop(state);
     if start() { return true; }
     SELECTION.restore(previous, id);
     false

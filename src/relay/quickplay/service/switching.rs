@@ -32,6 +32,10 @@ impl Deadline {
     pub(crate) fn refuse(&self) {
         self.0.store(REFUSED, Release);
     }
+    /// Ends a latched refusal; an active deadline is left as it is.
+    pub(crate) fn clear_refused(&self) {
+        let _ = self.0.compare_exchange(REFUSED, 0, AcqRel, Acquire);
+    }
     fn current(&self, now: u64) -> u64 {
         let mut word = self.0.load(Acquire);
         loop {
@@ -394,6 +398,20 @@ impl Request {
         if !retirement_ready() { return Err("Native Online retirement unavailable"); }
         if target != super::ServiceId::Nintendo { sticky.store(true, Release); }
         Ok(())
+    }
+
+    /// The player picked the service already in charge, so no switch starts: a refusal latched
+    /// by an earlier pick ends here, as a new request would end it. Only a latched refusal;
+    /// a running switch is never touched. True when the latch was ended (or none was set).
+    pub(crate) fn settle(&mut self, clock: &Deadline) -> bool {
+        match self.phase {
+            Phase::Idle | Phase::Refused => {
+                self.phase = Phase::Idle;
+                clock.clear_refused();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn refuse(&mut self, id: u32, clock: &Deadline) -> bool {
@@ -1017,5 +1035,44 @@ mod tests {
             assert!(matches!(clock.banner(now), Some(BannerMode::Refused)));
             assert!(s.expire(now, &clock).is_none());
         }
+    }
+
+    /// Boot ssc032-int-sf1, finding A: Pando picked signed out is refused and latched. A pick of
+    /// the service already in charge (Nintendo here; any service) ends the latch, so the old text
+    /// goes and Online is no longer turned away by it. A running switch is never ended by it.
+    #[test]
+    fn a_pick_already_in_charge_ends_the_latched_refusal() {
+        let clock = Deadline::new();
+        let mut s = Request::new();
+        let id = s.start(3, 10, &clock).unwrap();
+        assert!(s.claim(id, 3));
+        assert!(s.refuse(id, &clock), "Pando signed out: refused");
+        assert!(matches!(clock.banner(11), Some(BannerMode::Refused)));
+        assert!(s.settle(&clock), "Nintendo picked, already in charge");
+        assert_eq!(clock.banner(12), None, "no latched text");
+        assert!(s.idle());
+        // Pando picked again after its failed pick: a new request starts (it tries again).
+        let again = s.start(3, 13, &clock).expect("a new request");
+        assert!(matches!(clock.banner(14), Some(BannerMode::Pending)));
+        // A pick while that switch runs ends nothing.
+        assert!(!s.settle(&clock));
+        assert!(matches!(clock.banner(15), Some(BannerMode::Pending)));
+        assert!(s.claim(again, 3));
+        assert!(!s.settle(&clock));
+        assert!(matches!(clock.banner(16), Some(BannerMode::Pending)));
+    }
+
+    /// The runtime side of finding A: `select` holds the switch state from its idle check, and a
+    /// pick that needs no take-up settles the latch and clears its cause.
+    #[test]
+    fn the_picker_settles_a_pick_already_in_charge() {
+        let switch = include_str!("../../../runtime/quickplay/switch.rs");
+        let select = &switch[switch.find("pub(in crate::runtime) fn select(").unwrap()..switch.find("\nfn start()").unwrap()];
+        let in_charge = &select[select.find("if !super::selection::needs_take_up() {").expect("in charge")..];
+        let in_charge = &in_charge[..in_charge.find("return true;").unwrap()];
+        assert!(in_charge.contains("if state.settle(&CLOCK) { clear_cause(); }"), "{in_charge}");
+        assert!(select.find("let Some(mut state) = ui_state() else { return false };").unwrap()
+            < select.find("SELECTION.choose(id)").unwrap());
+        assert!(select.find("drop(state);\n    if start()").is_some(), "start takes the state itself");
     }
 }
