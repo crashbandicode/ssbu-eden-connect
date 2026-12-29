@@ -571,9 +571,6 @@ impl HistoryKeep {
     }
 
     fn find(&self, service: u64, scope: &[u8; 32]) -> Option<Box<[u8; live::HISTORY_SIZE]>> {
-        if true {
-            // red: the behaviour comes in the next commit
-            let _ = (&service, &scope); return None; }
         let slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         slots.iter().find(|k| k.service == service && k.scope == *scope).map(|k| k.block.clone())
     }

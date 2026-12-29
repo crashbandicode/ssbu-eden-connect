@@ -94,6 +94,7 @@ impl Binding {
     #[cfg(target_os = "switch")]
     pub(crate) fn service(self) -> BoundService { self.service }
     /// The signed-in account's scope this binding stores under.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn scope(self) -> [u8; 32] { self.scope }
 
     fn directory(&self, base: &Path) -> PathBuf {
