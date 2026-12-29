@@ -1241,6 +1241,7 @@ impl MemberControl {
             now_ms.checked_add(u64::from(intro.lifetime_ms))?, intro.lifetime_ms, Arc::downgrade(&live),
         )?;
         pair.enable_route_sampling();
+        pair.mark_creator_pair();
         let length = self.seal(INTRO_KIND, &intro.encode()[..], output)?;
         self.peers[pos] = Some((channel.member, live));
         self.introduced[index] = channel.roster.coordinator();
@@ -1281,6 +1282,7 @@ impl MemberControl {
             member: self.grant.member,
             until_ms,
             room_routing: self.room_routing,
+            creator_pair,
         })
     }
 
@@ -1735,6 +1737,7 @@ pub struct ReceivedIntroduction {
     member: [u8; 16],
     until_ms: u64,
     room_routing: bool,
+    creator_pair: bool,
 }
 
 impl ReceivedIntroduction {
@@ -1766,6 +1769,7 @@ impl ReceivedIntroduction {
             self.peer,
         )?;
         if self.room_routing { pair.enable_route_sampling(); }
+        if self.creator_pair { pair.mark_creator_pair(); }
         Some(pair)
     }
 }
@@ -3193,6 +3197,7 @@ mod tests {
             .expect("the opted-in seat accepts the chair's introduction");
         assert_eq!(received.candidates(), &[None; 4]);
         let mut peer = received.into_session(100, [9; 16]).unwrap();
+        assert!(creator.is_creator_pair() && peer.is_creator_pair(), "both ends know the pair ends with the term");
         assert!(hub.seal_own_introduction(&intro, 101, [8; 16], &mut wire).is_none());
         let creator_room_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_001);
         let guest_room_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_002);

@@ -183,6 +183,12 @@ pub unsafe extern "C" fn eden_room_m3b_relay_open_consent(
     control.open_relay_consent(frame).map_or(ptr::null_mut(), |value| Box::into_raw(Box::new(value)))
 }
 
+/// Owned copy of the snapshot a live pool uses for all its member grants.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_pool_consent(pool: *const AllocationPool) -> *mut Consent {
+    unsafe { pool.as_ref() }.map_or(ptr::null_mut(), |pool| Box::into_raw(Box::new(pool.consent())))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_consent_stop(consent: *mut Consent) {
     if !consent.is_null() { drop(unsafe { Box::from_raw(consent) }); }

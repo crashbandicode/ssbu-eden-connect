@@ -144,6 +144,9 @@ pub struct PairSession {
     blocked_direct: bool,
     relay_grant: (u64, u64, u64),
     relay_standby: (u64, u64, u64),
+    /// A pair with the room's creator ends with its term: a hand-over
+    /// never carries it into the next one.
+    creator_pair: bool,
     successor_route: Option<Arc<()>>,
     shadow_nonces: Option<Arc<super::shadow_control::ShadowNonces>>,
 }
@@ -226,6 +229,7 @@ impl PairSession {
             blocked_direct: super::relay::blocks_direct(identity.members),
             relay_grant: (0, 0, 0),
             relay_standby: (0, 0, 0),
+            creator_pair: false,
             successor_route: None,
             shadow_nonces: None,
         })
@@ -591,11 +595,20 @@ impl PairSession {
         Some((path, size))
     }
 
+    pub(super) fn mark_creator_pair(&mut self) {
+        self.creator_pair = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_creator_pair(&self) -> bool {
+        self.creator_pair
+    }
+
     /// Call once the authenticated replacement carrier is installed. New
     /// data waits for the negotiated boundary; existing datagrams can drain.
     #[inline(never)]
     pub fn begin_handover(&mut self, room: &RetainedPairs) -> bool {
-        if self.peer.strong_count() == 0 || self.pending_term.is_some() {
+        if self.peer.strong_count() == 0 || self.pending_term.is_some() || self.creator_pair {
             return false;
         }
         let Some(transfer) = room.transfer(self.identity, self.traffic_term) else { return false };
@@ -2144,6 +2157,43 @@ mod tests {
         else { panic!("proved route rejected"); };
         let n = other.acknowledge_direct(offer, wire).unwrap();
         assert_eq!(local.open(Transport::Hub, &wire[..n], plain), Some(PairPacket::DirectActive));
+    }
+
+    #[test]
+    fn a_creator_pair_never_enters_a_hand_over() {
+        use super::super::{
+            authority::{AuthorityRoster, Voter},
+            migration::{MemberRoute, MigrationState},
+            planned_handover::{PlannedHandover, Preparation},
+        };
+
+        // Both members survive the hand-over, as a staying creator and its guest do.
+        let (mut a, mut b, predecessor_control) = pair();
+        let scope = a.identity();
+        let chair_id = [4; 16];
+        let voter = |id: [u8; 16]| {
+            Voter::new(scope.room, id, &mut |out: &mut [u8]| { out.fill(id[0]); Ok(()) }).unwrap()
+        };
+        let chair = voter(chair_id);
+        let (a_voter, b_voter) = (voter(scope.members[0]), voter(scope.members[1]));
+        let old = AuthorityRoster::new(scope.room, 4, &[chair.identity(), a_voter.identity(), b_voter.identity()]).unwrap();
+        let survivors = AuthorityRoster::new(scope.room, 5, &[a_voter.identity(), b_voter.identity()]).unwrap();
+        let mut map = [None; 8];
+        for (slot, (i, member)) in map.iter_mut().zip([chair_id, scope.members[0], scope.members[1]].into_iter().enumerate()) {
+            *slot = Some(MemberRoute { member, virtual_ip: Ipv4Addr::new(127, 0, 0, i as u8 + 1) });
+        }
+        let mut snapshot = MigrationState::new((scope.room, 3, 4), 4, None, map).unwrap();
+        snapshot.planned_chair = Some(chair_id);
+        snapshot.restrict_to_planned();
+        snapshot.bind_cohort(old.fingerprint(), Arc::downgrade(&predecessor_control));
+        let plan = PlannedHandover { predecessor: &old, survivors: &survivors, candidate: scope.members[0], manifest: [14; 32] };
+        let prepare = Preparation::sign(plan.retirement_body(&snapshot, &chair).unwrap(), &chair);
+        let owner = RetainedPairs::prepare(&snapshot, &plan, &prepare).unwrap();
+
+        a.mark_creator_pair();
+        assert!(!a.begin_handover(&owner), "the pair with the creator stays in its term");
+        assert!(!a.handover_pending() && !a.send_blocked());
+        assert!(b.begin_handover(&owner), "any other pair of two survivors enters it");
     }
 
     #[test]

@@ -682,6 +682,8 @@ uint32_t eden_room_m3b_relay_seal_consent(const eden_room_m3b_relay_pool*, eden_
     uint8_t out[57]);
 eden_room_m3b_relay_consent* eden_room_m3b_relay_open_consent(eden_room_m2_control*,
     const uint8_t consent[57]);
+/* Owned snapshot. Refresh when the pool seals a new one; free with consent_stop. */
+eden_room_m3b_relay_consent* eden_room_m3b_relay_pool_consent(const eden_room_m3b_relay_pool*);
 void eden_room_m3b_relay_consent_stop(eden_room_m3b_relay_consent*);
 /* Options come only from two recent authenticated direct legs. One held
    allocation per relay. Active and standby each have an independent serial.

@@ -627,9 +627,9 @@ impl AllocationPool {
         if (room, term, roster_generation) != (self.room, self.term, self.roster.generation()) {
             return None;
         }
-        let Some(allocation) = self.allocations.iter_mut().flatten().find(|allocation| {
+        let allocation = self.allocations.iter_mut().flatten().find(|allocation| {
             allocation.scope.serial == serial && allocation.scope.room_routing()
-        }) else { return None };
+        })?;
         if allocation.drain.is_some() {
             return None;
         }
@@ -1087,22 +1087,21 @@ mod tests {
             }
             // One game frame per pair and direction.
             if now.is_multiple_of(FRAME_MS) {
-                for index in 0..ends.len() {
+                for (index, end) in ends.iter_mut().enumerate() {
                     let detour = grant.is_some() && index / 2 == 0;
-                    if detour != ends[index].state.room_detour {
+                    if detour != end.state.room_detour {
                         // As `PairSession::mark_room_detour`, and as the first
                         // direct frame after the detour.
-                        ends[index].state.room_detour = detour;
-                        ends[index].state.direct.restart_wait();
-                        ends[index].state.reset_receive_loss();
+                        end.state.room_detour = detour;
+                        end.state.direct.restart_wait();
+                        end.state.reset_receive_loss();
                     }
                     let delay = if detour { 2 * leg } else { one_way(index / 2) };
-                    stream_send(&mut ends[index], &mut flights, index ^ 1, (true, false, !detour), (now, delay));
+                    stream_send(end, &mut flights, index ^ 1, (true, false, !detour), (now, delay));
                 }
             }
             // The direct lane's feedback turn, as `PairSession::stream_ack`.
-            for index in 0..ends.len() {
-                let end = &mut ends[index];
+            for (index, end) in ends.iter_mut().enumerate() {
                 if end.last_direct.is_some_and(|sent| now - sent < TICK_MS) && !end.state.direct.probe_waiting() { continue; }
                 let probe = end.state.room_detour && end.state.direct.sampled_probe_due(now);
                 if !probe && !end.state.direct.ack_due() { continue; }
@@ -1394,6 +1393,108 @@ mod tests {
     }
 
     #[test]
+    fn creator_pool_consent_opens_the_same_proved_stream_as_guest_consent() {
+        use crate::secure::{pair_session::{PairPacket, PairSession}, pairs::Transport, relay::MAX_FRAME};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let [guest, carrier, ..] = controls.as_mut_slice() else { unreachable!() };
+        let roster = pool.roster;
+        let live = Arc::new(());
+        let make_pair = |members: [MemberId; 2], nonce| {
+            let id = PairIdentity { room: ROOM, pair: [nonce; 16], coordinator_generation: 1,
+                roster_generation: roster.generation(), members };
+            members.map(|member| PairSession::new(id, member, &[nonce; 32], member,
+                1_000, 1_000, Arc::downgrade(&live)).unwrap())
+        };
+        let [mut chair, mut peer] = make_pair([CHAIR, A], 7);
+        chair.mark_creator_pair();
+        peer.mark_creator_pair();
+        let [mut chair_leg, mut to_chair] = make_pair([CHAIR, B], 8);
+        let [mut peer_leg, mut to_peer] = make_pair([A, B], 9);
+        let [from, to, via] = [21, 22, 23].map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let direct = |left: &mut PairSession, right: &mut PairSession, addr| {
+            let hello = left.probe(1).unwrap();
+            let answer = right.receive_probe(addr, &hello, 2).unwrap().reply.unwrap();
+            let confirm = left.receive_probe(via, &answer, 3).unwrap().reply.unwrap();
+            let done = right.receive_probe(addr, &confirm, 4).unwrap().reply.unwrap();
+            left.receive_probe(via, &done, 5).unwrap();
+            let cutover = |sender: &mut PairSession, receiver: &mut PairSession| {
+                let (mut wire, mut plain) = ([0; 128], [0; 64]);
+                let n = sender.offer_direct(&mut wire).unwrap();
+                let Some(PairPacket::AcceptedOffer(offer)) = receiver.open(Transport::Hub, &wire[..n], &mut plain)
+                    else { panic!("cutover offer declined") };
+                let n = receiver.acknowledge_direct(offer, &mut wire).unwrap();
+                assert_eq!(sender.open(Transport::Hub, &wire[..n], &mut plain), Some(PairPacket::DirectActive));
+            };
+            cutover(left, right);
+            cutover(right, left);
+        };
+        direct(&mut chair_leg, &mut to_chair, from);
+        direct(&mut peer_leg, &mut to_peer, to);
+        let (chair_leg, peer_leg) = (chair_leg.relay_leg().unwrap(), peer_leg.relay_leg().unwrap());
+        let legs = [to_chair.relay_leg().unwrap(), to_peer.relay_leg().unwrap()];
+
+        let chair_consent = pool.consent();
+        let peer_consent = consent(&pool, guest);
+        let carrier_consent = consent(&pool, carrier);
+        let slot = pool.allocate_room_scope([CHAIR, A], B, &mut entropy).unwrap();
+        let mut chair_path = pool.own_endpoint_path(slot, &mut chair, 10, &mut entropy).unwrap();
+        let mut grant = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
+        pool.seal_grant(slot, &mut guest.hub, &mut grant).unwrap();
+        let mut peer_path = peer.open_relay_grant(&mut guest.guest, peer_consent, &grant, 10, &mut entropy).unwrap();
+        pool.seal_grant(slot, &mut carrier.hub, &mut grant).unwrap();
+        let mut forwarder = RelayForwarder::new(B);
+        let nonce = forwarder.install_room_grant(&mut carrier.guest, carrier_consent, &grant).unwrap();
+
+        let (mut out, mut routed, mut scratch) = ([0; MAX_FRAME], [0; MAX_FRAME], [0; MAX_FRAME]);
+        let (_, mut size) = chair_path.prove((&roster, chair_consent), chair_leg, 11, &mut out).unwrap();
+        for flight in 0..4 {
+            let (src, dst, path, state, leg) = if flight % 2 == 0 {
+                (from, to, &mut peer_path, (&roster, peer_consent), peer_leg)
+            } else {
+                (to, from, &mut chair_path, (&roster, chair_consent), chair_leg)
+            };
+            assert!(forwarder.receive_room((&roster, carrier_consent), legs, src, &out[..size]));
+            let n = forwarder.dispatch_room(nonce, (&roster, carrier_consent), legs, 12 + flight, &mut scratch, |ep, frame| {
+                assert_eq!(ep, dst);
+                routed[..frame.len()].copy_from_slice(frame);
+                true
+            }).unwrap();
+            let reply = path.open_proof(state, leg, (via, &routed[..n]), 12 + flight, &mut out).unwrap();
+            if flight < 3 { size = reply.unwrap(); } else { assert!(reply.is_none()); }
+        }
+        assert!(chair_path.proved() && peer_path.proved());
+
+        let old_roster = Roster::new(roster.generation() - 1, CHAIR, [CHAIR, A, B, C, [0; 16], [0; 16], [0; 16], [0; 16]]).unwrap();
+        let stale = AllocationPool::new(old_roster, ROOM, 1, 4).unwrap().consent();
+        assert!(chair_path.seal_stream(&mut chair, (&roster, stale), chair_leg, b"copy", 20, &mut out).is_none());
+        assert!(peer_path.seal_stream(&mut peer, (&roster, stale), peer_leg, b"copy", 20, &mut out).is_none());
+
+        let (_, n) = chair_path.seal_stream(&mut chair, (&roster, chair_consent), chair_leg, b"copy", 20, &mut out).unwrap();
+        let mut forward = |src, dst, size, now, wire: &[u8], routed: &mut [u8]| {
+            forwarder.forward_room_stream((&roster, carrier_consent), legs, (src, &wire[..size]), now, &mut scratch, |ep, frame| {
+                assert_eq!(ep, dst);
+                routed[..frame.len()].copy_from_slice(frame);
+                true
+            }).unwrap()
+        };
+        let n = forward(from, to, n, 21, &out, &mut routed);
+        let (mut inner, mut plain) = ([0; MAX_FRAME], [0; MAX_FRAME]);
+        assert_eq!(peer_path.open_stream(&mut peer, (&roster, stale), peer_leg, (via, &routed[..n], 22),
+            (&mut inner, &mut plain)), None);
+        assert_eq!(peer_path.open_stream(&mut peer, (&roster, peer_consent), peer_leg, (via, &routed[..n], 22),
+            (&mut inner, &mut plain)), Some(4));
+        assert_eq!(&plain[..4], b"copy");
+        let (_, n) = peer_path.stream_ack(&mut peer, (&roster, peer_consent), peer_leg, 23, &mut out).unwrap();
+        let n = forward(to, from, n, 24, &out, &mut routed);
+        assert_eq!(chair_path.open_stream(&mut chair, (&roster, stale), chair_leg, (via, &routed[..n], 25),
+            (&mut inner, &mut plain)), None);
+        assert_eq!(chair_path.open_stream(&mut chair, (&roster, chair_consent), chair_leg, (via, &routed[..n], 25),
+            (&mut inner, &mut plain)), Some(0));
+    }
+
+    #[test]
     fn chair_detour_ranks_existing_room_links_without_new_proofs() {
         use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
         for (chair_loss, both_legs, expected) in [
@@ -1675,6 +1776,38 @@ mod tests {
             .expect("the next grant for the pair installs");
         assert_eq!(forwarder.room_grant_members(next), Some(ENDPOINTS));
         assert!(forwarder.room_grant_members(nonce).is_none(), "the returned route is gone");
+    }
+
+    #[test]
+    fn a_replacement_carrier_keeps_the_other_return_drain() {
+        let (mut pool, mut controls, _active) = fixture_with_routing(8, true);
+        let c = &mut controls[2];
+        let mut forwarder = RelayForwarder::new(C);
+        let mut wire = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
+        let mut notice = [0; RELAY_RELEASE_BYTES];
+
+        let mut returned = Vec::new();
+        for (members, t) in [(ENDPOINTS, 1_000), ([A, D], 1_050)] {
+            let slot = pool.allocate_room_scope(members, C, &mut entropy).unwrap();
+            let serial = pool.allocation_serial(slot).unwrap();
+            pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
+            let nonce = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire).unwrap();
+            pool.allocations[usize::from(slot)].as_mut().unwrap().return_ready_at = Some(t);
+            let mut receipt = pool.return_room_route(ROOM, 1, pool.roster.generation(), serial, t).unwrap();
+            receipt.seal_notice(&mut c.hub, &mut notice).unwrap();
+            let drain = c.guest.open_relay_return_notice(&notice, t + 100).unwrap();
+            assert!(forwarder.begin_return_drain(drain));
+            returned.push(nonce);
+        }
+
+        // The coordinator can grant another pair before either carrier drain expires.
+        assert_eq!(pool.relay_route_step(&Default::default(), 1_550), None);
+        let slot = pool.allocate_room_scope([B, D], C, &mut entropy).unwrap();
+        pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
+        let nonce = forwarder.install_room_grant(&mut c.guest, pool.consent(), &wire).unwrap();
+        assert_eq!(forwarder.room_grant_members(nonce), Some([B, D]));
+        assert_eq!(forwarder.room_grant_members(returned[0]), None);
+        assert_eq!(forwarder.room_grant_members(returned[1]), Some([A, D]));
     }
 
     #[test]

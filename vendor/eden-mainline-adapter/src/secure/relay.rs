@@ -788,6 +788,7 @@ impl AllocationPool {
         true
     }
 
+    /// Copy the current snapshot. Every successfully constructed pool has one.
     pub fn consent(&self) -> Consent {
         self.consent
     }
@@ -1598,22 +1599,28 @@ impl RelayForwarder {
         if !scope.room_routing() || scope.relay != self.local || scope.stamp() <= self.last_grant {
             return None;
         }
-        // A returned route only finishes its flight. The coordinator's next
-        // grant for its pair or its place ends it: it never keeps a grant out.
-        let full = self.room_routes.iter().flatten().count() + usize::from(self.current.is_some()) >= 2;
-        for slot in &mut self.room_routes {
-            if slot.as_ref().is_some_and(|route| {
-                route.drain.is_some() && (full || route.scope.endpoints == scope.endpoints)
-            }) {
-                if let Some(route) = slot.take() { route.purge(&mut self.forwarding); }
-            }
-        }
-        if self.room_routes.iter().flatten().chain(self.current.iter()).any(|item| {
-            item.scope.endpoints == scope.endpoints
-        }) || self.room_routes.iter().flatten().count() + usize::from(self.current.is_some()) >= 2 {
+        if self.room_routes.iter().flatten().chain(self.current.iter()).any(|route| {
+            route.drain.is_none() && route.scope.endpoints == scope.endpoints
+        }) {
             return None;
         }
-        let slot = self.room_routes.iter_mut().find(|slot| slot.is_none())?;
+        // Replace the old drain for this pair first. If only the shared
+        // carrier limit forces a replacement, retire the earliest drain.
+        let full = self.room_routes.iter().flatten().count() + usize::from(self.current.is_some()) >= 2;
+        let index = self.room_routes.iter().position(|slot| {
+            slot.as_ref().is_some_and(|route| route.drain.is_some() && route.scope.endpoints == scope.endpoints)
+        }).or_else(|| {
+            if !full {
+                return self.room_routes.iter().position(Option::is_none);
+            }
+            self.room_routes.iter().enumerate().filter_map(|(index, slot)| {
+                Some((slot.as_ref()?.drain.as_ref()?.until, index))
+            }).min().map(|(_, index)| index)
+        })?;
+        let slot = &mut self.room_routes[index];
+        if let Some(old) = slot.take() {
+            old.purge(&mut self.forwarding);
+        }
         *slot = Some(carrier);
         self.last_grant = scope.stamp();
         Some(scope.nonce)
