@@ -456,13 +456,12 @@ pub(crate) fn text<'a>(row: Row, v: &View, g: Glyphs, buf: &'a mut [u8]) -> &'a 
         Row::Room => value(&mut line, "Room: ", if v.private { "Private" } else { "Public" }),
         Row::RoomCode => { line.push(if v.code_set { "Room Code: ••••••••" } else { "Room Code: not set" }); }
         Row::BrowseRooms => { line.push("Browse Rooms"); }
-        Row::Entry(i) => match v.entries().get(usize::from(i)) {
-            Some(entry) => {
+        Row::Entry(i) => {
+            if let Some(entry) = v.entries().get(usize::from(i)) {
                 line.push(entry.name);
                 if entry.status != Status::NoSignIn { line.push("  ").push(entry.status.words()); }
             }
-            None => (),
-        },
+        }
     }
     line.text()
 }
