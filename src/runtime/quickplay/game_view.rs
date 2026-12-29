@@ -144,13 +144,18 @@ unsafe extern "C" fn show_result(result: u32, caller: usize) {
 
 // The queue's entry, before its first instruction: x30 is still the caller's return.
 #[skyline::hook(offset = 0x167ebf0, inline)]
-unsafe fn ssc_leave_queue(ctx: &InlineCtx) {
+unsafe fn ssc_leave_queue(ctx: &mut InlineCtx) {
     let Some(retail) = RETAIL.get() else { return };
     let (code, kind) = (ctx.registers[1].x() as u32, ctx.registers[3].x() as u8);
     let from = offset(retail, ctx.registers[30].x() as usize);
     LEAVES.note(LeaveSource::Queue, code, kind, from);
     // The same word for the repeating-notice worker (rating::repeat_notice): one store.
     super::rating::NOTICE.hand_over(code, kind, from);
+    // No battle cut in this start of Smash: code 0 makes the queue return at once (.167ec68 -> .167ef08), so no
+    // popup; state 15 still adds the game's own kind 0.
+    if LEAVES.drop_notice(code, kind, from) {
+        ctx.registers[1].set_x(0);
+    }
 }
 
 // The fight's sync check (Main+0x16cf1d0: x0 the fight's net object, x1 the player slot,

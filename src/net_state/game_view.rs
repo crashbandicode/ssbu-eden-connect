@@ -150,7 +150,14 @@ pub struct Leaves {
     slots: [AtomicU64; SLOTS],
     /// The first sync mismatch not yet written: a set bit, the player slot, the record's frame.
     sync: AtomicU64,
+    /// A battle on a private service was cut in this start of Smash (set once, never cleared).
+    cut: AtomicBool,
 }
+
+/// The fight's network object (.16cb000-.16d7000): its drops are raised from there (-989 at .16cfc44).
+const BATTLE_NET: core::ops::Range<usize> = 0x16cb000..0x16d7000;
+/// State 14's own "you disconnected" notice: -993, type 6, returning to .16823c4.
+const NOTICE: (u32, u8, usize) = (-993i32 as u32, 6, 0x16823c4);
 
 const SYNC_HELD: u64 = 1 << 32;
 
@@ -167,6 +174,7 @@ impl Leaves {
             next: AtomicU32::new(0),
             slots: [const { AtomicU64::new(0) }; SLOTS],
             sync: AtomicU64::new(0),
+            cut: AtomicBool::new(false),
         }
     }
 
@@ -191,8 +199,16 @@ impl Leaves {
         if !self.armed.load(Ordering::Relaxed) {
             return;
         }
+        if matches!(source, Source::Queue) && BATTLE_NET.contains(&from) {
+            self.cut.store(true, Ordering::Relaxed);
+        }
         let slot = self.next.fetch_add(1, Ordering::Relaxed) as usize % SLOTS;
         self.slots[slot].store(pack(source, code, kind, from), Ordering::Relaxed);
+    }
+
+    /// Game hook: drop state 14's notice on a private visit when no battle was cut in this start.
+    pub fn drop_notice(&self, code: u32, kind: u8, from: usize) -> bool {
+        (code, kind, from) == NOTICE && self.armed.load(Ordering::Relaxed) && !self.cut.load(Ordering::Relaxed)
     }
 
     /// Room worker. Oldest first; `phase` is the pairing phase at this pass.
