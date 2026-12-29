@@ -380,17 +380,19 @@ impl ReturnDrain {
 }
 
 impl Bytes {
-    /// The bytes held now, after this window's rotation to `now_ms`; None if
-    /// the clock stepped back.
-    fn held(&self, now_ms: u64) -> Option<usize> {
+    /// The bytes held at `now_ms`, after this window's rotation to it. Each
+    /// side is spent with its caller's clock (Ruling 1352): a window that last
+    /// spent at a later reading counts as it stands, it refuses nothing.
+    fn held(&self, now_ms: u64) -> usize {
         let mut current = self.clone();
-        current.spend(now_ms, 0, u32::MAX).then(|| current.rotations.iter().map(|&bytes| bytes as usize).sum())
+        let window = if current.spend(now_ms, 0, u32::MAX) { &current } else { self };
+        window.rotations.iter().map(|&bytes| bytes as usize).sum()
     }
 
     /// What the helper's one allowance (both sides of `windows` together,
     /// Ruling 1346) has left at `now_ms`.
     pub(super) fn shared_left(windows: &[Bytes; 2], now_ms: u64) -> Option<u32> {
-        let held = windows[0].held(now_ms)? + windows[1].held(now_ms)?;
+        let held = windows[0].held(now_ms) + windows[1].held(now_ms);
         Some((STREAM_FORWARD_LIMIT as usize).saturating_sub(held) as u32)
     }
 
@@ -398,7 +400,7 @@ impl Bytes {
     /// or None when both sides together would go over it. The caller commits
     /// the returned window only once the datagram is sent.
     pub(super) fn spend_shared(windows: &[Bytes; 2], side: usize, now_ms: u64, len: usize) -> Option<Bytes> {
-        let other = windows[side ^ 1].held(now_ms)?;
+        let other = windows[side ^ 1].held(now_ms);
         let limit = (STREAM_FORWARD_LIMIT as usize).checked_sub(other)?;
         let mut window = windows[side].clone();
         window.spend(now_ms, len, u32::try_from(limit).ok()?).then_some(window)
@@ -2384,6 +2386,52 @@ mod tests {
         assert!(b.unwrap(FrameClass::Control, &wire[..len], &mut [0; MAX_INNER]).is_none());
         inner[5] = 1;
         assert!(!stream.accepts(&inner));
+    }
+
+    /// Ruling 1352: the two sides of the one allowance are spent with the
+    /// clocks of their callers. A side whose last spend reads later than this
+    /// caller's clock refuses nothing; its bytes count as they stand.
+    #[test]
+    fn the_shared_allowance_does_not_refuse_a_side_whose_clock_reads_earlier() {
+        // The other side's last spend is a later tick (31) than this caller's (15).
+        let mut windows = [Bytes::default(), Bytes::default()];
+        assert!(windows[1].spend(2_000, 100, STREAM_FORWARD_LIMIT));
+        let side0 = Bytes::spend_shared(&windows, 0, 1_000, 100).expect("the other side's later clock refuses nothing");
+        windows[0] = side0;
+        assert_eq!(Bytes::shared_left(&windows, 1_000), Some(STREAM_FORWARD_LIMIT - 200));
+        // Still one allowance: the other side's bytes are counted.
+        assert!(Bytes::spend_shared(&windows, 0, 1_000, STREAM_FORWARD_LIMIT as usize - 200).is_some());
+        assert!(Bytes::spend_shared(&windows, 0, 1_000, STREAM_FORWARD_LIMIT as usize - 199).is_none());
+    }
+
+    /// Ruling 1353: both sides alternate with clocks 40 ms apart (so they
+    /// read different ticks), either side ahead and either side first, at the
+    /// measured 8-player peak through one helper (966 copies/s of 330 B, half
+    /// each way). Nothing is refused below the allowance and the two sides
+    /// together never hold more than 374,850 B.
+    #[test]
+    fn both_sides_at_skewed_clocks_carry_the_eight_player_peak() {
+        for (ahead, first) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let mut windows = [Bytes::default(), Bytes::default()];
+            let per_tick = 966 * TICK_MS as usize / 2; // copies x 1,000 per side and tick
+            let mut owed = [0_usize; 2];
+            for tick in 0..3 * TICKS as u64 {
+                let base = 10_000 + tick * TICK_MS;
+                let mut clocks = [base; 2];
+                clocks[ahead] += 40;
+                for side in [first, first ^ 1] {
+                    owed[side] += per_tick;
+                    while owed[side] >= 1_000 {
+                        owed[side] -= 1_000;
+                        let now = clocks[side];
+                        windows[side] = Bytes::spend_shared(&windows, side, now, 330)
+                            .unwrap_or_else(|| panic!("ahead {ahead} first {first} tick {tick}: refused below the allowance"));
+                        let total = windows[0].held(now) + windows[1].held(now);
+                        assert!(total <= STREAM_FORWARD_LIMIT as usize, "{total}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
