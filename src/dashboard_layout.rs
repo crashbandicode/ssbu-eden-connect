@@ -60,6 +60,8 @@ pub(crate) const ROW_HEIGHT: f32 = 78.0;
 pub(crate) const ROW_STEP: f32 = 82.0;
 pub(crate) const TITLE_Y: f32 = 365.5;
 pub(crate) const ROW_FONT: (f32, f32) = (26.0, 30.0);
+/// The status dots: the font's dot is wider than high (26 x 16 px at 30 x 30), so a narrower x scale makes it round (for the operator's word).
+const DOT_FONT: (f32, f32) = (18.0, 30.0);
 /// The status line under the rows: three lines at 17 x 24 (`menu_model::STATUS_LINES`).
 pub(crate) const STATUS_Y: f32 = -377.0;
 pub(crate) const STATUS_SIZE: (f32, f32) = (580.0, 88.0);
@@ -244,7 +246,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     // The QR tree right after the status line: `ssc_qr` is its next sibling, as on the Rooms List.
     qr_tree(&mut buffer[at..at + QR_SIZE], PANEL_MATERIAL, PANEL_QR);
     at += QR_SIZE;
-    text_pane(buffer, (at, SMALL_SIZE), b"eden_dot", PANEL_DOT, (40.0, 40.0), ROW_FONT, false);
+    text_pane(buffer, (at, SMALL_SIZE), b"eden_dot", PANEL_DOT, (40.0, 40.0), DOT_FONT, false);
     at += SMALL_SIZE;
     for name in MESSAGE_NAMES {
         text_pane(buffer, (at, LABEL_SIZE), name, (ROW_X, STATUS_Y), (STATUS_SIZE.0, STATUS_FONT.1 + 2.0), STATUS_FONT, false);
@@ -269,7 +271,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         let y = pick_y(index + 1);
         text_pane(buffer, (at, SMALL_SIZE), mark, (PICK_MARK_X, y), (36.0, 40.0), ROW_FONT, false);
         at += SMALL_SIZE;
-        text_pane(buffer, (at, SMALL_SIZE), dot, (PICK_DOT_X, y), (36.0, 40.0), ROW_FONT, false);
+        text_pane(buffer, (at, SMALL_SIZE), dot, (PICK_DOT_X, y), (36.0, 40.0), DOT_FONT, false);
         at += SMALL_SIZE;
     }
     debug_assert_eq!(at, REPLACEMENT + ROOT_END + PANEL_ADDED + PICK_ADDED);

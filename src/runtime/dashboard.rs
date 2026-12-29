@@ -440,6 +440,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     if let Some(status)=find(root,c"eden_form_status"){
         if signing {
             // A frame that finds the line busy keeps its last picture.
+            let mut backed = None;
             if let Some(line) = super::https_probe::MENU.line() {
                 let end = line.iter().position(|b| *b == 0).unwrap_or(line.len());
                 let raw = std::str::from_utf8(&line[..end]).unwrap_or("");
@@ -447,9 +448,21 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
                 let (text, lines) = crate::signin_page::wrap(raw, SIGN_IN_EM, &mut wrapped);
                 // The address for the code comes from the unwrapped text.
                 menu_qr(status, raw, lines);
-                show(status, !text.is_empty() && paint_text(status, text, false));
+                let shown = !text.is_empty() && paint_text(status, text, false);
+                show(status, shown);
+                if shown { backed = Some(((*status).pos_y, (*status).size_y)); }
             }
             hide_message(root);
+            // The sign-in's lines on the message box's dark backing (drawn before the status pane
+            // in the layout, so behind it), placed over the lines' own block.
+            // A busy frame keeps the backing with the picture it keeps.
+            let busy = backed.is_none() && (*status).flags & 1 != 0;
+            if busy { backed = Some(((*status).pos_y, (*status).size_y)); }
+            if let (Some((y, h)), Some(bg)) = (backed, find(root, MESSAGE_BG)) {
+                (*(bg as *mut Picture)).vertex_colors = [[3,3,3,255];4];
+                place(bg, y, h, false);
+                show(bg, true);
+            }
             return draw_rows(root, nav, &labels, true);
         }
         menu_qr(status, "", 0);
