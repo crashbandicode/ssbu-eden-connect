@@ -1,0 +1,187 @@
+//! R1332 5: one member's room connection through a carrier's tunnel, with the tunnel's limits,
+//! in the room harness. Everything on that member's room connection (room control, pair frames
+//! the hub carries, room packets) is a reliable ENet packet (server.rs, client.rs). It crosses
+//! the tunnel in the order sent, each direction within the carrier's byte window of 32,768 B
+//! per 17 x 63 ms, charged with the tunnel's 120 B and IPv4/UDP's 28 B (CONTRACT-admission-
+//! through-member.md, capacity check). What the window does not let through waits. The
+//! carrier queue (4 per direction, 7 shared) drops what does not fit, and ENet sends it again,
+//! so here it waits too; those resends cost no bytes in this model.
+//!
+//! Each side's reliable queue is the product's `reliable::Budget`, charged until the packet has
+//! crossed. Game data the product sends only while half of it is free (`half_holds`: a guest's
+//! packets and pair stream frames, the creator's own): refused when it is not, as the product
+//! refuses it. Anything else that does not fit is the product's failed reliable send: the
+//! creator sends the member away (server.rs `send_pair`/`send_member`), or the guest's session
+//! ends. From then on nothing more crosses that member's room connection.
+
+use super::*;
+use crate::reliable::Budget;
+
+/// The carrier's byte window per direction, and its span: 17 bins of 63 ms.
+const WINDOW_BYTES: usize = 32_768;
+const WINDOW_MS: u64 = 17 * 63;
+/// The tunnel's own bytes per datagram (EDRA header and tag, the inner seal) and IPv4/UDP's.
+const OVERHEAD: usize = 120 + 28;
+
+enum Item {
+    /// What a side sent on the room connection, carried as the harness carries it.
+    Wire(usize, Wire),
+    /// A room packet for the tunneled member's game.
+    Got(Vec<u8>),
+    /// A room control message for the tunneled member.
+    Control(Vec<u8>),
+}
+
+struct Queued {
+    at: u64,
+    control: bool,
+    len: usize,
+    item: Item,
+    /// The reliable queue's charge, held until the packet has crossed.
+    _charge: rusty_enet::Packet,
+}
+
+const UP: usize = 0;
+const DOWN: usize = 1;
+
+pub(super) struct Tunnel {
+    pub(super) member: usize,
+    pub(super) releasing: bool,
+    queues: [VecDeque<Queued>; 2],
+    crossed: [VecDeque<(u64, usize)>; 2],
+    budgets: [Budget; 2],
+    /// Game data the sender refused for want of half its reliable queue, per direction.
+    pub(super) refused: [u32; 2],
+    /// Frames that crossed, and the longest wait of a room control message, per direction.
+    pub(super) carried: [u32; 2],
+    pub(super) control_wait_ms: [u64; 2],
+    /// When and why the member's room connection ended.
+    pub(super) ended: Option<(u64, &'static str)>,
+}
+
+impl Tunnel {
+    pub(super) fn new(member: usize) -> Box<Self> {
+        Box::new(Self {
+            member, releasing: false, queues: Default::default(), crossed: Default::default(),
+            budgets: [Budget::default(), Budget::default()], refused: [0; 2], carried: [0; 2], control_wait_ms: [0; 2], ended: None,
+        })
+    }
+
+    /// What still waits for the window, up and down.
+    pub(super) fn queued(&self) -> [usize; 2] { [self.queues[UP].len(), self.queues[DOWN].len()] }
+
+    /// Queue `item` of `len` bytes in `direction`. `game`: data the sender gates on half its queue.
+    fn queue(&mut self, direction: usize, now: u64, (control, game): (bool, bool), len: usize, item: Item) {
+        if self.ended.is_some() { return; }
+        let budget = &self.budgets[direction];
+        if game && !budget.half_holds(1, len) {
+            self.refused[direction] += 1;
+            return;
+        }
+        let Some(charge) = budget.packet(&vec![0; len]) else {
+            self.ended = Some((now, if direction == DOWN { "creator: reliable queue full, member sent away" } else { "guest: reliable queue full, session ended" }));
+            for queue in &mut self.queues { queue.clear(); }
+            return;
+        };
+        self.queues[direction].push_back(Queued { at: now, control, len, item, _charge: charge });
+    }
+
+    /// The next item the window lets cross in `direction` at `now`.
+    fn next(&mut self, direction: usize, now: u64) -> Option<Item> {
+        let crossed = &mut self.crossed[direction];
+        while crossed.front().is_some_and(|&(at, _)| now.saturating_sub(at) >= WINDOW_MS) { crossed.pop_front(); }
+        let used: usize = crossed.iter().map(|&(_, bytes)| bytes).sum();
+        let cost = self.queues[direction].front()?.len + OVERHEAD;
+        if used + cost > WINDOW_BYTES { return None; }
+        let queued = self.queues[direction].pop_front()?;
+        crossed.push_back((now, cost));
+        self.carried[direction] += 1;
+        if queued.control { self.control_wait_ms[direction] = self.control_wait_ms[direction].max(now - queued.at); }
+        Some(queued.item)
+    }
+}
+
+fn is_stream(frame: &[u8]) -> bool {
+    matches!(wire_view::classify(frame), Some(wire_view::FrameView::Pair(view)) if view.kind == wire_view::PairKind::Stream)
+}
+
+impl Room {
+    /// The member at `at` reaches the room through a carrier's tunnel from here on.
+    pub(super) fn tunnel_member(&mut self, at: usize) { self.tunnel = Some(Tunnel::new(at)); }
+
+    pub(super) fn tunnel(&self) -> &Tunnel { self.tunnel.as_deref().expect("a tunneled member") }
+
+    /// `carry`'s hook: None when `wire` crosses the tunneled member's room connection (it is
+    /// carried when the tunnel lets it through), else `wire` as it was.
+    pub(super) fn tunnel_take(&mut self, from: usize, wire: Wire) -> Option<Wire> {
+        let now = self.now;
+        let Some(member) = self.tunnel.as_deref().filter(|tunnel| !tunnel.releasing).map(|tunnel| tunnel.member) else { return Some(wire) };
+        let id = self.members[member].id;
+        let (direction, control, game, len) = match &wire {
+            Wire::Host(frame) if from == member => (UP, true, false, 1 + frame.len()),
+            Wire::Room(packet) if from == member => (UP, false, true, packet.len()),
+            Wire::Hub(_, frame) if from == member => (UP, false, is_stream(frame), 1 + MEMBER_ID + frame.len()),
+            Wire::Hub(to, frame) if *to == id => (DOWN, false, from == CREATOR && is_stream(frame), 1 + MEMBER_ID + frame.len()),
+            _ => return Some(wire),
+        };
+        let tunnel = self.tunnel.as_deref_mut()?;
+        tunnel.queue(direction, now, (control, game), len, Item::Wire(from, wire));
+        None
+    }
+
+    /// `routed`'s hook: the tunneled member's own room packets go up its tunnel (None); a copy for
+    /// it goes down (None when it was only for it). Anything else as it was.
+    pub(super) fn tunnel_routed(&mut self, from: usize, packet: Vec<u8>) -> Option<Vec<u8>> {
+        let now = self.now;
+        let Some(member) = self.tunnel.as_deref().filter(|tunnel| !tunnel.releasing).map(|tunnel| tunnel.member) else { return Some(packet) };
+        if from == member {
+            let len = packet.len();
+            self.tunnel.as_deref_mut()?.queue(UP, now, (false, true), len, Item::Wire(from, Wire::Room(packet)));
+            return None;
+        }
+        let route = RoomAddressing::endpoints(&packet).unwrap();
+        let only = !route.broadcast && *route.to.ip() == self.members[member].room;
+        if !route.broadcast && !only { return Some(packet); }
+        let len = packet.len();
+        self.tunnel.as_deref_mut()?.queue(DOWN, now, (false, false), len, Item::Got(packet.clone()));
+        (!only).then_some(packet)
+    }
+
+    /// `announce`'s hook: room control for the tunneled member waits in its tunnel (None).
+    pub(super) fn tunnel_control(&mut self, to: Id, message: Vec<u8>) -> Option<Vec<u8>> {
+        let now = self.now;
+        let Some(member) = self.tunnel.as_deref().filter(|tunnel| !tunnel.releasing).map(|tunnel| tunnel.member) else { return Some(message) };
+        if self.members[member].id != to { return Some(message); }
+        let len = message.len();
+        self.tunnel.as_deref_mut()?.queue(DOWN, now, (true, false), len, Item::Control(message));
+        None
+    }
+
+    /// Once per pass: what the tunnel's window lets cross, both ways, in the order sent.
+    pub(super) fn tunnel_turn(&mut self) {
+        if self.tunnel.is_none() { return; }
+        let now = self.now;
+        for direction in [UP, DOWN] {
+            while let Some(item) = self.tunnel.as_deref_mut().and_then(|tunnel| tunnel.next(direction, now)) {
+                let member = self.tunnel().member;
+                match item {
+                    Item::Wire(from, wire) => {
+                        self.tunnel.as_deref_mut().unwrap().releasing = true;
+                        let next = self.carry(from, vec![wire]);
+                        self.tunnel.as_deref_mut().unwrap().releasing = false;
+                        for (from, sent) in next { self.deliver(from, sent); }
+                    }
+                    Item::Got(packet) => self.members[member].got.push(packet),
+                    Item::Control(message) => {
+                        let (id, mut seed, mut sent) = (self.members[member].id, self.seed, Vec::new());
+                        let member_ref = &mut self.members[member];
+                        let done = member_ref.pairs.control(&message[1..], member_ref.room, now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+                        self.seed = seed;
+                        if let Err(reason) = done { self.ended.push((id, reason)); }
+                        self.deliver(member, sent);
+                    }
+                }
+            }
+        }
+    }
+}
