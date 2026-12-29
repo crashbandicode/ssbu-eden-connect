@@ -384,3 +384,43 @@ fn a_frame_without_the_view_keeps_the_pickers_cursor() {
     assert!(none.contains("return false;") && !none.contains("PICK_CURSOR.store") && !none.contains("choose("));
     assert!(input.find("};").unwrap() < input.find("PICK_CURSOR.store(").unwrap());
 }
+/// Ruling 1330 B (review findings 4 and 5): the picker opened on a frame without a published view
+/// waits for one before it places its cursor on the selected service; a pick the switch could not
+/// take yet stays pending and the picker stays open until it is taken.
+#[test]
+fn the_picker_waits_for_its_view_and_keeps_an_untaken_pick() {
+    let frame = include_str!("../runtime/dashboard.rs");
+    let open = &frame[frame.find("fn open_picker(").unwrap()..];
+    let open = &open[..open.find("\n}\n").unwrap()];
+    assert!(open.contains("PICK_CURSOR.store(UNSET, Ordering::Relaxed);") && !open.contains("labels()"));
+    let cursor = &frame[frame.find("fn picker_cursor(").unwrap()..];
+    assert!(cursor[..cursor.find("\n}\n").unwrap()].contains("UNSET => model::start(model::Page::Picker, view),"));
+    let input = &frame[frame.find("fn picker_input(").unwrap()..];
+    let input = &input[..input.find("\n}\n").unwrap()];
+    let chosen = &input[input.find("if let model::Act::Choose(i)").unwrap()..];
+    assert!(chosen.contains("if super::menu_view::choose(usize::from(i)) { PICK.store(0, Ordering::Release); return true; }"));
+    assert!(chosen.contains("PICK_PENDING.store(i + 1, Ordering::Relaxed);"), "an untaken pick is kept");
+    let pending = &input[input.find("let pending = PICK_PENDING.load(").unwrap()..input.find("let count = ").unwrap()];
+    assert!(pending.contains("super::menu_view::choose(usize::from(pending - 1))") && pending.contains("return false;"));
+    // The cursor shown is the same rule.
+    let draw = &frame[frame.find("unsafe fn draw_picker(").unwrap()..];
+    assert!(draw[..draw.find("\n}\n").unwrap()].contains("let cursor = picker_cursor(view);"));
+}
+
+/// Ruling 1330 B (review finding 2): a switch that renews the form generation under an open Online
+/// Settings keeps the page and reads its rows again; only leaving the page (B, the panel closing)
+/// forgets it.
+#[test]
+fn a_switch_under_open_settings_keeps_the_page() {
+    let editor = include_str!("../runtime/editor.rs");
+    let renew = &editor[editor.find("if self.visit!=visit {").unwrap()..];
+    let renew = &renew[..renew.find("\n        }\n").unwrap()];
+    assert!(renew.contains("if LEAVE.swap(false, Ordering::AcqRel) || self.form != Form::Settings {"));
+    assert!(renew.contains("self.open_settings(false);"));
+    let frame = include_str!("../runtime/dashboard.rs");
+    let back = &frame[frame.find("} else if nav.page.menu().is_some() && edge&B!=0 {").unwrap()..];
+    assert!(back[..back.find("} else if").unwrap()].contains("editor::leave_page();"));
+    // Re-reading keeps the service shown; only opening defaults to the selected one.
+    let open = &editor[editor.find("fn open_settings(&mut self, opening: bool)").unwrap()..];
+    assert!(open[..open.find("\n    }\n").unwrap()].contains("_ if !opening => (),"));
+}

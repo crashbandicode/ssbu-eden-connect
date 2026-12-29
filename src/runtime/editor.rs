@@ -66,6 +66,14 @@ pub(super) fn entered_local(visit: std::num::NonZeroU64) {
 
 pub(super) fn form_generation() -> u32 { VISIT.load(Ordering::Acquire) }
 
+/// The panel left its page (B, or the panel closed): the next pass forgets the page. A close
+/// that only renews the form generation (a service switch, Ruling 1330 B) keeps it.
+static LEAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) fn leave_page() {
+    LEAVE.store(true, Ordering::Release);
+    close();
+}
+
 pub(super) fn close() {
     super::quickplay::revoke();
     VISIT.fetch_add(1, Ordering::AcqRel);
@@ -120,8 +128,7 @@ pub(super) struct Editor {
     settings_loaded: bool,
     /// Join Room by code: a confirmed code joins at once.
     join_after_code: bool,
-    /// The last refresh of the Settings page's sign-in state and the picker's stamp.
-    refreshed: Option<std::time::Instant>,
+    /// The picker's stamp (`menu_view::stamp`) at the last publication.
     picker_stamp: u64,
     account_initialized: bool,
     pub(super) trial: super::https_probe::Trial,
@@ -151,7 +158,7 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 impl Editor {
     pub(super) fn new() -> Self {
         Self {visit:0,submitted:false,hosting:false,menu_signin:None,private:false,code:None,official:None,profile:Profile::Eden,
-            form:Form::None,menu:Menu::default(),settings_loaded:false,join_after_code:false,refreshed:None,picker_stamp:0,
+            form:Form::None,menu:Menu::default(),settings_loaded:false,join_after_code:false,picker_stamp:0,
             trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None,keyboard:Helper::new("eden-keyboard",None,show)}
@@ -191,11 +198,12 @@ impl Editor {
     fn set_labels(&mut self, message: &'static str) {
         use crate::menu_model::{Service, View};
         let pando = self.menu.service == Service::Pando;
+        // Ruling 1330 B: the sign-in state is service-select's status, not a store read.
+        use crate::relay::quickplay::service::ServiceId;
         let (signed_in, account) = if pando {
-            let mut account = super::https_probe::pando_account();
-            (account.has_session(), account.name())
+            (super::menu_view::signed_in(ServiceId::Pando), super::https_probe::pando_account().name())
         } else {
-            (self.trial.has_session(), self.trial.name())
+            (super::menu_view::signed_in(ServiceId::OpenSmash), self.trial.name())
         };
         let mut view = View {
             connect: self.menu.connect, room_type: self.menu.room_type, volunteering: crate::p2p::volunteer::enabled(),
@@ -519,8 +527,9 @@ impl Editor {
         self.publish("");
     }
 
-    /// Online Settings: on the selected service (Nintendo and others: the one last shown).
-    fn open_settings(&mut self) {
+    /// Online Settings: on opening, on the selected service (Nintendo and others: the one last
+    /// shown); read again (`opening` false) on the service it shows.
+    fn open_settings(&mut self, opening: bool) {
         use crate::menu_model::Service;
         use crate::relay::quickplay::service::ServiceId;
         erase(&mut self.password);
@@ -528,6 +537,7 @@ impl Editor {
         self.official = None;
         self.code = None;
         match super::menu_view::selected() {
+            _ if !opening => (),
             ServiceId::OpenSmash => self.menu.service = Service::OpenSmash,
             ServiceId::Pando => self.menu.service = Service::Pando,
             _ => (),
@@ -541,7 +551,6 @@ impl Editor {
             Ok((draft, status)) => { self.lobby_editor = Some(draft); status }
             Err(_) => { self.lobby_editor = None; "Quickplay selection closed" }
         } };
-        self.refreshed = Some(std::time::Instant::now());
         self.publish(message);
     }
 
@@ -571,19 +580,17 @@ impl Editor {
         self.code = Some(create);
     }
 
-    /// The Settings page's sign-in state and the picker, refreshed while the page is open.
+    /// The page again when the picker's services or their sign-in states changed (service-select's
+    /// atomics; Ruling 1330 B: no store read on a timer).
     fn refresh_page(&mut self) {
         let stamp = super::menu_view::stamp();
-        let due = self.form == Form::Settings && self.refreshed.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
-        if stamp == self.picker_stamp && !due { return; }
+        if stamp == self.picker_stamp { return; }
         self.picker_stamp = stamp;
-        if due { self.refreshed = Some(std::time::Instant::now()); }
         if let Some(labels) = labels() {
             let message = labels.view.message;
             self.set_labels(message);
         }
-    }
-    /// Sign in from the Account page (Ruling 1307 B2): a visit of the page's own, and the job of
+    }    /// Sign in from the Account page (Ruling 1307 B2): a visit of the page's own, and the job of
     /// the service the page shows. Its line and QR code are drawn on the side panel.
     fn start_menu_signin(&mut self) {
         use super::https_probe::{pando_account, pando_page, MENU};
@@ -697,7 +704,17 @@ impl Editor {
             return;
         }
         let visit=VISIT.load(Ordering::Acquire);
-        if self.visit!=visit { self.lobby_editor = None; self.form = Form::None; self.join_after_code = false; erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
+        if self.visit!=visit {
+            erase(&mut self.password); self.visit=visit; self.submitted=false; self.join_after_code = false;
+            if LEAVE.swap(false, Ordering::AcqRel) || self.form != Form::Settings {
+                self.lobby_editor = None; self.form = Form::None;
+                self.publish("");
+            } else {
+                // Ruling 1330 B: a switch renewed the generation under the open Online Settings:
+                // the page stays and reads its rows again.
+                self.open_settings(false);
+            }
+        }
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
@@ -741,12 +758,21 @@ impl Editor {
             REQUEST.finished(generation); return;
         }
         use crate::form_input::Route;
-        let routed = crate::form_input::route(action, super::quickplay::private_owner_present());
+        // Ruling 1330 A: only an open private visit (or its teardown) drops the panel's requests;
+        // a private service that is only armed at Main does not.
+        let routed = crate::form_input::route(action, super::quickplay::private_visit_open());
         // A route that opens no keyboard ends the request here, so a field-kind row frees the page.
         if routed.finishes_now() { REQUEST.finished(generation); }
         if routed == Route::Owned { return; }
         self.load_settings();
         use crate::menu_model::{ConnectBy, Service, SignInVia};
+        let shows_selected = matches!((self.menu.service, super::menu_view::selected()),
+            (Service::OpenSmash, crate::relay::quickplay::service::ServiceId::OpenSmash) | (Service::Pando, crate::relay::quickplay::service::ServiceId::Pando));
+        if crate::form_input::disarms(action, self.form == Form::Settings && shows_selected) {
+            // Ruling 1330 A: a room, or a change to the armed service's own account, region or room,
+            // disarms it first as B does; the choice and its fence stay, the next settled Main takes it up.
+            super::quickplay::revoke();
+        }
         match action {
             n if n == Action::InternalOnline as u8 => {
                 if super::quickplay::interrupted_boot() {
@@ -798,7 +824,7 @@ impl Editor {
             n if n == Action::Password as u8 && self.form == Form::Ip && !self.private => self.edit(Field::Password),
             n if n == Action::Submit as u8 && self.form == Form::Ip => self.submit(visit),
             // Online Settings.
-            n if n == Action::Settings as u8 => self.open_settings(),
+            n if n == Action::Settings as u8 => self.open_settings(true),
             n if n == Action::Service as u8 && self.form == Form::Settings => {
                 self.menu.service = self.menu.service.other();
                 super::https_probe::set_pando_page(self.menu.service == Service::Pando);

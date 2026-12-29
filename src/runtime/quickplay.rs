@@ -405,6 +405,12 @@ pub(super) fn regional_game_visit(generation: u32) -> Option<crate::https::Visit
     (account.scene == visit.scene).then_some(visit)
 }
 
+/// A private visit is open or still being taken down (Ruling 1330 A): the menu's requests wait.
+/// A private service that is only armed at Main (`SELECTED`) is not one.
+pub(super) fn private_visit_open() -> bool {
+    interrupted_boot() || NATIVE.load(Ordering::Acquire) != 0 || TEARDOWN.busy() || save_view::busy()
+}
+
 pub(super) fn private_owner_present() -> bool {
     interrupted_boot() || SELECTED.load(Ordering::Acquire) != 0 || NATIVE.load(Ordering::Acquire) != 0 || TEARDOWN.busy() || save_view::busy()
 }

@@ -112,10 +112,20 @@ impl Route {
     pub(crate) const fn finishes_now(self) -> bool { !matches!(self, Self::Editor) }
 }
 
-/// The route of `action` while a private visit does or does not own the editor.
-pub(crate) fn route(action: u8, private_owner: bool) -> Route {
-    if private_owner && action != Action::InternalOnline as u8 { return Route::Owned; }
+/// The route of `action` while a private visit is or is not open (Ruling 1330 A: a private
+/// service only armed at Main does not count; the editor passes `quickplay::private_visit_open`).
+pub(crate) fn route(action: u8, visit_open: bool) -> Route {
+    if visit_open && action != Action::InternalOnline as u8 { return Route::Owned; }
     Route::Editor
+}
+
+/// Ruling 1330 A: whether `action` first disarms the private service armed at Main (as B does):
+/// Create Room, Join Room and an IP room's submit always; sign-in, sign-out, region, room and
+/// its code when the page shows the selected service's own settings. The rest acts at once.
+pub(crate) fn disarms(action: u8, shows_selected: bool) -> bool {
+    const ROOMS: [Action; 5] = [Action::CodeCreate, Action::CodeJoin, Action::IpCreate, Action::IpJoin, Action::Submit];
+    const OWN: [Action; 6] = [Action::SignIn, Action::SignOut, Action::RegionNext, Action::RegionPrev, Action::RoomPrivacy, Action::LobbyCode];
+    ROOMS.iter().any(|a| *a as u8 == action) || (shows_selected && OWN.iter().any(|a| *a as u8 == action))
 }
 #[cfg(test)]
 mod tests {
@@ -294,6 +304,23 @@ mod tests {
             assert!(requests.post(7, action));
             assert!(!requests.keyboard_owns_input(1));
             assert_eq!(requests.take(), Some((7, action as u8)));
+        }
+    }
+
+    /// Ruling 1330 A: with a private service armed at Main (no visit open) every panel request
+    /// reaches the editor; rooms and changes to the armed service's own account, region or room
+    /// disarm it first, the rest acts at once.
+    #[test]
+    fn an_armed_service_leaves_the_panel_working() {
+        for action in KINDS { assert_eq!(route(action as u8, false), Route::Editor, "{action:?}"); }
+        for action in [Action::CodeCreate, Action::CodeJoin, Action::IpCreate, Action::IpJoin, Action::Submit] {
+            assert!(disarms(action as u8, false) && disarms(action as u8, true), "{action:?}");
+        }
+        for action in [Action::SignIn, Action::SignOut, Action::RegionNext, Action::RegionPrev, Action::RoomPrivacy, Action::LobbyCode] {
+            assert!(disarms(action as u8, true) && !disarms(action as u8, false), "{action:?}");
+        }
+        for action in [Action::ConnectBy, Action::Volunteer, Action::Settings, Action::Service, Action::Browse, Action::RoomTypeNext, Action::Email] {
+            assert!(!disarms(action as u8, true), "{action:?}");
         }
     }
 

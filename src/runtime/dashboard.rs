@@ -44,11 +44,24 @@ static PICK_SHOWN: AtomicBool = AtomicBool::new(false);
 const PICK_TILES: u8 = 1;
 const PICK_PANEL: u8 = 2;
 
-/// Opens the picker with its cursor on the selected service.
+/// The picker's cursor before a published view placed it (Ruling 1330 B: it waits a frame).
+const UNSET: u8 = u8::MAX;
+/// A pick not yet taken (a switch running): its entry + 1, tried again every frame; 0 none.
+static PICK_PENDING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Opens the picker; its cursor goes on the selected service on the first frame with a view.
 fn open_picker(from: u8) {
-    let view = editor::labels().map(|l| l.view).unwrap_or_default();
-    PICK_CURSOR.store(model::start(model::Page::Picker, &view) as u8, Ordering::Relaxed);
+    PICK_CURSOR.store(UNSET, Ordering::Relaxed);
+    PICK_PENDING.store(0, Ordering::Relaxed);
     PICK.store(from, Ordering::Release);
+}
+
+/// The cursor for `view`: the selected service until one was placed.
+fn picker_cursor(view: &model::View) -> usize {
+    match PICK_CURSOR.load(Ordering::Relaxed) {
+        UNSET => model::start(model::Page::Picker, view),
+        raw => usize::from(raw).min(view.entries().len().saturating_sub(1)),
+    }
 }
 
 /// One picker input edge. True when the picker closed (A chose, B cancelled).
@@ -59,24 +72,29 @@ fn picker_input(edge: u64) -> bool {
         if edge & B != 0 { PICK.store(0, Ordering::Release); return true; }
         return false;
     };
+    if edge & B != 0 { PICK_PENDING.store(0, Ordering::Relaxed); PICK.store(0, Ordering::Release); return true; }
+    // Ruling 1330 B: a pick the switch could not take yet is not lost; it is tried again on every
+    // frame and the picker stays open until it is taken (or B gives it up).
+    let pending = PICK_PENDING.load(Ordering::Relaxed);
+    if pending != 0 {
+        if super::menu_view::choose(usize::from(pending - 1)) { PICK_PENDING.store(0, Ordering::Relaxed); PICK.store(0, Ordering::Release); return true; }
+        return false;
+    }
     let count = view.entries().len();
-    let cursor = usize::from(PICK_CURSOR.load(Ordering::Relaxed)).min(count.saturating_sub(1));
+    let cursor = picker_cursor(&view);
     let mut next = cursor;
     if edge & UP != 0 { next = cursor.saturating_sub(1); }
     if edge & DOWN != 0 { next = (cursor + 1).min(count.saturating_sub(1)); }
     PICK_CURSOR.store(next as u8, Ordering::Relaxed);
-    if edge & B != 0 { PICK.store(0, Ordering::Release); return true; }
     if edge & A != 0 && count > 0 {
         if let model::Act::Choose(i) = model::press(model::Page::Picker, Row::Entry(next as u8), model::Key::A, &view) {
             // ssc-service-select's lock-free call: the choice is at once the selected one.
-            super::menu_view::choose(usize::from(i));
+            if super::menu_view::choose(usize::from(i)) { PICK.store(0, Ordering::Release); return true; }
+            PICK_PENDING.store(i + 1, Ordering::Relaxed);
         }
-        PICK.store(0, Ordering::Release);
-        return true;
     }
     false
 }
-
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 static CAPTURED_SELECTOR:AtomicUsize=AtomicUsize::new(0);
 static MAIN_ROW:AtomicBool=AtomicBool::new(false);
@@ -450,7 +468,7 @@ unsafe fn draw_picker(root:*mut Pane) {
         show(bg, true);
     }
     let rows = model::rows(model::Page::Picker, view);
-    let cursor = usize::from(PICK_CURSOR.load(Ordering::Relaxed));
+    let cursor = picker_cursor(view);
     for i in 0..PICK_ROWS.len() {
         let row = if i == 0 { None } else { rows.get(i - 1) };
         let mut scratch = [0; 192];
@@ -481,7 +499,7 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
             let edge = held & !PICK_HELD.swap(held, Ordering::Relaxed);
             SERVICE_BUTTON.consume(held);
             let closed = picker_input(edge);
-            let focus = (!closed).then(|| Row::Entry(PICK_CURSOR.load(Ordering::Relaxed)));
+            let focus = Some(PICK_CURSOR.load(Ordering::Relaxed)).filter(|c| !closed && *c != UNSET).map(Row::Entry);
             crate::form_state::FORM.nav(if closed { Page::Native } else { Page::Picker }, focus, !closed);
             ((selector+0x280) as *mut u16).write(0);
             ((selector+0x25c) as *mut i32).write(-1);
@@ -587,7 +605,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
             nav.controller=ctx;nav.held=held;nav.page=Page::Native;
             drop(nav);return original!()(ctx);
         }
-        if nav.page!=Page::Departing && nav.page!=Page::Native {editor::close();}
+        if nav.page!=Page::Departing && nav.page!=Page::Native {editor::leave_page();}
         nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
     }
     let Some(root)=root(ctx,selector) else {
@@ -637,12 +655,12 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         }
     } else if nav.page.menu().is_some() && edge&B!=0 {
         // B: one screen back (`menu_model::back`); Main goes back to the button.
-        editor::close();
+        editor::leave_page();
         let back = nav.page.menu().and_then(|page| model::back(page, None));
         nav.page = back.map_or(Page::Button, Page::of);
         nav.index=0; nav.row=None; stock=false;
     } else if edge&B!=0 || *((selector+0x280) as *const u8)!=0 {
-        editor::close();
+        editor::leave_page();
         move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);
         nav.page=Page::Native;
     } else if nav.page==Page::Button && edge&RIGHT!=0 {
@@ -684,7 +702,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         nav.visible=false;
         hide_controls(root);
     } else { nav.visible=true; }
-    let focus = if nav.page == Page::Picker { Some(Row::Entry(PICK_CURSOR.load(Ordering::Relaxed))) } else { nav.row };
+    let focus = if nav.page == Page::Picker { Some(PICK_CURSOR.load(Ordering::Relaxed)).filter(|c| *c != UNSET).map(Row::Entry) } else { nav.row };
     crate::form_state::FORM.nav(nav.page,focus,nav.visible);
     drop(nav);
     if stock {original!()(ctx);}
