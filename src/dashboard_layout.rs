@@ -672,6 +672,19 @@ mod qr_tests {
         assert!(runtime.contains("const PANEL_MOVED: usize = 3;"), "the flag lies inside the cleared range");
     }
 
+    /// Boot ssc032-text-sfB (Surface, aa5df7d), the failing view read from memory: the status pane had
+    /// x 0, width 0, font width 0, and stale heap bytes in its user data (the game copies the
+    /// layout's user data up to its first NUL only). `menu_qr` took a nonzero byte there as "moved"
+    /// and restored a geometry it had never saved (zeros). Its moved state is now its own, kept with
+    /// the pane it moved; nothing reads a pane's user data as a flag.
+    #[test]
+    fn the_sign_in_move_is_not_read_from_pane_user_data() {
+        let runtime = include_str!("runtime/dashboard.rs");
+        let menu_qr = &runtime[runtime.find("unsafe fn menu_qr(").unwrap()..runtime.find("unsafe fn paint_qr(").unwrap()];
+        assert!(!menu_qr.contains("user_data"), "menu_qr reads or writes pane user data");
+        assert!(menu_qr.contains("MOVED_PANE.load(Relaxed) == status as usize"), "moved means: this pane was moved and saved");
+    }
+
     /// Smoke boot aa5df7d (Surface): every message's first line was missing, the lines below it
     /// drawn. The first line was the sign-in's status pane (`eden_form_status`), which the sign-in
     /// moves and restores (`menu_qr`); the four lines that drew are plain panes. Every message line
