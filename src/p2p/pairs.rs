@@ -1951,6 +1951,9 @@ struct Link {
     address: Option<Ipv4Addr>,
     session: PairSession,
     chair_stream: Option<Box<eden_mainline_adapter::secure::pair_session::ChairStream>>,
+    /// Ruling 1250 Goal B: the chair stream drains after a healthy return until this time,
+    /// then it is dropped. It sends nothing meanwhile.
+    chair_drain: Option<u64>,
     /// One opaque hub offer can arrive before the last proof datagram. It grants
     /// nothing until the adapter opens it again on the proved route.
     early_offer: Option<[u8; PAIR_OVERHEAD + 16]>,
@@ -2983,6 +2986,30 @@ impl Pairs {
         let Some(introduction) = self.control.open_introduction(frame, now) else {
             // After every existing kind: relay consent and grant material (steps S3, S4, S5).
             if let Some(party) = self.participant.as_deref_mut() {
+                // A healthy return the coordinator tells (EDMI 21, Ruling 1250 Goal B): every
+                // end of the grant it names stops sending on it at once and only receives what
+                // is on its way until the notice's deadline. Reliable data and acknowledgements
+                // the route held go back to the pair at once, as on a release.
+                if frame.starts_with(participant::RETURN) {
+                    let notice = (frame.len() == RELAY_RELEASE_BYTES).then(|| self.control.open_relay_return_notice(frame, now)).flatten();
+                    if let Some(notice) = notice {
+                        for link in &mut self.links {
+                            if link.chair_drain.is_none() && link.chair_stream.as_deref_mut().is_some_and(|chair| chair.begin_return_drain(notice)) {
+                                link.chair_drain = Some(notice.deadline_ms());
+                            }
+                        }
+                        if let Some(slot) = party.begin_return_drain(notice) {
+                            let carrier = party.carrier(slot);
+                            let far = carrier.as_deref().and_then(|carrier| carrier.route()).map(|(far, _)| far);
+                            if let (Some(carrier), Some(link)) = (carrier, self.links.iter_mut().find(|link| Some(link.member) == far)) {
+                                if carrier.waiting.take().is_some() { link.session.relay_lost(); }
+                                if let Some((n, ack)) = carrier.take_ack() { send(Path::Hub(&link.member), &ack[..n]); }
+                            }
+                        }
+                        self.watch();
+                    }
+                    return Ok(());
+                }
                 // A release the coordinator tells (EDMI 16, step S7): the route or forwarding
                 // grant it names exactly ends here; an older grant's release changes nothing.
                 if frame.starts_with(participant::RELEASE) {
@@ -3064,7 +3091,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, chair_stream: None, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default() });
+            self.links.push(Link { member, address, session, chair_stream: None, chair_drain: None, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default() });
         }
         self.watch();
         Ok(())
@@ -4232,6 +4259,11 @@ impl Pairs {
                     let pair = self.links.iter_mut().find(|link| link.member == far);
                     relay_lost(party, slot, pair, send);
                 }
+                // Ruling 1250 Goal B: a drained route ends at its deadline. Nothing it held is
+                // owed: the return already gave its data and acknowledgement back.
+                if party.carrier(slot).is_some_and(|carrier| carrier.drained(now)) {
+                    if let Some(carrier) = party.carrier(slot) { carrier.invalidate(); }
+                }
             }
             if party.nonces() != before { self.watch(); }
         }
@@ -4297,7 +4329,10 @@ impl Pairs {
                     link.session.note_route_stream_dispatch(&frame[..n], now);
                 }
             }
-            if let Some(chair) = link.chair_stream.as_deref_mut() {
+            if let Some(until) = link.chair_drain {
+                // Ruling 1250 Goal B: no feedback, no release while it drains; gone after.
+                if now >= until { (link.chair_stream, link.chair_drain) = (None, None); }
+            } else if let Some(chair) = link.chair_stream.as_deref_mut() {
                 if chair.stalled(now) || !link.direct || link.ended {
                     if self.outbox.is_empty() {
                         if let Some(n) = chair.seal_release(control, now, &mut frame[..]) {
@@ -4510,6 +4545,8 @@ impl Pairs {
         };
         if leg.session.relay_leg().is_none() { return relay_lost(party, slot, Some(pair), send); }
         let Some(carrier) = party.carrier(slot) else { return };
+        // Ruling 1250 Goal B: a route that drains only receives.
+        if carrier.draining() { return; }
         if !carrier.proved() {
             // A standby path (slot 1, step S8a) proves beside a route that carries: the relay
             // holds both grants' envelopes in one queue, so a proof every pass from both ends

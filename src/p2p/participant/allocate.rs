@@ -723,7 +723,10 @@ impl consent::Coordinator {
             let Some(notice) = self.routes.notices.iter_mut().find(|notice| notice.is_none()) else { return 0; };
             let grant = self.routes.granted[at].expect("selected live grant");
             let (room, term, generation) = grant.issued;
-            if let Some(released) = self.pool.release_with_notice(room, term, generation, grant.serial) {
+            // Ruling 1250 Goal B: a qualified healthy return keeps the scope draining in its
+            // slot (EDMI 21 to its members); any other return releases at once (EDMI 16). The
+            // same clock sample as the decision.
+            if let Some(released) = self.pool.return_room_route(room, term, generation, grant.serial, now) {
                 *notice = Some((released, if decision.relay == roster.coordinator() { 2 } else { 3 }));
                 self.routes.released = self.routes.released.saturating_add(1);
                 self.routes.granted[at] = None;

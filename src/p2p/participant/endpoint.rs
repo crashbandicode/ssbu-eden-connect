@@ -14,7 +14,7 @@ use std::net::SocketAddrV4;
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster},
     pair_session::PairSession,
-    relay::{Consent, EndpointPath, FrameClass, ReleaseKey, Standby, MAX_FRAME, RELAY_RELEASE_BYTES},
+    relay::{Consent, EndpointPath, FrameClass, ReleaseKey, ReturnNotice, Standby, MAX_FRAME, RELAY_RELEASE_BYTES},
     wire_view,
 };
 
@@ -71,6 +71,9 @@ pub(crate) struct ParticipantCarrier {
     /// standby always names the candidate, whose relayed follower has no carrier for its other
     /// drain (the open Via-follower gap), so no hand-over with one retires. Always None.
     promoted: Option<u64>,
+    /// Ruling 1250 Goal B: a healthy return (EDMI 21) told this route's end; until then it
+    /// only receives what was already on its way, and then it is dropped.
+    drain_until: Option<u64>,
 }
 
 impl ParticipantCarrier {
@@ -119,6 +122,21 @@ impl ParticipantCarrier {
     pub(crate) fn released(&self, key: ReleaseKey) -> bool {
         self.path.as_deref().is_some_and(|path| path.matches_release(key))
     }
+
+    /// A healthy return of exactly this route's grant (EDMI 21): the core stops every send on
+    /// it at once and keeps receiving until the notice's deadline. Whether this route took it.
+    pub(crate) fn begin_return_drain(&mut self, notice: ReturnNotice) -> bool {
+        if self.release_only || self.drain_until.is_some() { return false; }
+        let taken = self.path.as_deref_mut().is_some_and(|path| path.begin_return_drain(notice));
+        if taken { self.drain_until = Some(notice.deadline_ms()); }
+        taken
+    }
+
+    /// Receiving only, until the drain's deadline.
+    pub(crate) fn draining(&self) -> bool { self.drain_until.is_some() }
+
+    /// The drain's deadline passed: nothing more opens on this route.
+    pub(crate) fn drained(&self, now: u64) -> bool { self.drain_until.is_some_and(|until| now >= until) }
 
     /// See `promoted`: the roster generation this route was promoted into.
     pub(crate) fn promoted(&self) -> Option<u64> { self.promoted }

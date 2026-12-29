@@ -24,7 +24,7 @@ use std::net::SocketAddrV4;
 
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster},
-    relay::{Consent, DirectLeg, RelayForwarder, ReleaseKey, Standby, MAX_FRAME},
+    relay::{Consent, DirectLeg, RelayForwarder, ReleaseKey, ReturnNotice, Standby, MAX_FRAME},
 };
 
 use crate::model::MEMBER_ID;
@@ -56,6 +56,8 @@ pub(crate) struct Forward {
     out: Box<[u8; MAX_FRAME]>,
     // Two active carriers share the current queue. A shadow keeps its own role.
     room_grants: [Option<[u8; 16]>; 2],
+    /// Ruling 1250 Goal B: the deadline of a room grant that drains after a healthy return.
+    room_drain: [Option<u64>; 2],
     permitted: bool,
 }
 
@@ -65,7 +67,7 @@ impl Forward {
     pub(crate) fn new(local: Id) -> Box<Self> {
         let mut relay = RelayForwarder::new(local);
         relay.set_consent(true);
-        Box::new(Self { relay, consent: None, out: Box::new([0; MAX_FRAME]), room_grants: [None; 2], permitted: true })
+        Box::new(Self { relay, consent: None, out: Box::new([0; MAX_FRAME]), room_grants: [None; 2], room_drain: [None; 2], permitted: true })
     }
 
     /// The member's own relay setting. Off clears the grants and every queued envelope at once.
@@ -96,12 +98,31 @@ impl Forward {
     /// A negotiated automatic grant does not require the volunteer setting.
     pub(crate) fn install_room(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         let Some(consent) = self.consent else { return false };
-        let Some(slot) = self.room_grants.iter_mut().find(|held| {
+        let Some(at) = self.room_grants.iter().position(|held| {
             held.is_none_or(|nonce| self.relay.room_grant_members(nonce).is_none())
         }) else { return false };
         let Some(nonce) = self.relay.install_room_grant(control, consent, frame) else { return false };
-        *slot = Some(nonce);
+        (self.room_grants[at], self.room_drain[at]) = (Some(nonce), None);
         true
+    }
+
+    /// A healthy return (EDMI 21) of a room grant this member carries: the core forwards what
+    /// is left of that scope within its remaining credit until the deadline, and nothing new.
+    pub(crate) fn begin_return_drain(&mut self, notice: ReturnNotice) -> bool {
+        let Some(at) = self.room_grants.iter().position(|held| *held == Some(notice.nonce())) else { return false };
+        if self.room_drain[at].is_some() || !self.relay.begin_return_drain(notice) { return false; }
+        self.room_drain[at] = Some(notice.deadline_ms());
+        true
+    }
+
+    /// The drained room grants whose deadline passed end here, as a lost one would.
+    fn end_drains(&mut self, now: u64) {
+        for (held, drain) in self.room_grants.iter_mut().zip(self.room_drain.iter_mut()) {
+            if drain.is_some_and(|until| now >= until) {
+                if let Some(nonce) = held.take() { self.relay.clear_room_grant(nonce); }
+                *drain = None;
+            }
+        }
     }
 
     fn room_slots(&self) -> [Option<Grant>; 2] {
@@ -159,7 +180,7 @@ impl Forward {
 
     /// Clears every grant and queued envelope (this member leaves).
     pub(crate) fn stop(&mut self) {
-        self.room_grants = [None; 2];
+        (self.room_grants, self.room_drain) = ([None; 2], [None; 2]);
         self.relay.clear();
     }
 
@@ -226,6 +247,7 @@ impl Forward {
     /// here on the same pass.
     #[inline(never)]
     pub(crate) fn turn(&mut self, links: &mut dyn Legs, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> usize {
+        self.end_drains(now);
         let roster = links.roster();
         let mut sent = 0;
         for (nonce, members) in self.room_slots().into_iter().flatten() {

@@ -140,6 +140,10 @@ pub(crate) const fn member_header(kind: MemberKind) -> [u8; 6] {
 /// opens it; this only routes.
 pub(crate) const RELEASE: &[u8; 6] = &member_header(MemberKind::RelayRelease);
 
+/// The member-control header of the coordinator's healthy-return notice (EDMI 21, Ruling
+/// 1250 Goal B): the same 72 bytes as a release. The core opens it; this only routes.
+pub(crate) const RETURN: &[u8; 6] = &member_header(MemberKind::RelayReturn);
+
 impl Participant {
     pub(crate) fn new() -> Box<Self> { Box::default() }
 
@@ -294,11 +298,18 @@ impl Participant {
         if let Some(forward) = self.forward.as_deref_mut() { forward.clear_standby(); }
     }
 
-    /// A current route carries gameplay once it proves both ways.
+    /// A healthy return (EDMI 21) told this member: the route it names, as an endpoint, and the
+    /// scope it names, as a carrier, drain. The endpoint route's slot, if it held one.
+    pub(crate) fn begin_return_drain(&mut self, notice: relay::ReturnNotice) -> Option<usize> {
+        if let Some(forward) = self.forward.as_deref_mut() { forward.begin_return_drain(notice); }
+        current_slots().find(|&slot| self.carriers[slot].as_deref_mut().is_some_and(|carrier| carrier.begin_return_drain(notice)))
+    }
+
+    /// A current route carries gameplay once it proves both ways; never one that drains.
     pub(crate) fn carrying(&self, member: &Id) -> Option<usize> {
         current_slots().find(|&slot| {
             self.carriers[slot].as_deref().is_some_and(|carrier| {
-                carrier.proved() && carrier.route().is_some_and(|(far, _)| far == *member)
+                carrier.proved() && !carrier.draining() && carrier.route().is_some_and(|(far, _)| far == *member)
             })
         })
     }
