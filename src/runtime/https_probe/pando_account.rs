@@ -374,7 +374,7 @@ fn request(visit: https::Visit, serial: u64, q: &Scratch) -> io::Result<https::R
 
 /// Ruling 1308 B: an answer that is not a success names its status in the failure note.
 pub(super) fn note_status(response: &io::Result<https::Response>) {
-    if let Ok(r) = response.as_ref().filter(|r| !(200..300).contains(&r.status)) {
+    if let Ok(r) = response.as_ref() && !(200..300).contains(&r.status) {
         sdk::begin(https::failure::Step::Answer);
         sdk::failed(https::failure::Code::Status(r.status));
     }

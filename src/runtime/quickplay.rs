@@ -51,12 +51,12 @@ static SELECTED: AtomicU64 = AtomicU64::new(0);
 // Keep its ownership on transport loss until leaving the native Online sequence.
 pub(super) static PRIVATE_BOOT: AtomicBool = AtomicBool::new(false);
 
-#[inline]
 /// Ruling 1307 B1: tell the account stores whether SSC runs on an emulator. SSC's worker, once,
 /// before its first pass; out of line so the worker loop's frame stays as it was.
 #[inline(never)]
 pub(in crate::runtime) fn publish_store_host() { platform_facts::publish(platform_facts::read_host()); }
 
+#[inline]
 pub(in crate::runtime) fn private_selected_this_boot() -> bool {
     PRIVATE_BOOT.load(Ordering::Acquire)
 }

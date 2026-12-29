@@ -110,6 +110,8 @@ mod tests {
             (Note { step: Step::Listen, code: Code::None }, e(io::ErrorKind::AddrNotAvailable),
                 "pando sign-in failed step=listen kind=addr_not_available"),
             (Note::default(), e(io::ErrorKind::TimedOut), "pando sign-in failed step=none kind=timed_out"),
+            (Note { step: Step::Setup, code: Code::Sdk(0x1c87b) }, e(io::ErrorKind::Other),
+                "pando sign-in failed step=setup sdk=0x1c87b kind=other"),
         ];
         for (note, error, expected) in cases {
             let line = line("pando", note, &error);
