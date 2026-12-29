@@ -671,6 +671,22 @@ mod qr_tests {
         assert!(runtime.contains("const PANEL_MOVED: usize = 3;"), "the flag lies inside the cleared range");
     }
 
+    /// Smoke boot aa5df7d (Surface): every message's first line was missing, the lines below it
+    /// drawn. The first line was the sign-in's status pane (`eden_form_status`), which the sign-in
+    /// moves and restores (`menu_qr`); the four lines that drew are plain panes. Every message line
+    /// is now its own plain pane; the status pane serves the sign-in only.
+    #[test]
+    fn message_lines_are_plain_panes_not_the_sign_in_status() {
+        let expected: [&[u8]; 5] = [b"eden_msg_0", b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4"];
+        assert_eq!(&MESSAGE_NAMES[..], &expected[..]);
+        let runtime = include_str!("runtime/dashboard.rs");
+        let panes = &runtime[runtime.find("const MESSAGE_PANES").unwrap()..];
+        let panes = &panes[..panes.find(";\n").unwrap()];
+        assert!(!panes.contains("eden_form_status") && panes.contains("c\"eden_msg_0\""), "{panes}");
+        let status = &runtime[runtime.find("unsafe fn paint_status(").unwrap()..runtime.find("unsafe fn draw(root").unwrap()];
+        assert!(!status.contains("Some(status)"), "the status pane carries no message line");
+    }
+
     /// Picture 1: the Online tile's banner has no shadow, which drew it twice; the flag word keeps
     /// its other bits (ForceAssignTextLength).
     #[test]
