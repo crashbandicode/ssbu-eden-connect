@@ -202,6 +202,20 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
 
 mod waiting;
 
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) enum BannerMode {
+    Nintendo,
+    Private(&'static str),
+    Pending,
+    Refused,
+    /// A switch or open that did not finish, named by its cause.
+    Cause(&'static str),
+    /// A cause on a file-defined service: the text around the service's name.
+    Named { before: &'static str, name: &'static str, after: &'static str },
+    RestartForSwitch,
+    RecoveryClosed,
+}
+
 /// Bytes the banner text may have.
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) const BANNER_BYTES: usize = 21;
