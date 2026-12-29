@@ -127,6 +127,9 @@ impl Hub {
         let Self { own, participant, seats, .. } = self;
         let Own { links, frame, .. } = own.as_deref_mut()?;
         let index = links.iter().position(|link| link.address == Some(*route.to.ip()))?;
+        // A member whose seat is gone keeps its link until the creator's next turn. Its packets
+        // are the room server's, as today: never a failed send of the creator's game.
+        if !seats.iter().any(|seat| seat.member == links[index].member && !seat.retired) { return None; }
         if links[index].on_host() {
             let routed = Pairs::via(participant.as_deref_mut(), roster.as_ref(), links, index, wire, now, send);
             if routed.is_some() { return routed; }
@@ -376,6 +379,8 @@ impl Hub {
         for at in 0..allocations {
             let Some(far) = party.coordinator.as_deref().and_then(|pool| pool.own_untold(at)) else { continue };
             let Some(link) = links.iter_mut().find(|link| link.member == far) else { continue };
+            // The pool opens the creator's end once: never without a place to hold it.
+            if party.grant_slot(&far, true).is_none() { continue; }
             let path = party.coordinator.as_deref_mut().and_then(|pool| pool.open_own(at, &mut link.session, now, entropy));
             if let Some(path) = path { party.own_grant(&far, path); }
         }

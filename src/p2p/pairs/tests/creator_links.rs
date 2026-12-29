@@ -67,6 +67,20 @@ fn prove(room: &mut Room) {
     panic!("the creator links did not prove");
 }
 
+/// A member that left keeps its link until the creator's next turn. A packet of the creator's
+/// game for it meanwhile is the room server's, as today, and never a failed send (which ends
+/// the room).
+#[test]
+fn a_packet_for_a_member_that_left_is_never_a_failed_send() {
+    let mut room = mixed();
+    let packet = room.host_packet(B, b"for a member that left");
+    let member = room.members[B].id;
+    let seat = room.hub.seats.iter().find(|seat| seat.member == member).unwrap().seat;
+    room.hub.released(seat);
+    assert!(own_link(&room, B).is_some(), "the link goes on the creator's next turn");
+    assert_eq!(room.host_send(&packet), None);
+}
+
 /// R1251 item 6 and contract section 4 step 2: the frame carries no candidates; the creator
 /// probes only the seat's observed room address, the guest only its room connection's remote.
 #[test]
