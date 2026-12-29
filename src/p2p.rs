@@ -11,6 +11,9 @@ pub(crate) mod gate;
 pub(crate) mod handover;
 pub(crate) mod lan_online;
 pub(crate) mod local_pair;
+/// 0.3.2 admission: a joining guest's room connection through a carrying member.
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub(crate) mod tunnel;
 #[cfg(test)]
 mod joiners;
 pub(crate) mod pairs;
