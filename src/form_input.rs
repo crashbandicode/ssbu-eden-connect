@@ -5,48 +5,45 @@ pub(crate) mod lobby_keys;
 
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
-#[derive(Clone,Copy,PartialEq,Eq,Default)]
-pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Official, Account, Returning, Departing, SoloSettings, Code }
+/// Where the side panel is. The menu pages are `menu_model::Page`'s; the rest are the panel's
+/// own states around them.
+#[derive(Clone,Copy,PartialEq,Eq,Debug,Default)]
+pub(crate) enum Page { #[default] Native, Button, Main, Ip, Settings, Picker, Returning, Departing }
 
 impl Page {
     pub(crate) fn has_keyboard(self) -> bool {
-        matches!(self, Self::Join | Self::Host | Self::Account | Self::PrivateJoin | Self::PrivateHost | Self::Official | Self::SoloSettings | Self::Code)
+        matches!(self, Self::Main | Self::Ip | Self::Settings)
+    }
+    /// The menu page this panel state draws, if any.
+    pub(crate) const fn menu(self) -> Option<crate::menu_model::Page> {
+        use crate::menu_model::Page as M;
+        match self {
+            Self::Main => Some(M::Main), Self::Ip => Some(M::Ip), Self::Settings => Some(M::Settings),
+            Self::Picker => Some(M::Picker), _ => None,
+        }
+    }
+    pub(crate) const fn of(page: crate::menu_model::Page) -> Self {
+        use crate::menu_model::Page as M;
+        match page { M::Main => Self::Main, M::Ip => Self::Ip, M::Settings => Self::Settings, M::Picker => Self::Picker }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// What the panel asks of the editor (`menu_model::press`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, CodeForm, CodeCreate, Code, OpenSmashMenu=40, InternalOnline, NextService, SoloSettings=48, SoloService, SoloPrivacy, SoloSave, Volunteer }
-
-pub(crate) const SOLO_ACTIONS: [Action; 5] = [
-    Action::SoloService, Action::Region, Action::SoloPrivacy, Action::Password, Action::SoloSave,
-];
-
-pub(crate) const ACCOUNT_ACTIONS: [Action; 4] = [Action::SignIn, Action::SignOut, Action::Email, Action::AccountPassword];
-
-pub(crate) const PRIVATE_ACTIONS: [Action; 4] = [
-    Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings,
-];
-
-/// The Room by code actions, in display order.
-/// 0.3.2: the volunteering setting is the page's last row (Ruling 1283); the menu toggles it.
-pub(crate) const CODE_ACTIONS: [Action; 4] = [Action::CodeCreate, Action::Code, Action::Submit, Action::Volunteer];
-
-pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
-
-/// Longest first line is a 15-byte IPv4 address; the second line fits
-/// the same two-line pane for all seven possible seat counts.
-pub(crate) fn host_seat_label(ip: &str, seats: crate::model::RoomSeats) -> [u8; 32] {
-    let mut label = [0; 32];
-    let address = if ip.is_empty() { "LAN IP unknown" } else { ip };
-    let (first, second) = label.split_at_mut(address.len());
-    first.copy_from_slice(address.as_bytes());
-    let mut suffix = *b"\nRoom seats: 0";
-    *suffix.last_mut().unwrap() = b'0' + seats.get();
-    second[..suffix.len()].copy_from_slice(&suffix);
-    label
+pub(crate) enum Action {
+    ConnectBy=1, RoomTypeNext, RoomTypePrev, Volunteer, IpCreate, IpJoin, Address, Port, Password, Submit,
+    CodeCreate, CodeJoin, Settings, Service, SignInVia, SignIn, SignOut, Email, AccountPassword,
+    RegionNext, RegionPrev, RoomPrivacy, LobbyCode, Browse,
+    InternalOnline=41, NextService,
 }
 
+impl Action {
+    /// The actions that open a keyboard: the request stays until the applet returns.
+    pub(crate) const fn opens_keyboard(self) -> bool {
+        matches!(self, Self::Address | Self::Port | Self::Password | Self::Email | Self::AccountPassword | Self::LobbyCode | Self::CodeJoin)
+    }
+}
 const APPLET: u64 = 1 << 8;
 const RELEASE: u64 = 1 << 9;
 
@@ -55,8 +52,7 @@ impl FormRequests {
     pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
 
     pub(crate) fn post(&self, visit: u32, action: Action) -> bool {
-        let field = matches!(action, Action::Address | Action::Port | Action::Password | Action::Email | Action::AccountPassword | Action::Code);
-        let word = (u64::from(visit) << 32) | if field { APPLET } else { 0 } | action as u64;
+        let word = (u64::from(visit) << 32) | if action.opens_keyboard() { APPLET } else { 0 } | action as u64;
         self.0.compare_exchange(0, word, AcqRel, Relaxed).is_ok()
     }
 
@@ -104,9 +100,6 @@ impl FormRequests {
 /// Where the editor sends a request it took from the queue (after the stale-generation check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
-    /// Pando's Email and Password rows: "Pando: Choose Sign in" (Pando signs in with a phone).
-    /// No keyboard opens.
-    PandoSignInNote,
     /// A private visit owns the editor through its terminal cleanup: dropped.
     Owned,
     /// The editor's own handling.
@@ -115,65 +108,35 @@ pub(crate) enum Route {
 
 impl Route {
     /// The routes that end here without a keyboard: the editor finishes the request at once, so
-    /// a field-kind request (Email, Password) does not keep the queue for a keyboard that
-    /// never opens.
+    /// a field-kind request does not keep the queue for a keyboard that never opens.
     pub(crate) const fn finishes_now(self) -> bool { !matches!(self, Self::Editor) }
 }
 
-/// The route of `action` on the page now shown, while a private visit does or does not own the
-/// editor.
-pub(crate) fn route(action: u8, pando_page: bool, private_owner: bool) -> Route {
-    if private_owner && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
-        return Route::Owned;
-    }
-    if pando_page && (action == Action::Email as u8 || action == Action::AccountPassword as u8) { return Route::PandoSignInNote; }
+/// The route of `action` while a private visit does or does not own the editor.
+pub(crate) fn route(action: u8, private_owner: bool) -> Route {
+    if private_owner && action != Action::InternalOnline as u8 { return Route::Owned; }
     Route::Editor
 }
-
-/// The Account page's rows below its status line, in order (row 2 is the first).
-pub(crate) const fn account_action(row: usize) -> Action { ACCOUNT_ACTIONS[row - 2] }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// One A press on an Account row, as the dashboard and the editor take it: the dashboard
-    /// posts the row's action; the editor takes it and routes it; a route that ends without a
-    /// keyboard finishes the request. Returns the route, or None if the press was not taken.
-    fn press(q: &FormRequests, visit: u32, row: usize, pando_page: bool, private_owner: bool) -> Option<Route> {
-        if !q.post(visit, account_action(row)) { return None; }
-        let (generation, action) = q.take_next(false, false, true)?;
-        assert_eq!(generation, visit);
-        let route = route(action, pando_page, private_owner);
-        if route.finishes_now() { q.finished(generation); }
-        // The dashboard's next frame with the button released.
-        let _ = q.keyboard_owns_input(0);
-        Some(route)
-    }
-
-    /// Pando's Email and Password rows show the sign-in note and open no keyboard, so they must
-    /// not keep the queue: each press is taken and the page's input is free again.
+    /// A private visit owns the editor: every menu request is dropped and finished at once,
+    /// so a keyboard row does not keep the page; the switch's InternalOnline still passes.
     #[test]
-    fn pandos_email_and_password_rows_show_the_note_and_free_the_page_every_time() {
-        assert!(account_action(4) == Action::Email && account_action(5) == Action::AccountPassword);
+    fn a_private_owner_drops_menu_requests_and_frees_the_page() {
         let q = FormRequests::new();
-        for row in [4, 5, 4, 5, 4, 5] {
-            assert_eq!(press(&q, 7, row, true, false), Some(Route::PandoSignInNote), "row {row}");
-            assert!(!q.keyboard_owns_input(0));
+        for action in [Action::Email, Action::LobbyCode, Action::SignIn, Action::ConnectBy] {
+            assert!(q.post(7, action));
+            let (generation, taken) = q.take_next(false, false, true).unwrap();
+            let routed = route(taken, true);
+            assert_eq!(routed, Route::Owned);
+            if routed.finishes_now() { q.finished(generation); }
+            let _ = q.keyboard_owns_input(0);
+            assert!(!q.keyboard_owns_input(0), "{action:?}");
         }
-        // While Pando's visit owns the editor both are dropped, and the page stays free too.
-        for row in [4, 5] {
-            assert_eq!(press(&q, 7, row, true, true), Some(Route::Owned), "row {row}");
-            assert!(!q.keyboard_owns_input(0));
-        }
-        // OpenSmash's page is unchanged: its fields still open the keyboard, and a live private
-        // visit still owns every other request.
-        assert_eq!(route(Action::Email as u8, false, false), Route::Editor);
-        assert_eq!(route(Action::AccountPassword as u8, false, false), Route::Editor);
-        assert_eq!(route(Action::SignIn as u8, true, true), Route::Owned);
-        assert_eq!(route(Action::AccountPassword as u8, true, true), Route::Owned);
-        assert_eq!(route(Action::OpenSmashMenu as u8, true, true), Route::Editor);
-        assert_eq!(route(Action::InternalOnline as u8, false, true), Route::Editor);
+        assert_eq!(route(Action::InternalOnline as u8, true), Route::Editor);
+        assert_eq!(route(Action::Email as u8, false), Route::Editor);
     }
 
     #[test]
@@ -189,14 +152,12 @@ mod tests {
         assert_eq!(q.take(), Some((9, Action::Submit as u8)));
     }
 
-    const KINDS: [Action; 29] = [
-        Action::JoinForm, Action::HostForm, Action::Address, Action::Port, Action::Password,
-        Action::Submit, Action::Players, Action::AccountForm, Action::Email, Action::AccountPassword,
-        Action::PrivateJoin, Action::PrivateHost, Action::SignIn, Action::SignOut, Action::FewerSeats,
-        Action::MoreSeats, Action::OfficialForm, Action::Region, Action::OpenSmashMenu,
-        Action::InternalOnline, Action::NextService, Action::SoloSettings, Action::SoloService,
-        Action::SoloPrivacy, Action::SoloSave, Action::CodeForm, Action::CodeCreate, Action::Code,
-        Action::Volunteer,
+    const KINDS: [Action; 26] = [
+        Action::ConnectBy, Action::RoomTypeNext, Action::RoomTypePrev, Action::Volunteer, Action::IpCreate,
+        Action::IpJoin, Action::Address, Action::Port, Action::Password, Action::Submit, Action::CodeCreate,
+        Action::CodeJoin, Action::Settings, Action::Service, Action::SignInVia, Action::SignIn, Action::SignOut,
+        Action::Email, Action::AccountPassword, Action::RegionNext, Action::RegionPrev, Action::RoomPrivacy,
+        Action::LobbyCode, Action::Browse, Action::InternalOnline, Action::NextService,
     ];
 
     #[test]
@@ -215,16 +176,17 @@ mod tests {
         assert!(again != first && request.claim(again, 3) && request.working(again));
     }
 
+    /// Join Room by code opens the code keypad: the request keeps the page's input until the
+    /// applet returns and the button is released; Create Room and the value rows do not.
     #[test]
-    fn room_code_input_keeps_ownership_until_the_keyboard_button_is_released() {
-        assert!(Page::Code.has_keyboard());
-        assert!(CODE_ACTIONS == [Action::CodeCreate, Action::Code, Action::Submit, Action::Volunteer]);
+    fn the_code_keypad_keeps_ownership_until_the_keyboard_button_is_released() {
+        assert!(Page::Main.has_keyboard());
         let q = FormRequests::new();
-        for action in CODE_ACTIONS {
+        for action in [Action::CodeCreate, Action::CodeJoin, Action::Volunteer, Action::ConnectBy] {
             assert!(q.post(7, action));
             assert_eq!(q.take(), Some((7, action as u8)));
-            assert_eq!(q.keyboard_owns_input(1), action == Action::Code);
-            if action == Action::Code {
+            assert_eq!(q.keyboard_owns_input(1), action == Action::CodeJoin);
+            if action == Action::CodeJoin {
                 q.finished(7);
                 assert!(q.keyboard_owns_input(1));
                 assert!(!q.post(7, Action::Submit));
@@ -271,34 +233,13 @@ mod tests {
     }
 
     #[test]
-    fn host_ip_and_seats_share_one_pane() {
-        for (ip, first) in [("255.255.255.255", "255.255.255.255"), ("", "LAN IP unknown")] {
-            for n in 2..=8 {
-                let label = host_seat_label(ip, crate::model::RoomSeats::new(n).unwrap());
-                let (text, padding) = label.split_at(first.len() + "\nRoom seats: 8".len());
-                assert_eq!(text, format!("{first}\nRoom seats: {n}").as_bytes());
-                assert!(padding.iter().all(|&b| b == 0));
-            }
-        }
-    }
-
-    #[test]
-    fn account_menu_sign_in_and_out() {
-        assert!(matches!(ACCOUNT_ACTIONS, [Action::SignIn,Action::SignOut,Action::Email,Action::AccountPassword]));
-        let requests=FormRequests::new();
-        for action in ACCOUNT_ACTIONS[..2].iter().copied() {
-            assert!(requests.post(1,action));
-            assert_eq!(requests.take(),Some((1,action as u8)));
+    fn sign_in_and_out_take_no_keyboard() {
+        let requests = FormRequests::new();
+        for action in [Action::SignIn, Action::SignOut, Action::Browse, Action::RegionNext, Action::RoomPrivacy] {
+            assert!(requests.post(1, action));
+            assert_eq!(requests.take(), Some((1, action as u8)));
             assert!(!requests.keyboard_owns_input(0));
         }
-    }
-    #[test]
-    fn official_rooms_has_a_separate_region_and_keyboard_entry() {
-        assert!(matches!(PRIVATE_ACTIONS, [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings]));
-        assert!(Page::Official.has_keyboard());
-        let requests = FormRequests::new();
-        assert!(requests.post(2, Action::Region));
-        assert_eq!(requests.take(), Some((2, Action::Region as u8)));
     }
 
     #[test]
@@ -313,19 +254,10 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_actions() {
-        assert!(matches!(ROOM_FIELDS, [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit]));
+    fn every_keyboard_page_keeps_the_applet_and_release_edges() {
         let requests = FormRequests::new();
-        for action in [Action::AccountForm, Action::Players, Action::JoinForm, Action::HostForm, Action::PrivateJoin, Action::PrivateHost, Action::OpenSmashMenu, Action::InternalOnline] {
-            assert!(requests.post(2,action));
-            assert_eq!(requests.take(),Some((2,action as u8)));
-        }
-    }
-    #[test]
-    fn every_keyboard_form_keeps_the_applet_and_release_edges() {
-        let requests = FormRequests::new();
-        for page in [Page::Join, Page::Host, Page::PrivateJoin, Page::PrivateHost, Page::Account] {
-            let field = if page == Page::Account { Action::AccountPassword } else { Action::Port };
+        for (page, field) in [(Page::Ip, Action::Port), (Page::Ip, Action::Address), (Page::Settings, Action::AccountPassword),
+                              (Page::Settings, Action::LobbyCode), (Page::Main, Action::CodeJoin)] {
             assert!(requests.post(4, field));
             assert_eq!(requests.take(), Some((4, field as u8)));
             assert!(page.has_keyboard() && requests.keyboard_owns_input(2));
@@ -334,8 +266,7 @@ mod tests {
             assert!(requests.keyboard_owns_input(0));
             assert!(!requests.keyboard_owns_input(1));
         }
-        for page in [Page::Native, Page::Button, Page::Menu, Page::Private,
-                     Page::Returning, Page::Departing] {
+        for page in [Page::Native, Page::Button, Page::Picker, Page::Returning, Page::Departing] {
             assert!(!page.has_keyboard());
         }
     }
@@ -343,7 +274,7 @@ mod tests {
     #[test]
     fn backspacing_and_dismissing_cannot_navigate_the_form_beneath_the_keyboard() {
         let requests = FormRequests::new();
-        for field in [Action::Address, Action::Port, Action::Password, Action::Email, Action::AccountPassword] {
+        for field in [Action::Address, Action::Port, Action::Password, Action::Email, Action::AccountPassword, Action::LobbyCode, Action::CodeJoin] {
             assert!(requests.post(7, field));
             assert!(requests.keyboard_owns_input(1));
             assert_eq!(requests.take(), Some((7, field as u8)));
@@ -359,31 +290,18 @@ mod tests {
             assert!(requests.keyboard_owns_input(0));
             assert!(!requests.keyboard_owns_input(1));
         }
-        for action in [Action::JoinForm, Action::HostForm, Action::Submit, Action::SignIn, Action::FewerSeats, Action::MoreSeats] {
+        for action in [Action::IpCreate, Action::IpJoin, Action::Submit, Action::SignIn, Action::RoomTypeNext, Action::RoomTypePrev] {
             assert!(requests.post(7, action));
             assert!(!requests.keyboard_owns_input(1));
             assert_eq!(requests.take(), Some((7, action as u8)));
         }
     }
-}
 
-#[cfg(test)]
-mod solo_tests {
-    use super::*;
-
+    /// The panel states map to the model's pages and back.
     #[test]
-    fn solo_settings_reuses_the_form_keyboard_and_separate_mode_and_save_actions() {
-        assert!(Page::SoloSettings.has_keyboard());
-        assert!(PRIVATE_ACTIONS == [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings]);
-        assert!(SOLO_ACTIONS == [Action::SoloService, Action::Region, Action::SoloPrivacy, Action::Password, Action::SoloSave]);
-        let requests = FormRequests::new();
-        assert!(requests.post(1, Action::SoloSettings));
-        assert!(requests.take() == Some((1, Action::SoloSettings as u8)));
-        assert!(requests.post(1, SOLO_ACTIONS[3]));
-        assert!(requests.keyboard_owns_input(1));
-        assert!(requests.take() == Some((1, Action::Password as u8)));
-        requests.finished(1);
-        assert!(requests.keyboard_owns_input(0));
-        assert!(!requests.keyboard_owns_input(0));
+    fn panel_pages_are_the_models_pages() {
+        use crate::menu_model::Page as M;
+        for page in [M::Main, M::Ip, M::Settings, M::Picker] { assert_eq!(Page::of(page).menu(), Some(page)); }
+        for page in [Page::Native, Page::Button, Page::Returning, Page::Departing] { assert_eq!(page.menu(), None); }
     }
 }

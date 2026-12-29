@@ -41,9 +41,15 @@ impl Draft {
         }
     }
 
-    pub fn next_region(&mut self) {
-        if let Destination::Regional(choice) = &mut self.region { *choice = choice.next(); }
+    /// The next region, or with `forward` false the one before (the cycle has four).
+    pub fn step_region(&mut self, forward: bool) {
+        if let Destination::Regional(choice) = &mut self.region {
+            for _ in 0..if forward { 1 } else { 3 } { *choice = choice.next(); }
+        }
     }
+
+    /// The code for Browse Rooms: the room's code while it is private, else none (the public list).
+    pub fn lobby_code(&self) -> Option<&str> { (self.private && !self.code.is_empty()).then_some(self.code.as_str()) }
 
     pub fn has_code(&self) -> bool { !self.code.is_empty() }
 
@@ -53,15 +59,14 @@ impl Draft {
         self.private = true;
     }
 
-    pub fn save(&mut self) -> Result<(), &'static str> {
-        let code = self.private.then(|| std::mem::take(&mut self.code));
+    /// Saves region and room at once (Ruling 1315). A private room without a code yet is saved
+    /// as public until its code is typed: the file keeps only a room with its code.
+    pub fn save_quiet(&mut self) -> Result<(), &'static str> {
+        let code = (self.private && !self.code.is_empty()).then(|| std::mem::take(&mut self.code));
         let mut settings = Preferences::new(self.region, code)?;
         let result: io::Result<()> = settings.save(self.service);
-        if let Some(code) = settings.take_code() {
-            self.code = code;
-        } else {
-            erase(&mut self.code);
-        }
+        // A public room keeps a typed code for this boot, so Private shows it again.
+        if let Some(code) = settings.take_code() { self.code = code; }
         result.map_err(|_| "Could not save Solo settings")
     }
 }

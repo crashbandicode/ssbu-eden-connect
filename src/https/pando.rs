@@ -302,6 +302,16 @@ pub(crate) fn me_answer(response: &io::Result<super::Response>) -> Answer<(u64, 
     })
 }
 
+/// The account's `account.username` from a `/api/me` answer (ENVELOPE-FACTS; the fixture
+/// carries one), for the menu's Account row only: RAM, never logged. None without one.
+pub(crate) fn me_username(response: &io::Result<super::Response>) -> Option<Scratch> {
+    let r = response.as_ref().ok().filter(|r| r.status == 200 && r.json_content)?;
+    let account = super::json::field(r.body.bytes(), "account").ok()??;
+    let name = super::json::field(account.as_bytes(), "username").ok()??;
+    let name = super::json::string(name.as_bytes()).ok()?;
+    (!std::str::from_utf8(name.bytes()).ok()?.trim().is_empty()).then_some(name)
+}
+
 /// Two ASCII letters, uppercased; anything else is None.
 fn country_code(code: &[u8]) -> Option<[u8; 2]> {
     match code {

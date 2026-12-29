@@ -30,7 +30,7 @@ fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
 #[test]
 fn a_full_join_form_fits_and_reports_no_value() {
     let t = Taps::new();
-    t.nav(Page::Join, 2, true);
+    t.nav(Page::Ip, Some(crate::menu_model::Row::Password), true);
     let ip = Ipv4Addr::new(203, 0, 113, 254);
     t.fields(Facts::host(Some(ip)), Facts::port(24872), Facts::password(4));
     t.keyboard_shown(Typed::Password);
@@ -39,7 +39,7 @@ fn a_full_join_form_fits_and_reports_no_value() {
     let text = block(&t.snapshot());
     assert!(text.len() < 600, "{}", text.len());
     for (key, want) in [
-        ("form.page", "join"), ("form.visible", "1"), ("form.focus", "password"),
+        ("form.page", "ip"), ("form.visible", "1"), ("form.focus", "password"),
         ("form.host.set", "1"), ("form.host.len", "13"), ("form.host.valid", "1"),
         ("form.port.set", "1"), ("form.port.len", "5"), ("form.port.valid", "1"),
         ("form.password.set", "1"), ("form.password.len", "4"), ("form.password.valid", "1"),
@@ -124,7 +124,7 @@ fn publisher_sends_changes_only_and_at_most_every_interval() {
     let mut sent = 0;
     assert!(p.service(t.snapshot(), 0, &mut out, |_| { sent += 1; true }));
     assert!(p.service(t.snapshot(), 1000, &mut out, |_| { sent += 1; true }));
-    t.nav(Page::Menu, 0, true);
+    t.nav(Page::Main, Some(crate::menu_model::Row::ConnectBy), true);
     assert!(p.service(t.snapshot(), 1100, &mut out, |_| { sent += 1; true }));
     assert_eq!(sent, 2);
     assert!(p.service(t.snapshot(), 1250, &mut out, |_| { sent += 1; true }));
@@ -146,8 +146,8 @@ fn the_documented_values_are_the_encoded_ones() {
     assert_eq!(listed("form.kbd.field"), set(&TYPED_NAMES));
     assert_eq!(listed("form.kbd.last"), set(&OUTCOME_NAMES));
     let mut foci = BTreeSet::new();
-    for page in 0..=14u8 {
-        for index in 0..=6u8 { foci.insert(focus(page, index).to_owned()); }
+    for page in 0..=8u8 {
+        for row in 0..=255u8 { foci.insert(focus(page, row).to_owned()); }
     }
     assert_eq!(listed("form.focus"), foci);
     for key in block(&Taps::new().snapshot()).lines().filter_map(|l| l.split_once('=')).map(|(k, _)| k) {
@@ -181,7 +181,7 @@ fn every_variant_has_its_listed_name_and_the_registration_is_fixed() {
 #[test]
 fn the_longest_block_fits_its_cap() {
     let t = Taps::new();
-    t.nav(Page::PrivateJoin, 255, true);
+    t.nav(Page::Settings, Some(crate::menu_model::Row::AccountPassword), true);
     let wide = Facts { set: true, len: 63, valid: true };
     t.fields(wide, wide, wide);
     for _ in 0..3 { t.keyboard_shown(Typed::AccountPassword); }
@@ -200,12 +200,12 @@ fn reopening_the_menu_clears_only_the_previous_room_close() {
         t.keyboard_shown(Typed::Code);
         t.keyboard(Typed::Code, Outcome::Ok);
         t.status(state, class, None);
-        t.nav(Page::Native, 0, false);
-        t.nav(Page::Button, 0, true);
-        t.nav(Page::Menu, 0, false);
+        t.nav(Page::Native, None, false);
+        t.nav(Page::Button, None, true);
+        t.nav(Page::Main, None, false);
         assert_eq!(t.snapshot().state, state as u8);
-        t.nav(Page::Menu, 0, true);
-        t.nav(Page::Menu, 1, true);
+        t.nav(Page::Main, Some(crate::menu_model::Row::ConnectBy), true);
+        t.nav(Page::Main, Some(crate::menu_model::Row::CreateRoom), true);
         let text = block(&t.snapshot());
         assert_eq!(value(&text, "form.state"), "idle");
         assert_eq!(value(&text, "form.declined.class"), "none");
@@ -218,7 +218,7 @@ fn reopening_the_menu_clears_only_the_previous_room_close() {
                            (State::Failed, Class::Timeout), (State::Refused, Class::Full)] {
         let t = Taps::new();
         t.status(state, class, None);
-        t.nav(Page::Menu, 0, true);
+        t.nav(Page::Main, None, true);
         assert_eq!(t.snapshot().state, state as u8);
     }
 }

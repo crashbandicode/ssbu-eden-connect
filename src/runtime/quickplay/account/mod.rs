@@ -1097,7 +1097,7 @@ mod tests {
         let key = visit.key();
         assert!(attempt.begin(5));
         let fresh = crate::https::pando::live::Fresh { account: 1, country: *b"US", requested_at: 0,
-            envelope: crate::https::Scratch::concat(&[&b"env"[..]]), lifetime: 3600 };
+            envelope: crate::https::Scratch::concat(&[&b"env"[..]]), lifetime: 3600, username: None };
         provider.publish_pando_visit(visit, routes, &fresh, 100, &attempt, || true).unwrap();
         // A game endpoint can share an IP with a retail name checked during preflight.
         for ip in retail_ips {
@@ -1130,7 +1130,7 @@ mod tests {
         const ROUTES: RouteSet = RouteSet::fixture(Ipv4Addr::new(203, 0, 113, 10),
             [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED]);
         let fresh = crate::https::pando::live::Fresh { account: 1, country: *b"US", requested_at: 0,
-            envelope: crate::https::Scratch::concat(&[&b"env"[..]]), lifetime: 3600 };
+            envelope: crate::https::Scratch::concat(&[&b"env"[..]]), lifetime: 3600, username: None };
         let live = |bound: BoundService| Scope::Internal(Owner::Service(bound));
         // The envelope step fails after the routes were published: the routes are unwound,
         // each step's check ran once, and nothing was tried again.

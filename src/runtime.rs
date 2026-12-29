@@ -7,6 +7,8 @@ mod dashboard;
 mod title_version;
 mod keyboard;
 mod editor;
+mod menu_view;
+mod selection_stub;
 mod local_scene;
 mod room_status;
 pub(crate) mod https_probe;

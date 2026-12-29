@@ -56,6 +56,8 @@ pub(in crate::runtime) struct Trial {
     native: Option<NativeAttempt>,
     /// The main-menu sign-in this trial's job and login belong to (Ruling 1307 B2).
     menu: Option<Visit>,
+    /// The account's profile name from the last sign-in job, for the menu: RAM only.
+    name: crate::menu_model::Name,
 }
 struct NativeAttempt {
     game: Visit,
@@ -100,7 +102,10 @@ impl Trial {
     pub(in crate::runtime) fn has_session(&mut self) -> bool {
         self.login.signed_in() || matches!(self.saved.lock().unwrap().load(Path::new(STORE)), Ok(Some(_)))
     }
+    /// The account's name for the menu's Account row; empty until a sign-in job read it.
+    pub(in crate::runtime) fn name(&self) -> crate::menu_model::Name { self.name }
     pub(in crate::runtime) fn sign_out(&mut self) -> &'static str {
+        self.name.clear();
         self.leave_region();
         cancel_and_is_busy();
         self.login.sign_out();
@@ -298,7 +303,12 @@ impl Trial {
                 Some(Err(error)) => Some(Cause::of_sign_in(Some(error.kind()))),
                 None => Some(Cause::of_sign_in(None)),
             };
-            let outcome = result.and_then(Result::ok);
+            let outcome = result.and_then(Result::ok).map(|mut grant| {
+                if let Some(name) = grant.take_username() {
+                    self.name = crate::menu_model::Name::new(std::str::from_utf8(name.bytes()).unwrap_or(""));
+                }
+                grant
+            });
             let live = self.menu.and_then(super::live).or_else(current);
             let ok=outcome.is_some_and(|grant| self.login.install(grant,live).is_ok());
             self.ended = if ok { None } else { ended.or(Some(Cause::LoginFailed)) };

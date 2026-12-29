@@ -80,25 +80,30 @@ pub(super) fn request(action: Action) -> bool {
     REQUEST.post(visit, action)
 }
 
-#[derive(Clone, Copy, Default)]
+/// What the panel draws: the menu model's view and the font's glyphs. Published by the editor,
+/// read by the frame hook with `try_lock`.
+#[derive(Clone, Copy)]
 pub(super) struct Labels {
-    pub address: [u8; 32],
-    pub port: [u8; 6],
-    pub has_password: bool,
-    pub solo_private: bool,
-    pub solo_service: Option<crate::relay::quickplay::service::ServiceId>,
-    pub profile: Profile,
-    pub email_set: bool,
-    pub account_password_set: bool,
-    pub region: crate::relay::official::Choice,
-    pub message: &'static str,
+    pub view: crate::menu_model::View,
+    pub glyphs: crate::menu_model::Glyphs,
 }
-static LABELS: Mutex<Labels> = Mutex::new(Labels {
-    address:[0;32],port:[0;6],has_password:false,solo_private:false,solo_service:None,profile:Profile::Eden,email_set:false,account_password_set:false,region:crate::relay::official::Choice::Auto,message:"",
-});
+static LABELS: Mutex<Option<Labels>> = Mutex::new(None);
 pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
-pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().map(|v| *v) }
+pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().and_then(|v| *v) }
 
+/// The page the editor serves (the panel's `Page` without its own states).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Form { #[default] None, Main, Ip, Settings }
+
+/// The menu's own values, from the settings file once and saved on every change.
+#[derive(Clone, Copy, Default)]
+struct Menu {
+    connect: crate::menu_model::ConnectBy,
+    room_type: crate::menu_model::RoomType,
+    ip_form: crate::menu_model::IpForm,
+    service: crate::menu_model::Service,
+    via: crate::menu_model::SignInVia,
+}
 pub(super) struct Editor {
     visit: u32,
     submitted: bool,
@@ -110,7 +115,14 @@ pub(super) struct Editor {
     profile: Profile,
     /// The main-menu sign-in this editor started, and whether it is Pando's (Ruling 1307 B2).
     menu_signin: Option<(crate::https::Visit, bool)>,
-    editing_account: bool,
+    form: Form,
+    menu: Menu,
+    settings_loaded: bool,
+    /// Join Room by code: a confirmed code joins at once.
+    join_after_code: bool,
+    /// The last refresh of the Settings page's sign-in state and the picker's stamp.
+    refreshed: Option<std::time::Instant>,
+    picker_stamp: u64,
     account_initialized: bool,
     pub(super) trial: super::https_probe::Trial,
     online: Option<super::quickplay::Entry>,
@@ -138,7 +150,9 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,menu_signin:None,private:false,code:None,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
+        Self {visit:0,submitted:false,hosting:false,menu_signin:None,private:false,code:None,official:None,profile:Profile::Eden,
+            form:Form::None,menu:Menu::default(),settings_loaded:false,join_after_code:false,refreshed:None,picker_stamp:0,
+            trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None,keyboard:Helper::new("eden-keyboard",None,show)}
     }
@@ -160,28 +174,47 @@ impl Editor {
             self.account = account;
         }
     }
-    fn publish(&self, message: &'static str) {
+    fn publish(&mut self, message: &'static str) {
         super::log_status(message);
         self.set_labels(message);
     }
-    fn set_labels(&self, message: &'static str) {
-        let open_account = self.editing_account && !super::https_probe::pando_page();
-        let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
-        let address=if self.hosting && !self.private {
-            crate::form_input::host_seat_label(&ip, self.seats)
-        } else {
-            label(&ip)
+    /// The region row's value: the choice, with Auto's pick this boot.
+    fn region_value(&self) -> &'static str {
+        let Some(draft) = &self.lobby_editor else { return "Auto" };
+        let label = match (draft.region_choice(), crate::net_state::TAPS.auto_shown()) {
+            (None, _) => return "Configured internal endpoint",
+            (Some(crate::relay::official::Choice::Auto), Some(pick)) => pick.row(),
+            (Some(choice), _) => choice.label(),
         };
-        let password = self.lobby_editor.as_ref().map_or_else(
+        label.strip_prefix("Region: ").unwrap_or(label)
+    }
+    fn set_labels(&mut self, message: &'static str) {
+        use crate::menu_model::{Service, View};
+        let pando = self.menu.service == Service::Pando;
+        let (signed_in, account) = if pando {
+            let mut account = super::https_probe::pando_account();
+            (account.has_session(), account.name())
+        } else {
+            (self.trial.has_session(), self.trial.name())
+        };
+        let mut view = View {
+            connect: self.menu.connect, room_type: self.menu.room_type, volunteering: crate::p2p::volunteer::enabled(),
+            form: self.menu.ip_form, port: self.port, has_password: !self.password.is_empty(),
+            service: self.menu.service, signed_in, via: self.menu.via, account: if signed_in { account } else { Default::default() },
+            email_set: !pando && !self.account.email.is_empty(), account_password_set: !pando && !self.account.password.is_empty(),
+            region: self.region_value(),
+            private: self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
+            code_set: self.lobby_editor.as_ref().is_some_and(solo::Draft::has_code),
+            message, ..View::default()
+        };
+        let address = self.ip.map(|ip| ip.to_string()).unwrap_or_default();
+        view.address = label(&address);
+        super::menu_view::entries(&mut view);
+        let password = self.lobby_editor.as_ref().filter(|_| self.form == Form::Settings).map_or_else(
             || crate::form_state::Facts::password(self.password.len()),
             |draft| crate::form_state::Facts { set: draft.has_code(), len: 0, valid: draft.has_code() });
         crate::form_state::FORM.fields(crate::form_state::Facts::host(self.ip), crate::form_state::Facts::port(self.port), password);
-        *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
-            address,port:label(&self.port.to_string()),has_password:self.lobby_editor.as_ref().map_or(!self.password.is_empty(), solo::Draft::has_code),profile:self.profile,
-            solo_private:self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
-            solo_service:self.lobby_editor.as_ref().map(|draft| draft.service),
-            email_set:open_account && !self.account.email.is_empty(),account_password_set:open_account && !self.account.password.is_empty(),region:self.lobby_editor.as_ref().and_then(|draft| draft.region_choice()).or(self.official).unwrap_or_default(),message,
-        };
+        *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Some(Labels { view, glyphs: super::menu_view::glyphs() });
     }
     fn edit(&mut self, field: Field) {
         let initial=match field {
@@ -254,7 +287,8 @@ impl Editor {
                         self.account_note
                     }
                     Field::Password => {
-                        if let Some(draft) = &mut self.lobby_editor {
+                        let settings = self.form == Form::Settings;
+                        if let Some(draft) = self.lobby_editor.as_mut().filter(|_| settings) {
                             draft.replace_code(std::mem::take(&mut value));
                         } else {
                             erase(&mut self.password);
@@ -266,9 +300,17 @@ impl Editor {
                 erase(&mut value);
                 let stored = message.is_empty() || message == "Local entry";
                 crate::form_state::FORM.keyboard(field.typed(), if stored {Outcome::Ok} else {Outcome::Rejected});
+                // Values save themselves (Ruling 1315): the room's address and port, the lobby code.
+                let message = match field {
+                    Field::Address | Field::Port if stored && self.form == Form::Ip => { self.remember_room(); message }
+                    Field::Password if stored && self.form == Form::Settings => self.save_lobby().unwrap_or(message),
+                    _ => message,
+                };
                 self.publish(message);
+                // Join Room by code: the confirmed code joins at once.
+                if field == Field::Code && stored && std::mem::take(&mut self.join_after_code) { self.submit(visit); }
             }
-            KeyboardResult::Cancelled => crate::form_state::FORM.keyboard(field.typed(), Outcome::Cancel),
+            KeyboardResult::Cancelled => { self.join_after_code = false; crate::form_state::FORM.keyboard(field.typed(), Outcome::Cancel) }
             KeyboardResult::Failed(code) => {
                 crate::form_state::FORM.keyboard(field.typed(), Outcome::Fail);
                 if visit==VISIT.load(Ordering::Acquire) {
@@ -402,6 +444,143 @@ impl Editor {
         true
     }
 
+    /// The menu's values from the settings file, once (an unreadable file gives the defaults).
+    fn load_settings(&mut self) {
+        if self.settings_loaded { return; }
+        self.settings_loaded = true;
+        let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
+        self.menu.connect = last.connect_by;
+        self.menu.room_type = last.room_type;
+        self.menu.service = last.settings_service;
+        self.menu.via = last.sign_in_via;
+        if last.volunteering { crate::p2p::volunteer::set(true); }
+    }
+
+    /// Saves the menu's values in the settings file. A failed write keeps today's behaviour
+    /// for this file: nothing is said and the value lives for this boot.
+    fn save_settings(&self) {
+        let menu = self.menu;
+        let volunteering = crate::p2p::volunteer::enabled();
+        super::remember(|last| {
+            last.connect_by = menu.connect;
+            last.room_type = menu.room_type;
+            last.volunteering = volunteering;
+            last.settings_service = menu.service;
+            last.sign_in_via = menu.via;
+            // Earlier releases read the room's players from these.
+            if menu.room_type != crate::menu_model::RoomType::OpenSmash {
+                let profile = if menu.room_type == crate::menu_model::RoomType::YuzuRoom { Profile::OpenSmash } else { Profile::Eden };
+                last.join_profile = profile;
+                last.host_profile = profile;
+            }
+        });
+    }
+
+    /// The IP room's address and port, in the keys the room type has always used.
+    fn remember_room(&self) {
+        let (hosting, private, ip, port) = (self.hosting, self.private, self.ip, self.port);
+        super::remember(|last| match (hosting, private) {
+            (true, false) => last.host_port = port,
+            (true, true) => last.private_port = port,
+            (false, false) => if let Some(ip) = ip { last.join = Some(SocketAddrV4::new(ip, port)); },
+            (false, true) => if let Some(ip) = ip { last.private_join = Some(SocketAddrV4::new(ip, port)); },
+        });
+    }
+
+    /// Region, room and code in the service's own file. A failed save keeps today's message.
+    fn save_lobby(&mut self) -> Option<&'static str> {
+        let draft = self.lobby_editor.as_mut()?;
+        draft.save_quiet().err()
+    }
+
+    /// The IP page for the room type, with the address and port it remembers.
+    fn open_ip(&mut self, create: bool) {
+        use crate::menu_model::{IpForm, RoomType};
+        erase(&mut self.password);
+        room_status::publish(room_status::Status::Idle);
+        self.form = Form::Ip;
+        self.official = None;
+        self.code = None;
+        self.menu.ip_form = if create { IpForm::Create } else { IpForm::Join };
+        self.hosting = create;
+        self.private = self.menu.room_type == RoomType::OpenSmash;
+        self.profile = if self.menu.room_type == RoomType::Eden { Profile::Eden } else { Profile::OpenSmash };
+        // Rooms made by IP hold eight (the design has no size row).
+        self.seats = RoomSeats::MAX;
+        let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
+        let dest = if self.private { last.private_join } else { last.join };
+        self.ip = if self.hosting { room_status::lan_address() } else { dest.map(|s| *s.ip()) };
+        self.port = match (self.hosting, self.private) {
+            (true, true) => last.private_port,
+            (true, false) => last.host_port,
+            (false, true) => dest.map_or(crate::relay::PORT, |s| s.port()),
+            (false, false) => dest.map_or(crate::last_session::DEFAULT_PORT, |s| s.port()),
+        };
+        self.publish("");
+    }
+
+    /// Online Settings: on the selected service (Nintendo and others: the one last shown).
+    fn open_settings(&mut self) {
+        use crate::menu_model::Service;
+        use crate::relay::quickplay::service::ServiceId;
+        erase(&mut self.password);
+        self.form = Form::Settings;
+        self.official = None;
+        self.code = None;
+        match super::menu_view::selected() {
+            ServiceId::OpenSmash => self.menu.service = Service::OpenSmash,
+            ServiceId::Pando => self.menu.service = Service::Pando,
+            _ => (),
+        }
+        super::https_probe::set_pando_page(self.menu.service == Service::Pando);
+        self.initialize_account();
+        let service = if super::quickplay::fixture_override() { crate::relay::quickplay::service::ServiceId::Internal } else { ServiceId::OpenSmash };
+        let message = match solo::Draft::open(service) {
+            Ok((draft, status)) => { self.lobby_editor = Some(draft); status }
+            Err(_) => { self.lobby_editor = None; "Quickplay selection closed" }
+        };
+        self.refreshed = Some(std::time::Instant::now());
+        self.publish(message);
+    }
+
+    /// Create, Join, Browse Rooms and a confirmed room code: the checks of each, then the
+    /// stock Local Wireless entry carries the room.
+    fn submit(&mut self, visit: u32) {
+        if self.code.is_some() {
+            if crate::p2p::code::normalise(&self.password).is_none() { self.publish("Enter the room code"); return; }
+            self.code = Some(false);
+        } else if self.official.is_some() {
+            if let Err(message) = crate::relay::official::partition(&self.password, super::v3_lobby::enabled()) {
+                self.publish(message); return;
+            }
+        } else if !self.hosting && self.ip.is_none() { self.publish("Enter an IPv4 address"); return; }
+        room_status::publish(room_status::Status::Pending);
+        self.submitted = true;
+        SUBMITTED.store(visit, Ordering::Release);
+    }
+
+    /// A room by code: the editor's state for it (Create Room starts, Join Room types first).
+    fn open_code(&mut self, create: bool) {
+        erase(&mut self.password);
+        room_status::publish(room_status::Status::Idle);
+        self.form = Form::Main;
+        self.official = None; self.private = false; self.hosting = false;
+        self.profile = Profile::Eden;
+        self.code = Some(create);
+    }
+
+    /// The Settings page's sign-in state and the picker, refreshed while the page is open.
+    fn refresh_page(&mut self) {
+        let stamp = super::menu_view::stamp();
+        let due = self.form == Form::Settings && self.refreshed.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
+        if stamp == self.picker_stamp && !due { return; }
+        self.picker_stamp = stamp;
+        if due { self.refreshed = Some(std::time::Instant::now()); }
+        if let Some(labels) = labels() {
+            let message = labels.view.message;
+            self.set_labels(message);
+        }
+    }
     /// Sign in from the Account page (Ruling 1307 B2): a visit of the page's own, and the job of
     /// the service the page shows. Its line and QR code are drawn on the side panel.
     fn start_menu_signin(&mut self) {
@@ -438,7 +617,7 @@ impl Editor {
             (self.trial.has_session(), self.trial.account_status(), self.trial.message())
         };
         self.account_note = if signed_in || closed { status } else { ended };
-        if self.editing_account { self.publish(self.account_note); }
+        if self.form == Form::Settings { self.publish(self.account_note); }
     }
 
     /// True while a native Online visit forwards datagrams on this loop.
@@ -452,7 +631,9 @@ impl Editor {
         super::quickplay::pando::service(super::dashboard::tick());
         self.trial.service(scratch);
         super::https_probe::pando_account().service();
+        self.load_settings();
         self.finish_menu_signin();
+        self.refresh_page();
         if let Some(generation) = self.preparing_region { self.open_quickplay(generation, false); }
         if let Some(online) = &mut self.online {
             match online.service(scratch) {
@@ -514,7 +695,7 @@ impl Editor {
             return;
         }
         let visit=VISIT.load(Ordering::Acquire);
-        if self.visit!=visit { self.lobby_editor = None; erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
+        if self.visit!=visit { self.lobby_editor = None; self.form = Form::None; self.join_after_code = false; erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
@@ -558,70 +739,19 @@ impl Editor {
             REQUEST.finished(generation); return;
         }
         use crate::form_input::Route;
-        let routed = crate::form_input::route(action, super::https_probe::pando_page(), super::quickplay::private_owner_present());
+        let routed = crate::form_input::route(action, super::quickplay::private_owner_present());
         // A route that opens no keyboard ends the request here, so a field-kind row frees the page.
         if routed.finishes_now() { REQUEST.finished(generation); }
-        match routed {
-            // The private visit owns this editor through terminal cleanup.
-            Route::Owned => return,
-            Route::PandoSignInNote => { self.publish(crate::relay::quickplay::pando::text::STATUS_SIGN_IN); return; }
-            Route::Editor => {}
-        }
+        if routed == Route::Owned { return; }
+        self.load_settings();
+        use crate::menu_model::{ConnectBy, Service, SignInVia};
         match action {
-            n if n == Action::SoloSettings as u8 || n == Action::SoloService as u8 => {
-                use crate::relay::quickplay::service::ServiceId;
-                let service = if n == Action::SoloService as u8 {
-                    match self.lobby_editor.as_ref().map(|draft| draft.service) {
-                        Some(ServiceId::OpenSmash) => ServiceId::Internal,
-                        Some(ServiceId::Internal) => ServiceId::OpenSmash,
-                        _ => return,
-                    }
-                } else if super::quickplay::file_row_selected() {
-                    self.publish("Private save not set up for this service");
-                    return;
-                } else if super::quickplay::fixture_override() {
-                    ServiceId::Internal
-                } else {
-                    ServiceId::OpenSmash
-                };
-                match solo::Draft::open(service) {
-                    Ok((draft, status)) => {
-                        self.lobby_editor = Some(draft);
-                        self.publish(status);
-                    }
-                    Err(_) => {
-                        self.lobby_editor = None;
-                        self.publish("Quickplay selection closed");
-                    }
-                }
-            }
-            n if n == Action::SoloPrivacy as u8 => {
-                if let Some(draft) = &mut self.lobby_editor { draft.private = !draft.private; }
-                self.publish("");
-            }
-            n if n == Action::SoloSave as u8 => {
-                if let Some(draft) = &mut self.lobby_editor {
-                    let status = draft.save().map_or_else(|reason| reason, |_| "Solo settings saved");
-                    self.publish(status);
-                }
-            }
-            n if n == Action::Region as u8 && self.lobby_editor.is_some() => {
-                let draft = self.lobby_editor.as_mut().unwrap();
-                draft.next_region();
-                if let Some(choice) = draft.region_choice() {
-                    crate::net_state::TAPS.region_setting(choice);
-                }
-                self.publish("");
-            }
-            n if n == Action::OpenSmashMenu as u8 => {
-                self.publish("");
-            }
             n if n == Action::InternalOnline as u8 => {
                 if super::quickplay::interrupted_boot() {
                     self.publish("Previous private save has not retired");
                 } else if !self.online.as_ref().is_some_and(|entry| entry.for_generation(visit)) {
                     self.online = None;
-                    self.editing_account = false;
+                    self.form = Form::None;
                     let qp = crate::relay::quickplay::profile::NativeProfile::OpenSmash;
                     if self.trial.idle_for_private_online() &&
                         (super::quickplay::selected_for(visit) || super::quickplay::reserve_selection(qp, visit)) {
@@ -632,65 +762,56 @@ impl Editor {
                     }
                 }
             }
-            n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 || n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8 => {
-                erase(&mut self.password);
-                room_status::publish(room_status::Status::Idle);
-                self.official=None;
-                self.code=None;
-                self.editing_account=false;
-                self.hosting=n==Action::HostForm as u8 || n==Action::PrivateHost as u8;
-                self.private=n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8;
-                let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
-                self.seats = last.host_seats;
-                self.profile = if self.private {Profile::OpenSmash} else if self.hosting { last.host_profile } else { last.join_profile };
-                let dest=if self.private{last.private_join}else{last.join};
-                self.ip = if self.hosting {room_status::lan_address()} else {dest.map(|s|*s.ip())};
-                self.port = if self.hosting {if self.private{last.private_port}else{last.host_port}}
-                    else{dest.map_or(if self.private{crate::relay::PORT}else{crate::last_session::DEFAULT_PORT},|s|s.port())};
+            // Main: values change and save at once.
+            n if n == Action::ConnectBy as u8 => {
+                self.menu.connect = match self.menu.connect { ConnectBy::Code => ConnectBy::Ip, ConnectBy::Ip => ConnectBy::Code };
+                self.save_settings();
                 self.publish("");
             }
-            n if n==Action::OfficialForm as u8 => {
-                erase(&mut self.password);
-                self.editing_account=false; self.private=false; self.hosting=false; self.code=None;
-                self.official=Some(Default::default()); self.publish("");
-            }
-            n if n==Action::Region as u8 => {
-                self.official = self.official.map(|r| r.next());
-                if let Some(choice) = self.official {
-                    crate::net_state::TAPS.region_setting(choice);
-                }
+            n if n == Action::RoomTypeNext as u8 || n == Action::RoomTypePrev as u8 => {
+                self.menu.room_type = self.menu.room_type.step(n == Action::RoomTypeNext as u8);
+                self.save_settings();
                 self.publish("");
             }
-            n if n==Action::CodeForm as u8 => {
-                erase(&mut self.password);
-                room_status::publish(room_status::Status::Idle);
-                self.official=None; self.editing_account=false; self.private=false; self.hosting=false;
-                self.profile=Profile::Eden;
-                self.code=Some(false);
+            n if n == Action::Volunteer as u8 => {
+                // 0.3.2: one atomic store the room worker reads (Ruling 1283), then the file.
+                crate::p2p::volunteer::set(!crate::p2p::volunteer::enabled());
+                self.save_settings();
                 self.publish("");
             }
-            n if n==Action::Code as u8 && self.code.is_some() => self.edit(Field::Code),
-            n if n==Action::CodeCreate as u8 && self.code.is_some() => {
-                self.code=Some(true);
+            n if n == Action::CodeCreate as u8 => {
+                self.open_code(true);
                 room_status::publish(room_status::Status::Pending);
-                self.submitted=true;
-                SUBMITTED.store(visit,Ordering::Release);
+                self.submitted = true;
+                SUBMITTED.store(visit, Ordering::Release);
             }
-            n if n==Action::AccountForm as u8 => {
-                // Back to the menu and Account again toggles OpenSmash / Pando.
-                let pando = self.editing_account && !super::https_probe::pando_page();
-                super::https_probe::set_pando_page(pando);
-                self.official=None; self.code=None;
-                erase(&mut self.password);
-                self.editing_account=true;
-                self.initialize_account();
-                self.account_note = if pando { super::https_probe::pando_account().account_status() } else { self.trial.account_status() };
-                self.publish(self.account_note);
+            n if n == Action::CodeJoin as u8 => {
+                self.open_code(false);
+                self.join_after_code = true;
+                self.edit(Field::Code);
+            }
+            n if n == Action::IpCreate as u8 || n == Action::IpJoin as u8 => self.open_ip(n == Action::IpCreate as u8),
+            n if n == Action::Address as u8 && self.form == Form::Ip && !self.hosting => self.edit(Field::Address),
+            n if n == Action::Port as u8 && self.form == Form::Ip => self.edit(Field::Port),
+            n if n == Action::Password as u8 && self.form == Form::Ip && !self.private => self.edit(Field::Password),
+            n if n == Action::Submit as u8 && self.form == Form::Ip => self.submit(visit),
+            // Online Settings.
+            n if n == Action::Settings as u8 => self.open_settings(),
+            n if n == Action::Service as u8 && self.form == Form::Settings => {
+                self.menu.service = self.menu.service.other();
+                super::https_probe::set_pando_page(self.menu.service == Service::Pando);
+                self.save_settings();
+                self.publish("");
+            }
+            n if n == Action::SignInVia as u8 && self.form == Form::Settings => {
+                self.menu.via = match self.menu.via { SignInVia::Qr => SignInVia::Email, SignInVia::Email => SignInVia::Qr };
+                self.save_settings();
+                self.publish("");
             }
             // Ruling 1307 B2: the sign-in opens on this page; the game stays at the main menu.
-            n if self.editing_account && n==Action::SignIn as u8 => self.start_menu_signin(),
-            n if n==Action::SignOut as u8 && self.editing_account => {
-                self.account_note = if super::https_probe::pando_page() {
+            n if n == Action::SignIn as u8 && self.form == Form::Settings => self.start_menu_signin(),
+            n if n == Action::SignOut as u8 && self.form == Form::Settings => {
+                self.account_note = if self.menu.service == Service::Pando {
                     super::https_probe::pando_account().sign_out()
                 } else {
                     erase(&mut self.account.password);
@@ -698,33 +819,32 @@ impl Editor {
                 };
                 self.publish(self.account_note);
             }
-            n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
-            n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::AccountPassword),
-            n if n==Action::FewerSeats as u8 || n==Action::MoreSeats as u8 => {
-                self.seats=self.seats.step(n==Action::MoreSeats as u8);
-                self.publish("");
+            n if n == Action::Email as u8 && self.form == Form::Settings && self.menu.service == Service::OpenSmash => self.edit(Field::Email),
+            n if n == Action::AccountPassword as u8 && self.form == Form::Settings && self.menu.service == Service::OpenSmash => self.edit(Field::AccountPassword),
+            n if (n == Action::RegionNext as u8 || n == Action::RegionPrev as u8) && self.lobby_editor.is_some() => {
+                let draft = self.lobby_editor.as_mut().unwrap();
+                draft.step_region(n == Action::RegionNext as u8);
+                if let Some(choice) = draft.region_choice() { crate::net_state::TAPS.region_setting(choice); }
+                let message = self.save_lobby().unwrap_or("");
+                self.publish(message);
             }
-            n if n==Action::Players as u8 => {
-                self.profile=match self.profile { Profile::Eden=>Profile::OpenSmash,Profile::OpenSmash=>Profile::Eden };
-                self.publish("");
+            n if n == Action::RoomPrivacy as u8 && self.lobby_editor.is_some() => {
+                if let Some(draft) = &mut self.lobby_editor { draft.private = !draft.private; }
+                let message = self.save_lobby().unwrap_or("");
+                self.publish(message);
             }
-            n if n==Action::Address as u8 && !self.hosting =>self.edit(Field::Address),
-            n if n==Action::Port as u8 =>self.edit(Field::Port),
-            n if n==Action::Password as u8 =>self.edit(Field::Password),
-            n if n==Action::Submit as u8 => {
-                if self.code.is_some() {
-                    if crate::p2p::code::normalise(&self.password).is_none() {self.publish("Enter the room code");return;}
-                    self.code=Some(false);
-                } else if self.official.is_some() {
-                    if let Err(message) = crate::relay::official::partition(&self.password, super::v3_lobby::enabled()) {
-                        self.publish(message); return;
-                    }
-                } else if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
-                room_status::publish(room_status::Status::Pending);
-                self.submitted=true;
-                SUBMITTED.store(visit,Ordering::Release);
-            }
-            _=>REQUEST.finished(generation),
+            n if n == Action::LobbyCode as u8 && self.lobby_editor.is_some() => self.edit(Field::Password),
+            // Browse Rooms: the lobby of the room's code, or the public list (Ruling 1315).
+            n if n == Action::Browse as u8 && self.lobby_editor.is_some() => {
+                let draft = self.lobby_editor.as_ref().unwrap();
+                let region = draft.region_choice().unwrap_or_default();
+                erase(&mut self.password);
+                let public = match draft.lobby_code() { Some(code) => { self.password.push_str(code); false } None => true };
+                super::v3_lobby::set(public);
+                self.official = Some(region);
+                self.private = false; self.hosting = false; self.code = None;
+                self.submit(visit);
+            }            _=>REQUEST.finished(generation),
         }
     }
 }

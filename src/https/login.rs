@@ -205,6 +205,7 @@ impl Attempt {
             visit: self.visit,
             deadline: self.deadline,
             session,
+            username: None,
         })
     }
 
@@ -231,9 +232,14 @@ pub struct Completion {
     visit: Visit,
     deadline: Instant,
     session: Session,
+    /// The profile's `username`, for the menu's Account row: RAM only, never logged.
+    username: Option<Scratch>,
 }
 
 impl Completion {
+    /// The account's name, read once by the menu.
+    pub fn take_username(&mut self) -> Option<Scratch> { self.username.take() }
+
     /// The trial stops after reading the two account objects. No lobby transport
     /// is passed to this path. Recheck admission between requests.
     pub fn trial_checks(
@@ -256,7 +262,7 @@ impl Completion {
                 TrialStep::Profile => self
                     .session
                     .profile(key, elapsed, |q| exchange(step, q))
-                    .map(drop),
+                    .map(|profile| self.username = Some(profile.username)),
                 TrialStep::Ticket => self
                     .session
                     .ticket(key, elapsed, unix, |q| exchange(step, q))
