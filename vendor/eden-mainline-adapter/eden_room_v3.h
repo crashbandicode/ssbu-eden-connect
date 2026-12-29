@@ -943,6 +943,13 @@ uint32_t eden_room_m3b_relay_forwarder_install_room(eden_room_m3b_relay_forwarde
     const eden_room_m3b_relay_consent*, const uint8_t grant[EDEN_ROOM_M3B_RELAY_GRANT],
     eden_room_m3b_relay_room_grant* out);
 uint32_t eden_room_m3b_relay_forwarder_clear_room(eden_room_m3b_relay_forwarder*, const uint8_t nonce[16]);
+/* A grant naming this member as relay that no install path took: OK seals the
+   existing release (EDMI 16) for it, to send on the same control; the
+   coordinator frees the pair's slot. Once per grant; NO_RESULT for a forged,
+   replayed, already held or foreign grant, or over the release allowance. */
+uint32_t eden_room_m3b_relay_forwarder_refusal_seal(eden_room_m3b_relay_forwarder*, eden_room_m2_control*,
+    const eden_room_m3b_relay_consent*, const uint8_t grant[EDEN_ROOM_M3B_RELAY_GRANT], uint64_t now_ms,
+    uint8_t out[EDEN_ROOM_M3B_RELAY_RELEASE]);
 /* OK if this exact room allocation is still installed, NO_RESULT if absent. */
 uint32_t eden_room_m3b_relay_forwarder_has_room(const eden_room_m3b_relay_forwarder*, const uint8_t nonce[16]);
 /* Call only after install_room returned OK, with the returned nonce and
@@ -1087,6 +1094,10 @@ uint32_t eden_room_m3b_relay_release_notice_open_v2(eden_room_m2_control*, const
     const eden_room_m3b_relay_path* const*, size_t, eden_room_m3b_relay_forwarder*,
     eden_room_m3b_relay_forwarder*, uint32_t*, uint8_t[16]);
 
+/* stream_seal declines game data (NO_RESULT: send it the old way) until this
+   end has opened a stream frame from the far end on this route. Until then
+   stream_ack, called on every pass as before, sends this proved end's empty
+   announcement at most once per pass. */
 uint32_t eden_room_m3b_relay_stream_seal(eden_room_m3b_relay_path*, eden_room_m2_pair*,
     eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, const uint8_t*, size_t, uint64_t now,
     uint8_t frame[1144], eden_room_m3b_relay_output*);

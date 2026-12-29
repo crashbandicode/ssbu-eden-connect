@@ -229,6 +229,8 @@ fn route_line(note: crate::p2p::participant::RouteNote) {
     match note {
         crate::p2p::participant::RouteNote::Installed(via) => event(&format!("p2p route installed via={via}")),
         crate::p2p::participant::RouteNote::Ended(why) => event(&format!("p2p route ended why={why}")),
+        // Ruling 1343: the same words as Eden's line.
+        crate::p2p::participant::RouteNote::Refused(why) => event(&format!("p2p relay grant refused reason={why}")),
     }
 }
 

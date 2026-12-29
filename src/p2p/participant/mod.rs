@@ -120,18 +120,21 @@ pub(crate) struct Participant {
     pub(crate) released: u32,
     /// R1263 C2: routes over a member that started or ended since the log last took them.
     notes: [Option<RouteNote>; NOTES],
+    /// Tests only: this member installs no relay grant (as one whose places are taken).
+    #[cfg(test)]
+    pub(crate) declines: bool,
 }
 
 /// R1263 C2: one route over a member started (`Installed`: carried by a member or by the
 /// creator) or ended (`Ended`: why). A word only: no address, no identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RouteNote { Installed(&'static str), Ended(&'static str) }
+pub(crate) enum RouteNote { Installed(&'static str), Ended(&'static str), /** Ruling 1343: a grant naming this member as relay that it did not install, released (why). */ Refused(&'static str) }
 
 const NOTES: usize = 4;
 
 impl Default for Participant {
     fn default() -> Self {
-        Self { carriers: std::array::from_fn(|_| None), consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None, released: 0, notes: [None; NOTES] }
+        Self { carriers: std::array::from_fn(|_| None), consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None, released: 0, notes: [None; NOTES], #[cfg(test)] declines: false }
     }
 }
 
@@ -405,6 +408,8 @@ impl Participant {
             if let Some(consent) = self.member.consent() { self.consented(consent); }
             return true;
         }
+        #[cfg(test)]
+        if self.declines && frame.starts_with(&member_header(MemberKind::RelayGrant)) { return false; }
         // Try the negotiated room scope before the separate volunteer scope.
         if control.room_routing() && frame.starts_with(&member_header(MemberKind::RelayGrant)) {
             if let Some(forward) = self.forward.as_deref_mut() {
@@ -420,6 +425,22 @@ impl Participant {
             }
         }
         self.forward.as_deref_mut().is_some_and(|forward| forward.install(control, frame))
+    }
+
+    /// Ruling 1343: grant material (EDMI 14) naming this member as the relay that no path
+    /// installed: the existing release (EDMI 16) for that grant, sealed into out, so the
+    /// coordinator frees the pair's slot. The core opens it with the install checks and seals
+    /// once per grant; a grant it holds, one naming this member as an endpoint, a forged or an
+    /// older one gets nothing. Its length.
+    pub(crate) fn refuse(&mut self, control: &mut MemberControl, frame: &[u8], now: u64, out: &mut [u8]) -> Option<usize> {
+        if let Some(forward) = self.forward.as_deref_mut() { return forward.refuse(control, frame, now, out); }
+        // No forwarder yet: one for this answer only, under the snapshot this member holds; it
+        // holds no grant, and grants arrive once each on the ordered control.
+        let consent = self.member.consent()?;
+        let mut candidate = Forward::new(control.grant().member);
+        candidate.permit(false);
+        candidate.room_consent(consent);
+        candidate.refuse(control, frame, now, out)
     }
 
     /// The host: a frame a member sent on its sealed channel that is not its voting key, read

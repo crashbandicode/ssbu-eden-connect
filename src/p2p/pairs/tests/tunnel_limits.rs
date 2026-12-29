@@ -24,7 +24,9 @@ use crate::p2p::tunnel_budget::TunnelBudget;
 use crate::reliable::Budget;
 
 /// The carrier's byte window per direction, and its span: 17 bins of 63 ms.
-const WINDOW_BYTES: usize = 32_768;
+/// One allowance for everything the helper carries, both directions together (core 8d4cc0a
+/// `Bytes::spend_shared`, Ruling 1346): 374,850 B per window.
+const WINDOW_BYTES: usize = crate::p2p::tunnel_budget::WINDOW;
 const WINDOW_MS: u64 = 17 * 63;
 /// The tunnel's own bytes per datagram (EDRA header and tag, the inner seal) and IPv4/UDP's.
 const OVERHEAD: usize = 120 + 28;
@@ -71,6 +73,10 @@ pub(super) struct Tunnel {
     pub(super) room_crossed: [u32; 2],
     /// Room packets the sending end dropped before its reliable queue, per direction.
     pub(super) dropped: [u32; 2],
+    /// Passes that ended with something still waiting for the helper's allowance, per direction.
+    pub(super) waited: [u32; 2],
+    /// The room packets the sending end dropped, per direction, as they were.
+    pub(super) dropped_packets: [Vec<Vec<u8>>; 2],
     /// Ruling 1333 C: each sending end's mirror of its direction of the window, as the product
     /// keeps it (the guest's `GuestTunnel`, the creator's carried seat in `Carried`).
     windows: [TunnelBudget; 2],
@@ -81,7 +87,7 @@ impl Tunnel {
         Box::new(Self {
             member, releasing: false, queues: Default::default(), crossed: Default::default(),
             budgets: [Budget::default(), Budget::default()], refused: [0; 2], carried: [0; 2], control_wait_ms: [0; 2], ended: None,
-            peak: [0; 2], room_crossed: [0; 2], dropped: [0; 2], windows: Default::default(),
+            peak: [0; 2], room_crossed: [0; 2], dropped: [0; 2], waited: [0; 2], dropped_packets: Default::default(), windows: Default::default(),
         })
     }
 
@@ -96,6 +102,7 @@ impl Tunnel {
         // window has game room for it (client.rs `game_admits`, server.rs `route`).
         if room && !self.windows[direction].admit_game(len, now) {
             self.dropped[direction] += 1;
+            if let Item::Wire(_, Wire::Room(packet)) | Item::Got(packet) = &item { self.dropped_packets[direction].push(packet.clone()); }
             return;
         }
         let budget = &self.budgets[direction];
@@ -116,11 +123,15 @@ impl Tunnel {
 
     /// The next item the window lets cross in `direction` at `now`.
     fn next(&mut self, direction: usize, now: u64) -> Option<Item> {
+        // As the core spends it (relay.rs `Bytes::spend_shared`): 17 rotations of 63 ms, a tick's bytes
+        // leaving the sum whole, 17 ticks after their own, both directions in one sum.
+        for crossed in &mut self.crossed {
+            while crossed.front().is_some_and(|&(at, _)| now / 63 - at / 63 >= WINDOW_MS / 63) { crossed.pop_front(); }
+        }
+        let used: usize = self.crossed.iter().flatten().map(|&(_, bytes)| bytes).sum();
         let crossed = &mut self.crossed[direction];
-        while crossed.front().is_some_and(|&(at, _)| now.saturating_sub(at) >= WINDOW_MS) { crossed.pop_front(); }
-        let used: usize = crossed.iter().map(|&(_, bytes)| bytes).sum();
         let cost = self.queues[direction].front()?.len + ENET_COMMAND + OVERHEAD;
-        if used + cost > WINDOW_BYTES { return None; }
+        if used + cost > WINDOW_BYTES { self.waited[direction] += 1; return None; }
         let queued = self.queues[direction].pop_front()?;
         crossed.push_back((now, cost));
         self.peak[direction] = self.peak[direction].max(used + cost);

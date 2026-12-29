@@ -11,17 +11,26 @@
 //!
 //! One owner thread (the room worker) uses it; the caller gives the time in milliseconds.
 
-/// The carrier's window, as the core spends it (adapter relay.rs `Bytes::spend`,
-/// admission_tunnel.rs `forward`): 17 ticks of 63 ms, 32,768 B per direction, each forwarded
-/// datagram charged its sealed size plus IPv4/UDP's 28 B. Mirrored only.
+/// The carrier's allowance, as the core spends it (adapter relay.rs `Bytes::spend_shared`,
+/// admission_tunnel.rs `forward`): 17 ticks of 63 ms, 374,850 B for everything one helper
+/// carries, both directions together (Ruling 1346: 350,000 B/s up and down, headers included),
+/// each forwarded datagram charged its sealed size plus IPv4/UDP's 28 B. Mirrored only; the core
+/// pin with the limit (8d4cc0a or later) is needed. Names and numbers as Eden's `TunnelBudget`.
 pub(crate) const TICK_MS: u64 = 63;
 pub(crate) const TICKS: usize = 17;
-pub(crate) const WINDOW: usize = 32 * 1024;
+pub(crate) const WINDOW: usize = 374_850;
 pub(crate) const IP_UDP: usize = 28;
-/// What game packets may use of the window: three quarters. The last quarter (8,192 B per
-/// 1.071 s) stays for control, pair frames, acknowledgements and resends (Eden's `GameShare`).
-pub(crate) const GAME_SHARE: usize = WINDOW - WINDOW / 4;
-/// A game packet's cost before ENet framed and sealed it: its message, ENet's reliable command
+/// Each ENet end mirrors its own direction only, so it takes half of the helper's one allowance.
+pub(crate) const DIRECTION: usize = WINDOW / 2;
+/// Kept for room control, pair frames, acknowledgements and resends: 8,192 B per 1.071 s, as
+/// before Ruling 1346.
+pub(crate) const CONTROL_SHARE: usize = 8 * 1024;
+/// What game packets may use of this direction: 179,233 B per 1.071 s.
+pub(crate) const GAME_SHARE: usize = DIRECTION - CONTROL_SHARE;
+const _: () = assert!(WINDOW == 350_000 * (TICKS * TICK_MS as usize) / 1_000 && GAME_SHARE == 179_233);
+// The helper spends one allowance for both directions (core 8d4cc0a): both ends at their game share
+// at once, each with its control part, fit in it.
+const _: () = assert!(2 * (GAME_SHARE + CONTROL_SHARE) <= WINDOW);/// A game packet's cost before ENet framed and sealed it: its message, ENet's reliable command
 /// (12 B), the tunnel's inner seal (at most 56 B), EDRA (64 B) and IPv4/UDP (28 B). ENet may put
 /// several into one datagram, so this is an upper estimate (Eden's `CopyOverhead`).
 pub(crate) const COPY_OVERHEAD: usize = 12 + 56 + 64 + IP_UDP;
@@ -153,5 +162,23 @@ mod tests {
         while idle.admit_game(190, 0) {}
         assert!(!idle.admit_game(190, TICK_MS - 1), "the same tick: still pending");
         assert!(idle.admit_game(190, TICK_MS), "the next tick: nothing pending");
+    }
+    /// Ruling 1346: the measured busiest window of a full room (69 game packets of 153 B per
+    /// player in 1.071 s) through a carried seat's tunnel, every copy to or from the others in it:
+    /// for 4 and for 8 players nothing is dropped by the gate, over ten windows, each packet sent
+    /// as its own datagram (sealed: + 12 B ENet, + 120 B tunnel).
+    #[test]
+    fn a_full_room_at_the_measured_peak_loses_nothing_to_the_gate() {
+        for players in [4u64, 8] {
+            let mut budget = TunnelBudget::default();
+            let per_window = (players - 1) * 69;
+            let window_ms = TICKS as u64 * TICK_MS;
+            for at in 0..per_window * 10 {
+                let now = at * window_ms / per_window;
+                assert!(budget.admit_game(153, now), "{players} players: packet {at} dropped at {now} ms");
+                budget.sent(153 + 12 + 120, now);
+            }
+            assert_eq!(budget.counts.dropped, 0);
+        }
     }
 }

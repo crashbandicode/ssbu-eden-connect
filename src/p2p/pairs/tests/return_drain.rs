@@ -74,8 +74,11 @@ fn check_healthy_return(guest_carrier: bool) {
     // The next report round is due no sooner than the core's report interval.
     room.now += 2_000;
     room.pass();
-    if guest_carrier { pump(&mut room); }
+    // The round's reports before the relay pump: with the members' tick (`pump`, R34) the
+    // members' own relay turns seal reports of their own, and the core takes one report per
+    // member per report interval.
     healed_round(&mut room, guest_carrier);
+    if guest_carrier { pump(&mut room); }
     room.announce();
     assert_eq!(room.coordinator().pool().allocation_serial(slot), None, "the slot is free after the drain");
     let (b, d) = (room.members[B].id, room.members[D].id);

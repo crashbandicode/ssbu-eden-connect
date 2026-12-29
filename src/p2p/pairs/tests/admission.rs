@@ -408,12 +408,13 @@ fn a_carried_joiner_plays_30_seconds_with_two_members_and_the_creator() {
 /// R1332 5 found SSC's answer to the tunnel's limits under the rig's `smash` load: nothing lost,
 /// but every room packet through B's tunnel waited in its reliable queue, which grew by about 36
 /// a second each way (13 s behind at 31 s), and room control waited behind it (Ruling 1333 C).
-/// The same 30 s, run as the product runs (`play_pass`), with the rig's one-to-one messages (4 a
+/// Since Ruling 1346 (350,000 B/s per helper and direction) the load is above that limit
+/// (`OVER_LIMIT`), so the gate still has to drop. The same 30 s, run as the product runs (`play_pass`), with the rig's one-to-one messages (4 a
 /// second per ordered pair) beside the broadcasts, and a consent change of D's at 10 s and back
 /// at 12 s, so control goes down to B while the tunnel is loaded. Required: B keeps its seat;
 /// nothing waits in the tunnel at the end; control crosses on the pass it was sent; the direct
 /// pair is whole; every room packet that did not arrive was dropped by its sending end, none is
-/// late; and B–D takes its member route through C no later than in the same room without the
+/// late; and B–D takes its member route through C (room-route step) no later than one pass after the same room without the
 /// tunnel (when its 10 s introduction ends unproved: fallback, one-to-one data, collection and
 /// grant in one pass, as Eden's guest pair at +14.6 s; HANDOFF-core-032-slots).
 #[test]
@@ -421,45 +422,73 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     let (room, sent, granted) = carried_room_overload();
     let counts = missing(&room, &sent);
     let tunnel = room.tunnel();
-    let report = format!("missing of 1,800 B>C B>D B>creator C>B D>B creator>B = {counts:?}; queued up/down = {:?}; dropped up/down = {:?}; refused = {:?}; crossed = {:?}; peak = {:?}; longest control wait up/down ms = {:?}; ended = {:?}; B-D granted via C at ms = {granted:?}",
-        tunnel.queued(), tunnel.dropped, tunnel.refused, tunnel.carried, tunnel.peak, tunnel.control_wait_ms, tunnel.ended);
+    let report = format!("missing B>C B>D B>creator C>B D>B creator>B = {counts:?}; queued up/down = {:?}; dropped up/down = {:?}; refused = {:?}; crossed = {:?}; peak = {:?}; longest control wait up/down ms = {:?}; waited passes up/down = {:?}; ended = {:?}; B-D granted via C at ms = {granted:?}",
+        tunnel.queued(), tunnel.dropped, tunnel.refused, tunnel.carried, tunnel.peak, tunnel.control_wait_ms, tunnel.waited, tunnel.ended);
     assert!(tunnel.ended.is_none(), "B's seat ended: {report}");
     assert_eq!(tunnel.queued(), [0, 0], "nothing may wait in the tunnel: {report}");
+    // Ruling 1346 (core 8d4cc0a): one allowance for both directions; both ends at their game share
+    // at once leave the helper nothing to hold back.
+    assert_eq!(tunnel.waited, [0, 0], "the helper's allowance held something back: {report}");
     assert!(tunnel.control_wait_ms.iter().all(|ms| *ms <= 50), "control waited behind the game: {report}");
     assert_eq!((counts[0], counts[3]), (0, 0), "the direct pair lost copies: {report}");
-    // Nothing is late (the tunnel is empty after the last second); every copy the sending ends
-    // dropped is one that did not arrive.
-    assert!(tunnel.dropped[0] as usize <= counts[1] + counts[2] && tunnel.dropped[1] as usize <= counts[4] + counts[5], "{report}");
-    let (_, _, untunneled) = carried_room_load(false, &mut |_, _| ());
-    assert!(granted.is_some() && granted <= untunneled, "B-D's member route through C came later than without the tunnel ({untunneled:?}): {report}");
+    // Nothing is late (the tunnel is empty after the last second, above); every copy that did not
+    // arrive through the tunnel is one its sending end dropped, each direction (the creator's
+    // one-to-one room packets, also dropped, are no broadcast copy and are not counted).
+    let up = dropped_copies(&tunnel.dropped_packets[0], &sent, &[B]);
+    let down = dropped_copies(&tunnel.dropped_packets[1], &sent, &[D, CREATOR]);
+    assert_eq!([counts[1] + counts[2], counts[4] + counts[5]], [up, down], "a copy was lost or late, not dropped: {report}");
+    assert!(down > 0, "over the limit the gate dropped nothing: {report}");
+    let (_, _, untunneled) = carried_room_load(false, OVER_LIMIT, &mut |_| (), &mut |_, _| ());
+    // Ruling 1342 1: B-D's route now comes from the room-route step only (before, the consent pass
+    // took it at 12.3 s). That step reads the members' reports, and a report from B crosses the
+    // tunnel on the pass it was sent or the next one (the control bound above): one pass of 50 ms.
+    assert!(granted.is_some() && untunneled.is_some_and(|at| granted <= Some(at + 50)), "B-D's member route through C came later than one pass after the untunneled room's ({untunneled:?}): {report}");
 }
 
 /// Every broadcast sent, with its sender.
 type Sent = Vec<(usize, Vec<u8>)>;
 
+/// How many of the room packets `dropped` are copies of a broadcast in `sent` from one of `senders`.
+fn dropped_copies(dropped: &[Vec<u8>], sent: &[(usize, Vec<u8>)], senders: &[usize]) -> usize {
+    let sent: std::collections::HashSet<(SocketAddrV4, Vec<u8>)> = sent.iter().filter(|(from, _)| senders.contains(from))
+        .filter_map(|(_, wire)| Route::read(wire).map(|(route, body)| (route.from, body.to_vec()))).collect();
+    dropped.iter().filter(|packet| Route::read(packet).is_some_and(|(route, body)| sent.contains(&(route.from, body.to_vec())))).count()
+}
+
 /// The overload case: the room of the 30 s case with B's room connection held to the tunnel's
 /// limits, the rig's load both ways, the product's pass. The room, every broadcast sent, and when
 /// (ms after the load began) the creator granted B–D a route through C.
-fn carried_room_overload() -> (Room, Sent, Option<u64>) { carried_room_load(true, &mut |_, _| ()) }
+fn carried_room_overload() -> (Room, Sent, Option<u64>) { carried_room_load(true, OVER_LIMIT, &mut |_| (), &mut |_, _| ()) }
 
 /// The overload case's room and load; with `tunneled` B's room connection crosses the tunnel's limits.
 /// `watch` sees the room after every pass, with the ms since the load began.
-fn carried_room_load(tunneled: bool, watch: &mut dyn FnMut(&Room, u64)) -> (Room, Sent, Option<u64>) {
+/// The rig's `smash` load: 3 broadcasts of 190 B per 50 ms from each player.
+const RIG: (u32, usize) = (3, 190);
+/// Above Ruling 1346's limit: 5 broadcasts of 900 B per 50 ms from each player. B's two copies
+/// through its tunnel are about 230,000 B per window each way, over an end's game share (179,233 B)
+/// and, both ways together, over the helper's one allowance (374,850 B). Five a pass stay within
+/// what one member's pass takes (`HELD`, 32), and 900 B with the room header stays within a pair's
+/// stream payload (`STREAM_PAYLOAD_MAX`, 1,016 B), so broadcasts are split into copies as in play:
+/// at 1,000 B they went to the host whole and C's copy for B crossed B's tunnel.
+const OVER_LIMIT: (u32, usize) = (5, 900);
+
+fn carried_room_load(tunneled: bool, (per_step, size): (u32, usize), setup: &mut dyn FnMut(&mut Room), watch: &mut dyn FnMut(&mut Room, u64)) -> (Room, Sent, Option<u64>) {
     let all = (1 << B) | (1 << C) | (1 << D);
     let mut room = Room::secure_tunneled_apart(3, &[(B, D)], all, all, 1 << B);
     room.settle();
     for at in [B, C, D] { room.members[at].pairs.relay_consent(true); }
     if tunneled { room.tunnel_member(B); }
+    setup(&mut room);
     let (start, senders) = (room.now, [B, C, D, CREATOR]);
     let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
     let (mut sent, mut granted) = (Vec::new(), None);
     for step in 0..600u32 {
         room.now += 50;
         if step == 200 || step == 240 { room.members[D].pairs.relay_consent(step == 240); }
-        for (&from, copy) in senders.iter().flat_map(|from| (0..3u32).map(move |copy| (from, copy))) {
+        for (&from, copy) in senders.iter().flat_map(|from| (0..per_step).map(move |copy| (from, copy))) {
             let mut payload = vec![0xa5, from as u8];
-            payload.extend_from_slice(&(step * 3 + copy).to_be_bytes());
-            payload.resize(190, 0x5a);
+            payload.extend_from_slice(&(step * per_step + copy).to_be_bytes());
+            payload.resize(size, 0x5a);
             let wire = if from == CREATOR { room.host_broadcast(&payload) } else { room.broadcast(from, &payload) };
             if from == CREATOR { room.host_send(&wire); } else { room.stream(from, &wire); }
             sent.push((from, wire));
@@ -477,7 +506,8 @@ fn carried_room_load(tunneled: bool, watch: &mut dyn FnMut(&Room, u64)) -> (Room
             }
         }
         room.play_pass();
-        watch(&room, room.now - start);
+        let since = room.now - start;
+        watch(&mut room, since);
         if granted.is_none() && room.coordinator().granted().any(|g| g.endpoints.contains(&b) && g.endpoints.contains(&d) && g.relay == Some(c)) {
             granted = Some(room.now - start);
         }
@@ -532,4 +562,119 @@ fn arrived(room: &Room, at: usize, sent: &[u8]) -> usize {
 fn host_arrived(room: &Room, sent: &[u8]) -> usize {
     let (route, body) = Route::read(sent).unwrap();
     room.host_got.iter().filter(|wire| Route::read(wire).is_some_and(|(r, b)| r.from == route.from && b == body)).count()
+}
+
+/// Ruling 1343 (R1342 point 2): C, the only way for B–D, does not install the grant the room
+/// step gives it (as a carrier whose places are taken). It releases that grant at once, in the
+/// same pass, so no grant stays with C past it; and the creator does not give C that pair again
+/// before the pool has taken a newer route report from C.
+#[test]
+fn a_relay_that_does_not_install_a_grant_frees_the_pairs_slot_at_once() {
+    let mut passes = Vec::new();
+    carried_room_load(true, RIG, &mut |room| {
+        room.members[C].pairs.participant.as_deref_mut().expect("C's participant").declines = true;
+    }, &mut |room, _| passes.push(refusal_pass(room)));
+    assert_refusals(&passes);
+}
+
+/// One pass of a refusal case: grants the coordinator made so far, refusals it noted so far,
+/// route reports it took from C so far, and whether a grant for B–D is with C now.
+pub(super) fn refusal_pass(room: &Room) -> (u32, u32, u32, bool) {
+    let (b, c, d) = (room.members[B].id, room.members[C].id, room.members[D].id);
+    let coordinator = room.coordinator();
+    let with_c = coordinator.granted().any(|grant| grant.endpoints.contains(&b) && grant.endpoints.contains(&d)
+        && (grant.relay == Some(c) || grant.relay.is_none() && grant.candidates.contains(&Some(c))));
+    (coordinator.routes().grants, coordinator.routes().refusals, coordinator.reported_by(&c), with_c)
+}
+
+/// C refused at least once; no grant stayed with C for more than two passes; and every grant
+/// after a refusal came only once the pool had taken a newer report from C.
+pub(super) fn assert_refusals(passes: &[(u32, u32, u32, bool)]) {
+    assert!(passes.last().is_some_and(|last| last.1 >= 1), "C refused no grant: {:?}", passes.last());
+    let longest = passes.split(|pass| !pass.3).map(<[_]>::len).max().unwrap_or(0);
+    assert!(longest <= 2, "a grant stayed with C for {longest} passes");
+    let mut refused_at = None;
+    for at in 1..passes.len() {
+        let (grants, refusals, reported, _) = passes[at];
+        if grants > passes[at - 1].0 {
+            if let Some(reported_then) = refused_at { assert!(reported > reported_then, "pass {at}: C asked again before a newer report ({reported} after {reported_then})"); }
+        }
+        if refusals > passes[at - 1].1 { refused_at = Some(reported); }
+    }
+}
+/// Ruling 1344 (core 6c50557): a pair with a seat that joined through a carrier never gets the
+/// creator as its latency detour, on SSC's worker selector. The carrier and the guest reach each
+/// other slowly (62 ms) and the creator fast (15 ms each): unmarked (the pool's own selector),
+/// these rows take the creator as the detour; with the guest marked carried, never.
+#[test]
+fn a_carried_seats_pair_never_gets_the_creator_as_its_detour() {
+    use crate::p2p::participant::allocate::{RouteSelector, WorkerRoutes};
+    use eden_mainline_adapter::secure::{admission_fixture::carried_join, relay::{AllocationPool, RelayLegSample, RelayRouteEvidence, ROUTE_REPORT_V2_BYTES}};
+    let mut chosen = [None, None];
+    for (case, marked) in [false, true].into_iter().enumerate() {
+        let mut join = carried_join();
+        let roster = join.roster();
+        let worker_now = join.joined_at + 1;
+        let index = |id: [u8; 16]| roster.members().binary_search(&id).unwrap();
+        let (chair, carrier, guest) = (index(roster.coordinator()), index(join.carrier_control.grant().member), index(join.guest_control.grant().member));
+        let grant = join.guest_at_creator.grant();
+        let mut pool = AllocationPool::new(roster, grant.room, grant.coordinator_generation, 4).unwrap();
+        let mut evidence = RelayRouteEvidence { roster_generation: roster.generation(), capable: 0b111, ..Default::default() };
+        evidence.proved[chair] = (1 << carrier) | (1 << guest);
+        evidence.proved[carrier] = (1 << chair) | (1 << guest);
+        evidence.proved[guest] = (1 << chair) | (1 << carrier);
+        let leg = |ms: u16| RelayLegSample { srtt_ms: ms, ..Default::default() };
+        for round in 0..8u64 {
+            let now = 6 * 60 * 60 * 1_000 + round * 2_000;
+            let mut chair_legs = [RelayLegSample::default(); 8];
+            (chair_legs[carrier], chair_legs[guest]) = (leg(15), leg(15));
+            // The creator's own row, as `chair_legs` gives it (its spare at the core's 16 KiB).
+            assert!(pool.observe_local_route_report(chair_legs, 16 * 1024, 0, now, now), "round {round}: the creator's row");
+            for (member, at_creator, own) in [
+                (&mut join.carrier_control, &mut join.carrier_at_creator, carrier),
+                (&mut join.guest_control, &mut join.guest_at_creator, guest),
+            ] {
+                let mut legs = [RelayLegSample::default(); 8];
+                legs[chair] = leg(15);
+                legs[if own == carrier { guest } else { carrier }] = leg(62);
+                let mut report = [0; ROUTE_REPORT_V2_BYTES];
+                let len = member.seal_route_report_v2(pool.consent(), legs, 2_048, 0, now, now, &mut report).expect("a report sealed");
+                assert!(pool.accept_route_report_v2(at_creator, &report[..len], now), "round {round}: a member's report taken");
+            }
+            let decision = if marked {
+                WorkerRoutes { worker: &mut join.creator, worker_now }.step(&mut pool, &evidence, now)
+            } else {
+                pool.relay_route_step(&evidence, now)
+            };
+            if let Some(decision) = decision { chosen[case] = chosen[case].or(Some(decision.relay == roster.coordinator())); }
+            if marked { assert!(decision.is_none_or(|decision| decision.relay != roster.coordinator()), "round {round}: the creator as a carried seat's detour"); }
+        }
+    }
+    assert_eq!(chosen[0], Some(true), "unmarked, the same rows take the creator (the case is real)");
+}
+/// Ruling 1343, the core reader's note 1: a refusal is sealed once per grant. When the room
+/// connection does not take it (every member's control sends fail from the moment B–D is
+/// stranded until half a second after the first grant), the sealed release waits in C's own
+/// queue and goes on a later pass, unchanged: the grant is held while the sends fail and freed
+/// once they pass again.
+#[test]
+fn a_refusal_the_connection_did_not_take_goes_on_a_later_pass() {
+    let (mut held, mut off_at) = (Vec::new(), None);
+    carried_room_load(true, RIG, &mut |room| {
+        room.members[C].pairs.participant.as_deref_mut().expect("C's participant").declines = true;
+    }, &mut |room, ms| {
+        let at = |member: usize| room.members[0].pairs.roster.unwrap().members().binary_search(&room.members[member].id).unwrap();
+        let (b, d) = (at(B), at(D));
+        let stranded = room.coordinator().routes().evidence.stranded[b] & (1 << d) != 0;
+        let (grants, refusals, _, with_c) = refusal_pass(room);
+        if stranded && off_at.is_none() && grants == 0 { room.deaf = true; }
+        if room.deaf && grants > 0 && off_at.is_none() { off_at = Some(ms + 500); }
+        if off_at.is_some_and(|until| ms >= until) { room.deaf = false; }
+        held.push((ms, with_c, room.deaf, refusals));
+    });
+    let until = off_at.expect("a grant was made while the sends failed");
+    assert!(held.iter().any(|(ms, with_c, deaf, _)| *deaf && *with_c && *ms < until), "the grant was not held while the refusal could not be sent");
+    let freed = held.iter().find(|(ms, with_c, ..)| *ms >= until && !*with_c).map(|(ms, ..)| *ms);
+    assert!(freed.is_some_and(|ms| ms <= until + 100), "the kept refusal did not free the slot after the sends passed again (from {until} ms): {freed:?}");
+    assert!(held.last().is_some_and(|last| last.3 >= 1));
 }

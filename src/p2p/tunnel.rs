@@ -254,7 +254,7 @@ mod tests {
         let now = join.joined_at + 1;
         for _ in 0..20 { assert_eq!(guest.send(now, &[0x12; ADMISSION_DATAGRAM_MAX], &mut |_, _| true), ADMISSION_DATAGRAM_MAX); }
         let room = GAME_SHARE.saturating_sub(20 * (ADMISSION_DATAGRAM_MAX + IP_UDP)) / (200 + COPY_OVERHEAD);
-        let admitted = (0..100).take_while(|_| window.admit(200, now)).count();
+        let admitted = (0..2_000).take_while(|_| window.admit(200, now)).count();
         assert!(admitted <= room, "{admitted} admitted, at most {room} fit beside what was written");
         assert_eq!((guest.counts().game_admitted, guest.counts().game_dropped), (admitted as u32, 1));
     }
