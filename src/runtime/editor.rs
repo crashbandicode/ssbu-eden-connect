@@ -525,7 +525,7 @@ impl Editor {
         match routed {
             // The private visit owns this editor through terminal cleanup.
             Route::Owned => return,
-            Route::PandoHelperNote => { self.publish("Pando uses the PC helper"); return; }
+            Route::PandoSignInNote => { self.publish(crate::relay::quickplay::pando::text::STATUS_SIGN_IN); return; }
             Route::Editor => {}
         }
         match action {

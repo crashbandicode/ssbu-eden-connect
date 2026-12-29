@@ -103,8 +103,9 @@ impl FormRequests {
 /// Where the editor sends a request it took from the queue (after the stale-generation check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
-    /// Pando's Email and Password rows: "Pando uses the PC helper". No keyboard opens.
-    PandoHelperNote,
+    /// Pando's Email and Password rows: "Pando: Choose Sign in" (Pando signs in with a phone).
+    /// No keyboard opens.
+    PandoSignInNote,
     /// A private visit owns the editor through its terminal cleanup: dropped.
     Owned,
     /// The editor's own handling.
@@ -124,7 +125,7 @@ pub(crate) fn route(action: u8, pando_page: bool, private_owner: bool) -> Route 
     if private_owner && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
         return Route::Owned;
     }
-    if pando_page && (action == Action::Email as u8 || action == Action::AccountPassword as u8) { return Route::PandoHelperNote; }
+    if pando_page && (action == Action::Email as u8 || action == Action::AccountPassword as u8) { return Route::PandoSignInNote; }
     Route::Editor
 }
 
@@ -149,14 +150,14 @@ mod tests {
         Some(route)
     }
 
-    /// Pando's Email and Password rows show the helper note and open no keyboard, so they must
+    /// Pando's Email and Password rows show the sign-in note and open no keyboard, so they must
     /// not keep the queue: each press is taken and the page's input is free again.
     #[test]
     fn pandos_email_and_password_rows_show_the_note_and_free_the_page_every_time() {
         assert!(account_action(4) == Action::Email && account_action(5) == Action::AccountPassword);
         let q = FormRequests::new();
         for row in [4, 5, 4, 5, 4, 5] {
-            assert_eq!(press(&q, 7, row, true, false), Some(Route::PandoHelperNote), "row {row}");
+            assert_eq!(press(&q, 7, row, true, false), Some(Route::PandoSignInNote), "row {row}");
             assert!(!q.keyboard_owns_input(0));
         }
         // While Pando's visit owns the editor both are dropped, and the page stays free too.

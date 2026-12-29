@@ -80,54 +80,174 @@ impl<'a> Session<'a> {
     }
 }
 
-/// How long one sign-in attempt waits for the PC helper's import.
-pub(crate) const IMPORT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-/// The first field of the helper's import (`tools/pando_sign_in.py`).
-const IMPORT_FORMAT: &[u8] = b"pando1";
+/// Pando's public desktop OAuth client id, registered for a loopback redirect (PROTOCOL.md
+/// "Authorize", AUTH-LIVE-TEST.md "oauth client").
+pub(crate) const CLIENT_ID: &str = "oe_q7Lm2Vx9Tc4R";
+/// The device name the exchange gives the seat, form-encoded ("Smash Switch Connect").
+const DEVICE_NAME_FORM: &str = "Smash+Switch+Connect";
+const FORM_TYPE: &str = "application/x-www-form-urlencoded";
+/// One sign-in attempt's time limit: the same as OpenSmash's (`login::Login::begin`).
+pub(crate) const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Random bytes one phone sign-in takes: 48 for the PKCE verifier, 24 for the state.
+pub(crate) const SIGN_IN_RANDOM: usize = 72;
+/// The longest authorization code taken (Pando's are 43 characters).
+const CODE_LIMIT: usize = 512;
 
-/// One sign-in attempt on this seat: the PC helper signs in in the operator's browser (PKCE,
-/// state check, loopback callback; all on the PC) and hands over `pando1:<code>:<bearer>`
-/// through the LAN page or the emulator's handoff folder. `code` is this attempt's own random
-/// code, shown to the operator (LAN address) or written for the helper (emulator file), so an
-/// import made for another seat or attempt is not taken. One import is taken, within
-/// `IMPORT_LIMIT`. The seat's device id goes to the helper with the code (emulator file, or the
-/// LAN page) and is saved with the session it was used for.
-pub(crate) struct Import {
-    code: [u8; 8],
-    device: [u8; 32],
+/// base64url without padding of exactly `N` characters' worth of input.
+fn base64url<const N: usize>(input: &[u8]) -> [u8; N] {
+    let mut text = Scratch::new(N);
+    envelope::base64url(&mut text, input);
+    let mut out = [0; N];
+    out.copy_from_slice(text.bytes());
+    out
+}
+
+/// The PKCE S256 challenge of `verifier`: base64url(SHA-256(verifier)).
+pub(crate) fn challenge(verifier: &[u8]) -> [u8; 43] {
+    let mut digest = super::store::digest(verifier);
+    let out = base64url(&digest);
+    super::wipe(&mut digest);
+    out
+}
+
+/// An authorization code as SSC takes it: bounded, URL-unreserved characters only, so it is
+/// form-encoded as it stands.
+fn code_text(value: &[u8]) -> bool {
+    (1..=CODE_LIMIT).contains(&value.len())
+        && value.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// What one pasted return address said.
+pub(crate) enum Returned {
+    /// The authorization code to exchange.
+    Code(Scratch),
+    /// Pando answered with an error (for example `access_denied`): the attempt ends.
+    Denied,
+}
+
+/// One phone sign-in on this seat, as Pando's own desktop sign-in does it (PKCE S256, state,
+/// a loopback redirect on a dynamic port), except that nothing listens on the loopback: the
+/// player pastes the address the phone lands on into the console's LAN page. One answer is
+/// taken, within `SIGN_IN_LIMIT`. Verifier and state are wiped when the attempt is dropped.
+pub(crate) struct SignIn {
+    verifier: [u8; 64],
+    state: [u8; 32],
+    port: u16,
     deadline: std::time::Instant,
     taken: bool,
 }
 
-impl Import {
-    pub(crate) fn new(code: [u8; 8], device: [u8; 32], now: std::time::Instant) -> Self {
-        Self { code, device, deadline: now + IMPORT_LIMIT, taken: false }
-    }
-
-    pub(crate) fn code(&self) -> &[u8; 8] { &self.code }
-
-    pub(crate) fn device(&self) -> &[u8; 32] { &self.device }
-
-    pub(crate) fn deadline(&self) -> std::time::Instant { self.deadline }
-
-    /// Takes the import and returns the session value to save. A wrong code or a malformed
-    /// import leaves the attempt open; once one import was taken, or after the deadline,
-    /// nothing more is taken.
-    pub(crate) fn take(&mut self, import: &[u8], now: std::time::Instant) -> io::Result<Scratch> {
-        if self.taken { return Err(io::ErrorKind::AlreadyExists.into()); }
-        if now >= self.deadline { return Err(io::ErrorKind::TimedOut.into()); }
-        let mut fields = import.splitn(3, |b| *b == b':');
-        let (Some(IMPORT_FORMAT), Some(code), Some(bearer_value)) = (fields.next(), fields.next(), fields.next())
-            else { return Err(invalid()) };
-        if !super::same_target(code, &self.code) || !bearer(bearer_value) { return Err(invalid()); }
-        let value = Session { origin: ORIGIN.as_bytes(), device: &self.device, bearer: bearer_value }.encode()?;
-        self.taken = true;
-        Ok(value)
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        super::wipe(&mut self.verifier);
+        super::wipe(&mut self.state);
     }
 }
 
-impl Drop for Import {
-    fn drop(&mut self) { super::wipe(&mut self.code); }
+impl SignIn {
+    /// A new attempt from fresh random bytes, which are wiped. `port` is the redirect's
+    /// dynamic port (49152..=65535).
+    pub(crate) fn new(random: &mut [u8; SIGN_IN_RANDOM], port: u16, now: std::time::Instant) -> io::Result<Self> {
+        let sign_in = (port >= 49152).then(|| Self {
+            verifier: base64url(&random[..48]),
+            state: base64url(&random[48..]),
+            port,
+            deadline: now + SIGN_IN_LIMIT,
+            taken: false,
+        });
+        super::wipe(random);
+        sign_in.ok_or_else(invalid)
+    }
+
+    pub(crate) fn deadline(&self) -> std::time::Instant { self.deadline }
+
+    /// The redirect's port; the console's LAN page uses the same one.
+    pub(crate) fn port(&self) -> u16 { self.port }
+
+    fn redirect_uri(&self) -> String { format!("http://127.0.0.1:{}/callback", self.port) }
+
+    /// The `redirect_uri` value, percent-encoded for a query or a form.
+    fn redirect_encoded(&self) -> String { format!("http%3A%2F%2F127.0.0.1%3A{}%2Fcallback", self.port) }
+
+    /// Pando's connect page for this attempt: the page's **Sign in** link.
+    pub(crate) fn link(&self) -> Scratch {
+        let redirect = self.redirect_encoded();
+        Scratch::concat(&[
+            b"https://", ORIGIN.as_bytes(), b"/connect?client_id=", CLIENT_ID.as_bytes(),
+            b"&redirect_uri=", redirect.as_bytes(),
+            b"&state=", &self.state,
+            b"&code_challenge=", &challenge(&self.verifier),
+            b"&code_challenge_method=S256",
+        ])
+    }
+
+    /// Checks one pasted return address: exactly this attempt's scheme, host, port and path,
+    /// no fragment, the state (constant time), and either one bounded `code` or one `error`.
+    /// Each of these keys at most once; other parameters are ignored (RFC 6749 4.1.2). A wrong
+    /// paste is `InvalidData` and leaves the attempt open; once an answer was taken, or after
+    /// the deadline, nothing more is taken.
+    pub(crate) fn take(&mut self, pasted: &[u8], now: std::time::Instant) -> io::Result<Returned> {
+        if self.taken { return Err(io::ErrorKind::AlreadyExists.into()); }
+        if now >= self.deadline { return Err(io::ErrorKind::TimedOut.into()); }
+        let raw = pasted.trim_ascii();
+        if raw.len() > super::HEAD_LIMIT || raw.contains(&b'#') || raw.contains(&0) { return Err(invalid()); }
+        let pos = raw.iter().position(|b| *b == b'?').ok_or_else(invalid)?;
+        if raw[..pos] != *self.redirect_uri().as_bytes() { return Err(invalid()); }
+        let (mut state, mut code, mut error) = (None, None, None);
+        for pair in raw[pos + 1..].split(|b| *b == b'&') {
+            let (key, value) = match pair.iter().position(|b| *b == b'=') {
+                Some(i) => (&pair[..i], &pair[i + 1..]),
+                None => (pair, &b""[..]),
+            };
+            let slot = match key {
+                b"state" => &mut state,
+                b"code" => &mut code,
+                b"error" => &mut error,
+                _ => continue,
+            };
+            if slot.replace(value).is_some() { return Err(invalid()); }
+        }
+        if !state.is_some_and(|s| super::same_target(s, &self.state)) { return Err(invalid()); }
+        let answer = match (code, error) {
+            (Some(code), None) if code_text(code) => Returned::Code(Scratch::concat(&[code])),
+            (None, Some(error)) if !error.is_empty() => Returned::Denied,
+            _ => return Err(invalid()),
+        };
+        self.taken = true;
+        Ok(answer)
+    }
+
+    /// `POST /api/oauth/token`: the code exchange, form-encoded, with the seat's device id.
+    pub(crate) fn token_request(&self, code: &Scratch, device: &[u8; 32]) -> io::Result<Scratch> {
+        if !code_text(code.bytes()) || !device_id(device) { return Err(invalid()); }
+        let redirect = self.redirect_encoded();
+        let body = Scratch::concat(&[
+            b"grant_type=authorization_code&code=", code.bytes(),
+            b"&client_id=", CLIENT_ID.as_bytes(),
+            b"&redirect_uri=", redirect.as_bytes(),
+            b"&code_verifier=", &self.verifier,
+            b"&device_id=", device,
+            b"&device_name=", DEVICE_NAME_FORM.as_bytes(),
+        ]);
+        super::request_with_body(ORIGIN, "/api/oauth/token", Some((FORM_TYPE, body.bytes())), None, Some(USER_AGENT))
+    }
+}
+
+/// The answer to the code exchange: only a 200 JSON answer with a usable `access_token` and a
+/// nonzero `account.pid` gives the bearer. No answer is `NotConnected` (Pando unreachable),
+/// unless the visit ended (`Interrupted`); anything else is `InvalidData`.
+pub(crate) fn token_answer(response: &io::Result<super::Response>) -> io::Result<Scratch> {
+    let r = response.as_ref().map_err(|e| io::Error::from(match e.kind() {
+        io::ErrorKind::Interrupted => io::ErrorKind::Interrupted,
+        _ => io::ErrorKind::NotConnected,
+    }))?;
+    if r.status != 200 || !r.json_content { return Err(invalid()); }
+    let body = r.body.bytes();
+    let token = super::json::string(super::json::field(body, "access_token")?.ok_or_else(invalid)?.as_bytes())?;
+    let account = super::json::field(body, "account")?.ok_or_else(invalid)?;
+    let pid = super::json::field(account.as_bytes(), "pid")?.ok_or_else(invalid)?;
+    if !matches!(pid.parse::<u64>(), Ok(n) if n != 0) || !bearer(token.bytes()) { return Err(invalid()); }
+    Ok(token)
 }
 
 /// SSBU's title id, as `POST /api/game-token` wants it: 16 lowercase hex characters.

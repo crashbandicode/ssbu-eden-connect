@@ -26,7 +26,7 @@ pub(crate) struct Random {
     pub did: [u8; 16],
 }
 
-fn base64url(out: &mut Scratch, input: &[u8]) {
+pub(super) fn base64url(out: &mut Scratch, input: &[u8]) {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     for chunk in input.chunks(3) {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));

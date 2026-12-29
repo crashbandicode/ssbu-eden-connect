@@ -13,7 +13,7 @@ use std::{
 /// Which provider's session a store holds: its key label and what a valid value is.
 pub(crate) trait Kind {
     const LABEL: &'static [u8];
-    /// A Pando import starts a new sign-in. OpenSmash refreshes continue the same sign-in.
+    /// A saved Pando session starts a new sign-in. OpenSmash refreshes continue the same sign-in.
     const NEW_GENERATION_ON_SAVE: bool = false;
     /// The service word that starts this store's log lines.
     const NAME: &'static str;

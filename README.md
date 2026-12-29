@@ -90,14 +90,14 @@ Pando is an online service next to Nintendo and OpenSmash. It has Quickplay and 
 **In Eden, turn off Airplane Mode first** (it is on by default). While it is on, Pando and OpenSmash Online cannot connect.
 PC: **Emulation → Configure... → Network → Enable Airplane Mode**. Android: **Settings → Advanced settings → Applets → Airplane Mode**.
 
-**Sign in once, from a PC**
+**Sign in once, with your phone**
 
-1. In the SSC menu, open **Account**. Go back and open it again to switch between the OpenSmash and Pando pages.
-2. On the Pando page choose **Sign in**.
-3. On the PC, run the helper (Python 3, nothing to install):
-   - Switch: `python3 tools/pando_sign_in.py http://<the address the Switch shows>`
-   - Eden: `python3 tools/pando_sign_in.py --eden <Eden's sdmc folder>`
-4. Sign in on the page your browser opens. The console keeps the sign-in until you choose **Sign out**.
+1. In the SSC menu, open **Account**, go back and open it again for the Pando page. Choose **Sign in**.
+2. Scan the QR code with a phone on the same Wi-Fi. Tap **Sign in**, sign in to Pando and tap **Allow**.
+3. The phone then opens an address that starts with `http://127.0.0.1`. It does not load. That is expected: copy the whole address.
+4. Go back to the first page, paste it and tap **Send to Switch**. SSC shows **Pando: Signed in** and keeps it until you choose **Sign out**.
+
+In Eden it works the same way. The phone must reach the computer: leave any Eden multiplayer room first, and let Eden through the computer's firewall. If Eden runs on your phone, do these steps on a second phone or tablet.
 
 Until you are signed in, **L3** shows **No Pando account** and moves on.
 
@@ -118,7 +118,7 @@ Until you are signed in, **L3** shows **No Pando account** and moves on.
 <details>
 <summary>How the Pando sign-in is kept</summary>
 
-The helper waits at most five minutes, checks that the answer belongs to this sign-in, and hands only the account's access bearer to that one seat; the seat takes it once. Cookies stay in the browser. The bearer is saved sealed, like the OpenSmash session, in `smash-switch-connect/pando/session.bin`. Use trusted Wi-Fi for the Switch address.
+The copied address holds a one-time sign-in code: do not share it, and use trusted Wi-Fi. The console takes one address that belongs to this sign-in and exchanges the code with Pando itself; a sign-in not finished in ten minutes ends. Only the account's access token is kept, sealed like the OpenSmash session, in `smash-switch-connect/pando/session.bin`. Your password and the phone's cookies never reach the console.
 
 </details>
 
