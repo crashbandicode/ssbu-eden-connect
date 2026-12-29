@@ -75,6 +75,8 @@ pub(super) struct Tunnel {
     pub(super) dropped: [u32; 2],
     /// Passes that ended with something still waiting for the helper's allowance, per direction.
     pub(super) waited: [u32; 2],
+    /// The room packets the sending end dropped, per direction, as they were.
+    pub(super) dropped_packets: [Vec<Vec<u8>>; 2],
     /// Ruling 1333 C: each sending end's mirror of its direction of the window, as the product
     /// keeps it (the guest's `GuestTunnel`, the creator's carried seat in `Carried`).
     windows: [TunnelBudget; 2],
@@ -85,7 +87,7 @@ impl Tunnel {
         Box::new(Self {
             member, releasing: false, queues: Default::default(), crossed: Default::default(),
             budgets: [Budget::default(), Budget::default()], refused: [0; 2], carried: [0; 2], control_wait_ms: [0; 2], ended: None,
-            peak: [0; 2], room_crossed: [0; 2], dropped: [0; 2], waited: [0; 2], windows: Default::default(),
+            peak: [0; 2], room_crossed: [0; 2], dropped: [0; 2], waited: [0; 2], dropped_packets: Default::default(), windows: Default::default(),
         })
     }
 
@@ -100,6 +102,7 @@ impl Tunnel {
         // window has game room for it (client.rs `game_admits`, server.rs `route`).
         if room && !self.windows[direction].admit_game(len, now) {
             self.dropped[direction] += 1;
+            if let Item::Wire(_, Wire::Room(packet)) | Item::Got(packet) = &item { self.dropped_packets[direction].push(packet.clone()); }
             return;
         }
         let budget = &self.budgets[direction];

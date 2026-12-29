@@ -430,14 +430,14 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     // at once leave the helper nothing to hold back.
     assert_eq!(tunnel.waited, [0, 0], "the helper's allowance held something back: {report}");
     assert!(tunnel.control_wait_ms.iter().all(|ms| *ms <= 50), "control waited behind the game: {report}");
-    // B>C is direct and whole. C>B is not asserted here: from the B–D grant on, C also forwards B–D,
-    // and at this load above the limit (five 1,000 B a pass each way) C loses its own copies to B
-    // beside that forwarding on core 6c50557 (32,768 B per forwarder window). A finding for the pin
-    // with Ruling 1346's limit; the tunnel's part is what this case holds.
-    assert_eq!(counts[0], 0, "the direct pair lost copies: {report}");
-    // Nothing is late (the tunnel is empty after the last second, above); over the limit the gate
-    // drops (down: the others' copies and the creator's one-to-one room packets for B).
-    assert!(tunnel.dropped[1] > 0, "over the limit the gate dropped nothing: {report}");
+    assert_eq!((counts[0], counts[3]), (0, 0), "the direct pair lost copies: {report}");
+    // Nothing is late (the tunnel is empty after the last second, above); every copy that did not
+    // arrive through the tunnel is one its sending end dropped, each direction (the creator's
+    // one-to-one room packets, also dropped, are no broadcast copy and are not counted).
+    let up = dropped_copies(&tunnel.dropped_packets[0], &sent, &[B]);
+    let down = dropped_copies(&tunnel.dropped_packets[1], &sent, &[D, CREATOR]);
+    assert_eq!([counts[1] + counts[2], counts[4] + counts[5]], [up, down], "a copy was lost or late, not dropped: {report}");
+    assert!(down > 0, "over the limit the gate dropped nothing: {report}");
     let (_, _, untunneled) = carried_room_load(false, OVER_LIMIT, &mut |_| (), &mut |_, _| ());
     // Ruling 1342 1: B-D's route now comes from the room-route step only (before, the consent pass
     // took it at 12.3 s). That step reads the members' reports, and a report from B crosses the
@@ -447,6 +447,13 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
 
 /// Every broadcast sent, with its sender.
 type Sent = Vec<(usize, Vec<u8>)>;
+
+/// How many of the room packets `dropped` are copies of a broadcast in `sent` from one of `senders`.
+fn dropped_copies(dropped: &[Vec<u8>], sent: &[(usize, Vec<u8>)], senders: &[usize]) -> usize {
+    let sent: std::collections::HashSet<(SocketAddrV4, Vec<u8>)> = sent.iter().filter(|(from, _)| senders.contains(from))
+        .filter_map(|(_, wire)| Route::read(wire).map(|(route, body)| (route.from, body.to_vec()))).collect();
+    dropped.iter().filter(|packet| Route::read(packet).is_some_and(|(route, body)| sent.contains(&(route.from, body.to_vec())))).count()
+}
 
 /// The overload case: the room of the 30 s case with B's room connection held to the tunnel's
 /// limits, the rig's load both ways, the product's pass. The room, every broadcast sent, and when
