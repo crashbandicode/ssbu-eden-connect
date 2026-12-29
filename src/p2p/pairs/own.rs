@@ -47,6 +47,10 @@ impl Own {
 }
 
 impl Hub {
+    /// R1263 C2: the oldest note of the creator's own route over a member.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn take_route_note(&mut self) -> Option<participant::RouteNote> { self.participant.as_deref_mut()?.take_note() }
+
     /// The creator's identity in the roster, once drawn.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn creator_id(&self) -> Option<Id> { self.creator }
@@ -360,7 +364,7 @@ impl Hub {
             }
             let failed = handing_over || party.carrier(slot).is_some_and(|carrier| carrier.room_route_failed(now));
             if let Some((far, _)) = party.carrier(slot).filter(|_| failed).and_then(|carrier| carrier.route()) {
-                relay_lost(party, slot, links.iter_mut().find(|link| link.member == far), send);
+                relay_lost(party, slot, links.iter_mut().find(|link| link.member == far), if handing_over { "hand_over" } else { "failed" }, send);
             }
             if let Some(far) = party.withdrawn(slot).and_then(|carrier| carrier.member()) {
                 // Kept for the next pass when every notice place is taken.

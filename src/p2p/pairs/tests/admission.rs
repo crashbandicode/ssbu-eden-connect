@@ -111,3 +111,20 @@ fn an_optional_control_without_room_costs_no_seat_and_no_sequence() {
     assert_eq!(room.members[B].pairs.roster.map(|roster| roster.generation()), Some(room.generation));
     assert!(room.retired.is_empty() && room.ended.is_empty());
 }
+
+/// R1263 C2: a route over a member leaves one note when it starts (carried by a member or by
+/// the creator) and one when it ends, with its reason; words only, never an address.
+#[test]
+fn a_route_over_a_member_notes_its_start_and_its_end() {
+    use crate::p2p::participant::RouteNote;
+    let mut room = super::relay_stream::room_detour(true);
+    assert_eq!(room.members[B].pairs.take_route_note(), Some(RouteNote::Installed("member")));
+    assert_eq!(room.members[B].pairs.take_route_note(), None);
+    // A roster change ends the route (step S7): one note with its reason.
+    let pairs = &mut room.members[B].pairs;
+    let roster = pairs.roster.unwrap();
+    drop_routes(pairs.participant.as_deref_mut().unwrap(), &mut pairs.links, Some(&roster), &mut |_, _| true);
+    assert_eq!(room.members[B].pairs.take_route_note(), Some(RouteNote::Ended("roster")));
+    let mut room = super::relay_stream::room_detour(false);
+    assert_eq!(room.members[B].pairs.take_route_note(), Some(RouteNote::Installed("creator")));
+}

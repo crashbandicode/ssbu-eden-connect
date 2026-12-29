@@ -208,6 +208,15 @@ impl Gate {
     }
 }
 
+/// R1263 C2: one event-log line for a route over a member: how it started or why it ended.
+/// A word only: no address and no identity.
+fn route_line(note: crate::p2p::participant::RouteNote) {
+    match note {
+        crate::p2p::participant::RouteNote::Installed(via) => event(&format!("p2p route installed via={via}")),
+        crate::p2p::participant::RouteNote::Ended(why) => event(&format!("p2p route ended why={why}")),
+    }
+}
+
 /// A guest's links to the other guests, with the room socket their own datagrams go out on.
 struct GuestLinks {
     pairs: Pairs,
@@ -295,6 +304,8 @@ impl GuestLinks {
         }
         // Relay grants let go (step S7): one count-only line per change. The core's release
         // window bounds how often this member sends one.
+        // R1263 C2: each route over a member that started or ended, with its reason.
+        while let Some(note) = self.pairs.take_route_note() { route_line(note); }
         let released = self.pairs.released();
         if released != self.released {
             self.released = released;
@@ -1090,6 +1101,7 @@ impl Attempt {
 
     /// The creator links' turn and recovery, after the room's own turn.
     pub(super) fn own_turn(&mut self, server: &mut crate::server::Server<super::Udp>) {
+        while let Some(note) = self.hub.take_route_note() { route_line(note); }
         let Some(creator) = self.hub.creator_id() else { return };
         let (socket, visit, now) = (self.socket.clone(), self.visit, now_ms());
         let mut send = |path: LinkPath<'_>, frame: &[u8]| OwnTo::of(path).is_some_and(|to| Self::own_send(server, &socket, visit, &creator, to, frame));

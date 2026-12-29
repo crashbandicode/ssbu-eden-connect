@@ -2426,7 +2426,9 @@ fn ends<'l>(links: &'l mut [Link], far: &Id, relay: &Id) -> Option<(&'l mut Link
 /// The route in `slot` is gone (leg lost, path no longer valid): its carrier drops it, and
 /// what the pair sent through it and has no acknowledgement for goes through the host
 /// now, as it was sealed. The member's watermark drops what already arrived.
-fn relay_lost(party: &mut Participant, slot: usize, pair: Option<&mut Link>, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+fn relay_lost(party: &mut Participant, slot: usize, pair: Option<&mut Link>, why: &'static str, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+    // R1263 C2: one event-log line per route that ends, with `why`.
+    if slot != STANDBY && party.carrier(slot).is_some() { party.note(participant::RouteNote::Ended(why)); }
     let ack = party.carrier(slot).and_then(|carrier| {
         let ack = carrier.take_ack();
         carrier.withdraw();
@@ -2474,11 +2476,12 @@ fn released_route(party: &mut Participant, slot: usize, pair: Option<&mut Link>,
     let link = match pair {
         Some(link) if !link.on_host() => link,
         pair => {
-            relay_lost(party, slot, pair, send);
+            relay_lost(party, slot, pair, "released", send);
             if let Some(carrier) = party.withdrawn(slot) { carrier.invalidate(); }
             return;
         }
     };
+    if party.carrier(slot).is_some() { party.note(participant::RouteNote::Ended("released")); }
     let Some(carrier) = party.carrier(slot) else { return };
     if carrier.waiting.take().is_some() { link.session.relay_lost(); }
     let ack = carrier.take_ack();
@@ -2501,7 +2504,7 @@ fn drop_routes(party: &mut Participant, links: &mut [Link], kept: Option<&Roster
                 promoted == Some(roster.generation()) && [far, relay].iter().all(|member| roster.members().contains(member))
             });
             if carries_on { continue; }
-            relay_lost(party, slot, links.iter_mut().find(|link| link.member == far), send);
+            relay_lost(party, slot, links.iter_mut().find(|link| link.member == far), if kept.is_some() { "roster" } else { "consent" }, send);
         }
         if let Some(carrier) = party.withdrawn(slot) {
             // A room grant outlives a consent change (above): its release is still owed.
@@ -2521,7 +2524,7 @@ fn relay_flush(party: &mut Participant, slot: usize, roster: &Roster, (pair, leg
     while let Some((sequence, inner)) = pair.session.next_relay() {
         let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
         let Some((to, wire)) = carrier.queue(ends, FrameClass::Data, inner) else {
-            relay_lost(party, slot, Some(pair), send);
+            relay_lost(party, slot, Some(pair), "lost", send);
             return false;
         };
         if !leg.permits(to, false) || !send(Path::Via(to), wire) {
@@ -3192,6 +3195,7 @@ impl Pairs {
                         for link in &mut self.links {
                             if link.chair_drain.is_none() && link.chair_stream.as_deref_mut().is_some_and(|chair| chair.begin_return_drain(notice)) {
                                 link.chair_drain = Some(notice.deadline_ms());
+                                party.note(participant::RouteNote::Ended("returned"));
                             }
                         }
                         if let Some(slot) = party.begin_return_drain(notice) {
@@ -3214,6 +3218,7 @@ impl Pairs {
                         for link in &mut self.links {
                             if link.chair_stream.as_deref().is_some_and(|chair| chair.grant_nonce() == key.nonce()) {
                                 link.chair_stream = None;
+                                party.note(participant::RouteNote::Ended("released"));
                             }
                         }
                         if party.release_forwarding(key) { party.released = party.released.saturating_add(1); }
@@ -3236,6 +3241,7 @@ impl Pairs {
                         if room_routing {
                             if let Some(chair) = link.session.open_chair_grant(&mut self.control, party.consent(), frame) {
                                 (link.chair_stream, link.chair_drain) = (Some(chair), None);
+                                party.note(participant::RouteNote::Installed("creator"));
                                 granted = true;
                                 break;
                             }
@@ -4431,12 +4437,12 @@ impl Pairs {
         let carrier = party.carrier(slot)?;
         if carrier.room_route_failed(now) {
             let pair = &mut links[index];
-            relay_lost(party, slot, Some(pair), send);
+            relay_lost(party, slot, Some(pair), "failed", send);
             return if pair.session.next_relay().is_none() { None } else { Some(false) };
         }
         let (far, relay) = carrier.route()?;
         let Some((pair, leg)) = ends(links, &far, &relay) else {
-            relay_lost(party, slot, links.get_mut(index), send);
+            relay_lost(party, slot, links.get_mut(index), "lost", send);
             return None;
         };
         if pair.session.stage_relay_data(wire).is_none() {
@@ -4462,7 +4468,7 @@ impl Pairs {
                     .and_then(|carrier| carrier.route()).map(|(far, _)| far);
                 if let Some(far) = far {
                     let pair = self.links.iter_mut().find(|link| link.member == far);
-                    relay_lost(party, slot, pair, send);
+                    relay_lost(party, slot, pair, "failed", send);
                 }
                 // Ruling 1250 Goal B: a drained route ends at its deadline. Nothing it held is
                 // owed: the return already gave its data and acknowledgement back.
@@ -4493,6 +4499,8 @@ impl Pairs {
                     if outbox.is_empty() {
                         if let Some(n) = chair.seal_release(control, now, &mut frame[..]) {
                             if !send(Path::Host, &frame[..n]) { outbox.push_back(frame[..n].into()); }
+                            let why = if chair.stalled(now) { "stalled" } else { "direct_lost" };
+                            if let Some(party) = party.as_deref_mut() { party.note(participant::RouteNote::Ended(why)); }
                             link.chair_stream = None;
                         }
                     }
@@ -4658,9 +4666,9 @@ impl Pairs {
         let Some((far, relay)) = party.carrier(slot).and_then(|carrier| carrier.route()) else { return };
         let Some((pair, leg)) = ends(links, &far, &relay) else {
             let pair = links.iter_mut().find(|link| link.member == far);
-            return relay_lost(party, slot, pair, send);
+            return relay_lost(party, slot, pair, "left", send);
         };
-        if leg.session.relay_leg().is_none() { return relay_lost(party, slot, Some(pair), send); }
+        if leg.session.relay_leg().is_none() { return relay_lost(party, slot, Some(pair), "leg", send); }
         let Some(carrier) = party.carrier(slot) else { return };
         // Ruling 1250 Goal B: a route that drains only receives.
         if carrier.draining() { return; }
@@ -4813,6 +4821,10 @@ impl Pairs {
 
     /// Relay grants this guest let go so far (step S7): released by it, or told released.
     pub(crate) fn released(&self) -> u32 { self.participant.as_deref().map_or(0, |party| party.released) }
+
+    /// R1263 C2: the oldest note of a route over a member that started or ended.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn take_route_note(&mut self) -> Option<participant::RouteNote> { self.participant.as_deref_mut()?.take_note() }
 
     /// Set the in-room forwarding offer. Off withdraws the offer and ends forwarding.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]

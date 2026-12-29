@@ -118,11 +118,20 @@ pub(crate) struct Participant {
     /// Grants this member let go by a release (step S7): one it sent, or one the coordinator
     /// told it that named a grant it held. For the count-only `p2p via released=N` line.
     pub(crate) released: u32,
+    /// R1263 C2: routes over a member that started or ended since the log last took them.
+    notes: [Option<RouteNote>; NOTES],
 }
+
+/// R1263 C2: one route over a member started (`Installed`: carried by a member or by the
+/// creator) or ended (`Ended`: why). A word only: no address, no identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteNote { Installed(&'static str), Ended(&'static str) }
+
+const NOTES: usize = 4;
 
 impl Default for Participant {
     fn default() -> Self {
-        Self { carriers: std::array::from_fn(|_| None), consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None, released: 0 }
+        Self { carriers: std::array::from_fn(|_| None), consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None, released: 0, notes: [None; NOTES] }
     }
 }
 
@@ -146,6 +155,22 @@ pub(crate) const RETURN: &[u8; 6] = &member_header(MemberKind::RelayReturn);
 
 impl Participant {
     pub(crate) fn new() -> Box<Self> { Box::default() }
+
+    /// R1263 C2: keep a route note for the log. A full ring keeps its four; the count lines
+    /// (`p2p via released`) still show every change.
+    pub(crate) fn note(&mut self, note: RouteNote) {
+        match self.notes.iter_mut().find(|place| place.is_none()) {
+            Some(place) => *place = Some(note),
+            None => (),
+        }
+    }
+
+    /// The oldest route note, for one log line.
+    pub(crate) fn take_note(&mut self) -> Option<RouteNote> {
+        let note = self.notes[0].take()?;
+        self.notes.rotate_left(1);
+        Some(note)
+    }
 
     /// The member's own relay setting (steps S2/S3 call this from the setting, on the worker).
     /// On builds the forwarder the first time; Off clears its grants and queue at once.
@@ -232,7 +257,9 @@ impl Participant {
         let consent = self.consent;
         let Some(slot) = self.grant_slot(member, control.room_routing()) else { return false };
         let carrier = self.carriers[slot].get_or_insert_with(Box::default);
-        carrier.grant(member, (pair, control), consent, material, now, entropy)
+        let granted = carrier.grant(member, (pair, control), consent, material, now, entropy);
+        if granted { self.note(RouteNote::Installed("member")); }
+        granted
     }
 
     pub(crate) fn grant_slot(&self, member: &Id, room_routing: bool) -> Option<usize> {
@@ -305,6 +332,7 @@ impl Participant {
         let carried = self.forward.as_deref_mut().is_some_and(|forward| forward.begin_return_drain(notice));
         let slot = current_slots().find(|&slot| self.carriers[slot].as_deref_mut().is_some_and(|carrier| carrier.begin_return_drain(notice)));
         self.released = self.released.saturating_add(u32::from(carried) + u32::from(slot.is_some()));
+        if slot.is_some() { self.note(RouteNote::Ended("returned")); }
         slot
     }
 
@@ -313,6 +341,7 @@ impl Participant {
     pub(crate) fn own_grant(&mut self, member: &Id, path: relay::EndpointPath) -> bool {
         let Some(slot) = self.grant_slot(member, true) else { return false };
         self.carriers[slot] = Some(Box::new(ParticipantCarrier::own(member, path)));
+        self.note(RouteNote::Installed("member"));
         true
     }
 
@@ -321,6 +350,7 @@ impl Participant {
     pub(crate) fn own_return(&mut self, receipt: &relay::ReleaseReceipt) -> Option<usize> {
         let slot = current_slots().find(|&slot| self.carriers[slot].as_deref_mut().is_some_and(|carrier| carrier.begin_own_return_drain(receipt)));
         self.released = self.released.saturating_add(u32::from(slot.is_some()));
+        if slot.is_some() { self.note(RouteNote::Ended("returned")); }
         slot
     }
 
