@@ -465,7 +465,7 @@ pub(crate) static NOTICE: NoticeWord = NoticeWord::new();
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum NoticeStep {
     Idle,
-    /// Not a private visit with lent tables, or that visit already got its record.
+    /// Not a private visit with lent tables.
     Left,
     /// The network clock works: the game adds kind 0 itself.
     ClockOk,
@@ -488,7 +488,6 @@ struct PendingNotice {
 #[derive(Default)]
 struct NoticeGate {
     pending: Option<PendingNotice>,
-    done: u64,
 }
 
 fn clock_text(result: u32) -> String {
@@ -515,7 +514,7 @@ impl NoticeGate {
             self.pending = None; // switched away: nothing is written for the old visit
         }
         if notice && self.pending.is_none() {
-            let Some(visit) = visit.filter(|&v| v != self.done) else { return NoticeStep::Left };
+            let Some(visit) = visit else { return NoticeStep::Left };
             let clock = network();
             if clock == 0 {
                 let kind = newest().map_or_else(|| "none".to_string(), |k| k.to_string());
@@ -528,7 +527,6 @@ impl NoticeGate {
         let clock = clock_text(pending.clock);
         match write(pending.user) {
             Ok(Some(kind)) => {
-                self.done = pending.visit;
                 line(&format!("history notice=-993 newest_kind={kind} network_clock={clock} action=kind0_added"));
                 NoticeStep::Added
             }
@@ -545,6 +543,48 @@ impl NoticeGate {
                 NoticeStep::Failed
             }
         }
+    }
+}
+
+/// RAM only, for this run of the game. Per private service and account scope: the history
+/// block a visit ended with after SSC added a kind-0 record for a failing network clock (or
+/// after a visit that started from such a block). The next visit of the same service and
+/// account starts from it instead of empty. With its data id set, the game does not load the
+/// service's list again, so the notice that record answered does not come back. A game
+/// restart forgets it. Nothing here is logged.
+pub(crate) struct HistoryKeep {
+    slots: Mutex<Vec<Kept>>,
+}
+
+struct Kept {
+    service: u64,
+    scope: [u8; 32],
+    block: Box<[u8; live::HISTORY_SIZE]>,
+}
+
+/// More services than any card has rows for; the oldest goes first.
+const KEEP_SLOTS: usize = 16;
+
+impl HistoryKeep {
+    pub(crate) const fn new() -> Self {
+        Self { slots: Mutex::new(Vec::new()) }
+    }
+
+    fn find(&self, service: u64, scope: &[u8; 32]) -> Option<Box<[u8; live::HISTORY_SIZE]>> {
+        if true {
+            // red: the behaviour comes in the next commit
+            let _ = (&service, &scope); return None; }
+        let slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.iter().find(|k| k.service == service && k.scope == *scope).map(|k| k.block.clone())
+    }
+
+    fn keep(&self, service: u64, scope: [u8; 32], block: Box<[u8; live::HISTORY_SIZE]>) {
+        let mut slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.retain(|k| !(k.service == service && k.scope == scope));
+        if slots.len() >= KEEP_SLOTS {
+            slots.remove(0);
+        }
+        slots.push(Kept { service, scope, block });
     }
 }
 
@@ -637,16 +677,16 @@ mod tests {
     }
 
     #[test]
-    fn a_second_notice_in_the_same_visit_adds_nothing() {
+    fn a_second_notice_in_the_same_visit_is_answered_by_the_record_not_by_a_flag() {
         let mut gate = NoticeGate::default();
         assert_eq!(pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(Some(6))).0, NoticeStep::Added);
-        let (step, calls, _) = pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(Some(6)));
-        assert_eq!(step, NoticeStep::Left);
-        assert_eq!(calls, [0, 0, 0]);
-        // A later visit is a new one.
-        assert_eq!(pass(&mut gate, true, Some(OTHER_VISIT), CLOCK_MISMATCH, Ok(Some(6))).0, NoticeStep::Added);
+        // The newest record is now kind 0: the write finds nothing to answer.
+        let (step, calls, _) = pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(None));
+        assert_eq!(step, NoticeStep::Superseded);
+        assert_eq!(calls, [1, 1, 1]);
+        // A new disconnect in the same visit is answered again.
+        assert_eq!(pass(&mut gate, true, Some(PANDO_VISIT), CLOCK_MISMATCH, Ok(Some(6))).0, NoticeStep::Added);
     }
-
     #[test]
     fn the_games_own_append_first_means_no_record() {
         let mut gate = NoticeGate::default();

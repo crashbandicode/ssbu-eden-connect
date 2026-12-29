@@ -95,18 +95,47 @@ impl OrdinaryRatings {
     /// history empty with data id 0, so the login loader (.1704db0) fetches the visited
     /// service's own object. The caller holds the owner idle.
     unsafe fn lend(&mut self, key: u64, owner: usize) -> io::Result<()> {
+        unsafe { self.lend_from(key, owner, None) }
+    }
+
+    /// `lend`, but the visit's history starts from `kept`: the block this service and account
+    /// ended its last visit with in this run (see `HistoryKeep`). With its data id set, the
+    /// game does not load the list again.
+    unsafe fn lend_from(
+        &mut self,
+        key: u64,
+        owner: usize,
+        kept: Option<&[u8; HISTORY_SIZE]>,
+    ) -> io::Result<()> {
         let (table, history) = unsafe { owner_blocks(owner) }?;
         self.take(key, owner, table)?;
         self.history.copy_from_slice(history);
-        history.fill(0);
+        match kept {
+            Some(kept) => history.copy_from_slice(kept),
+            None => history.fill(0),
+        }
         Ok(())
     }
 
     /// Return the home blocks the visit `key` borrowed. The visit's records and id are dropped:
     /// they belong to the visited service, which keeps its own copy.
     unsafe fn return_lent(&mut self, key: u64, owner: usize) -> io::Result<()> {
+        unsafe { self.return_keeping(key, owner, None) }
+    }
+
+    /// `return_lent`, first copying the visit's block into `keep` when one is given.
+    unsafe fn return_keeping(
+        &mut self,
+        key: u64,
+        owner: usize,
+        keep: Option<&mut [u8; HISTORY_SIZE]>,
+    ) -> io::Result<()> {
         let (table, history) = unsafe { owner_blocks(owner) }?;
+        let visit_block = *history;
         self.give_back(key, owner, table)?;
+        if let Some(keep) = keep {
+            keep.copy_from_slice(&visit_block);
+        }
         history.copy_from_slice(&self.history);
         self.history.fill(0);
         Ok(())
@@ -119,7 +148,7 @@ const TABLE_AT: usize = 0xc0;
 /// +0x1370. Filled by the load callback .16ff350, appended and uploaded by .1705170 (callback
 /// .16ffe60 stores a new id), read by login state .1682300 for the disconnect notice.
 const HISTORY_AT: usize = 0xd30;
-const HISTORY_SIZE: usize = 0x1378 - HISTORY_AT;
+pub(super) const HISTORY_SIZE: usize = 0x1378 - HISTORY_AT;
 
 /// The native busy word: the id of the job the owner started last. The history loader stores it
 /// at .1705114 (.1704eec stores 0: the job could not start) and the append at .1705b94, each
@@ -449,6 +478,7 @@ mod game {
             base: usize,
             key: u64,
             observed_birth: usize,
+            kept: Option<&[u8; HISTORY_SIZE]>,
         ) -> io::Result<usize> {
             unsafe {
                 with_idle_owner(base, observed_birth, |owner, ctx, epoch| {
@@ -456,21 +486,26 @@ mod game {
                         // A still-connected previous DataStore client has not retired.
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
-                    self.lend(key, owner)?;
+                    self.lend_from(key, owner, kept)?;
                     self.take_reply(ctx, epoch);
                     Ok(owner)
                 })
             }
         }
 
-        pub(in super::super) unsafe fn retire(&mut self, base: usize, key: u64) -> io::Result<()> {
+        pub(in super::super) unsafe fn retire(
+            &mut self,
+            base: usize,
+            key: u64,
+            keep: Option<&mut [u8; HISTORY_SIZE]>,
+        ) -> io::Result<()> {
             unsafe {
                 with_idle_owner(base, self.owner, |owner, ctx, epoch| {
                     let disposition = reply_return(self.context, ctx, self.incarnation, epoch)?;
                     if ctx != 0 && load(ctx, 0) != 0 {
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
-                    self.return_lent(key, owner)?;
+                    self.return_keeping(key, owner, keep)?;
                     self.return_reply(ctx, disposition);
                     Ok(())
                 })
@@ -783,6 +818,123 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         assert_eq!(busy.history(), before);
+    }
+
+    /// The game and SSC around one Online entry, with the network clock failing:
+    /// login state 14 loads the service's list when the data id is 0 (.1704db0 / .16ff350),
+    /// raises the notice when the newest record is kind 5 or 6 (.16823c0), the game's own
+    /// kind-0 append fails (.17051cc), and SSC's worker adds the record. Returns the notice.
+    fn online_entry(home: &mut Owner, server: &[(u64, u8)], id: u64) -> bool {
+        if home.newest().2 == 0 {
+            home.load(server, id);
+        }
+        let notice = matches!(home.newest().1, 5 | 6) && home.newest().0 != 0;
+        if notice {
+            assert!(unsafe { add_clean_record(home.address(), Some(5_000)) }.unwrap().is_some());
+        }
+        notice
+    }
+
+    /// One private visit as SSC lends it: from the kept block of this service, if any; kept
+    /// again at the return when it started from one or SSC added a record in it.
+    fn visit(
+        home: &mut Owner,
+        keep: &super::super::HistoryKeep,
+        service: u64,
+        entries: usize,
+        server: &[(u64, u8)],
+        id: u64,
+    ) -> usize {
+        const SCOPE: [u8; 32] = [4; 32];
+        let owner = home.address();
+        let mut saved = OrdinaryRatings::new();
+        let kept = keep.find(service, &SCOPE);
+        unsafe { saved.lend_from(9, owner, kept.as_deref()) }.unwrap();
+        let mut notices = 0;
+        let mut added = false;
+        for _ in 0..entries {
+            if online_entry(home, server, id) {
+                notices += 1;
+                added = true;
+            }
+        }
+        let mut block = Box::new([0u8; HISTORY_SIZE]);
+        let keep_it = kept.is_some() || added;
+        unsafe { saved.return_keeping(9, owner, keep_it.then_some(&mut *block)) }.unwrap();
+        if keep_it {
+            keep.keep(service, SCOPE, block);
+        }
+        notices
+    }
+
+    const PANDO: u64 = 2;
+    const OPENSMASH: u64 = 4;
+
+    #[test]
+    fn out_and_in_three_times_on_one_service_shows_one_notice() {
+        let keep = super::super::HistoryKeep::new();
+        let mut home = Owner::new();
+        let pando = [(1100, 6), (900, 0)];
+        // Back to Main and in again inside one visit, then three separate visits.
+        assert_eq!(visit(&mut home, &keep, PANDO, 3, &pando, PANDO_ID), 1);
+        for _ in 0..3 {
+            assert_eq!(visit(&mut home, &keep, PANDO, 1, &pando, PANDO_ID), 0);
+        }
+    }
+
+    #[test]
+    fn a_switch_to_another_private_service_and_back_shows_no_second_notice() {
+        let keep = super::super::HistoryKeep::new();
+        let mut home = Owner::new();
+        let pando = [(1100, 6), (900, 0)];
+        let opensmash = [(700, 0)];
+        let mut notices = 0;
+        for _ in 0..3 {
+            notices += visit(&mut home, &keep, PANDO, 1, &pando, PANDO_ID);
+            notices += visit(&mut home, &keep, OPENSMASH, 1, &opensmash, OPENSMASH_ID);
+        }
+        assert_eq!(notices, 1);
+        // OpenSmash never saw Pando's records: nothing of OpenSmash was kept at all.
+        assert!(keep.find(OPENSMASH, &[4; 32]).is_none());
+    }
+
+    #[test]
+    fn a_new_disconnect_after_that_shows_one_more_notice() {
+        let keep = super::super::HistoryKeep::new();
+        let mut home = Owner::new();
+        let pando = [(1100, 6), (900, 0)];
+        assert_eq!(visit(&mut home, &keep, PANDO, 1, &pando, PANDO_ID), 1);
+        // A new disconnect record lands in Pando's block (other time), then the entries go on.
+        let owner = home.address();
+        let mut saved = OrdinaryRatings::new();
+        let kept = keep.find(PANDO, &[4; 32]).unwrap();
+        unsafe { saved.lend_from(9, owner, Some(&kept)) }.unwrap();
+        let mut block = *kept;
+        block.copy_within(..99 * 16, 16);
+        block[..16].fill(0);
+        block[..8].copy_from_slice(&6_000u64.to_le_bytes());
+        block[8] = 6;
+        home.bytes()[RECORDS..RECORDS + HISTORY_SIZE].copy_from_slice(&block);
+        let mut notices = 0;
+        for _ in 0..3 {
+            notices += usize::from(online_entry(&mut home, &pando, PANDO_ID));
+        }
+        assert_eq!(notices, 1);
+        assert_eq!(record(&mut home, 0), (6_001, 0));
+        unsafe { saved.return_lent(9, owner) }.unwrap();
+    }
+
+    #[test]
+    fn nintendo_keeps_its_own_history_through_all_of_it() {
+        let keep = super::super::HistoryKeep::new();
+        let mut home = Owner::new();
+        home.load(&[(500, 6), (400, 0)], NINTENDO_ID);
+        let before = home.history();
+        for _ in 0..2 {
+            visit(&mut home, &keep, PANDO, 2, &[(1100, 6)], PANDO_ID);
+            assert_eq!(home.history(), before);
+        }
+        assert_eq!(home.newest(), (500, 6, NINTENDO_ID));
     }
 
     #[test]
