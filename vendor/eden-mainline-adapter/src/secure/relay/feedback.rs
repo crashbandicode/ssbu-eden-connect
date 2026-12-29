@@ -489,8 +489,8 @@ impl AllocationPool {
         self.observe_local_row(legs, (spare, mean_ack_delay_ms), (sampled_at_ms, now), false)
     }
 
-    /// Use the creator's PAIR samples only for its own endpoint links.
-    /// Its standalone room transport keeps the separate carrier-cost row.
+    /// Record the creator's datagram pair samples separately from the
+    /// room transport, which supplies a fallback cost and spare capacity.
     pub fn observe_creator_pair_report(
         &mut self, legs: [RelayLegSample; MAX_ROOM_MEMBERS],
         mean_ack_delay_ms: u16, sampled_at_ms: u64, now: u64,
@@ -1499,48 +1499,33 @@ mod tests {
 
     #[test]
     fn a_lossy_detour_returns_after_three_loss_reports_and_never_on_one_stale_report() {
-        use super::super::{RelayRouteEvidence, ROUTE_RETURN_DIRECT};
-        for fresh_loss_reports in [false, true] {
+        use super::super::ROUTE_RETURN_DIRECT;
+        for persistent in [false, true] {
             let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
             let slot = pool.allocate_room_scope(ENDPOINTS, CHAIR, &mut entropy).unwrap();
             let serial = pool.allocation_serial(slot).unwrap();
-            let mut evidence = RelayRouteEvidence {
-                roster_generation: 4, capable: 0b0111, ..RelayRouteEvidence::default()
-            };
+            let mut evidence = chair_carrier_evidence();
             evidence.forwarding[1] = 1 << 2;
             evidence.forwarding[2] = 1 << 1;
-            let mut returned = Vec::new();
+
             for round in 0..3 {
                 let now = round * MIN_INTERVAL_MS;
-                if round == 0 || fresh_loss_reports {
-                    let mut chair_legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
-                    chair_legs[1] = RelayLegSample {
-                        srtt_ms: 15, loss_basis_points: 110, ..RelayLegSample::default()
-                    };
-                    chair_legs[2].srtt_ms = 15;
-                    assert!(pool.observe_local_route_report(chair_legs, 2_048, 0, now, now));
+                let loss = if round == 0 || persistent { 5_000 } else { 0 };
+                let pair = [leg(62, 0, loss), leg(62, 0, 0)];
+                let room = carrier_legs([leg(15, 0, 0); 2]);
+                assert!(pool.observe_local_route_report(room, 2_048, 0, now, now));
+                submit_chair_pair_reports(&mut pool, &mut controls, pair, now);
+
+                let decision = pool.relay_route_step(&evidence, now);
+                if round == 2 && persistent {
+                    let decision = decision.expect("three real pair losses must return to direct");
+                    assert_eq!((decision.action, decision.endpoints, decision.relay, decision.serial),
+                               (ROUTE_RETURN_DIRECT, ENDPOINTS, CHAIR, serial));
+                    assert!(pool.allocations[usize::from(slot)].as_ref().unwrap().return_ready_at.is_none(),
+                            "a lossy route cannot be released as a healthy return");
+                } else {
+                    assert_eq!(decision, None, "a single lost probe cannot end a detour");
                 }
-                // The direct path is healthy and reported in every slot.
-                for (reporter, remote) in [(0, 2), (1, 1)] {
-                    let control = &mut controls[reporter];
-                    let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
-                    legs[remote].srtt_ms = 90;
-                    let mut sealed = [0; ROUTE_REPORT_V2_BYTES];
-                    assert_eq!(control.guest.seal_route_report_v2(
-                        pool.consent(), legs, 2_048, 0, now, now, &mut sealed,
-                    ), Some(sealed.len()));
-                    assert!(pool.accept_route_report_v2(&mut control.hub, &sealed, now));
-                }
-                returned.push(pool.relay_route_step(&evidence, now));
-            }
-            assert_eq!(returned[..2], [None, None]);
-            if fresh_loss_reports {
-                let decision = returned[2].unwrap();
-                assert_eq!((decision.action, decision.endpoints, decision.relay, decision.serial),
-                           (ROUTE_RETURN_DIRECT, ENDPOINTS, CHAIR, serial));
-            } else {
-                // One loss report, still valid at 4000 ms, is one sample.
-                assert_eq!(returned[2], None);
             }
         }
     }
@@ -1727,48 +1712,116 @@ mod tests {
             (&mut inner, &mut plain)), Some(0));
     }
 
+    fn leg(srtt_ms: u16, rttvar_ms: u16, loss_basis_points: u16) -> RelayLegSample {
+        RelayLegSample { srtt_ms, rttvar_ms, loss_basis_points }
+    }
+
+    fn carrier_legs(legs: [RelayLegSample; 2]) -> [RelayLegSample; MAX_ROOM_MEMBERS] {
+        let mut row = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+        row[1..3].copy_from_slice(&legs);
+        row
+    }
+
+    fn chair_carrier_evidence() -> super::super::RelayRouteEvidence {
+        super::super::RelayRouteEvidence {
+            roster_generation: 4, capable: 0b0111, ..Default::default()
+        }
+    }
+
+    fn submit_chair_pair_reports(
+        pool: &mut AllocationPool, controls: &mut [Controls], pair: [RelayLegSample; 2], now: u64,
+    ) {
+        // Guest ACK delay contributes to the creator's pair RTT. A slow ACK
+        // is not transit, and the reciprocal guest sample is still used.
+        assert!(pool.observe_creator_pair_report(carrier_legs(pair), 0, now, now));
+        for (reporter, remote) in [(0, 2), (1, 1)] {
+            let control = &mut controls[reporter];
+            let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+            legs[0].srtt_ms = 12;
+            legs[remote].srtt_ms = 110;
+            let mut sealed = [0; ROUTE_REPORT_V2_BYTES];
+            assert_eq!(control.guest.seal_route_report_v2(
+                pool.consent(), legs, 2_048, 50, now, now, &mut sealed,
+            ), Some(sealed.len()));
+            assert!(pool.accept_route_report_v2(&mut control.hub, &sealed, now));
+        }
+    }
+
     #[test]
-    fn chair_detour_ranks_existing_room_links_without_new_proofs() {
-        use super::super::{RelayRouteEvidence, ROUTE_REQUEST_DETOUR};
-        for (chair_loss, both_legs, expected) in [
-            (0, true, true),
-            (50, true, true),
-            (110, true, false),
-            (0, false, false),
-        ] {
+    fn chair_detour_uses_datagram_cost_and_ignores_enet_loss() {
+        // Normalised A–B costs 60 ms. The pair rows make the creator legs
+        // 12 ms each, enough for the existing threshold; the ENet rows do not.
+        for room in [[leg(15, 0, 300); 2], [leg(15, 45, 0); 2]] {
             let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
-            let evidence = RelayRouteEvidence {
-                roster_generation: 4, capable: 0b0111, ..RelayRouteEvidence::default()
-            };
-            for round in 0..3 {
+            let mut evidence = chair_carrier_evidence();
+            for round in 0..6 {
                 let now = round * MIN_INTERVAL_MS;
-                let mut chair_legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
-                chair_legs[1] = RelayLegSample {
-                    srtt_ms: 15, loss_basis_points: chair_loss, ..RelayLegSample::default()
-                };
-                if both_legs {
-                    chair_legs[2].srtt_ms = 15;
-                }
-                assert!(pool.observe_local_route_report(chair_legs, 2_048, 0, now, now));
-                for (reporter, remote) in [(0, 2), (1, 1)] {
-                    let control = &mut controls[reporter];
-                    let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
-                    legs[remote].srtt_ms = 90;
-                    let mut sealed = [0; ROUTE_REPORT_V2_BYTES];
-                    assert_eq!(control.guest.seal_route_report_v2(
-                        pool.consent(), legs, 2_048, 0, now, now, &mut sealed,
-                    ), Some(sealed.len()));
-                    assert!(pool.accept_route_report_v2(&mut control.hub, &sealed, now));
-                }
+                assert!(pool.observe_local_route_report(carrier_legs(room), 2_048, 0, now, now));
+                submit_chair_pair_reports(&mut pool, &mut controls, [leg(62, 0, 0); 2], now);
                 let decision = pool.relay_route_step(&evidence, now);
-                if round == 2 && expected {
-                    let decision = decision.unwrap();
+                if round == 2 {
+                    let decision = decision.expect("fresh low-delay pair legs qualify the creator");
                     assert_eq!((decision.action, decision.endpoints, decision.relay),
-                               (ROUTE_REQUEST_DETOUR, ENDPOINTS, CHAIR));
+                               (super::super::ROUTE_REQUEST_DETOUR, ENDPOINTS, CHAIR));
                     assert!(pool.allocate_room_route(&evidence, decision, now, &mut entropy).is_some());
+                    evidence.forwarding[1] = 1 << 2;
+                    evidence.forwarding[2] = 1 << 1;
                 } else {
                     assert_eq!(decision, None);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn chair_detour_falls_back_to_enet_cost_without_a_pair_sample() {
+        let absent = RelayLegSample::default();
+        for (room, pair, expected) in [
+            ([leg(4, 0, 300); 2], [absent; 2], true),
+            ([leg(4, 40, 0); 2], [absent; 2], false),
+            ([leg(4, 0, 0), absent], [absent; 2], false),
+            ([leg(4, 0, 0); 2], [leg(60, 0, 110), leg(60, 0, 0)], false),
+        ] {
+            let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+            let evidence = chair_carrier_evidence();
+            for round in 0..3 {
+                let now = round * MIN_INTERVAL_MS;
+                assert!(pool.observe_local_route_report(carrier_legs(room), 2_048, 0, now, now));
+                submit_chair_pair_reports(&mut pool, &mut controls, pair, now);
+                let decision = pool.relay_route_step(&evidence, now);
+                if round == 2 && expected {
+                    let decision = decision.expect("a usable legacy room leg is qualified by cost");
+                    assert_eq!((decision.endpoints, decision.relay), (ENDPOINTS, CHAIR));
+                } else {
+                    assert_eq!(decision, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_chair_legs_qualify_only_when_the_oldest_used_row_advances() {
+        let absent = RelayLegSample::default();
+        // A leg loses its pair sample for one slot. A fresh guest report at
+        // that instant cannot advance the stamp of its reused ENet fallback.
+        for missing_in_third_report in [false, true] {
+            let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+            let evidence = chair_carrier_evidence();
+            for round in 0..4 {
+                let now = round * MIN_INTERVAL_MS;
+                if round != 2 {
+                    assert!(pool.observe_local_route_report(
+                        carrier_legs([leg(4, 0, 0); 2]), 2_048, 0, now, now,
+                    ));
+                }
+                let second = if round == 2 && missing_in_third_report { absent } else { leg(62, 0, 0) };
+                submit_chair_pair_reports(&mut pool, &mut controls, [leg(62, 0, 0), second], now);
+                let decision = pool.relay_route_step(&evidence, now);
+                if round == if missing_in_third_report { 3 } else { 2 } {
+                    assert_eq!(decision.unwrap().relay, CHAIR);
+                    break;
+                }
+                assert_eq!(decision, None);
             }
         }
     }
