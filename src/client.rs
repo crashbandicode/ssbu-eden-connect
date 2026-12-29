@@ -275,6 +275,12 @@ impl<S: Socket> Client<S> {
     pub fn by_code_with_report(sock: S, addr: S::Address, nick: &str, prove: Prove, report: Option<Box<[u8]>>) -> Result<Self,&'static str> {
         Self::open(sock, addr, Join::Proof(nick.into(), prove, report))
     }
+    /// 0.3.2 admission: a join whose room connection runs through a carrying member. ENet offers
+    /// the tunnel's datagram size before CONNECT; the creator's other peers keep the stock size.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub fn by_code_tunneled(sock: S, addr: S::Address, nick: &str, prove: Prove, report: Option<Box<[u8]>>) -> Result<Self,&'static str> {
+        Self::open(sock, addr, Join::Proof(nick.into(), prove, report))
+    }
     /// Returns to a room whose creator handed it over to the member at `addr`. `own` is the
     /// room address this guest keeps. The caller gives the client this guest's links, whose
     /// channel is the one to that member, before the first tick.
@@ -777,6 +783,19 @@ impl<S: Socket> Client<S> {
                 (self.from, rusty_enet::PacketReceived::Complete(bytes.len()))
             }))
         }
+    }
+
+    /// 0.3.2 admission: a join through a carrying member offers the tunnel's 1,024 B datagram
+    /// size before CONNECT; an ordinary join keeps ENet's stock size.
+    #[test]
+    fn a_tunneled_join_offers_the_tunnel_size_before_connect() {
+        let link = |port: u16| UdpLink { from: std::net::SocketAddr::from(([127, 0, 0, 1], port)), input: LinkQueue::default(), output: LinkQueue::default() };
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        let prove = || -> Prove { Box::new(|_, _| None) };
+        let tunneled = Client::by_code_tunneled(link(1), addr, "n", prove(), None).unwrap();
+        assert_eq!(usize::from(tunneled.host.mtu()), eden_mainline_adapter::secure::ADMISSION_DATAGRAM_MAX);
+        let direct = Client::by_code_with_report(link(2), addr, "n", prove(), None).unwrap();
+        assert_eq!(direct.host.mtu(), 1_392);
     }
 
     #[test]

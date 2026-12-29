@@ -128,3 +128,11 @@ fn a_route_over_a_member_notes_its_start_and_its_end() {
     let mut room = super::relay_stream::room_detour(false);
     assert_eq!(room.members[B].pairs.take_route_note(), Some(RouteNote::Installed("creator")));
 }
+
+/// 0.3.2: the host gate's single prefix compare also takes the admission datagrams (EDRA 1-5),
+/// and still no room packet or ENet command.
+#[test]
+fn the_gate_prefix_takes_admission_datagrams() {
+    for kind in 1..=5u8 { assert!(pair_prefix(&[b'E', b'D', b'R', b'A', kind, 0, 0, 0]), "EDRA {kind}"); }
+    assert!(!pair_prefix(&[5, 0, 0, 0]) && !pair_prefix(&[0x80, 0, 0x12, 0x34]) && !pair_prefix(b"ED"));
+}
