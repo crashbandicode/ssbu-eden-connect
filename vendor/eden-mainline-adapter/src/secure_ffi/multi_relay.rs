@@ -607,6 +607,11 @@ pub unsafe extern "C" fn eden_room_m3b_relay_proved(path: *const EndpointPath) -
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_room_route_failed(path: *const EndpointPath, now: u64) -> u32 {
+    u32::from(unsafe { path.as_ref() }.is_some_and(|path| path.room_route_failed(now)))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_wrap(
     path: *mut EndpointPath, pair: *const PairSession, leg: *mut PairSession,
     state: *const RelayState, class: u32, input: *const u8, count: usize,

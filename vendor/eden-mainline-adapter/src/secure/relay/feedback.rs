@@ -566,6 +566,7 @@ impl AllocationPool {
         let scope = self.take_allocation(|scope| {
             key.matches(*scope) && (scope.relay == member || scope.endpoints.contains(&member))
         })?;
+        self.bar_released_route(scope, now);
         Some(ReleaseReceipt::new(self, scope, Some(member)))
     }
 }
@@ -792,6 +793,50 @@ mod tests {
 
         // The route is lost: the grant goes and the pair is on the hub again.
         assert!(pool.release(serial));
+        assert_eq!(pool.relay_route_step(&stranded, now + 400), None, "C is barred for this pair");
+        assert_eq!(pool.relay_route_step(&stranded, now + 3_000), None);
+    }
+
+    #[test]
+    fn a_released_room_route_that_never_carried_is_not_granted_again_within_the_bar() {
+        use super::super::RelayRouteEvidence;
+        let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+        let now: u64 = 0;
+        let delay = [0, 12, 47, 18];
+        let path = [[0, 0, 0, 0], [0, 0, 90, 10], [0, 90, 0, 12], [0, 10, 12, 0]];
+        for (index, control) in controls.iter_mut().enumerate() {
+            let own = index + 1;
+            let mut legs = [RelayLegSample::default(); MAX_ROOM_MEMBERS];
+            for (other, &rtt) in path[own].iter().enumerate() {
+                if rtt != 0 { legs[other].srtt_ms = rtt + delay[other]; }
+            }
+            let mut wire = [0; ROUTE_REPORT_V2_BYTES];
+            assert_eq!(control.guest.seal_route_report_v2(
+                pool.consent(), legs, 2_048, delay[own], now, now, &mut wire,
+            ), Some(wire.len()));
+            assert!(pool.accept_route_report_v2(&mut control.hub, &wire, now));
+        }
+        let mut stranded = RelayRouteEvidence {
+            roster_generation: 4, capable: 0b1111, ..RelayRouteEvidence::default()
+        };
+        stranded.stranded[1] = 1 << 2;
+        stranded.stranded[2] = 1 << 1;
+        stranded.proved[1] = 1 << 3;
+        stranded.proved[2] = 1 << 3;
+        stranded.proved[3] = (1 << 1) | (1 << 2);
+        let decision = pool.relay_route_step(&stranded, now).unwrap();
+        assert_eq!(decision.relay, C);
+        let slot = pool.allocate_room_route(&stranded, decision, now, &mut entropy).unwrap();
+        let scope = pool.allocations[usize::from(slot)].as_ref().unwrap().scope;
+
+        // The grant never proves, so the pair is never reported as forwarding.
+        // Its endpoint gives the grant back.
+        let route = endpoint(&pool, scope, A);
+        let mut wire = [0; RELAY_RELEASE_BYTES];
+        let a = &mut controls[0];
+        assert_eq!(route.seal_release(&mut a.guest, now + 200, &mut wire), Some(wire.len()));
+        assert!(pool.accept_release(&mut a.hub, &wire, now + 200).is_some());
+        assert_eq!(pool.allocation_serial(slot), None);
         assert_eq!(pool.relay_route_step(&stranded, now + 400), None, "C is barred for this pair");
         assert_eq!(pool.relay_route_step(&stranded, now + 3_000), None);
     }
@@ -1256,8 +1301,9 @@ mod tests {
         let mut body = [0; GRANT_PAYLOAD];
         let allocation = pool.allocations.iter().flatten().find(|item| item.scope == scope).unwrap();
         scope.material(member, allocation.secret.as_ref().unwrap(), &mut body).unwrap();
-        let Installed::Endpoint(carrier) = Installed::decode(
-            &pool.roster, pool.consent(), ROOM, pool.term, member, &body, None
+        // A room grant opens only for a member that negotiated room routing.
+        let Installed::Endpoint(carrier) = Installed::decode_for(
+            &pool.roster, pool.consent(), (ROOM, pool.term, member), &body, None, scope.room_routing(),
         ).unwrap() else { panic!("wrong grant role") };
         let identity = PairIdentity {
             room: ROOM, pair: [6; 16], coordinator_generation: pool.term,
@@ -1266,6 +1312,50 @@ mod tests {
         EndpointPath::start(carrier, identity, &[4; 32], 0, &mut entropy).unwrap()
     }
 
+
+    #[test]
+    fn a_failed_room_path_can_issue_one_release_and_a_moving_path_stays() {
+        use crate::secure::timing::{ACK_STRIKES, ACK_WAIT_MS};
+
+        for (prove, acknowledge) in [(false, false), (true, false), (true, true)] {
+            let (mut pool, mut peers, _active) = fixture_with_routing(4, true);
+            let slot = pool.allocate_room_scope(ENDPOINTS, C, &mut entropy).unwrap();
+            let scope = pool.allocations[usize::from(slot)].as_ref().unwrap().scope;
+            let mut path = endpoint(&pool, scope, A);
+            let expiry = path.until;
+            assert!(!path.room_route_failed(expiry - 1));
+            if prove {
+                let mut other = endpoint(&pool, scope, B);
+                let probe = path.proof.probe(1).unwrap();
+                let answer = other.proof.receive_carrier(scope.nonce, &probe, 2).unwrap().reply.unwrap();
+                let confirm = path.proof.receive_carrier(scope.nonce, &answer, 3).unwrap().reply.unwrap();
+                let confirmed = other.proof.receive_carrier(scope.nonce, &confirm, 4).unwrap().reply.unwrap();
+                path.proof.receive_carrier(scope.nonce, &confirmed, 5).unwrap();
+                assert!(path.proved() && other.proved());
+                assert!(!path.room_route_failed(expiry));
+
+                // The grant's proof remains live. Only gameplay ACK progress differs.
+                for seq in 1..=u64::from(ACK_STRIKES) {
+                    path.stream.sent(seq, true, false, expiry);
+                    if acknowledge {
+                        path.stream.received(seq, false, seq, Some(expiry));
+                    }
+                }
+            }
+            let at = if prove { expiry + ACK_WAIT_MS * u64::from(ACK_STRIKES) } else { expiry };
+            assert_eq!(path.room_route_failed(at), !acknowledge);
+            if path.room_route_failed(at) {
+                let mut wire = [0; RELAY_RELEASE_BYTES];
+                let a = &mut peers[0];
+                assert_eq!(path.seal_release(&mut a.guest, at, &mut wire), Some(wire.len()));
+                assert!(pool.accept_release(&mut a.hub, &wire, at).is_some());
+                assert!(pool.accept_release(&mut a.hub, &wire, at).is_none());
+                assert_eq!(pool.allocation_serial(slot), None);
+            } else {
+                assert_eq!(pool.allocation_serial(slot), Some(scope.serial));
+            }
+        }
+    }
 
     #[test]
     fn older_pair_proves_only_its_current_standby_attempt_after_a_join() {

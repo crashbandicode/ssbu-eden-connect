@@ -1887,6 +1887,16 @@ impl EndpointPath {
         self.write_stream(pair, leg.endpoint, (&[], probe), now, out)
     }
 
+    /// An automatic room grant that never proved or whose stream stopped
+    /// acknowledging. The caller can release this exact grant.
+    pub fn room_route_failed(&self, now: u64) -> bool {
+        self.is_room_route() && if self.proved() {
+            self.stream.stalled(now)
+        } else {
+            now >= self.until
+        }
+    }
+
     /// Cumulative stream DATA copies declined by the sender's byte allowance.
     pub fn stream_budget_dropped(&self) -> u64 {
         self.stream_budget_dropped

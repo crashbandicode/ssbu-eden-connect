@@ -4432,9 +4432,11 @@ impl Pairs {
         let Some(direct) = links.iter().find(|link| link.member == far).map(|pair| !pair.ended && pair.direct && pair.inbound) else { return false };
         // The same leg check as the route's own turn.
         let leg = links.iter_mut().find(|link| link.member == relay).is_some_and(|leg| leg.session.relay_leg().is_some());
-        let room = party.carrier(slot).is_some_and(|carrier| carrier.room_route());
-        if leg && (!direct || room) { return false; }
-        let Some(n) = party.carrier(slot).and_then(|carrier| carrier.seal_release(control, now, scratch)) else { return false };
+        let Some(carrier) = party.carrier(slot) else { return false };
+        if leg && !carrier.room_route_failed(now) && (!direct || carrier.room_route()) {
+            return false;
+        }
+        let Some(n) = carrier.seal_release(control, now, scratch) else { return false };
         if !send(Path::Host, &scratch[..n]) { outbox.push_back(scratch[..n].into()); }
         released_route(party, slot, links.iter_mut().find(|link| link.member == far), send);
         true

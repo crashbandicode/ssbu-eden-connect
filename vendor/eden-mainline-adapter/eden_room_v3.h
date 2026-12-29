@@ -839,6 +839,8 @@ uint32_t eden_room_m3b_relay_receive_proof(eden_room_m3b_relay_path*, eden_room_
     const eden_room_m3b_relay_state*, eden_dht_endpoint source, const uint8_t*, size_t, uint64_t now,
     uint8_t reply[1144], eden_room_m3b_relay_output*);
 uint32_t eden_room_m3b_relay_proved(const eden_room_m3b_relay_path*);
+/* 1 for a room grant's unproved expiry or stream stall. Read-only. */
+uint32_t eden_room_m3b_relay_room_route_failed(const eden_room_m3b_relay_path*, uint64_t now_ms);
 /* Opened inner bytes still need the named end-to-end pair or control check. */
 uint32_t eden_room_m3b_relay_wrap(eden_room_m3b_relay_path*, const eden_room_m2_pair*,
     eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, uint32_t frame_class, const uint8_t*, size_t,

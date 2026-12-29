@@ -307,6 +307,27 @@ impl AllocationPool {
         decided
     }
 
+    /// A member released its own room route: at that end the route failed
+    /// (it never proved, or its stream stalled). Its member is barred for
+    /// the pair here as well, because a grant that never proved may never
+    /// have been reported as forwarding, and would otherwise be issued
+    /// again as soon as it was released.
+    pub(super) fn bar_released_route(&mut self, scope: super::Scope, now: u64) {
+        if !scope.room_routing() {
+            return;
+        }
+        let members = self.roster.members();
+        let (Ok(left), Ok(right), Ok(relay)) = (
+            members.binary_search(&scope.endpoints[0]), members.binary_search(&scope.endpoints[1]),
+            members.binary_search(&scope.relay),
+        ) else { return; };
+        if left >= right {
+            return;
+        }
+        let state = self.routing.get_or_insert_with(|| Box::new(RoutePolicy::default()));
+        state.pairs[pair_index(left, right)].barred_until[relay] = now.saturating_add(RELAY_BAR_MS);
+    }
+
     fn mutually_reported(&self, left: usize, right: usize, now: u64) -> bool {
         let window = u64::from(QUALIFY_REPORTS) * MIN_INTERVAL_MS;
         self.route_row_within(left, now, window).is_some_and(|(_, row)| row.legs[right].srtt_ms != 0)

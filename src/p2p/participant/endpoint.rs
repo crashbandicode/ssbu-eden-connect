@@ -84,6 +84,10 @@ impl ParticipantCarrier {
 
     pub(crate) fn room_route(&self) -> bool { self.path.as_deref().is_some_and(EndpointPath::is_room_route) }
 
+    pub(crate) fn room_route_failed(&self, now: u64) -> bool {
+        self.path.as_deref().is_some_and(|path| path.room_route_failed(now))
+    }
+
     pub(crate) fn proved(&self) -> bool { self.path.as_deref().is_some_and(EndpointPath::proved) }
 
     /// The route's path once proved and not withdrawn, for a hand-over's leg on it (step S8a).
