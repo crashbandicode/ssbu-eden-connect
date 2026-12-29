@@ -523,3 +523,43 @@ fn a_hand_over_without_standby_permission_grants_none_and_its_cancel_keeps_the_r
     assert!(room.coordinator().pool().standby_serial(0).is_none());
     assert!(through_c(&mut room, b"after the attempt"));
 }
+
+/// Core a94f31b (R34, Ruling 1345): a new relay route carries game data only after each end has
+/// heard the far end on it, and the ends announce themselves from `tick`. B–D granted through C
+/// with relay turns only: no game copy takes the route. One pass of the members' ticks: both
+/// ends then seal their copies through C.
+#[test]
+fn a_new_relay_route_carries_game_data_only_after_one_pass_of_ticks() {
+    let mut room = hub_pair();
+    room.members[C].pairs.relay_consent(true);
+    let (_, taken) = room.relay_turn(C, true);
+    room.deliver(C, taken);
+    evidence(&mut room, true);
+    assert_eq!(room.announce().grants, 3);
+    // Relay turns and C's forwarding only, as before the fix of `pump`: nobody ticks.
+    for _ in 0..8 {
+        for at in [B, D] {
+            let (_, taken) = room.relay_turn(at, true);
+            room.deliver(at, taken);
+        }
+        let (now, mut sent) = (room.now, Vec::new());
+        room.members[C].pairs.forward_transit(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        room.deliver(C, sent);
+        room.now += 1;
+    }
+    let through_c = |room: &mut Room, at: usize| {
+        let wire = room.broadcast(at, b"game");
+        let (now, mut out) = (room.now, Vec::new());
+        room.members[at].pairs.route(&wire, now, &mut |path, frame| { out.push(wire_of(path, frame)); true });
+        out.iter().any(|wire| matches!(wire, Wire::Direct(_, frame) if participant::envelope(frame)))
+    };
+    assert!(!through_c(&mut room, B) && !through_c(&mut room, D), "a copy took the route before its far end was heard");
+    // One pass of every member's tick: the announcements cross C and are opened.
+    room.now += 50;
+    for at in [B, C, D] {
+        let (now, mut sent) = (room.now, Vec::new());
+        room.members[at].pairs.tick(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        room.deliver(at, sent);
+    }
+    assert!(through_c(&mut room, B) && through_c(&mut room, D), "both ends seal through C after one pass");
+}
