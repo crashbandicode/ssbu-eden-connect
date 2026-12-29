@@ -247,6 +247,8 @@ unsafe fn ssc_secure_attach(ctx: &mut InlineCtx) {
         STOCK_HISTORY.publication(linked.then(|| teardown::StockEndpoint(
             wrapper, endpoint, unsafe { field::<u32>(endpoint, 0x90) },
         )));
+        // R1321 f: Nintendo's own Secure session is up: signed in (one atomic store).
+        if linked { super::selection::nintendo_seen(true); }
         return;
     }
     if !super::private_selected_this_boot() { return; }

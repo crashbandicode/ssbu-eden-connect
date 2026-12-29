@@ -126,15 +126,46 @@ pub(in crate::runtime) fn banner() -> Option<BannerMode> {
     mode
 }
 
-pub(in crate::runtime) fn request() -> bool { start(false) }
+/// A switch toward the SELECTED service (Rulings 1319, 1321). There is no cycle: the target is
+/// the player's choice. Lua/UI pass or a game hook; try_lock only, never waits.
+pub(in crate::runtime) fn request() -> bool { start() }
 
-/// UI pass: after a passed-through row's notice was shown for `CAUSE_SHOWN`, the cycle moves
-/// on by itself, as if L3 was pressed. try_lock only; never waits.
+/// UI pass at Main: the take-up of the choice, when one is due (the stored choice at start, a
+/// private route parked for a re-arm, a sign-in of the chosen service). A request that cannot
+/// be posted now stays due. try_lock only; never waits.
 pub(in crate::runtime) fn auto_request() -> bool {
-    ui_state().is_some_and(|s| s.auto_due(super::super::dashboard::tick())) && start(true)
+    use super::selection::SELECTION;
+    if !SELECTION.take_up_due() { return false; }
+    if !super::selection::needs_take_up() { return false; }
+    let posted = start();
+    if !posted { SELECTION.request_take_up(); }
+    posted
 }
 
-fn start(auto: bool) -> bool {
+/// The picker's A (Ruling 1319, call 4). The choice is taken at once and the switch toward it is
+/// posted; when it cannot be posted the choice is put back and nothing changed. UI pass only.
+pub(in crate::runtime) fn select(id: ServiceId) -> bool {
+    use super::selection::SELECTION;
+    if super::interrupted_boot() || !local_scene::main_menu() || !ui_state().is_some_and(|s| s.idle())
+        || !SELECTION.offered().contains(id) {
+        return false;
+    }
+    if id != ServiceId::Nintendo {
+        // Ruling 1321-3: without the hooks SSC cannot close Nintendo, so it claims no private choice.
+        // restriction: INTERNAL-ONLINE
+        if !super::fenceable() { note("Private Online unavailable"); return false; }
+        // From this moment nothing of the game goes to Nintendo (R1321 b): the fence, as at start.
+        PRIVATE_BOOT.store(true, Release);
+    }
+    let Some(previous) = SELECTION.choose(id) else { return false };
+    // Already in charge: nothing to switch (Nintendo opens at once when it is chosen again).
+    if !super::selection::needs_take_up() { return true; }
+    if start() { return true; }
+    SELECTION.restore(previous, id);
+    false
+}
+
+fn start() -> bool {
     if super::interrupted_boot()
         || !local_scene::main_menu()
         || editor::pending_transition()
@@ -145,8 +176,7 @@ fn start(auto: bool) -> bool {
     let Some(mut s) = ui_state() else { return false };
     observe(&mut s);
     let (form, tick) = (editor::form_generation(), super::super::dashboard::tick());
-    let started = if auto { s.start_auto(form, tick, &CLOCK) } else { s.start(form, tick, &CLOCK) };
-    let Some(id) = started else {
+    let Some(id) = s.start(form, tick, &CLOCK) else {
         return false;
     };
     if !editor::REQUEST.post(id, editor::Action::NextService) {
@@ -154,8 +184,6 @@ fn start(auto: bool) -> bool {
         return false;
     }
     crate::net_state::TAPS.visit(crate::net_state::Visit::Requested);
-    // Entering Nintendo Online dismisses the fallback and starts a fresh cycle.
-    if cause().is_none() { s.after_fallback = None; }
     clear_cause();
     true
 }
@@ -199,9 +227,11 @@ pub(in crate::runtime) enum Fallback {
 }
 
 impl Change {
-    /// `opensmash_session`: the editor's OpenSmash account holds a session. Without one the
-    /// OpenSmash row is passed through: its usual notice, then the cycle moves on by itself.
-    /// `pando_session`: the same for the Pando account, read only when Pando is the target.
+    /// The switch toward the SELECTED service (Rulings 1319, 1321). `opensmash_session`: the
+    /// editor's OpenSmash account holds a session; `pando_session`: the same for Pando. Each is
+    /// read only when its row is the choice. A choice that cannot open stays chosen and the
+    /// request ends with that row's existing text; a private service still in charge is parked
+    /// first (R1321-1), so that no service is in charge that is not the chosen one.
     pub(in crate::runtime) fn begin(id: u32, opensmash_session: impl FnOnce() -> bool,
                                     pando_session: impl FnOnce() -> bool) -> Result<Option<Self>, &'static str> {
         if !worker().claim(id, editor::form_generation())
@@ -217,38 +247,47 @@ impl Change {
         let from = route;
         // Neutral list I/O runs outside the state lock, on the editor only.
         let enabled = crate::relay::quickplay::service::EnabledServices::load(SERVICE_LIST.as_ref());
-        let target = {
-            let mut s = worker();
+        let chosen = {
+            let s = worker();
             if !s.working(id) { return Err(CLOSED); }
-            s.next_service(from, enabled)
+            super::selection::SELECTION.target(enabled)
         };
         // This can load and recover a saved account. Each row reads only its own store,
-        // only when it is the target, and the switch guard has already been dropped.
-        let session = match target {
+        // only when it is the choice, and the switch guard has already been dropped.
+        let session = match chosen {
             ServiceId::OpenSmash => opensmash_session(),
             ServiceId::Pando => pando_session(),
             _ => true,
         };
+        // Why the choice cannot open now; the choice stays (R1321 a).
+        let mut held: Option<&'static str> = None;
         if !session {
-            // Nothing is armed or parked: Online never opens on a row passed through. Its
-            // usual notice, then the cycle moves on by itself (R769), ending on Nintendo.
-            let mut s = worker();
-            if !s.working(id) { return Err(CLOSED); }
-            s.pass_through(target, super::super::dashboard::tick());
-            // The notice names the row passed through: "No Pando account" or "No OpenSmash account".
-            return Err(if target == ServiceId::Pando { crate::relay::quickplay::pando::text::SIGN_IN_FIRST }
-                       else { "Sign in from Account first" });
-        }
-        if target != from && target != ServiceId::Nintendo && !warm_preinstalled() {
+            // The existing texts: "No Pando account" or "No OpenSmash account".
+            held = Some(if chosen == ServiceId::Pando { crate::relay::quickplay::pando::text::SIGN_IN_FIRST }
+                        else { "Sign in from Account first" });
+        } else if chosen != from && chosen != ServiceId::Nintendo && !warm_preinstalled() {
             // The route has not moved yet, so name the service that was asked for.
-            CAUSE.store(Cause::row_bits(file_row(Some(target))), Release);
+            CAUSE.store(Cause::row_bits(file_row(Some(chosen))), Release);
             // restriction: INTERNAL-ONLINE
             return Err("Private Online unavailable");
+        } else if chosen == ServiceId::Pando {
+            // Pando's routes come only from its own fresh check, made before anything is parked.
+            held = Self::pando_admitted(id)?;
         }
-        // Pando's routes come only from its own fresh check, made before anything is parked.
-        if target == ServiceId::Pando {
-            if let Some(text) = Self::pando_admitted(id)? { return Err(text); }
-        }
+        let in_charge = NATIVE.load(Acquire) != 0 || READY.load(Acquire) != 0 || SELECTED.load(Acquire) != 0;
+        let target = match held {
+            // Nothing private is in charge: Nintendo's row stays closed by the choice.
+            Some(text) if from == ServiceId::Nintendo => return Err(text),
+            // R1321-1: park the private service in charge; the text stays as the cause.
+            Some(text) => { note(text); ServiceId::Nintendo }
+            // The chosen private route holds no visit (it ended after its admission): park it,
+            // then take the choice up again from Nintendo.
+            None if chosen == from && from != ServiceId::Nintendo && !in_charge => {
+                super::selection::SELECTION.request_take_up();
+                ServiceId::Nintendo
+            }
+            None => chosen,
+        };
         let mut s = worker();
         if !s.working(id) {
             return Err(CLOSED);
@@ -273,8 +312,8 @@ impl Change {
 
     /// Before the park, for the Pando row only: a fresh check made for this press must build
     /// the visit's routes from Pando's own answer (C14a). Its routes are carried to the visit's
-    /// open; otherwise nothing is carried, nothing is parked, and the row is passed through
-    /// (its notice, then on by itself). Editor thread only.
+    /// open; otherwise nothing is carried and Pando is not opened: it stays chosen and the
+    /// request ends with its text (R1321 a). Editor thread only.
     #[inline(never)]
     /// None when Pando is admitted; otherwise the text of why not (Ruling 1310 A4).
     fn pando_admitted(id: u32) -> Result<Option<&'static str>, &'static str> {
@@ -286,10 +325,9 @@ impl Change {
         if let Some(checked) = &checked { super::super::event(&rules::selection_line(checked.own, checked.retail)); }
         let admitted = routes.is_some();
         pando::carry(routes, super::super::dashboard::tick());
-        let mut s = worker();
+        let s = worker();
         if !s.working(id) { return Err(CLOSED); }
         if !admitted {
-            s.pass_through(ServiceId::Pando, super::super::dashboard::tick());
             // A missing hook or a check that did not finish: "Pando not set up" as before.
             return Ok(Some(checked.map_or(rules::text::NOT_ACTIVE, |c| rules::refused_text(c.own, c.console))));
         }
@@ -299,9 +337,11 @@ impl Change {
     }
 
     /// The open of `generation` failed after the route moved to a private
-    /// service. Start the return to Nintendo: the same park as an L3 from
-    /// that service, with the target fixed. None leaves the caller on the
-    /// existing failed-open path. Editor thread only.
+    /// service. Start the return to Nintendo: the same park as a switch from
+    /// that service, with the target fixed. The private service is drained as
+    /// before; the choice is not touched, so the row it returns to is closed
+    /// while a private service is chosen (R1321 a, b). None leaves the caller
+    /// on the existing failed-open path. Editor thread only.
     pub(in crate::runtime) fn fall_back(generation: u32, cause: Cause) -> Option<Fallback> {
         if !local_scene::main_menu() || editor::pending_transition() || TEARDOWN.busy() {
             return None;
@@ -320,7 +360,7 @@ impl Change {
             if let Err(reason) = armed { note(reason); }
             return Some(Fallback::Refused);
         }
-        s.after_fallback = Some(from);
+        // The choice stays on `from` (R1321 a): Nintendo's row stays closed while it is chosen.
         Some(Fallback::Started(Self { id, target: ServiceId::Nintendo, old, retired: false }))
     }
 

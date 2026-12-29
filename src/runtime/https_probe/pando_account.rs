@@ -122,6 +122,7 @@ impl PandoAccount {
         let erased = self.saved.lock().unwrap().clear(Path::new(ROOT));
         let message = if erased.and(clear_files()).is_ok() { text::SIGNED_OUT } else { text::STATUS_STORAGE };
         self.message = Some(message);
+        crate::runtime::quickplay::selection::signed_out(crate::relay::quickplay::service::ServiceId::Pando);
         message
     }
 
@@ -129,6 +130,10 @@ impl PandoAccount {
     // Out of line: the worker loop's frame stays as it was.
     #[inline(never)]
     pub(in crate::runtime) fn service(&mut self) {
+        // R1321 f: the picker's Pando status, from this account only.
+        let running = self.job.is_some();
+        crate::runtime::quickplay::selection::account_pass(
+            crate::relay::quickplay::service::ServiceId::Pando, running, || self.has_session());
         if !self.job.is_finished() { return; }
         let result = self.job.join();
         // Sign-out owns the status even if the helper finished just before it.

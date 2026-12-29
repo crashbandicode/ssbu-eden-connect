@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 const DOC: &str = include_str!("../../docs/BRIDGE-STATE.md");
 
 fn live() -> Live {
-    Live { service: "nintendo", route: Route::Native, park: Park::None, now_ms: 0 }
+    Live { service: "nintendo", selected: "nintendo", route: Route::Native, park: Park::None, now_ms: 0 }
 }
 
 fn block(snapshot: &Snapshot) -> String {
@@ -44,7 +44,7 @@ fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
     let snapshot = Taps::new().snapshot(live());
     let expected = [
         "schema=ssc.net/1", "rev=1", "boot=0", "ack=0", "ack.result=unsupported", "focus=none",
-        "service=nintendo", "route=native", "visit=none", "visit.gen=0", "cause=none", "cause.gen=0",
+        "service=nintendo", "selected=nintendo", "route=native", "visit=none", "visit.gen=0", "cause=none", "cause.gen=0",
         "close.kind=none", "fwd.delivered=0", "fwd.retried=0",
         "fwd.drop.not_ready=0", "fwd.drop.inactive=0", "fwd.drop.no_slot=0", "fwd.drop.no_ticket=0",
         "fwd.drop.registry=0", "fwd.drop.foreign=0", "fwd.drop.denied=0", "fwd.drop.expired=0",
@@ -61,8 +61,8 @@ fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
     ];
     assert_eq!(block(&snapshot), expected.join("\n") + "\n");
     // No service: the token is none and the route is none.
-    let none = Taps::new().snapshot(Live { service: "", route: Route::None, park: Park::None, now_ms: 0 });
-    assert!(block(&none).contains("\nservice=none\nroute=none\n"));
+    let none = Taps::new().snapshot(Live { service: "", selected: "", route: Route::None, park: Park::None, now_ms: 0 });
+    assert!(block(&none).contains("\nservice=none\nselected=none\nroute=none\n"));
 }
 
 #[test]
@@ -140,8 +140,11 @@ fn each_key_changes_independently() {
     // What the worker reads itself.
     let taps = Taps::new();
     let before = taps.snapshot(live());
-    let relay = taps.snapshot(Live { service: "opensmash-mock", route: Route::Relay, park: Park::Running, now_ms: 0 });
+    let relay = taps.snapshot(Live { service: "opensmash-mock", route: Route::Relay, park: Park::Running, ..live() });
     assert_eq!(changed(&before, &relay), ["service", "route", "park"]);
+    // The choice changes on its own (Rulings 1319, 1321): chosen, not in charge yet.
+    let chosen = taps.snapshot(Live { selected: "pando", ..live() });
+    assert_eq!(changed(&before, &chosen), ["selected"]);
     taps.peers(1000);
     assert_eq!(value(&block(&taps.snapshot(live())), "peers"), "255");
 }
@@ -398,7 +401,7 @@ fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
         encode(&mut out, u64::MAX, snapshot).unwrap()
     };
     let mut worst = Snapshot {
-        service: "abcdefghijklmnopqrstuvwx", route: Route::None, visit: Visit::None, visit_gen: u64::MAX,
+        service: "abcdefghijklmnopqrstuvwx", selected: "abcdefghijklmnopqrstuvwx", route: Route::None, visit: Visit::None, visit_gen: u64::MAX,
         cause: 0, cause_gen: u64::MAX, close_kind: 0, delivered: u64::MAX, retried: u64::MAX,
         drops: [u64::MAX; DROPS], send_error: u64::MAX, send_error_kind: 0, peers: u8::MAX,
         park: Park::None, worker: Worker::Present, worker_removed: u64::MAX, worker_rebuilt: u64::MAX,
@@ -433,7 +436,7 @@ fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
         if length(&Snapshot { worker: *state, ..worst }) > length(&worst) { worst = Snapshot { worker: *state, ..worst }; }
     }
     let longest = length(&worst);
-    assert_eq!(longest, 1874);
+    assert_eq!(longest, 1908);
     assert!(longest <= MAX_PAYLOAD && MAX_PAYLOAD - longest < 16);
     // ssc.mode/1 keeps 512; the bridge takes up to 2048.
     const { assert!(MAX_PAYLOAD > 512 && MAX_PAYLOAD < 2048) };
@@ -477,7 +480,7 @@ fn the_names_in_the_code_are_exactly_the_names_in_the_doc() {
 }
 
 fn relay(now_ms: u64) -> Live {
-    Live { service: "opensmash-official", route: Route::Relay, park: Park::None, now_ms }
+    Live { service: "opensmash-official", selected: "opensmash-official", route: Route::Relay, park: Park::None, now_ms }
 }
 
 fn journal_lines(journal: &mut Journal, taps: &Taps, live: Live) -> Vec<String> {
@@ -517,7 +520,7 @@ fn the_journal_writes_each_changed_decision_once_and_nothing_for_an_unchanged_tu
     assert_eq!(journal_lines(&mut journal, &taps, parked), ["net park=running"]);
     assert!(journal_lines(&mut journal, &taps, parked).is_empty());
     // The route's service is part of the visit line; no service is the word none.
-    let none = Live { service: "", route: Route::None, park: Park::Running, now_ms: 80 };
+    let none = Live { service: "", selected: "", route: Route::None, park: Park::Running, now_ms: 80 };
     assert_eq!(journal_lines(&mut journal, &taps, none), ["net visit=requested service=none route=none"]);
 }
 

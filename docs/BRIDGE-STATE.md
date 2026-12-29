@@ -58,8 +58,8 @@ request (L3, or X and Y held: see below).
 
 What SSC decided about the network path (Operator Ruling 168). Published
 when any value differs from the last published block, at most every 250 ms.
-The longest possible block is 1874 bytes (every counter at the largest u64, the
-longest names), so this block has its own cap of 1880 bytes; `ssc.mode/1` keeps
+The longest possible block is 1908 bytes (every counter at the largest u64, the
+longest names), so this block has its own cap of 1920 bytes; `ssc.mode/1` keeps
 512. A block that would not fit is not published (never cut); the room worker
 counts it and logs the first one.
 
@@ -71,6 +71,11 @@ token. No account data, address, port, code, id or name is ever published.
 - `focus`: the same as `visit`.
 - `service`: the token of the service the route names (`ServiceId::token`,
   built-in or file row), or `none`.
+  This is the service IN CHARGE.
+- `selected`: the token of the service the player SELECTED in the picker
+  (Rulings 1319, 1321), kept across starts. It differs from `service` while a
+  switch runs, before the start-up take-up, and while the chosen service
+  cannot open (signed out, unreachable); Nintendo's row is closed then.
 - `route`: how that service's traffic leaves: `native` is the title's own
   stack (Nintendo), `relay` is SSC's relay and forwarder, `none` when no
   service holds the route.

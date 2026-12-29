@@ -1412,6 +1412,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         if let Some(line) = title_version::noted() { event(line); }
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if let Some(line) = quickplay::birthday_line() { event(line); }
+        if let Some(line) = quickplay::selection_line() { event(line); }
         if session.is_none(){
             room_log.close(mode_provider::now_ms(),event);
             game::actions::discard_idle(&mut actions);

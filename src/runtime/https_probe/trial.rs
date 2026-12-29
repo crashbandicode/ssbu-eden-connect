@@ -113,6 +113,7 @@ impl Trial {
             "Sign-out storage error"
         };
         self.message = Some(message);
+        crate::runtime::quickplay::selection::signed_out(crate::relay::quickplay::service::ServiceId::OpenSmash);
         message
     }
     pub(in crate::runtime) fn prepare_region(&mut self, region: crate::relay::official::Choice, code: &str, stage: &mut u8)
@@ -269,6 +270,10 @@ impl Trial {
     }
 
     pub(in crate::runtime) fn service(&mut self, _scratch: &mut [u8]) {
+        // R1321 f: the picker's OpenSmash status, from this account only.
+        let running = self.job.is_some();
+        crate::runtime::quickplay::selection::account_pass(
+            crate::relay::quickplay::service::ServiceId::OpenSmash, running, || self.has_session());
         if let Some(message) = self.region.service() {
             self.message = Some(message);
         }

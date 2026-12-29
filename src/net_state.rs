@@ -29,9 +29,9 @@ pub const SCHEMA_ID: u32 = 17;
 pub const VERSION: u32 = 1;
 /// A changed block is published at most this often.
 pub const INTERVAL_MS: u64 = 250;
-/// The longest block (every counter at `u64::MAX`, the longest names) is 1874
+/// The longest block (every counter at `u64::MAX`, the longest names) is 1908
 /// bytes, so the 512 bytes of `ssc.mode/1` do not hold it. The bridge accepts 2048.
-pub const MAX_PAYLOAD: usize = 1880;
+pub const MAX_PAYLOAD: usize = 1920;
 /// Counts of a relay PONG older than this are no longer shown: the relay's own lease.
 pub const ONLINE_MAX_AGE_MS: u64 = 10_000;
 /// The Online banner gives way to the counts every other period of this length.
@@ -562,6 +562,7 @@ impl Taps {
             .filter(|_| word >> 33 == extra >> 33 && self.online.load(Acquire) == word);
         Snapshot {
             service: live.service,
+            selected: live.selected,
             route: live.route,
             visit: Visit::from_code(self.visit.load(Relaxed)),
             visit_gen: self.visit_gen.load(Relaxed),
@@ -602,6 +603,8 @@ impl Taps {
 #[derive(Clone, Copy, Debug)]
 pub struct Live {
     pub service: &'static str,
+    /// The token of the SELECTED service (Rulings 1319, 1321); `service` is the one in charge.
+    pub selected: &'static str,
     pub route: Route,
     pub park: Park,
     pub now_ms: u64,
@@ -611,6 +614,7 @@ pub struct Live {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Snapshot {
     service: &'static str,
+    selected: &'static str,
     route: Route,
     visit: Visit,
     visit_gen: u64,
@@ -717,7 +721,8 @@ pub fn encode(out: &mut [u8], rev: u64, s: &Snapshot) -> Option<usize> {
     let service = if s.service.is_empty() { "none" } else { s.service };
     let _ = writeln!(buf, "schema=ssc.net/1\nrev={rev}\nboot=0\nack=0\nack.result=unsupported\nfocus={}",
                      s.visit.name());
-    let _ = writeln!(buf, "service={service}\nroute={}\nvisit={}\nvisit.gen={}",
+    let selected = if s.selected.is_empty() { "none" } else { s.selected };
+    let _ = writeln!(buf, "service={service}\nselected={selected}\nroute={}\nvisit={}\nvisit.gen={}",
                      s.route.name(), s.visit.name(), s.visit_gen);
     let _ = writeln!(buf, "cause={}\ncause.gen={}\nclose.kind={}",
                      CauseName(s.cause), s.cause_gen, KindName(s.close_kind));
