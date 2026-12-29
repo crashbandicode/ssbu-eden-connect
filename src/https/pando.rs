@@ -234,10 +234,13 @@ impl SignIn {
 }
 
 /// The answer to the code exchange: only a 200 JSON answer with a usable `access_token` and a
-/// nonzero `account.pid` gives the bearer. No answer at all is `NotConnected`; anything else
-/// is `InvalidData`.
+/// nonzero `account.pid` gives the bearer. No answer is `NotConnected` (Pando unreachable),
+/// unless the visit ended (`Interrupted`); anything else is `InvalidData`.
 pub(crate) fn token_answer(response: &io::Result<super::Response>) -> io::Result<Scratch> {
-    let r = response.as_ref().map_err(|_| io::Error::from(io::ErrorKind::NotConnected))?;
+    let r = response.as_ref().map_err(|e| io::Error::from(match e.kind() {
+        io::ErrorKind::Interrupted => io::ErrorKind::Interrupted,
+        _ => io::ErrorKind::NotConnected,
+    }))?;
     if r.status != 200 || !r.json_content { return Err(invalid()); }
     let body = r.body.bytes();
     let token = super::json::string(super::json::field(body, "access_token")?.ok_or_else(invalid)?.as_bytes())?;

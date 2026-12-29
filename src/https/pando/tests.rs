@@ -356,6 +356,8 @@ fn the_token_answer_needs_a_200_json_bearer_and_a_nonzero_account() {
     assert!(token_answer(&plain).is_err());
     // No answer at all: Pando could not be reached.
     assert_eq!(token_answer(&Err(io::ErrorKind::TimedOut.into())).err().map(|e| e.kind()), Some(io::ErrorKind::NotConnected));
+    // The visit ended while the exchange ran: the sign-in ended, Pando was not unreachable.
+    assert_eq!(token_answer(&Err(io::ErrorKind::Interrupted.into())).err().map(|e| e.kind()), Some(io::ErrorKind::Interrupted));
 }
 
 fn reply(status: u16, body: &str) -> io::Result<Response> {
