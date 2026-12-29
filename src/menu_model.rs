@@ -107,9 +107,31 @@ impl Status {
     pub(crate) const fn words(self) -> &'static str {
         match self { Self::SignedIn => "Signed in", Self::SignedOut => "Signed out", Self::Checking => "Checking", Self::Unknown => "Unknown", Self::NoSignIn => "" }
     }
-    /// The dot's colour: green, red, gray.
-    pub(crate) const fn rgb(self) -> [u8; 3] {
-        match self { Self::SignedIn => [40, 200, 70], Self::SignedOut => [230, 50, 50], Self::Checking | Self::Unknown | Self::NoSignIn => [150, 150, 150] }
+    /// The dot's colour as seen on screen (sRGB): green, red, gray; on the cyan focus bar a darker
+    /// shade of each, so that it stands out from both backgrounds (boot ssc032-int-sf1, picture 5:
+    /// the old values went through as linear and showed salmon, and gray faded on the bar).
+    pub(crate) const fn rgb(self, focused: bool) -> [u8; 3] {
+        match (self, focused) {
+            (Self::SignedIn, false) => [60, 210, 90],
+            (Self::SignedIn, true) => [0, 110, 40],
+            (Self::SignedOut, false) => [240, 40, 40],
+            (Self::SignedOut, true) => [170, 0, 0],
+            (Self::Checking | Self::Unknown | Self::NoSignIn, false) => [160, 160, 160],
+            (Self::Checking | Self::Unknown | Self::NoSignIn, true) => [70, 70, 70],
+        }
+    }
+
+    /// `rgb` as the UI's colours take it: linear, (c / 255)^2.2 (the stock focus fill, linear
+    /// 0,186,255, measures sRGB 0,222,255 on screen). A test checks it against `rgb`.
+    pub(crate) const fn linear(self, focused: bool) -> [u8; 3] {
+        match (self, focused) {
+            (Self::SignedIn, false) => [11, 166, 26],
+            (Self::SignedIn, true) => [0, 40, 4],
+            (Self::SignedOut, false) => [223, 4, 4],
+            (Self::SignedOut, true) => [105, 0, 0],
+            (Self::Checking | Self::Unknown | Self::NoSignIn, false) => [91, 91, 91],
+            (Self::Checking | Self::Unknown | Self::NoSignIn, true) => [15, 15, 15],
+        }
     }
 }
 
@@ -330,6 +352,22 @@ pub(crate) fn back(page: Page, from: Option<Page>) -> Option<Page> {
     }
 }
 
+/// The picker shows up to this many entries; a longer list scrolls with its cursor.
+pub(crate) const PICK_VISIBLE: usize = 8;
+
+/// The picker's entries on screen: (first, count), the cursor always among them; its frame is
+/// sized to `count` (boot ssc032-int-sf1, picture 4).
+pub(crate) fn pick_window(entries: usize, cursor: usize) -> (usize, usize) {
+    let shown = entries.min(PICK_VISIBLE);
+    (cursor.saturating_sub(shown.saturating_sub(1)).min(entries - shown), shown)
+}
+
+/// The row the cursor goes back to on the page B returned to: the row that opened the page left
+/// ("Preserve cursor position"); `follow` puts the cursor on it, or on the first row if it is gone.
+pub(crate) fn back_row(opener: Option<Row>) -> Option<Row> {
+    opener.filter(|row| matches!(row, Row::CreateRoom | Row::JoinRoom | Row::OnlineSettings))
+}
+
 /// The cursor after the rows changed: on the row the player was on if it is still there,
 /// else on the nearest one (the same place, or the last row).
 pub(crate) fn follow(rows: &[Row], last: Option<Row>, index: usize) -> usize {
@@ -381,6 +419,19 @@ pub(crate) fn title(page: Page, v: &View) -> &'static str {
 pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &'static str {
     if page == Page::Main && focus == Some(Row::Volunteering) { return crate::p2p::volunteer::SETTING_TEXT; }
     v.message
+}
+
+/// The message box's lines, one pane each (`dashboard_layout::MESSAGE_LINES`, 96 units a pane),
+/// from a text `signin_page::wrap` already broke. All None when it does not fit them: more lines
+/// than panes, or a line of 96 units or more.
+pub(crate) fn message_lines(text: &str) -> [Option<&str>; crate::dashboard_layout::MESSAGE_LINES] {
+    let mut out = [None; crate::dashboard_layout::MESSAGE_LINES];
+    if text.is_empty() { return out; }
+    for (i, line) in text.split('\n').enumerate() {
+        if i >= out.len() || line.encode_utf16().count() >= TEXT_UNITS { return [None; crate::dashboard_layout::MESSAGE_LINES]; }
+        out[i] = Some(line);
+    }
+    out
 }
 
 /// The status line under the rows: its box (the panel's width at font 17 x 24) takes this many

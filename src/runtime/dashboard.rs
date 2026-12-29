@@ -30,8 +30,8 @@ use crate::menu_model::{self as model, Row};
 /// The panel: its page, the cursor (index and the row it is on, for `model::follow`), and for
 /// the picker over Online Settings the Settings cursor to go back to.
 #[derive(Clone,Copy,Default)]
-struct Navigation {page:Page,index:usize,row:Option<Row>,under:usize,held:u64,controller:usize,visible:bool}
-static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,row:None,under:0,held:0,controller:0,visible:false});
+struct Navigation {page:Page,index:usize,row:Option<Row>,under:usize,opener:Option<Row>,held:u64,controller:usize,visible:bool}
+static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,row:None,under:0,opener:None,held:0,controller:0,visible:false});
 
 /// The service picker (Ruling 1319): 0 closed, 1 opened by L3 on the main menu's tiles, 2 over
 /// Online Settings. Its cursor, and the input it last saw on the tiles. Atomics only: the
@@ -300,8 +300,6 @@ unsafe fn paint_qr(backing: *mut Pane, url: Option<&str>) {
     show(backing,true);
 }
 unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) -> bool { paint_units::<97>(p,text,focus) }
-/// `paint_text` for a pane with a longer reserve (the message box: 256 units).
-unsafe fn paint_long(p:*mut Pane,text:&str) -> bool { paint_units::<{ model::MESSAGE_UNITS + 1 }>(p,text,false) }
 unsafe fn paint_units<const N: usize>(p:*mut Pane,text:&str,focus:bool) -> bool {
     let tb=&mut *(p as *mut TextBox);
     // TrainingRooms ui/pane.rs: let the game's UI job own and resize its
@@ -323,7 +321,7 @@ unsafe fn paint_units<const N: usize>(p:*mut Pane,text:&str,focus:bool) -> bool 
 }
 
 unsafe fn hide_controls(root:*mut Pane) {
-    for &name in NAMES.iter().chain(LABELS.iter()).chain([ICON_NAME,c"eden_form_status",c"ssc_qr",PANEL_DOT].iter()) {
+    for &name in NAMES.iter().chain(LABELS.iter()).chain([ICON_NAME,c"ssc_qr",PANEL_DOT,MESSAGE_BG].iter()).chain(MESSAGE_PANES.iter()) {
         if let Some(pane)=find(root,name){show(pane,false);}
     }
 }
@@ -334,20 +332,43 @@ unsafe fn row_color(pane:*mut Pane,selected:bool) {
     (*(pane as *mut Picture)).vertex_colors=[color;4];
 }
 
-/// A status dot (its own pane: colour is per pane) in green, red or gray, or hidden.
-unsafe fn paint_dot(pane:*mut Pane, status:Option<model::Status>) {
+/// A status dot (its own pane: colour is per pane) in green, red or gray, or hidden; the darker
+/// shade on the focus bar.
+unsafe fn paint_dot(pane:*mut Pane, status:Option<model::Status>, focused:bool) {
     show(pane, status.is_some());
     let Some(status) = status else { return };
     if paint_text(pane, model::DOT, false) {
-        let [r,g,b] = status.rgb();
+        let [r,g,b] = status.linear(focused);
         (*pane.cast::<TextBox>()).set_color(r,g,b,255);
+    }
+}
+
+/// The message box's panes: its backing, then its lines from the top (the status line first).
+const MESSAGE_BG:&CStr=c"eden_msg_bg";
+const MESSAGE_PANES:[&CStr;crate::dashboard_layout::MESSAGE_LINES]=[c"eden_form_status",c"eden_msg_1",c"eden_msg_2",c"eden_msg_3",c"eden_msg_4"];
+
+/// Hides the message box's backing and the lines under the status line (the sign-in draws its own
+/// lines in the status line).
+unsafe fn hide_message(root:*mut Pane) {
+    for &name in [MESSAGE_BG].iter().chain(MESSAGE_PANES[1..].iter()) {
+        if let Some(pane)=find(root,name){show(pane,false);}
+    }
+}
+
+/// Places a pane at `y`, `h` high, only when that changes; `text` for a text box.
+unsafe fn place(pane:*mut Pane, y:f32, h:f32, text:bool) {
+    if (*pane).pos_y != y || (*pane).size_y != h {
+        (*pane).pos_y = y;
+        (*pane).size_y = h;
+        (*pane).flags |= 1 << 4;
+        if text { (*pane.cast::<TextBox>()).bits |= 1 << TextBoxFlag::IsPTDirty as u8; }
     }
 }
 
 /// The message box under the rows (Ruling 1322): the room's line, else the page's message (on
 /// the volunteering row what volunteering means), else the page's idle text; wrapped inside the
 /// panel, in all the height under the page's last row.
-unsafe fn paint_status(status:*mut Pane, nav:&Navigation, view:&model::View) {
+unsafe fn paint_status(root:*mut Pane, status:*mut Pane, nav:&Navigation, view:&model::View) {
     let (page, index) = match nav.page { Page::Picker => (model::Page::Settings, nav.under), page => (page.menu().unwrap_or_default(), nav.index) };
     let rows = model::rows(page, view);
     let active = super::room_status::line();
@@ -367,20 +388,31 @@ unsafe fn paint_status(status:*mut Pane, nav:&Navigation, view:&model::View) {
         } else if page == model::Page::Settings {
             crate::net_state::TAPS.online_shown(now).map_or("Switch account", |online| crate::dashboard_layout::count_text(online, &mut count))
         } else { "Not connected" };
-    // The box: under the page's last row down to the help bar.
-    let (top, bottom) = crate::dashboard_layout::message_box(rows.len());
-    let tb = &mut *status.cast::<TextBox>();
-    let (y, h) = ((top + bottom) / 2.0, top - bottom);
-    if tb.pos_y != y || tb.size_y != h {
-        tb.pos_y = y;
-        tb.size_y = h;
-        tb.flags |= 1 << 4;
-        tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;
-    }
+    // The box under the page's last row, sized to its lines; one 96-unit pane per line, over a
+    // backing in the rows' colour (boot ssc032-int-sf1, finding D).
     let mut wrapped = [0; 2 * model::MESSAGE_UNITS];
     let (text, _) = crate::signin_page::wrap(text, model::STATUS_EM, &mut wrapped);
-    show(status, !text.is_empty());
-    if !text.is_empty() { paint_long(status, text); }
+    let lines = model::message_lines(text);
+    let count = lines.iter().take_while(|line| line.is_some()).count();
+    let layout = crate::dashboard_layout::message_layout(rows.len(), count);
+    if let Some(bg) = find(root, MESSAGE_BG) {
+        if let Some((y, h, _)) = layout {
+            (*(bg as *mut Picture)).vertex_colors = [[3,3,3,255];4];
+            place(bg, y, h, false);
+        }
+        show(bg, layout.is_some());
+    }
+    for (i, &name) in MESSAGE_PANES.iter().enumerate() {
+        let pane = if i == 0 { Some(status) } else { find(root, name) };
+        let Some(pane) = pane else { continue };
+        let line = layout.and(lines[i]);
+        if let (Some((_, _, at)), Some(line)) = (layout, line) {
+            place(pane, at[i], crate::dashboard_layout::STATUS_FONT.1 + 2.0, true);
+            show(pane, paint_text(pane, line, false));
+        } else {
+            show(pane, false);
+        }
+    }
 }
 unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
@@ -413,13 +445,21 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
                 let (text, lines) = crate::signin_page::wrap(raw, SIGN_IN_EM, &mut wrapped);
                 // The address for the code comes from the unwrapped text.
                 menu_qr(status, raw, lines);
-                show(status, !text.is_empty());
-                if !text.is_empty() { paint_long(status, text); }
+                show(status, !text.is_empty() && paint_text(status, text, false));
             }
+            hide_message(root);
             return draw_rows(root, nav, &labels, true);
         }
         menu_qr(status, "", 0);
-        if form { paint_status(status, nav, &view); } else { show(status, false); }
+        if form { paint_status(root, status, nav, &view); } else { show(status, false); hide_message(root); }
+    }
+    if !form {
+        // The closed button: only the button, never the rows behind it (boot ssc032-int-sf1,
+        // picture 2: Main's rows and the cut label between them).
+        for &name in NAMES[1..].iter().chain(LABELS[1..].iter()).chain([PANEL_DOT].iter()) {
+            if let Some(pane)=find(root,name){show(pane,false);}
+        }
+        return true;
     }
     draw_rows(root, nav, &labels, signing)
 }
@@ -446,7 +486,7 @@ unsafe fn draw_rows(root:*mut Pane, nav:&Navigation, labels:&editor::Labels, sig
     }
     if let Some(dot) = find(root, PANEL_DOT) {
         let status = rows.get(0).filter(|_| !signing).and_then(|row| model::dot(row, view));
-        paint_dot(dot, status);
+        paint_dot(dot, status, index == 0 && nav.page != Page::Picker);
     }
     true
 }
@@ -466,17 +506,24 @@ unsafe fn draw_picker(root:*mut Pane) {
     let Some(labels) = editor::labels() else { return };
     let view = &labels.view;
     PICK_SHOWN.store(true, Ordering::Release);
-    if let Some(bg) = find(root, c"ssc_pick_bg") {
-        (*(bg as *mut Picture)).vertex_colors = [[24,24,24,255];4];
-        show(bg, true);
-    }
     let rows = model::rows(model::Page::Picker, view);
     let cursor = picker_cursor(view);
+    // Up to eight entries, scrolled with the cursor; the frame ends under the last one shown
+    // (boot ssc032-int-sf1, picture 4).
+    let (first, shown) = model::pick_window(rows.len(), cursor);
+    if let Some(bg) = find(root, c"ssc_pick_bg") {
+        use crate::dashboard_layout::{pick_y, ROW_HEIGHT};
+        let top = pick_y(0) + ROW_HEIGHT / 2.0 + 6.0;
+        let bottom = pick_y(shown.max(1)) - ROW_HEIGHT / 2.0 - 6.0;
+        (*(bg as *mut Picture)).vertex_colors = [[24,24,24,255];4];
+        place(bg, (top + bottom) / 2.0, top - bottom, false);
+        show(bg, true);
+    }
     for i in 0..PICK_ROWS.len() {
-        let row = if i == 0 { None } else { rows.get(i - 1) };
+        let row = if i == 0 || i > shown { None } else { rows.get(first + i - 1) };
         let mut scratch = [0; 192];
         let line = match (i, row) { (0, _) => model::PICKER_TITLE, (_, Some(row)) => model::text(row, view, labels.glyphs, &mut scratch), _ => "" };
-        let selected = i >= 1 && i - 1 == cursor;
+        let selected = i >= 1 && first + i - 1 == cursor;
         if let Some(pane) = find(root, PICK_ROWS[i]) { row_color(pane, selected); show(pane, !line.is_empty()); }
         if let Some(text) = find(root, PICK_TEXTS[i]) { show(text, !line.is_empty()); if !line.is_empty() { paint_text(text, line, selected); } }
         if i == 0 { continue; }
@@ -485,7 +532,7 @@ unsafe fn draw_picker(root:*mut Pane) {
             show(mark, marked);
             if marked { paint_text(mark, model::MARK, selected); }
         }
-        if let Some(dot) = find(root, PICK_DOTS[i - 1]) { paint_dot(dot, row.and_then(|row| model::dot(row, view))); }
+        if let Some(dot) = find(root, PICK_DOTS[i - 1]) { paint_dot(dot, row.and_then(|row| model::dot(row, view)), selected); }
     }
 }
 // The selector job runs independently of the dashboard controller. It consumes
@@ -661,7 +708,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         editor::leave_page();
         let back = nav.page.menu().and_then(|page| model::back(page, None));
         nav.page = back.map_or(Page::Button, Page::of);
-        nav.index=0; nav.row=None; stock=false;
+        // "Preserve cursor position": back on the row that opened the page (`follow` finds it).
+        nav.index=0; nav.row=nav.page.menu().and_then(|_| model::back_row(nav.opener.take())); stock=false;
     } else if edge&B!=0 || *((selector+0x280) as *const u8)!=0 {
         editor::leave_page();
         move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);
@@ -687,7 +735,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
             match model::press(page, row, key, &labels.view) {
                 model::Act::None | model::Act::Choose(_) => (),
                 model::Act::Post(action) => { editor::request(action); }
-                model::Act::Open(next, action) => if editor::request(action) { nav.page = Page::of(next); nav.index = 0; nav.row = None; },
+                model::Act::Open(next, action) => if editor::request(action) { nav.opener = Some(row); nav.page = Page::of(next); nav.index = 0; nav.row = None; },
                 model::Act::Picker => { nav.under = nav.index; open_picker(PICK_PANEL); nav.page = Page::Picker; }
             }
         }
@@ -823,7 +871,9 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
         Turn::Pando(counts, split) => Some(crate::dashboard_layout::pando_card_text(counts, split, &mut buffer)),
         Turn::Label => mode.painted(&mut buffer),
     };
-    let painted = text.is_none_or(|text| paint_text(pane, text, false));
+    // Drawn once (its shadow is off, `dashboard_layout::clear_shadow`), in black on the orange
+    // tile so that it stays readable without that shadow (boot ssc032-int-sf1, picture 1).
+    let painted = text.is_none_or(|text| paint_text(pane, text, true));
     show(pane, text.is_some());
     if painted {
         super::mode_provider::PAINTED.record_text(shown, now, turn);
