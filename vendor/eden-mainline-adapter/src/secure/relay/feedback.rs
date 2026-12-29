@@ -1913,6 +1913,7 @@ mod tests {
         assert!(chair_path.seal_stream(&mut chair, (&roster, stale), chair_leg, b"copy", 20, &mut out).is_none());
         assert!(peer_path.seal_stream(&mut peer, (&roster, stale), peer_leg, b"copy", 20, &mut out).is_none());
 
+        chair_path.heard_for_fixture();
         let (_, n) = chair_path.seal_stream(&mut chair, (&roster, chair_consent), chair_leg, b"copy", 20, &mut out).unwrap();
         let mut forward = |src, dst, size, now, wire: &[u8], routed: &mut [u8]| {
             forwarder.forward_room_stream((&roster, carrier_consent), legs, (src, &wire[..size]), now, &mut scratch, |ep, frame| {
@@ -1934,6 +1935,219 @@ mod tests {
             (&mut inner, &mut plain)), None);
         assert_eq!(chair_path.open_stream(&mut chair, (&roster, chair_consent), chair_leg, (via, &routed[..n], 25),
             (&mut inner, &mut plain)), Some(0));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Heard { BothNew, LostAnnouncement, LostAnswer, OlderFarEnd, OlderSilent, Replaced }
+
+    /// Ruling 1345 (R34): an end sends game data over a new route only once it
+    /// has heard the far end there; until then its copies keep the old way
+    /// (seal declines), so none is dropped by a far end that is not proved yet.
+    #[test]
+    fn a_new_route_carries_game_data_only_after_each_end_heard_the_other() {
+        use crate::secure::{pair_session::{PairPacket, PairSession}, pairs::Transport, relay::{MAX_FRAME, MAX_INNER, TICK_MS}};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let cases = [Heard::BothNew, Heard::LostAnnouncement, Heard::LostAnswer, Heard::OlderFarEnd,
+                     Heard::OlderSilent, Heard::Replaced];
+        for (starter, case) in cases.into_iter().flat_map(|case| [(0, case), (1, case)]) {
+            let (mut pool, mut controls, _active) = fixture_with_routing(4, true);
+            let [guest, carrier, ..] = controls.as_mut_slice() else { unreachable!() };
+            guest.hub.set_creator_links_for_fixture();
+            guest.guest.set_creator_links_for_fixture();
+            let roster = pool.roster;
+            let live = Arc::new(());
+            let make_pair = |members: [MemberId; 2], nonce| {
+                let id = PairIdentity { room: ROOM, pair: [nonce; 16], coordinator_generation: 1,
+                    roster_generation: roster.generation(), members };
+                members.map(|member| PairSession::new(id, member, &[nonce; 32], member,
+                    1_000, 1_000, Arc::downgrade(&live)).unwrap())
+            };
+            let [mut chair, mut peer] = make_pair([CHAIR, A], 7);
+            chair.mark_creator_pair();
+            peer.mark_creator_pair();
+            let [mut chair_leg, mut to_chair] = make_pair([CHAIR, B], 8);
+            let [mut peer_leg, mut to_peer] = make_pair([A, B], 9);
+            let [from, to, via] = [21, 22, 23].map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+            let direct = |left: &mut PairSession, right: &mut PairSession, addr| {
+                let hello = left.probe(1).unwrap();
+                let answer = right.receive_probe(addr, &hello, 2).unwrap().reply.unwrap();
+                let confirm = left.receive_probe(via, &answer, 3).unwrap().reply.unwrap();
+                let done = right.receive_probe(addr, &confirm, 4).unwrap().reply.unwrap();
+                left.receive_probe(via, &done, 5).unwrap();
+                let cutover = |sender: &mut PairSession, receiver: &mut PairSession| {
+                    let (mut wire, mut plain) = ([0; 128], [0; 64]);
+                    let n = sender.offer_direct(&mut wire).unwrap();
+                    let Some(PairPacket::AcceptedOffer(offer)) = receiver.open(Transport::Hub, &wire[..n], &mut plain)
+                        else { panic!("cutover offer declined") };
+                    let n = receiver.acknowledge_direct(offer, &mut wire).unwrap();
+                    assert_eq!(sender.open(Transport::Hub, &wire[..n], &mut plain), Some(PairPacket::DirectActive));
+                };
+                cutover(left, right);
+                cutover(right, left);
+            };
+            direct(&mut chair_leg, &mut to_chair, from);
+            direct(&mut peer_leg, &mut to_peer, to);
+            let ends = [chair_leg.relay_leg().unwrap(), peer_leg.relay_leg().unwrap()];
+            let legs = [to_chair.relay_leg().unwrap(), to_peer.relay_leg().unwrap()];
+            let addresses = [from, to];
+            let states = [(&roster, pool.consent()), (&roster, consent(&pool, guest))];
+            let carrier_consent = consent(&pool, carrier);
+            let mut forwarder = RelayForwarder::new(B);
+            let mut sessions = [chair, peer];
+
+            // One stream frame from end `at` through B; what the far end opened, if anything.
+            let deliver = |forwarder: &mut RelayForwarder, paths: &mut [EndpointPath; 2],
+                           sessions: &mut [PairSession; 2], at: usize, wire: &[u8], now: u64| {
+                let (mut inner, mut plain) = ([0; MAX_INNER], [0; MAX_FRAME]);
+                let mut routed = [0; MAX_FRAME];
+                let mut scratch = [0; MAX_FRAME];
+                let n = forwarder.forward_room_stream((&roster, carrier_consent), legs, (addresses[at], wire), now,
+                    &mut scratch, |_, frame| { routed[..frame.len()].copy_from_slice(frame); true })?;
+                let far = at ^ 1;
+                paths[far].open_stream(&mut sessions[far], states[far], ends[far], (via, &routed[..n], now),
+                    (&mut inner, &mut plain))
+            };
+
+            // Replaced: the route is taken away while one end is proved and still unheard (its copies kept the
+            // old way all along), and a new grant for the pair starts unheard at both ends.
+            let rounds = if case == Heard::Replaced { 2 } else { 1 };
+            let mut old: Option<(usize, [u8; 16])> = None;
+            for round in 0..rounds {
+                let base = 1_000 * round as u64;
+                if let Some((slot, nonce)) = old.take() {
+                    assert!(pool.release(pool.allocation_serial(slot as u8).unwrap()));
+                    assert!(forwarder.clear_room_grant(nonce));
+                }
+                let slot = pool.allocate_room_scope([CHAIR, A], B, false, &mut entropy).unwrap();
+                let chair_path = pool.own_endpoint_path(slot, &mut sessions[0], base + 10, &mut entropy).unwrap();
+                let mut grant = [0; crate::secure::member_control::RELAY_GRANT_BYTES];
+                pool.seal_grant(slot, &mut guest.hub, &mut grant).unwrap();
+                let peer_path = sessions[1].open_relay_grant(&mut guest.guest, states[1].1, &grant, base + 10, &mut entropy)
+                    .unwrap();
+                pool.seal_grant(slot, &mut carrier.hub, &mut grant).unwrap();
+                let nonce = forwarder.install_room_grant(&mut carrier.guest, carrier_consent, &grant).unwrap();
+                old = Some((usize::from(slot), nonce));
+                let mut paths = [chair_path, peer_path];
+
+                // The proof, started by `starter`. After flight 2 the receiving end is proved and the other is not.
+                let mut out = [0; MAX_FRAME];
+                let (_, mut size) = paths[starter].prove(states[starter], ends[starter], base + 11, &mut out).unwrap();
+                let mut sender = starter;
+                let mut declined = 0;
+                let mut proved_first = None;
+                for flight in 0..8_u64 {
+                    let receiver = sender ^ 1;
+                    assert!(forwarder.receive_room((&roster, carrier_consent), legs, addresses[sender], &out[..size]));
+                    let mut routed = [0; MAX_FRAME];
+                    let mut scratch = [0; MAX_FRAME];
+                    let n = forwarder.dispatch_room(nonce, (&roster, carrier_consent), legs, base + 12 + flight,
+                        &mut scratch, |_, frame| { routed[..frame.len()].copy_from_slice(frame); true }).unwrap();
+                    let reply = paths[receiver].open_proof(states[receiver], ends[receiver], (via, &routed[..n]),
+                        base + 12 + flight, &mut out).unwrap();
+                    if proved_first.is_none() && paths[0].proved() != paths[1].proved() {
+                        // One end is proved and the other is not yet.
+                        let first = usize::from(paths[1].proved());
+                        proved_first = Some(first);
+                        // Three passes of three copies: none goes over the route; each keeps the old way.
+                        for pass in 0..3 {
+                            let now = base + 100 + pass * TICK_MS;
+                            for _ in 0..3 {
+                                let mut wire = [0; MAX_FRAME];
+                                if paths[first].seal_stream(&mut sessions[first], states[first], ends[first], b"game",
+                                    now, &mut wire).is_none() {
+                                    declined += 1;
+                                } else {
+                                    panic!("{case:?} starter {starter}: a copy went over the route before the far end was heard");
+                                }
+                            }
+                            // The proved end announces itself; the unproved far end cannot open it yet.
+                            let mut wire = [0; MAX_FRAME];
+                            let (_, len) = paths[first].stream_ack(&mut sessions[first], states[first], ends[first], now,
+                                &mut wire).expect("a proved end announces itself once per pass");
+                            assert_eq!(deliver(&mut forwarder, &mut paths, &mut sessions, first, &wire[..len], now), None);
+                        }
+                    }
+                    if case == Heard::Replaced && round == 0 && proved_first.is_some() {
+                        break; // taken away here: nothing went over it, nothing is left half open
+                    }
+                    // The exchange ends when an end has nothing more to send.
+                    let Some(next) = reply else { break };
+                    size = next;
+                    sender = receiver;
+                }
+                assert_eq!(declined, 9);
+                if case == Heard::Replaced && round == 0 {
+                    continue;
+                }
+                assert!(paths[0].proved() && paths[1].proved());
+                let first = proved_first.expect("one end is proved before the other");
+                let late = first ^ 1;
+
+                let mut now = base + 400;
+                let mut wire = [0; MAX_FRAME];
+                let announce = |paths: &mut [EndpointPath; 2], sessions: &mut [PairSession; 2], at: u64| {
+                    let mut wire = [0; MAX_FRAME];
+                    let (_, len) = paths[first].stream_ack(&mut sessions[first], states[first], ends[first], at,
+                        &mut wire).expect("announced on every pass until heard");
+                    (wire, len)
+                };
+                match case {
+                    Heard::BothNew | Heard::LostAnnouncement | Heard::LostAnswer | Heard::Replaced => {
+                        let (sent, len) = announce(&mut paths, &mut sessions, now);
+                        if case == Heard::LostAnnouncement {
+                            now += TICK_MS; // lost on the way: the next pass announces again
+                            let (again, len) = announce(&mut paths, &mut sessions, now);
+                            assert_eq!(deliver(&mut forwarder, &mut paths, &mut sessions, first, &again[..len], now), Some(0));
+                        } else {
+                            assert_eq!(deliver(&mut forwarder, &mut paths, &mut sessions, first, &sent[..len], now), Some(0));
+                        }
+                        // The late end heard the first; its answer is due.
+                        now += TICK_MS;
+                        let (_, len) = paths[late].stream_ack(&mut sessions[late], states[late], ends[late], now,
+                            &mut wire).expect("the late end answers");
+                        if case == Heard::LostAnswer {
+                            // The answer is lost: the first end announces again, and the answer is due again.
+                            now += TICK_MS;
+                            let (again, n) = announce(&mut paths, &mut sessions, now);
+                            assert_eq!(deliver(&mut forwarder, &mut paths, &mut sessions, first, &again[..n], now), Some(0));
+                            now += TICK_MS;
+                            let (_, len) = paths[late].stream_ack(&mut sessions[late], states[late], ends[late], now,
+                                &mut wire).expect("the late end answers again");
+                            assert_eq!(deliver(&mut forwarder, &mut paths, &mut sessions, late, &wire[..len], now), Some(0));
+                        } else {
+                            assert_eq!(deliver(&mut forwarder, &mut paths, &mut sessions, late, &wire[..len], now), Some(0));
+                        }
+                    }
+                    Heard::OlderFarEnd => {
+                        // A 0.3.0/0.3.1 end announces nothing and sends game data once its end is proved.
+                        paths[late].heard_for_fixture();
+                        let (_, len) = paths[late].seal_stream(&mut sessions[late], states[late], ends[late], b"older",
+                            now, &mut wire).unwrap();
+                        assert_eq!(deliver(&mut forwarder, &mut paths, &mut sessions, late, &wire[..len], now), Some(5));
+                    }
+                    Heard::OlderSilent => {
+                        // An older end that sends nothing: the first end's copies keep the old way, every pass.
+                        for pass in 0..10 {
+                            let at = now + pass * TICK_MS;
+                            assert!(paths[first].seal_stream(&mut sessions[first], states[first], ends[first], b"game",
+                                at, &mut wire).is_none());
+                            let _ = announce(&mut paths, &mut sessions, at); // its announcements reach an end that never answers
+                        }
+                        continue;
+                    }
+                }
+                // Both ways open now: every copy arrives.
+                now += TICK_MS;
+                for end in [first, late] {
+                    for copy in 0..3_u8 {
+                        let (_, len) = paths[end].seal_stream(&mut sessions[end], states[end], ends[end], &[copy + 1; 4],
+                            now, &mut wire).unwrap_or_else(|| panic!("{case:?}: end {end} still declines"));
+                        assert_eq!(deliver(&mut forwarder, &mut paths, &mut sessions, end, &wire[..len], now), Some(4));
+                    }
+                }
+            }
+        }
     }
 
     fn leg(srtt_ms: u16, rttvar_ms: u16, loss_basis_points: u16) -> RelayLegSample {
@@ -3290,8 +3504,8 @@ mod tests {
             fn of(forwarder: &RelayForwarder, now: u64) -> Self {
                 let held = |bytes: &crate::secure::relay::Bytes| {
                     let mut live = bytes.clone();
-                    assert!(live.spend(now, 0, u16::MAX));
-                    live.rotations.iter().map(|&value| usize::from(value)).sum()
+                    assert!(live.spend(now, 0, u32::MAX));
+                    live.rotations.iter().map(|&value| value as usize).sum()
                 };
                 let stream = &forwarder.forwarding.stream.bytes;
                 Self { stream: [held(&stream[0]), held(&stream[1])], queued: held(&forwarder.forwarding.bytes) }
@@ -3523,11 +3737,12 @@ mod tests {
         const LIMIT: usize = STREAM_FORWARD_LIMIT as usize;
         const QUEUED: usize = crate::secure::relay::FORWARD_LIMIT as usize;
 
-        /// Within one allowance window: every allowance at or under its limit, 81,920 B in all.
+        /// Within one allowance window: the helper's one stream allowance (both
+        /// directions together, Ruling 1346) and the queued one at or under their limits.
         fn within_limits(fixture: &Fixture, now: u64) -> Spent {
             let held = Spent::of(&fixture.forwarder, now);
-            assert!(held.stream.iter().all(|&bytes| bytes <= LIMIT) && held.queued <= QUEUED, "{held:?}");
-            assert!(held.total() <= 81_920);
+            assert!(held.stream[0] + held.stream[1] <= LIMIT && held.queued <= QUEUED, "{held:?}");
+            assert!(held.total() <= LIMIT + QUEUED);
             held
         }
 
@@ -3593,15 +3808,21 @@ mod tests {
             let mut tunnel_bytes = Spent::default();
             for tick in 0..ticks {
                 let now = NOW + tick * TICK_MS;
-                for direction in 0..2_u8 {
-                    for route in 0..2 {
-                        loop {
+                // Both routes, both directions, one frame each in turn until the one allowance is full.
+                let mut open = [[true; 2]; 2];
+                while open.iter().flatten().any(|&more| more) {
+                    for direction in 0..2_u8 {
+                        for (route, open_route) in open.iter_mut().enumerate() {
+                            if !open_route[usize::from(direction)] {
+                                continue;
+                            }
                             let before = within_limits(&fixture, now);
                             let (sent, cost) = fixture.through_route(route, direction, 400, now);
                             if !sent {
-                                assert!(before.stream[usize::from(direction)] + route_cost > LIMIT,
+                                assert!(before.stream[0] + before.stream[1] + route_cost > LIMIT,
                                     "a route is refused only on a full window");
-                                break;
+                                open_route[usize::from(direction)] = false;
+                                continue;
                             }
                             assert_eq!(cost.queued, 0);
                             route_bytes[usize::from(direction)] += cost.total();
@@ -3648,7 +3869,7 @@ mod tests {
                 let size = 100;
                 let frame_cost = size + 48 + 16 + 28;
                 let left = tunnel_cost + frame_cost - 1;
-                assert!(fixture.forwarder.forwarding.bytes.spend(NOW, QUEUED - left, crate::secure::relay::FORWARD_LIMIT));
+                assert!(fixture.forwarder.forwarding.bytes.spend(NOW, QUEUED - left, u32::from(crate::secure::relay::FORWARD_LIMIT)));
                 let RelayForwarder { room_routes, forwarding, .. } = &mut *fixture.forwarder;
                 let route = room_routes[1].as_deref_mut().unwrap();
                 if queued_frame {
@@ -3722,6 +3943,65 @@ mod tests {
             fixture.pool.seal_grant(slot, &mut carrier.hub, &mut wire).unwrap();
             assert!(fixture.forwarder.seal_refusal(&mut carrier.guest, fixture.pool.consent(), &wire, NOW, &mut release).is_none(),
                 "a grant naming this member as an endpoint is not its to refuse");
+        }
+
+        /// Ruling 1346: one helper carries 350,000 B/s of gameplay, up and
+        /// down. Measured peak: 69 copies/s per player and pair direction,
+        /// payload 153 B (174 B with the room's framing on a route). A 4-player
+        /// room: the carried newcomer's two pathless pairs on the routes. An
+        /// 8-player room: two pairs on the routes, five more in the tunnel.
+        /// Nothing is refused at peak; above the limit control still passes.
+        fn carried_peak(tunnel_pairs: u32, scale_percent: u32) -> (u64, u64, u64) {
+            let mut fixture = Fixture::new();
+            let mut tunnel = fixture.tunnel();
+            fixture.grant([CHAIR, NEWCOMER], true).expect("first needed route");
+            fixture.grant([A, NEWCOMER], true).expect("second needed route");
+            // Streams: (route index or none for the tunnel, direction).
+            let mut streams: Vec<(Option<usize>, u8)> = vec![(Some(0), 0), (Some(0), 1), (Some(1), 0), (Some(1), 1)];
+            for _ in 0..tunnel_pairs {
+                streams.push((None, 0));
+                streams.push((None, 1));
+            }
+            let per_tick = 69 * scale_percent * TICK_MS as u32; // copies x 100 x 1000 per tick
+            let mut owed = vec![0_u32; streams.len()];
+            let (mut sent, mut refused, mut control_refused) = (0, 0, 0);
+            let game = [0x5a; 153];
+            let control = [0xc1; 64];
+            for tick in 0..3 * 17 {
+                let now = NOW + tick * TICK_MS;
+                for (index, &(route, direction)) in streams.iter().enumerate() {
+                    owed[index] += per_tick;
+                    while owed[index] >= 100_000 {
+                        owed[index] -= 100_000;
+                        let (ok, _) = match route {
+                            Some(route) => fixture.through_route(route, direction, 174, now),
+                            None => fixture.through_tunnel(&mut tunnel, direction == 0, &game, now),
+                        };
+                        within_limits(&fixture, now);
+                        if ok { sent += 1 } else { refused += 1 }
+                    }
+                }
+                for up in [true, false] {
+                    if !fixture.through_tunnel(&mut tunnel, up, &control, now).0 {
+                        control_refused += 1;
+                    }
+                }
+            }
+            (sent, refused, control_refused)
+        }
+
+        #[test]
+        fn a_helper_carries_a_four_and_an_eight_player_room_at_the_measured_peak() {
+            for (players, tunnel_pairs) in [(4, 0), (8, 5)] {
+                let (sent, refused, control) = carried_peak(tunnel_pairs, 100);
+                assert_eq!((refused, control), (0, 0), "{players} players: {sent} copies sent");
+            }
+            // Routes above the limit: some copies are refused, never the tunnel's control (it may spill into the
+            // queued allowance). Game copies in the tunnel are held to their share at the ENet ends (Eden's
+            // TunnelBudget), which this core case does not model.
+            let (_, refused, control) = carried_peak(0, 500);
+            assert!(refused > 0);
+            assert_eq!(control, 0, "control passes when gameplay is at the limit");
         }
     }
 }

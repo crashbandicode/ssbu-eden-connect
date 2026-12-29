@@ -37,7 +37,11 @@ const HEADER: usize = 48;
 const TAG: usize = 16;
 const MAGIC: &[u8; 5] = b"EDMR\x01";
 pub(super) const FORWARD_LIMIT: u16 = 16 * 1024;
-pub(super) const STREAM_FORWARD_LIMIT: u16 = 32 * 1024;
+/// What one helper carries for others, all gameplay together, headers
+/// included (Ruling 1346): each forwarded byte is one byte up and one down.
+pub(super) const HELPER_BYTES_PER_SECOND: u32 = 350_000;
+/// The same per 17 x 63 ms window: 374,850 B.
+pub(super) const STREAM_FORWARD_LIMIT: u32 = HELPER_BYTES_PER_SECOND * (TICKS as u32 * TICK_MS as u32) / 1_000;
 
 pub(super) const fn stream_wire_cost(inner: usize) -> usize {
     inner + HEADER + TAG + 28
@@ -347,7 +351,7 @@ impl EndpointCarrier {
 
 #[derive(Clone, Default)]
 pub(super) struct Bytes {
-    rotations: [u16; TICKS],
+    rotations: [u32; TICKS],
     latest: Option<u64>,
 }
 
@@ -360,20 +364,14 @@ struct ReturnDrain {
     from: u64,
     until: u64,
     revision: Option<u64>,
-    remaining: [u16; 2],
+    remaining: [u32; 2],
 }
 
 impl ReturnDrain {
     fn new(until: u64, now: u64, revision: Option<u64>, windows: &[Bytes; 2]) -> Self {
-        let remaining = windows.each_ref().map(|window| {
-            let mut current = window.clone();
-            if current.spend(now, 0, STREAM_FORWARD_LIMIT) {
-                STREAM_FORWARD_LIMIT - current.rotations.iter().copied().sum::<u16>()
-            } else {
-                0
-            }
-        });
-        Self { from: now, until, revision, remaining }
+        // Either side may use what the helper's one allowance has left.
+        let left = Bytes::shared_left(windows, now).unwrap_or(0);
+        Self { from: now, until, revision, remaining: [left; 2] }
     }
 
     fn live(&self, now: u64, revision: u64) -> bool {
@@ -382,7 +380,31 @@ impl ReturnDrain {
 }
 
 impl Bytes {
-    pub(super) fn spend(&mut self, now_ms: u64, len: usize, limit: u16) -> bool {
+    /// The bytes held now, after this window's rotation to `now_ms`; None if
+    /// the clock stepped back.
+    fn held(&self, now_ms: u64) -> Option<usize> {
+        let mut current = self.clone();
+        current.spend(now_ms, 0, u32::MAX).then(|| current.rotations.iter().map(|&bytes| bytes as usize).sum())
+    }
+
+    /// What the helper's one allowance (both sides of `windows` together,
+    /// Ruling 1346) has left at `now_ms`.
+    pub(super) fn shared_left(windows: &[Bytes; 2], now_ms: u64) -> Option<u32> {
+        let held = windows[0].held(now_ms)? + windows[1].held(now_ms)?;
+        Some((STREAM_FORWARD_LIMIT as usize).saturating_sub(held) as u32)
+    }
+
+    /// Side `side`'s window with `len` spent from the helper's one allowance,
+    /// or None when both sides together would go over it. The caller commits
+    /// the returned window only once the datagram is sent.
+    pub(super) fn spend_shared(windows: &[Bytes; 2], side: usize, now_ms: u64, len: usize) -> Option<Bytes> {
+        let other = windows[side ^ 1].held(now_ms)?;
+        let limit = (STREAM_FORWARD_LIMIT as usize).checked_sub(other)?;
+        let mut window = windows[side].clone();
+        window.spend(now_ms, len, u32::try_from(limit).ok()?).then_some(window)
+    }
+
+    pub(super) fn spend(&mut self, now_ms: u64, len: usize, limit: u32) -> bool {
         let tick = now_ms / TICK_MS;
         if let Some(last) = self.latest {
             let Some(delta) = tick.checked_sub(last) else { return false };
@@ -395,12 +417,10 @@ impl Bytes {
             }
         }
         self.latest = Some(tick);
-        if len + self.rotations.iter().map(|&bytes| usize::from(bytes)).sum::<usize>()
-            > usize::from(limit)
-        {
+        if len + self.rotations.iter().map(|&bytes| bytes as usize).sum::<usize>() > limit as usize {
             return false;
         }
-        self.rotations[(tick % TICKS as u64) as usize] += len as u16;
+        self.rotations[(tick % TICKS as u64) as usize] += len as u32;
         true
     }
 }
@@ -513,15 +533,14 @@ impl RelayCarrier {
         // A stream datagram gets one forwarding opportunity, including when
         // the socket or this direction's allowance declines it.
         self.rx[side].commit(header.sequence);
-        let mut budget = state.bytes[side].clone();
         let cost = stream_wire_cost(header.size);
-        if self.drain.as_ref().is_some_and(|drain| cost > usize::from(drain.remaining[side]))
-            || !budget.spend(now_ms, cost, STREAM_FORWARD_LIMIT)
-        {
+        let budget = Bytes::spend_shared(&state.bytes, side, now_ms, cost)
+            .filter(|_| self.drain.as_ref().is_none_or(|drain| cost <= drain.remaining[side] as usize));
+        let Some(budget) = budget else {
             inner.zeroize();
             state.stats.budget_dropped = state.stats.budget_dropped.saturating_add(1);
             return None;
-        }
+        };
         let sequence = self.tx[side].checked_add(1)?;
         let forwarding_header = Header { hop: 0, sequence, ..header };
         let len = seal(forwarding_header, self.scope, &self.send[side], header.size, out)?;
@@ -531,7 +550,7 @@ impl RelayCarrier {
             return None;
         }
         state.bytes[side] = budget;
-        if let Some(drain) = &mut self.drain { drain.remaining[side] -= cost as u16; }
+        if let Some(drain) = &mut self.drain { drain.remaining[side] -= cost as u32; }
         state.stats.forwarded = state.stats.forwarded.saturating_add(1);
         Some(len)
     }
@@ -548,7 +567,7 @@ impl RelayCarrier {
         let size = queued.header.size;
         let frame_len = size + HEADER + TAG;
         let mut budget = queue.bytes.clone();
-        if frame_len > out.len() || !budget.spend(now_ms, queued_wire_cost(size), FORWARD_LIMIT) {
+        if frame_len > out.len() || !budget.spend(now_ms, queued_wire_cost(size), u32::from(FORWARD_LIMIT)) {
             return None;
         }
         let sequence = self.tx[side].checked_add(1)?;
@@ -791,20 +810,20 @@ impl AllocationPool {
         if usize::from(frame[6]) != side || !scope.room_routing()
             || scope.relay != self.roster.coordinator() || !scope.matches(&self.roster, self.consent)
             || allocation.drain.as_ref().is_some_and(|drain| {
-                !drain.live(now, self.consent.revision) || cost > usize::from(drain.remaining[side])
+                !drain.live(now, self.consent.revision) || cost > drain.remaining[side] as usize
             })
         {
             return false;
         }
-        // The creator's grants share a single existing-size allowance per
-        // direction. Switching or replacing a grant cannot refill it.
+        // The creator's grants share the one helper allowance, both sides
+        // together. Switching or replacing a grant cannot refill it.
         let windows = self.chair_stream.get_or_insert_with(Default::default);
-        let mut budget = windows[side].clone();
-        if !budget.spend(now, cost, STREAM_FORWARD_LIMIT) || !submit(frame) {
+        let Some(budget) = Bytes::spend_shared(windows, side, now, cost) else { return false };
+        if !submit(frame) {
             return false;
         }
         windows[side] = budget;
-        if let Some(drain) = &mut allocation.drain { drain.remaining[side] -= cost as u16; }
+        if let Some(drain) = &mut allocation.drain { drain.remaining[side] -= cost as u32; }
         true
     }
 
@@ -1172,6 +1191,9 @@ pub struct EndpointPath {
     stream_last_probe: Option<u64>,
     stream_budget: Bytes,
     stream_budget_dropped: u64,
+    /// This end opened a stream frame from the far end on this route: its
+    /// end is proved and accepts our copies (Ruling 1345).
+    stream_heard: bool,
 }
 
 impl EndpointPath {
@@ -1210,7 +1232,8 @@ impl EndpointPath {
         Some(Self { carrier, proof, until, return_drain: None, observed_consent: None, lifetime: std::sync::Arc::new(()), promoted: None,
             former_owner: None, former_allocation: None, former_bound: false,
             stream: StreamLane::default(), stream_endpoint: None, stream_last_sent: None,
-            stream_last_probe: None, stream_budget: Bytes::default(), stream_budget_dropped: 0 })
+            stream_last_probe: None, stream_budget: Bytes::default(), stream_budget_dropped: 0,
+            stream_heard: false })
     }
 
     fn live_leg(&self, roster: &Roster, consent: Consent, leg: DirectLeg<'_>) -> bool {
@@ -2020,7 +2043,11 @@ impl EndpointPath {
         &mut self, pair: &mut PairSession, state: (&Roster, Consent), leg: DirectLeg<'_>,
         packet: &[u8], now: u64, out: &mut [u8],
     ) -> Option<(SocketAddrV4, usize)> {
-        if self.return_drain.is_some() || pair.handover_pending() || !self.can_stream(pair, state, leg) {
+        // Ruling 1345: game data goes over a new route only once the far end
+        // has been heard on it; until then the caller keeps the old way.
+        if self.return_drain.is_some() || pair.handover_pending() || !self.stream_heard
+            || !self.can_stream(pair, state, leg)
+        {
             return None;
         }
         self.observed_consent = Some(state.1.revision);
@@ -2042,6 +2069,13 @@ impl EndpointPath {
         self.stream_leg_changed(leg.endpoint);
         if self.stream_last_sent.is_some_and(|sent| now.saturating_sub(sent) < TICK_MS) {
             return None;
+        }
+        if !self.stream_heard {
+            // Announce this proved end on each pass until the far end is
+            // heard: the first one can reach it before its own end is proved.
+            // An ackable empty frame: each one the far end opens makes its
+            // answer due, so a lost answer is repeated while this end announces.
+            return self.write_stream(pair, leg.endpoint, (&[], true), now, out);
         }
         let probe = pair.relay_stream_in_hold(&mut self.stream, now)
             && (!self.stream.stalled(now)
@@ -2115,7 +2149,15 @@ impl EndpointPath {
         let (_, len) = self.carrier.unwrap(FrameClass::Stream, wire, inner)?;
         self.observed_consent = Some(state.1.revision);
         self.stream_leg_changed(leg.endpoint);
-        pair.open_relay_stream(&mut self.stream, &inner[..len], out, now)
+        let opened = pair.open_relay_stream(&mut self.stream, &inner[..len], out, now)?;
+        // An announcement, an ACK or an older far end's first game copy.
+        self.stream_heard = true;
+        Some(opened)
+    }
+
+    #[cfg(test)]
+    pub(super) fn heard_for_fixture(&mut self) {
+        self.stream_heard = true;
     }
 
     /// Submit the resulting frame once, under both the existing room send
@@ -2355,7 +2397,7 @@ mod tests {
         inner[..6].copy_from_slice(b"EDMT\x02\x09");
         let mut incoming = [0; MAX_FRAME];
         let mut outgoing = [0; MAX_FRAME];
-        let slots = usize::from(STREAM_FORWARD_LIMIT) / (MAX_FRAME + 28);
+        let slots = STREAM_FORWARD_LIMIT as usize / (MAX_FRAME + 28);
 
         for _ in 0..slots {
             let len = a.wrap(FrameClass::Stream, &inner, &mut incoming).unwrap();
@@ -2367,12 +2409,16 @@ mod tests {
         assert!(c.forward_stream(&mut forwarding.stream, A, &incoming[..len], TICK_MS * TICKS as u64, &mut outgoing,
             |_| panic!("dropped datagram must not be replayable")).is_none());
 
+        // Ruling 1346: the other direction shares the helper's one allowance.
         let len = b.wrap(FrameClass::Stream, &inner, &mut incoming).unwrap();
-        assert!(c.forward_stream(&mut forwarding.stream, B, &incoming[..len], 1, &mut outgoing, |_| true).is_some());
+        assert!(c.forward_stream(&mut forwarding.stream, B, &incoming[..len], 1, &mut outgoing, |_| panic!("shared")).is_none());
+        let next = TICK_MS * TICKS as u64;
         let len = b.wrap(FrameClass::Stream, &inner, &mut incoming).unwrap();
-        assert!(c.forward_stream(&mut forwarding.stream, B, &incoming[..len], 1, &mut outgoing, |_| false).is_none());
+        assert!(c.forward_stream(&mut forwarding.stream, B, &incoming[..len], next, &mut outgoing, |_| true).is_some());
+        let len = b.wrap(FrameClass::Stream, &inner, &mut incoming).unwrap();
+        assert!(c.forward_stream(&mut forwarding.stream, B, &incoming[..len], next, &mut outgoing, |_| false).is_none());
         assert_eq!(forwarding.stream.stats, StreamForwardStats {
-            forwarded: slots as u64 + 1, budget_dropped: 1, send_dropped: 1,
+            forwarded: slots as u64 + 1, budget_dropped: 2, send_dropped: 1,
         });
         assert!(forwarding.queue.is_empty());
 

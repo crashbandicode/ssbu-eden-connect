@@ -1094,6 +1094,10 @@ uint32_t eden_room_m3b_relay_release_notice_open_v2(eden_room_m2_control*, const
     const eden_room_m3b_relay_path* const*, size_t, eden_room_m3b_relay_forwarder*,
     eden_room_m3b_relay_forwarder*, uint32_t*, uint8_t[16]);
 
+/* stream_seal declines game data (NO_RESULT: send it the old way) until this
+   end has opened a stream frame from the far end on this route. Until then
+   stream_ack, called on every pass as before, sends this proved end's empty
+   announcement at most once per pass. */
 uint32_t eden_room_m3b_relay_stream_seal(eden_room_m3b_relay_path*, eden_room_m2_pair*,
     eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, const uint8_t*, size_t, uint64_t now,
     uint8_t frame[1144], eden_room_m3b_relay_output*);
