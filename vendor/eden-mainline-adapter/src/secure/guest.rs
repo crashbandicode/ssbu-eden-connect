@@ -204,6 +204,16 @@ impl Guest {
         self.peer
     }
 
+    /// R1316 A: a member visit's Hello can go to any nominated member; the one whose cookie answers becomes the
+    /// peer, only while no Challenge was taken (the handshake holds nothing tied to the address yet).
+    pub(super) fn retarget(&mut self, peer: SocketAddrV4) -> bool {
+        if !self.waiting_for_challenge() {
+            return false;
+        }
+        self.peer = peer;
+        true
+    }
+
     pub(super) fn sent_any(&self) -> bool {
         self.sent_any
     }

@@ -184,7 +184,7 @@ fn carried_join_with_before_commit(
     let mut guest = worker(Side::Guest, NEXT_JOIN, 0x53, true);
     assert!(guest.enable_local_endpoint_reports());
     let guest_addr = guest.bound();
-    guest.admission_hint = Some((member_addr, EpochWindow::at(WALL).current));
+    guest.admission_hints = vec![(member_addr, EpochWindow::at(WALL).current)];
     let mut joined = None;
     for now in (NEXT_JOIN..NEXT_JOIN + JOIN_WINDOW_MS).step_by(10) {
         turn(&mut guest, now, 0x53);
