@@ -1449,11 +1449,15 @@ mod tests {
         /// What `departing` answers, and the members that said they leave.
         lingers: Option<bool>,
         departs: Vec<[u8; MEMBER_ID]>,
+        /// 0.3.2 admission: the answer to a carried flight (`b"flight"`), and whether each
+        /// answer was queued.
+        answer: Option<Vec<u8>>,
+        answered: Vec<bool>,
     }
 
     impl<A> Default for Held<A> {
         fn default() -> Self {
-            Self { seats: Vec::new(), attached: Vec::new(), released: Vec::new(), challenges: 0, verified: 0, returning: Vec::new(), proved: Vec::new(), require_key: false, keyed: Vec::new(), members: Vec::new(), heard: Vec::new(), lingers: None, departs: Vec::new() }
+            Self { seats: Vec::new(), attached: Vec::new(), released: Vec::new(), challenges: 0, verified: 0, returning: Vec::new(), proved: Vec::new(), require_key: false, keyed: Vec::new(), members: Vec::new(), heard: Vec::new(), lingers: None, departs: Vec::new(), answer: None, answered: Vec::new() }
         }
     }
 
@@ -1507,6 +1511,11 @@ mod tests {
             self.members.iter().find(|(held, _)| *held == seat).map_or(Sealed::Unused, |&(_, member)| Sealed::Member(member))
         }
         fn heard(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) { self.heard.push((*member, frame.to_vec())); }
+        fn admission_heard(&mut self, _: &[u8; MEMBER_ID], frame: &[u8], reply: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            let Some(answer) = self.answer.as_deref().filter(|_| frame == b"flight") else { return false };
+            self.answered.push(reply(answer));
+            true
+        }
         fn departure_vote(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) { self.heard.push((*member, frame.to_vec())); }
         fn departing(&mut self, member: &[u8; MEMBER_ID]) -> Option<bool> {
             self.departs.push(*member);
@@ -1587,6 +1596,46 @@ mod tests {
         // host's exchange: no game data reached the link.
         assert_eq!(held.heard, [(VOTER, vec![2])]);
         assert_eq!(server.delivery.rejected, 0);
+    }
+
+    #[test]
+    fn a_carried_flights_answer_without_room_is_dropped_and_the_carrier_stays() {
+        // 0.3.2 admission (R1259 E): the creator answers a carrier's flight in the same pass.
+        // The answer here is the host's `[1]`, which the member's link answers with `[2]`.
+        let (mut server, mut client, mut held) = voting(None, false);
+        held.answer = Some(vec![1]);
+        let carrier = server.identities.iter().find(|(_, member)| *member == VOTER).unwrap().0;
+        let mut pressure = Vec::new();
+        for size in [65_536, 128] {
+            let data = vec![0; size];
+            while let Some(packet) = server.budget.packet(&data) { pressure.push(packet); }
+        }
+        // No room: the answer is not queued, the flight is not an ordinary sealed frame, and
+        // the carrier is neither counted as a failed send nor sent away.
+        server.sealed(carrier, None, b"flight", &mut held);
+        assert_eq!(held.answered, [false]);
+        assert!(held.heard.is_empty());
+        assert_eq!((server.delivery.failures, server.delivery.rejected, server.member_count()), (0, 0, 2));
+        drop(pressure);
+        for _ in 0..20 {
+            client.tick_room(|| true, |_, _| None);
+            server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(client.state, crate::client::State::Joined(_)));
+        assert!(held.heard.is_empty() && server.member_count() == 2);
+        // With room again the next flight's answer reaches the carrier on its connection.
+        server.sealed(carrier, None, b"flight", &mut held);
+        assert_eq!(held.answered, [false, true]);
+        for _ in 0..200 {
+            server.flush();
+            client.tick_room(|| true, |_, _| None);
+            server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+            if !held.heard.is_empty() { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(held.heard, [(VOTER, vec![2])]);
+        assert_eq!((server.delivery.failures, server.member_count()), (0, 2));
     }
 
     #[test]
