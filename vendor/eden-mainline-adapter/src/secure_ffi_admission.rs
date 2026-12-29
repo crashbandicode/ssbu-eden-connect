@@ -642,6 +642,20 @@ pub unsafe extern "C" fn eden_room_m3b_admission_member_clear(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_admission_publishing(handle: *const c_void) -> u32 {
+    let Some(handle) = (unsafe { handle.cast::<super::Handle>().as_ref() }) else {
+        return 0;
+    };
+    u32::from(
+        !handle.poisoned
+            && handle
+                .room
+                .as_ref()
+                .is_some_and(|room| room.admission_publishing()),
+    )
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_admission_sync_publications(
     handle: *mut c_void,
     relay: *mut RelayForwarder,
@@ -665,7 +679,7 @@ pub unsafe extern "C" fn eden_room_m3b_admission_sync_publications(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_admission_route_step(
     handle: *mut c_void, pool: *mut crate::secure::relay::AllocationPool,
-    evidence: *const crate::secure::relay::RelayRouteEvidence, now: u64,
+    evidence: *const crate::secure::relay::RelayRouteEvidence, worker_now: u64, pool_now: u64,
     out: *mut crate::secure::relay::RelayRouteDecision,
 ) -> u32 {
     if out.is_null() { return INVALID; }
@@ -674,7 +688,7 @@ pub unsafe extern "C" fn eden_room_m3b_admission_route_step(
     else { return INVALID; };
     if !pool.relay_route_evidence_valid(evidence) { return INVALID; }
     call(handle, |handle| {
-        let Some(choice) = handle.room.as_mut().and_then(|room| room.admission_route_step(pool, evidence, now))
+        let Some(choice) = handle.room.as_mut().and_then(|room| room.admission_route_step(pool, evidence, worker_now, pool_now))
         else { return NO_RESULT; };
         unsafe { out.write(choice) };
         OK
@@ -686,7 +700,7 @@ pub unsafe extern "C" fn eden_room_m3b_admission_allocate_route(
     handle: *mut c_void, pool: *mut crate::secure::relay::AllocationPool,
     evidence: *const crate::secure::relay::RelayRouteEvidence,
     decision: *const crate::secure::relay::RelayRouteDecision,
-    now: u64, entropy: Option<RandomFill>, context: *mut c_void,
+    worker_now: u64, pool_now: u64, entropy: Option<RandomFill>, context: *mut c_void,
     out: *mut super::multi_relay::RelayChoice,
 ) -> u32 {
     use super::multi_relay::RelayChoice;
@@ -698,7 +712,7 @@ pub unsafe extern "C" fn eden_room_m3b_admission_allocate_route(
     if !pool.relay_route_evidence_valid(evidence) { return INVALID; }
     call(handle, |handle| {
         let Some(slot) = handle.room.as_mut().and_then(|room| {
-            room.admission_allocate_route(pool, evidence, *decision, now, &mut random(entropy, context))
+            room.admission_allocate_route(pool, evidence, *decision, worker_now, pool_now, &mut random(entropy, context))
         }) else { return NO_RESULT; };
         let Some(serial) = pool.allocation_serial(slot) else { return NO_RESULT; };
         unsafe { out.write(RelayChoice { slot: u32::from(slot), serial }) };

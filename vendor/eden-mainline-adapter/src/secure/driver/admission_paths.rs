@@ -161,6 +161,9 @@ impl SecureRendezvous {
         now: u64,
     ) -> bool {
         if !self.member_admission || self.host.is_some() || self.advertised {
+            // A handle that may not publish any more keeps nothing staged from
+            // before: the worker's targets stop and admission_publishing is false.
+            self.withdraw_admission_publications();
             return false;
         }
         let candidates = forwarding
@@ -188,6 +191,12 @@ impl SecureRendezvous {
             })
         });
         complete
+    }
+
+    /// Whether the last synchronization left a nomination on the DHT worker.
+    /// Synchronize before reading so expired or revoked nominations are removed.
+    pub fn admission_publishing(&self) -> bool {
+        self.admission_publications.iter().any(Option::is_some)
     }
 
     /// Stop publishing this member's admission targets on the original worker.
@@ -264,7 +273,7 @@ impl Drop for AdmissionMarks<'_> {
 
 impl SecureRendezvous {
     fn with_admission_routes<T>(
-        &mut self, pool: &mut AllocationPool, now: u64, operation: impl FnOnce(&mut AllocationPool) -> Option<T>,
+        &mut self, pool: &mut AllocationPool, worker_now: u64, operation: impl FnOnce(&mut AllocationPool) -> Option<T>,
     ) -> Option<T> {
         if self.authority_retired { return None; }
         let host = self.host.as_mut()?;
@@ -272,7 +281,7 @@ impl SecureRendezvous {
         let term = host.coordinator_generation();
         if !pool.matches_admission_room(room, term, host.roster_generation()?) { return None; }
         let mut members = [[0; 16]; crate::secure::roster_limits::MAX_ROOM_PEERS];
-        let count = self.admission_creator.as_ref().map_or(0, |admission| admission.carried_members(host, now, &mut members));
+        let count = self.admission_creator.as_ref().map_or(0, |admission| admission.carried_members(host, worker_now, &mut members));
         if !pool.set_carried_creator_members(room, term, &members[..count]) { return None; }
         let marked = AdmissionMarks { pool, room, term };
         operation(marked.pool)
@@ -280,17 +289,21 @@ impl SecureRendezvous {
 
     /// Apply the normal route selector, allowing blocked fallback for each
     /// current, authenticated guest whose room transport was carried.
+    /// Use the worker clock for seat liveness and the pool clock for route timing.
     pub fn admission_route_step(
-        &mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence, now: u64,
+        &mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence,
+        worker_now: u64, pool_now: u64,
     ) -> Option<RelayRouteDecision> {
-        self.with_admission_routes(pool, now, |pool| pool.relay_route_step(evidence, now))
+        self.with_admission_routes(pool, worker_now, |pool| pool.relay_route_step(evidence, pool_now))
     }
 
     /// Revalidate carried-seat eligibility at the actual grant allocation.
     pub fn admission_allocate_route(
         &mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence,
-        decision: RelayRouteDecision, now: u64, entropy: &mut impl Entropy,
+        decision: RelayRouteDecision, worker_now: u64, pool_now: u64, entropy: &mut impl Entropy,
     ) -> Option<u8> {
-        self.with_admission_routes(pool, now, |pool| pool.allocate_room_route(evidence, decision, now, entropy))
+        self.with_admission_routes(pool, worker_now, |pool| {
+            pool.allocate_room_route(evidence, decision, pool_now, entropy)
+        })
     }
 }

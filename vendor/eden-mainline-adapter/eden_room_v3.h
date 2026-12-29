@@ -855,12 +855,19 @@ void eden_room_m3b_admission_member_clear(eden_room_v3_handle*, eden_room_m3b_re
    before ticking, including after clearing the forwarder or a failed route. */
 uint32_t eden_room_m3b_admission_sync_publications(eden_room_v3_handle*,
     eden_room_m3b_relay_forwarder*, eden_room_m2_control*, uint64_t now_ms);
+/* Returns 1 if the last synchronization left a nomination on the DHT worker,
+   else 0. Synchronize before reading to apply expiry and revocation. */
+uint32_t eden_room_m3b_admission_publishing(const eden_room_v3_handle*);
 /* Use the admission-aware step and allocation together in a creator room.
-   The handle supplies the live carried seats; callers cannot mark a pair. */
+   The handle supplies the live carried seats; callers cannot mark a pair.
+   worker_now uses the worker clock for seat liveness. pool_now uses the
+   pool clock for route timing, in milliseconds. */
 uint32_t eden_room_m3b_admission_route_step(eden_room_v3_handle*, eden_room_m3b_relay_pool*,
-    const eden_room_m3b_route_evidence*, uint64_t now_ms, eden_room_m3b_route_decision* out);
+    const eden_room_m3b_route_evidence*, uint64_t worker_now, uint64_t pool_now,
+    eden_room_m3b_route_decision* out);
 uint32_t eden_room_m3b_admission_allocate_route(eden_room_v3_handle*, eden_room_m3b_relay_pool*,
-    const eden_room_m3b_route_evidence*, const eden_room_m3b_route_decision*, uint64_t now_ms,
+    const eden_room_m3b_route_evidence*, const eden_room_m3b_route_decision*,
+    uint64_t worker_now, uint64_t pool_now,
     eden_room_v3_entropy, void* entropy_context, eden_room_m3b_relay_choice* out);
 uint32_t eden_room_m3b_relay_control_capable(const eden_room_m2_control*);
 /* proved, stranded and forwarding are mutual graph masks in authenticated
