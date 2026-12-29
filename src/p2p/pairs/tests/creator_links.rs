@@ -132,7 +132,12 @@ fn creator_one_to_one_and_broadcast_follow_the_room_detour_and_return_once() {
     pump(&mut room);
     assert!(room.coordinator().granted().any(|g| g.endpoints.contains(&creator)), "the route is still granted");
     assert!(room.members[C].pairs.participant.as_deref().unwrap().forwarded().iter().any(Option::is_some), "C forwards for the pair");
-    assert!(room.members[B].pairs.participant.as_deref_mut().unwrap().carrier(0).is_some_and(|carrier| carrier.proved()), "B's end proved");
+    let c_socket = room.members[C].socket;
+    assert_eq!(room.members[C].pairs.links.iter().find(|link| link.member == creator).and_then(|link| link.route), Some(room.host_socket), "C's leg to the creator");
+    assert_eq!(own_link(&room, C).and_then(|link| link.route), Some(c_socket), "the creator's leg to C");
+    let rejected = (room.hub.participant.as_deref().unwrap().rejected(), room.members[B].pairs.relay_dropped(), room.members[C].pairs.relay_dropped(), room.hub.own_inbox().unwrap().relay_dropped());
+    assert!(room.members[B].pairs.participant.as_deref_mut().unwrap().carrier(0).is_some(), "B holds its end");
+    assert!(room.members[B].pairs.participant.as_deref_mut().unwrap().carrier(0).is_some_and(|carrier| carrier.proved()), "B's end proved; rejected/dropped {rejected:?}");
     assert!(room.hub.participant.as_deref_mut().unwrap().carrier(0).is_some(), "the creator's carrier still holds the route");
     assert!(room.hub.own_carrying(&b), "the creator's end proved its own endpoint path");
 
@@ -229,6 +234,11 @@ fn creator_link_loss_keeps_the_member() {
 fn creator_link_answers_only_the_room_addresses() {
     let mut room = Room::secure_with_creator_links(3, (1 << B) | (1 << C) | (1 << D), 1 << B);
     let stranger = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 77), 4_077);
+    // Settled with no direct datagram carried: the links exist and nothing is proved yet.
+    room.reach = false;
+    room.settle();
+    room.reach = true;
+    assert!(guest_link(&room, B).is_some() && own_link(&room, B).is_some(), "B and the creator hold their link");
     let (host, b_socket) = (room.host_socket, room.members[B].socket);
     // Both ends' own passes, read and not delivered: every probe goes to a room address only.
     // The creator probes; a guest answers on a creator pair.
