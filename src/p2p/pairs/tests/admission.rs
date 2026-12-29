@@ -293,3 +293,46 @@ fn only_a_room_with_a_carried_member_selects_routes_through_the_worker() {
     direct.settle();
     assert!(!direct.hub.carried_members());
 }
+/// 0.3.2 step 4 (Ruling 1274): SSC's worker-backed selector routes the creator's blocked pair
+/// with a guest that joined through a carrier, over that carrier, while the worker's clock and
+/// the pool's clock are six hours apart: seat liveness is judged on the worker's, the pool's
+/// reports and grant on the pool's. Built from the core's exported carried join.
+#[test]
+fn the_worker_selector_routes_a_carried_seat_with_the_clocks_hours_apart() {
+    use crate::p2p::participant::allocate::{RouteSelector, WorkerRoutes};
+    use eden_mainline_adapter::secure::{admission_fixture::carried_join, relay::{AllocationPool, RelayLegSample, RelayRouteEvidence, ROUTE_REPORT_V2_BYTES, ROUTE_REQUEST_DETOUR}};
+    let mut join = carried_join();
+    let roster = join.roster();
+    let worker_now = join.joined_at + 1;
+    let pool_now = 6 * 60 * 60 * 1_000;
+    assert!(pool_now > worker_now + 5 * 60 * 60 * 1_000, "hours apart");
+    let index = |id: [u8; 16]| roster.members().binary_search(&id).unwrap();
+    let (chair, carrier, guest) = (index(roster.coordinator()), index(join.carrier_control.grant().member), index(join.guest_control.grant().member));
+    let grant = join.guest_at_creator.grant();
+    let mut pool = AllocationPool::new(roster, grant.room, grant.coordinator_generation, 4).unwrap();
+    // The creator reaches the carrier only; the carrier reaches both; the guest only the carrier.
+    let mut chair_legs = [RelayLegSample::default(); 8];
+    chair_legs[carrier].srtt_ms = 14;
+    assert!(pool.observe_creator_pair_report(chair_legs, 0, pool_now, pool_now));
+    for (member, at_creator, peers) in [
+        (&mut join.carrier_control, &mut join.carrier_at_creator, &[chair, guest][..]),
+        (&mut join.guest_control, &mut join.guest_at_creator, &[carrier][..]),
+    ] {
+        let mut legs = [RelayLegSample::default(); 8];
+        for &peer in peers { legs[peer].srtt_ms = 14; }
+        let mut report = [0; ROUTE_REPORT_V2_BYTES];
+        let len = member.seal_route_report_v2(pool.consent(), legs, 2_048, 0, pool_now, pool_now, &mut report).unwrap();
+        assert!(pool.accept_route_report_v2(at_creator, &report[..len], pool_now));
+    }
+    let mut evidence = RelayRouteEvidence { roster_generation: roster.generation(), capable: 0b111, ..Default::default() };
+    evidence.proved[chair] = 1 << carrier;
+    evidence.proved[carrier] = (1 << chair) | (1 << guest);
+    evidence.proved[guest] = 1 << carrier;
+    evidence.stranded[chair] = 1 << guest;
+    evidence.stranded[guest] = 1 << chair;
+    let mut routes = WorkerRoutes { worker: &mut join.creator, worker_now };
+    let decision = routes.step(&mut pool, &evidence, pool_now).expect("the carried seat is live on the worker's clock");
+    assert_eq!(decision.action, ROUTE_REQUEST_DETOUR);
+    let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { bytes.fill(0x5c); Ok(()) };
+    assert!(routes.allocate(&mut pool, &evidence, decision, pool_now, &mut fill).is_some(), "the grant is made on the pool's clock");
+}

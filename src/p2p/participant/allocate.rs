@@ -284,6 +284,24 @@ impl RouteSelector for PoolRoutes {
     }
 }
 
+/// 0.3.2 step 4: the creator's worker marks the members that joined through a carrier for each
+/// decision (Ruling 1274): their seats are live on the worker's clock (`worker_now`); the pool
+/// decides on its own clock (the `now` it is given). The two are separate in SSC.
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub(crate) struct WorkerRoutes<'a> {
+    pub(crate) worker: &'a mut eden_mainline_adapter::secure::SecureRendezvous,
+    pub(crate) worker_now: u64,
+}
+
+impl RouteSelector for WorkerRoutes<'_> {
+    fn step(&mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence, now: u64) -> Option<RelayRouteDecision> {
+        self.worker.admission_route_step(pool, evidence, self.worker_now, now)
+    }
+    fn allocate(&mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence, decision: RelayRouteDecision, now: u64, mut entropy: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>) -> Option<u8> {
+        self.worker.admission_allocate_route(pool, evidence, decision, self.worker_now, now, &mut entropy)
+    }
+}
+
 /// The coordinator's S6 state beside its pool (on the heap inside `consent::Coordinator`).
 pub(crate) struct Routes {
     pub(crate) evidence: Evidence,

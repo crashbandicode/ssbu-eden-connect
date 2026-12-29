@@ -1614,7 +1614,7 @@ impl Hub {
     }
 
     /// 0.3.2 admission: whether a member of this room joined through a carrier.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn carried_members(&self) -> bool { self.seats.iter().any(|seat| !seat.direct && !seat.retired) }
 
     /// `announce`, with the room routes selected through `routes` (0.3.2 step 4).

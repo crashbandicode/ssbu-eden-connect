@@ -1227,7 +1227,15 @@ impl Attempt {
         }
         if gone != 0 { event(&format!("p2p succession released={gone}")); }
         let generation = self.room.as_ref().and_then(|room| room.roster_generation());
-        let done = self.hub.announce(budget, generation, self.own, &mut |bytes| entropy(bytes).is_ok(), send);
+        // 0.3.2 step 4: while a member joined through a carrier, the worker marks it for each
+        // route decision, on the worker's own clock; otherwise the pool's own selector.
+        let done = match self.room.as_deref_mut().filter(|_| self.hub.carried_members()) {
+            Some(worker) => {
+                let mut routes = crate::p2p::participant::allocate::WorkerRoutes { worker, worker_now: now };
+                self.hub.announce_routed(budget, (generation, self.own), &mut routes, &mut |bytes| entropy(bytes).is_ok(), send)
+            }
+            None => self.hub.announce(budget, generation, self.own, &mut |bytes| entropy(bytes).is_ok(), send),
+        };
         // Ruling 1250 Goal A: after the guests' introductions, the creator's own.
         self.hub.own_introductions(now, self.own, &mut |bytes| entropy(bytes).is_ok(), send);
         if done != Announced::default() {
