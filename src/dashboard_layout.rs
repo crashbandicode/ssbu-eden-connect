@@ -124,6 +124,9 @@ fn signature(bytes: &[u8]) -> u32 {
     bytes.iter().fold(2166136261u32, |h, byte| (h ^ u32::from(*byte)).wrapping_mul(16777619))
 }
 
+/// A pane's user data in its pan1 header, after its 24-byte name.
+const USER_DATA: std::ops::Range<usize> = 36..44;
+
 fn put32(bytes: &mut [u8], at: usize, value: usize) {
     bytes[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
 }
@@ -149,6 +152,7 @@ fn row_picture(buffer: &mut [u8], at: usize, name: &[u8], (x, y): (f32, f32), (w
     row[8] &= !1;
     row[9] = 0;
     row[12..36].fill(0);
+    row[USER_DATA].fill(0);
     row[12..12 + name.len()].copy_from_slice(name);
     putf(row, 44, x);
     putf(row, 48, y);
@@ -166,6 +170,10 @@ fn text_pane(buffer: &mut [u8], (at, size): (usize, usize), name: &[u8], (x, y):
     put32(label, 4, size);
     label[8] &= !1;
     label[12..36].fill(0);
+    // The pane's user data (pan1 +36..44) is ours, not the clock label's: the runtime keeps flags
+    // there (`PANEL_MOVED` on the status line). Carried over, it read "moved" and every frame put
+    // back geometry never saved, so the status line never showed (boot ssc032-fix-xp1, finding D).
+    label[USER_DATA].fill(0);
     label[12..12 + name.len()].copy_from_slice(name);
     putf(label, 44, x);
     putf(label, 48, y);
@@ -644,6 +652,23 @@ mod qr_tests {
             assert!(message_layout(rows, crate::menu_model::STATUS_LINES).is_some(), "the status line's three lines under {rows} rows");
         }
         assert!(message_layout(5, 0).is_none() && message_layout(5, MESSAGE_LINES + 1).is_none());
+    }
+
+    /// Boot ssc032-fix-xp1, finding D: the status line (the message box's first line) was the one
+    /// line not drawn. Every pane SSC adds starts with its own zero user data, never the cloned
+    /// clock label's or background's, so the runtime's flag byte there (`PANEL_MOVED`) starts clear.
+    #[test]
+    fn added_panes_start_with_zero_user_data() {
+        let mut buffer = vec![0xa5u8; LAYOUT + BFLYT_SIZE + 2 * FORM_STATUS_SIZE];
+        let at = LAYOUT + BFLYT_SIZE;
+        text_pane(&mut buffer, (at, FORM_STATUS_SIZE), b"eden_form_status", (ROW_X, STATUS_Y), STATUS_SIZE, STATUS_FONT, false);
+        assert!(buffer[at + 36..at + 44].iter().all(|b| *b == 0), "text pane user data");
+        assert!(buffer[at + 12..].starts_with(b"eden_form_status\0"));
+        let at = at + FORM_STATUS_SIZE;
+        row_picture(&mut buffer, at, b"eden_msg_bg", (ROW_X, STATUS_Y), (ROW_WIDTH, STATUS_SIZE.1));
+        assert!(buffer[at + 36..at + 44].iter().all(|b| *b == 0), "picture user data");
+        let runtime = include_str!("runtime/dashboard.rs");
+        assert!(runtime.contains("const PANEL_MOVED: usize = 3;"), "the flag lies inside the cleared range");
     }
 
     /// Picture 1: the Online tile's banner has no shadow, which drew it twice; the flag word keeps
