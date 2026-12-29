@@ -75,10 +75,12 @@ pub(crate) enum Cause {
 }
 
 /// The cause of a failure noted at `note`, with the console's clock (`None`: not readable).
-/// Only a failed handshake under a clock before `CLOCK_FLOOR_UNIX` is the date; other TLS,
-/// lookup and network failures are not.
+/// Only a handshake the SDK itself failed (its result is the note's number) under a clock
+/// before `CLOCK_FLOOR_UNIX` is the date; other TLS, lookup and network failures are not, nor
+/// is a handshake that the player closed or that ran out of time (no SDK result).
 pub(crate) fn cause(note: Note, clock: Option<i64>) -> Cause {
-    if note.step == Step::Handshake && clock.is_some_and(|now| now < CLOCK_FLOOR_UNIX) { Cause::ConsoleDate } else { Cause::Other }
+    let failed_handshake = note.step == Step::Handshake && matches!(note.code, Code::Sdk(_));
+    if failed_handshake && clock.is_some_and(|now| now < CLOCK_FLOOR_UNIX) { Cause::ConsoleDate } else { Cause::Other }
 }
 
 /// The mark a sign-in's error carries when its cause is the console's date. Its kind stays.
@@ -206,6 +208,8 @@ mod tests {
             // The clock could not be read.
             (Note { step: Step::Handshake, code: Code::Sdk(0x5e7b) }, None),
             // A wrong clock, but the failure was not the certificate check.
+            // The page was closed, or the time ran out, during the handshake: no SDK result.
+            (Note { step: Step::Handshake, code: Code::None }, Some(console_date)),
             (Note { step: Step::Lookup, code: Code::Lookup(-2) }, Some(console_date)),
             (Note { step: Step::Connect, code: Code::Errno(65) }, Some(console_date)),
             (Note { step: Step::Setup, code: Code::Sdk(0x1c87b) }, Some(console_date)),
