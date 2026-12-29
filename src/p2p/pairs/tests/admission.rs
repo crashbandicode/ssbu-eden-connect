@@ -220,9 +220,10 @@ fn pass(room: &mut Room, at: usize) -> Vec<Wire> {
 /// ends the place at once.
 #[test]
 fn a_nominated_member_holds_one_admission_place_on_its_forwarder() {
-    let mut room = Room::secure_admission(3, (1 << B) | (1 << C) | (1 << D), (1 << B) | (1 << D));
+    // Two guests: a full room nominates nobody.
+    let mut room = Room::secure_admission(2, (1 << B) | (1 << C), 1 << B);
     room.settle();
-    for at in [B, C, D] { room.members[at].pairs.relay_consent(true); }
+    for at in [B, C] { room.members[at].pairs.relay_consent(true); }
     let joiner = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 40), 40_040);
     let mut stray = [0; 64];
     stray[..6].copy_from_slice(b"EDRA\x01\x01");

@@ -278,8 +278,9 @@ impl Forward {
         }
         // Two callbacks, never both on one datagram: the cookie goes back to the joiner, a
         // flight to the creator on the room connection.
-        let shared = std::cell::RefCell::new((send, &mut *admission));
-        let taken = relay.admission_receive(control, now, (from, wire),
+        let taken = {
+            let shared = std::cell::RefCell::new((send, &mut *admission));
+            relay.admission_receive(control, now, (from, wire),
             |to, datagram| {
                 let (send, admission) = &mut *shared.borrow_mut();
                 let sent = send(Path::Direct(to), datagram);
@@ -291,18 +292,11 @@ impl Forward {
                 let sent = send(Path::Host, frame);
                 if !sent { admission.control_unsent += 1; }
                 sent
-            });
-        drop(shared);
+            })
+        };
         if taken { admission.handshakes += 1; } else { admission.dropped += 1; }
         taken
     }
-
-    /// This member's admission place ends at once (leave, room close, a scope it no longer has).
-    pub(crate) fn clear_admission(&mut self) { self.relay.clear_member_admission(); }
-
-    /// The core forwarder, for the member's own worker to sync the place's publication.
-    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-    pub(crate) fn relay_mut(&mut self) -> &mut RelayForwarder { &mut self.relay }
 
     /// R1265 D: what the admission place carried and refused so far.
     pub(crate) fn admission_counts(&self) -> AdmissionCounts { self.admission }
