@@ -112,6 +112,13 @@ pub trait Links {
     fn handing(&mut self) -> Option<bool> { None }
     /// For this guest's status line: how many players it relays for (0 or 2).
     fn relaying(&self) -> u8 { 0 }
+    /// 0.3.2 volunteering: an outside route's datagram on this member's forwarder (`forward`
+    /// gets it and whether the pass has a place left; it says whether one went out). None
+    /// while this guest has no live member forwarder.
+    #[cfg(any(test, target_os = "switch"))]
+    fn outside(&mut self, _forward: &mut dyn FnMut(&mut eden_mainline_adapter::secure::relay::RelayForwarder, bool) -> bool) -> Option<bool> { None }
+    /// Ruling 1292: a room grant for a blocked pair was installed since the last read.
+    fn take_reclaim(&mut self) -> bool { false }
     /// A guest that took its room over and has installed it: its sealed note for the
     /// creator, on the channel it still has to it. Whether the host's queue took it; once.
     fn report(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }

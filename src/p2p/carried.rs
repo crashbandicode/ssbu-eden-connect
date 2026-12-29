@@ -40,15 +40,20 @@ impl Lost {
 pub(crate) struct CarriedSeats {
     pub(crate) queues: Carried,
     hints: Vec<(u64, Option<SocketAddrV4>)>,
+    /// 0.3.2 outside admission: the seats that joined through an outside volunteer.
+    outside: Vec<u64>,
 }
 
 impl CarriedSeats {
     /// A carried attachment: a local address only when a held place is free, so a seat that
-    /// finds no place takes none.
-    pub(crate) fn attach(&mut self, seat: u64, observed: Option<SocketAddrV4>, place_free: bool) -> Option<SocketAddrV4> {
+    /// finds no place takes none. `outside`: the seat joined through an outside volunteer
+    /// (0.3.2 outside admission), whose route the core seals and opens by its own calls; its
+    /// observed address is a hint as a carrier's is (Ruling 1281 C).
+    pub(crate) fn attach(&mut self, seat: u64, observed: Option<SocketAddrV4>, place_free: bool, outside: bool) -> Option<SocketAddrV4> {
         if !place_free { return None; }
-        let local = self.queues.add(seat)?;
+        let local = self.queues.add(seat, outside)?;
         self.hints.push((seat, observed));
+        if outside { self.outside.push(seat); }
         Some(local)
     }
 
@@ -56,7 +61,11 @@ impl CarriedSeats {
     pub(crate) fn release(&mut self, seat: u64) {
         self.queues.remove(seat);
         self.hints.retain(|(held, _)| *held != seat);
+        self.outside.retain(|held| *held != seat);
     }
+
+    /// Whether `seat` joined through an outside volunteer.
+    pub(crate) fn outside(&self, seat: u64) -> bool { self.outside.contains(&seat) }
 
     /// Whether `seat` joined through a carrier.
     pub(crate) fn holds(&self, seat: u64) -> bool { self.hints.iter().any(|(held, _)| *held == seat) }
@@ -83,6 +92,9 @@ pub(crate) fn local_address(slot: usize) -> SocketAddrV4 {
 struct Queues {
     /// The carried seats, by slot: seat and its local address.
     seats: [Option<u64>; SEATS],
+    /// 0.3.2 outside admission, by slot: the seat's route is an outside volunteer's, with the
+    /// volunteer's tuple once a datagram of it opened for the seat (None until then).
+    outside: [Option<Option<SocketAddrV4>>; SEATS],
     /// Tunnel datagrams from carriers, as read: source and bytes.
     inbound: VecDeque<(SocketAddrV4, Box<[u8]>)>,
     /// Opened datagrams for ENet: local address and bytes.
@@ -108,18 +120,25 @@ pub(crate) struct TunnelCounts {
     pub(crate) unsent: u32,
     /// Datagrams a full queue dropped, as a lost datagram would be.
     pub(crate) dropped: u32,
+    /// 0.3.2 outside admission (Ruling 1273 A): lease renewals sealed and written, written by
+    /// nobody (the socket took none), and the volunteer’s acknowledgements opened.
+    pub(crate) renewals: u32,
+    pub(crate) renewal_unsent: u32,
+    pub(crate) renewal_acks: u32,
+    /// From the carrier or volunteer and no tunnel datagram at all: dropped, never ENet's.
+    pub(crate) foreign: u32,
 }
 
 impl TunnelCounts {
     /// R1265 D: one count-only trace line for side when a count other than the throughput
     /// changed, or at most every 256 datagrams carried each way; was is the last one logged.
     pub(crate) fn line(self, side: &str, was: &mut Self) -> Option<String> {
-        let quiet = |c: Self| (c.unopened, c.oversize, c.unsealed, c.unsent, c.dropped);
+        let quiet = |c: Self| (c.unopened, c.oversize, c.unsealed, c.unsent, c.dropped, c.renewal_unsent, c.foreign);
         let moved = self.opened >= was.opened.saturating_add(256) || self.sealed >= was.sealed.saturating_add(256);
         if quiet(self) == quiet(*was) && !moved { return None; }
         *was = self;
-        Some(format!("p2p admission tunnel side={side} read={} opened={} unopened={} sealed={} oversize={} unsealed={} unsent={} dropped={}",
-            self.read, self.opened, self.unopened, self.sealed, self.oversize, self.unsealed, self.unsent, self.dropped))
+        Some(format!("p2p admission tunnel side={side} read={} opened={} unopened={} sealed={} oversize={} unsealed={} unsent={} dropped={} renewals={} renewal_unsent={} renewal_acks={} foreign={}",
+            self.read, self.opened, self.unopened, self.sealed, self.oversize, self.unsealed, self.unsent, self.dropped, self.renewals, self.renewal_unsent, self.renewal_acks, self.foreign))
     }
 }
 
@@ -137,11 +156,12 @@ impl Carried {
     }
 
     /// A carried seat the creator committed: its local address.
-    pub(crate) fn add(&self, seat: u64) -> Option<SocketAddrV4> {
+    pub(crate) fn add(&self, seat: u64, outside: bool) -> Option<SocketAddrV4> {
         let Some(mut queues) = self.queues() else { LOST.count(ADD_BUSY); return None };
         let slot = queues.seats.iter().position(|held| *held == Some(seat))
             .or_else(|| queues.seats.iter().position(Option::is_none))?;
         queues.seats[slot] = Some(seat);
+        queues.outside[slot] = outside.then_some(None);
         Some(local_address(slot))
     }
 
@@ -150,6 +170,7 @@ impl Carried {
         let Some(mut queues) = self.queues() else { LOST.count(REMOVE_BUSY); return };
         let Some(slot) = queues.seats.iter().position(|held| *held == Some(seat)) else { return };
         queues.seats[slot] = None;
+        queues.outside[slot] = None;
         let gone = local_address(slot);
         queues.to_enet.retain(|(at, _)| *at != gone);
         queues.from_enet.retain(|(at, _)| *at != gone);
@@ -173,6 +194,13 @@ impl Carried {
         if queues.inbound.len() >= HELD { queues.inbound.pop_front(); queues.counts.dropped += 1; }
         queues.inbound.push_back((from, datagram.into()));
         true
+    }
+
+    /// 0.3.2 outside admission: whether a tunnel datagram from `from`, who is no member, may be
+    /// an outside route's: only while an outside seat is held, and once that seat's volunteer
+    /// tuple is known (its first datagram opened), only from that tuple. Nothing is queued here.
+    pub(crate) fn outside_from(&self, from: SocketAddrV4) -> bool {
+        self.queues().is_some_and(|queues| queues.outside.iter().flatten().any(|tuple| tuple.is_none_or(|tuple| tuple == from)))
     }
 
     /// The room socket: the next opened datagram for ENet, into `out`.
@@ -202,9 +230,19 @@ impl Carried {
         let (mut opened, mut sealed) = (0, 0);
         let mut scratch = vec![0u8; ADMISSION_WIRE_MAX];
         let mut plain = [0u8; ADMISSION_DATAGRAM_MAX];
+        let outside = queues.outside.iter().any(Option::is_some);
         while let Some((from, datagram)) = queues.inbound.pop_front() {
-            let Some((seat, n)) = room.open_carried(from, now, &datagram, &mut scratch, &mut plain) else { queues.counts.unopened += 1; continue };
+            // A member's route first; then, while an outside seat is held, the outside route's
+            // data and its lease acknowledgement (typed control, never ENet's).
+            let got = room.open_carried(from, now, &datagram, &mut scratch, &mut plain)
+                .or_else(|| outside.then(|| room.open_outside(from, now, &datagram, &mut scratch, &mut plain)).flatten());
+            let Some((seat, n)) = got else {
+                if outside && room.open_outside_renewal(from, now, &datagram) { queues.counts.renewal_acks += 1; } else { queues.counts.unopened += 1; }
+                continue;
+            };
             let Some(slot) = queues.seats.iter().position(|held| *held == Some(seat.get())) else { queues.counts.unopened += 1; continue };
+            // The outside seat's volunteer tuple, from the first datagram that opened for it.
+            if let Some(tuple @ None) = &mut queues.outside[slot] { *tuple = Some(from); }
             queues.counts.opened += 1;
             if queues.to_enet.len() >= HELD { queues.to_enet.pop_front(); queues.counts.dropped += 1; }
             queues.to_enet.push_back((local_address(slot), plain[..n].into()));
@@ -212,9 +250,20 @@ impl Carried {
         }
         let mut wire = vec![0u8; ADMISSION_WIRE_MAX];
         while let Some((to, datagram)) = queues.from_enet.pop_front() {
-            let Some(seat) = Self::slot_of(to).and_then(|slot| queues.seats[slot]).and_then(SeatId::from_raw) else { continue };
-            let Some((carrier, n)) = room.seal_carried(seat, now, &datagram, &mut wire) else { queues.counts.unsealed += 1; continue };
+            let Some(slot) = Self::slot_of(to) else { continue };
+            let Some(seat) = queues.seats[slot].and_then(SeatId::from_raw) else { continue };
+            let sealed_for = if queues.outside[slot].is_some() { room.seal_outside(seat, now, &datagram, &mut wire) } else { room.seal_carried(seat, now, &datagram, &mut wire) };
+            let Some((carrier, n)) = sealed_for else { queues.counts.unsealed += 1; continue };
             if write(carrier, &wire[..n]) { sealed += 1; queues.counts.sealed += 1; } else { queues.counts.unsent += 1; }
+        }
+        // 0.3.2 outside admission (Ruling 1273 A, Ruling 1289 C3): each outside seat's lease on
+        // the refresh opportunity of every pass; the core seals one only when it is due and
+        // repeats an unanswered one at most twice. Nothing due is the core's None.
+        for slot in 0..SEATS {
+            if queues.outside[slot].is_none() { continue; }
+            let Some(seat) = queues.seats[slot].and_then(SeatId::from_raw) else { continue };
+            let Some((volunteer, n)) = room.seal_outside_renewal(seat, now, true, &mut wire) else { continue };
+            if write(volunteer, &wire[..n]) { queues.counts.renewals += 1; } else { queues.counts.renewal_unsent += 1; }
         }
         (opened, sealed)
     }
@@ -234,18 +283,18 @@ mod tests {
         let mut seats = CarriedSeats::default();
         let hint = Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 7));
         for seat in 1..=7 {
-            assert!(seats.attach(seat, hint, true).is_some());
+            assert!(seats.attach(seat, hint, true, false).is_some());
             assert!(seats.holds(seat) && seats.hint(seat) == Some(hint));
             seats.release(seat);
             assert!(!seats.holds(seat) && seats.queues.seat_of(local_address(0)).is_none());
         }
-        assert!(seats.attach(8, hint, true).is_some(), "the eighth carried join is seated");
+        assert!(seats.attach(8, hint, true, false).is_some(), "the eighth carried join is seated");
         seats.release(8);
         // No held place: nothing is taken, so all seven addresses stay free.
-        for seat in 10..20 { assert!(seats.attach(seat, hint, false).is_none()); }
+        for seat in 10..20 { assert!(seats.attach(seat, hint, false, false).is_none()); }
         assert!(!seats.active(false));
-        for seat in 20..27 { assert!(seats.attach(seat, hint, true).is_some()); }
-        assert!(seats.attach(27, hint, true).is_none(), "seven at once");
+        for seat in 20..27 { assert!(seats.attach(seat, hint, true, false).is_some()); }
+        assert!(seats.attach(27, hint, true, false).is_none(), "seven at once");
     }
 
     /// Ruling 1284 (a0d9 8f2df82): a room without a carrier and without a carried seat goes no
@@ -255,7 +304,7 @@ mod tests {
         let mut seats = CarriedSeats::default();
         assert!(!seats.active(false));
         assert!(seats.active(true));
-        assert!(seats.attach(3, None, true).is_some());
+        assert!(seats.attach(3, None, true, false).is_some());
         assert!(seats.active(false));
         seats.release(3);
         assert!(!seats.active(false));
@@ -273,13 +322,36 @@ mod tests {
     }
     use eden_mainline_adapter::secure::admission_fixture::{carried_join, Side3};
 
+    /// 0.3.2 outside admission: an outside seat takes a local address as a carried one does and
+    /// is known as outside. Only while one is held may a non-member's tunnel datagram be an
+    /// outside route's. One the core does not open is counted and reaches no ENet.
+    #[test]
+    fn an_outside_seat_is_held_like_a_carried_one_and_opens_the_gate_only_while_held() {
+        let mut seats = CarriedSeats::default();
+        let volunteer = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 8), 8);
+        assert!(!seats.queues.outside_from(volunteer), "no outside seat: no outside datagram");
+        let local = seats.attach(4, None, true, true).unwrap();
+        assert!(seats.outside(4) && seats.holds(4) && seats.queues.seat_of(local) == Some(4));
+        assert!(seats.queues.outside_from(volunteer));
+        let mut join = carried_join();
+        let mut forged = vec![0; 80];
+        forged[..6].copy_from_slice(b"EDRA\x01\x01");
+        assert!(seats.queues.offer(volunteer, &forged));
+        assert_eq!(seats.queues.pump(&mut join.creator, join.joined_at + 1, &mut |_, _| true), (0, 0));
+        assert_eq!(seats.queues.counts().map(|c| (c.read, c.opened, c.unopened, c.renewal_acks, c.renewals)), Some((1, 0, 1, 0, 0)));
+        let mut enet = [0; 1_400];
+        assert!(seats.queues.take_for_enet(&mut enet).is_none());
+        seats.release(4);
+        assert!(!seats.outside(4) && !seats.queues.outside_from(volunteer));
+    }
+
     /// A guest's ENet datagram through the carrier reaches ENet at the seat's local address, and
     /// ENet's answer to that address reaches the guest; 1,025 B to the seat is refused.
     #[test]
     fn a_carried_seat_talks_to_enet_by_its_local_address() {
         let mut join = carried_join();
         let carried = Carried::default();
-        let local = carried.add(join.seat.get()).expect("a local address for the carried seat");
+        let local = carried.add(join.seat.get(), false).expect("a local address for the carried seat");
         assert_eq!(carried.seat_of(local), Some(join.seat.get()));
         let now = join.joined_at + 1;
         // The guest sends; the carrier forwards; the creator's room socket reads it.

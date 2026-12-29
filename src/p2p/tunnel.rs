@@ -51,12 +51,32 @@ impl GuestTunnel {
         if from != self.carrier { return TunnelRead::NotMine; }
         // The carrier is also a member: its own pair datagrams are its links', not ENet's.
         if datagram.starts_with(b"EDM") { return TunnelRead::NotMine; }
-        if !datagram.starts_with(b"EDRA") { return TunnelRead::Skip; }
+        if !datagram.starts_with(b"EDRA") { self.counts.foreign += 1; return TunnelRead::Skip; }
         self.counts.read += 1;
+        // 0.3.2 outside admission (Ruling 1273 A): the volunteer's acknowledgement of this
+        // route's lease renewal is typed control, never ENet's. The core takes it only on the
+        // bound tuple while a renewal of its own is pending; anything else goes on below.
+        if self.endpoint.open_volunteer_renewal(now, from, datagram) {
+            self.counts.renewal_acks += 1;
+            return TunnelRead::Skip;
+        }
         match self.endpoint.open(now, from, datagram, out) {
             Some(n) => { self.counts.opened += 1; TunnelRead::Deliver(n) }
             None => { self.counts.unopened += 1; TunnelRead::Skip }
         }
+    }
+
+    /// 0.3.2 outside admission (Ruling 1273 A, Ruling 1289 C3): once per full pass after the
+    /// Join, the existing refresh opportunity. The core seals a renewal of the route's 60 s
+    /// lease only when one is due (28 s after the last) and repeats an unanswered one after its
+    /// 2 s query timeout, at most twice; a member's tunnel has no outside lease and seals
+    /// nothing. Nothing due is the core's None, not a failure. Whether one was written.
+    pub(crate) fn renew(&mut self, now: u64, write: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> bool {
+        if !self.joined { return false; }
+        let Some((to, n)) = self.endpoint.seal_volunteer_renewal(now, true, &mut self.wire[..]) else { return false };
+        let written = write(to, &self.wire[..n]);
+        if written { self.counts.renewals += 1; } else { self.counts.renewal_unsent += 1; }
+        written
     }
 
     /// R1265 D: this end's trace line, when one is due.
@@ -147,6 +167,7 @@ mod tests {
         let mut enet = [0; 1_400];
         // An ENet command or a room packet straight from the carrier's tuple.
         assert_eq!(guest.receive(now, carrier, &[0x80, 0, 0x12, 0x34], &mut enet), TunnelRead::Skip);
+        assert_eq!(guest.counts().foreign, 1, "counted, never ENet's");
         // A pair datagram of the carrier's own links is not ENet either, and is left for the links.
         assert_eq!(guest.receive(now, carrier, b"EDMT\x02 pair", &mut enet), TunnelRead::NotMine);
         // A real tunnel datagram replayed from a stranger.
@@ -165,5 +186,31 @@ mod tests {
         // The core is told of the Join once, however often the room socket sees it Joined.
         guest.joined(now);
         assert!(!guest.joined(now));
+    }
+
+    /// Ruling 1273 A on a member's tunnel: there is no outside lease, so the pass's renewal
+    /// opportunity writes nothing and counts nothing, before and after the Join, and the
+    /// member's tunnel datagrams still reach ENet.
+    #[test]
+    fn a_members_tunnel_has_no_lease_to_renew() {
+        let mut join = carried_join();
+        let mut guest = tunnel(&mut join);
+        let now = join.joined_at + 1;
+        let mut written = 0;
+        assert!(!guest.renew(now, &mut |_, _| { written += 1; true }), "not before the Join");
+        guest.joined(now);
+        assert!(!guest.renew(now, &mut |_, _| { written += 1; true }));
+        assert_eq!(written, 0);
+        let mut sealed = [0; ADMISSION_WIRE_MAX];
+        let (to, n) = join.creator.seal_carried(join.seat, now, &[0x45; 16], &mut sealed).unwrap();
+        assert!(join.send_raw(Side3::Creator, to, &sealed[..n]));
+        let (from, packet) = carry(&mut join, Side3::Guest, now).unwrap();
+        let mut enet = [0; 1_400];
+        assert_eq!(guest.receive(now, from, &packet, &mut enet), TunnelRead::Deliver(16));
+        // A whole refresh opportunity later there is still nothing to renew.
+        assert!(!guest.renew(now + 28_000, &mut |_, _| { written += 1; true }));
+        assert_eq!(written, 0);
+        let counts = guest.counts();
+        assert_eq!((counts.renewals, counts.renewal_unsent, counts.renewal_acks), (0, 0, 0));
     }
 }

@@ -139,6 +139,9 @@ impl Gate {
     /// datagram starts like one.
     pub(super) fn discovery(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         match self {
+            // 0.3.2 outside admission: a tunnel datagram that may be an outside seat's route is
+            // the carried queue's (`pair_or_relay`), also while admission is paused.
+            Self::Hub { carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && carried.outside_from(from) => false,
             Self::Hub { ingress, paused: false, .. } => ingress.ingest(from, datagram) != Ingress::NotMine,
             _ => false,
         }
@@ -168,7 +171,9 @@ impl Gate {
             // Ruling 1250 Goal A: an admitted member's pair datagram for the creator's own links.
             // The staying chair's relay queue keeps the envelopes while it has one.
             // 0.3.2 admission: a carrying member's tunnel datagram, for the room worker's pass.
-            Self::Hub { members, carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && members.passes(from) => { carried.offer(from, datagram); return true; }
+            // 0.3.2 outside admission: an outside seat's route reaches the creator from its
+            // volunteer, who is no member; the core opens or drops it on the worker's pass.
+            Self::Hub { members, carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && (members.passes(from) || carried.outside_from(from)) => { carried.offer(from, datagram); return true; }
             // One prefix compare first: an ordinary game datagram costs no member lookup.
             Self::Hub { members, relay, own: Some(own), .. } if crate::p2p::pairs::pair_prefix(datagram) && members.passes(from) && !(relay.is_some() && crate::p2p::participant::envelope(datagram)) && own.offer(from, datagram) => return true,
             // Every other datagram costs this one prefix compare, before any member lookup.
@@ -356,6 +361,12 @@ impl GuestLinks {
 
 impl crate::client::Links for GuestLinks {
     fn capacity(&self) -> u8 { self.pairs.capacity() }
+
+    fn outside(&mut self, forward: &mut dyn FnMut(&mut eden_mainline_adapter::secure::relay::RelayForwarder, bool) -> bool) -> Option<bool> {
+        self.pairs.outside_forward(forward)
+    }
+
+    fn take_reclaim(&mut self) -> bool { self.pairs.take_reclaim() }
 
     fn control(&mut self, own: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
         let Self { pairs, socket, visit, message, .. } = self;
@@ -819,6 +830,99 @@ impl crate::p2p::member_dht::Worker for KeptWorker {
     fn withdraw(&mut self) { self.room.withdraw_admission_publications(); }
 }
 
+/// 0.3.2 volunteering: the core's code-free worker (`SecureRendezvous::new_volunteer`) on its
+/// own socket, which only this worker reads; what is not an outside route's goes to its ingress.
+pub(super) struct VolunteerEngine {
+    room: Box<SecureRendezvous>,
+    ingress: IngressQueue,
+    utc: Utc,
+    out: Box<[u8; eden_mainline_adapter::secure::ADMISSION_WIRE_MAX]>,
+}
+
+/// The volunteer's own socket, bound for one visit; every datagram in or out passes that
+/// visit's check, as the room socket's do.
+pub(super) struct VolunteerNet { socket: Arc<BoundUdp>, visit: NonZeroU64 }
+
+/// The live code-free worker of a volunteer.
+pub(super) type Volunteering = crate::p2p::volunteer::Live<VolunteerEngine, VolunteerNet>;
+
+/// Open the code-free worker for `visit`: its own socket (any port), the core's DHT node on it
+/// through an ingress queue, seeded from the routing cache as a room is. None when any step
+/// fails (the runner counts it).
+#[inline(never)]
+pub(super) fn open_volunteer(visit: NonZeroU64, routing: &mut Routing) -> Option<Volunteering> {
+    if !normal_io() || !local_scene::MODE.permits(Some(visit)) { return None; }
+    let socket = Arc::new(BoundUdp::bind_socket(0).ok()?);
+    // R1270 A trap: a default (never kept) gate, so the core's sends pass the visit check and
+    // nothing is read through the shim: this worker reads the socket and fills the ingress.
+    let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit, None, DhtGate::default()), &[], false).ok()?;
+    let mut utc = Utc::default();
+    let now = now_ms();
+    let seconds = utc.at(now)?;
+    let mut fill = entropy;
+    let mut room = SecureRendezvous::new_volunteer(dht, seconds, now, &mut fill).ok()?;
+    let (_, line) = routing.start(Path::new(super::P2P_ROOT), &mut *room, seconds);
+    if let Some(line) = line { event(&line.to_string()); }
+    // The worker's own forwarder (outside a room), under an id of its own.
+    let mut id = [0; MEMBER_ID];
+    entropy(&mut id).ok()?;
+    let engine = VolunteerEngine { room, ingress, utc, out: Box::new([0; eden_mainline_adapter::secure::ADMISSION_WIRE_MAX]) };
+    Some(crate::p2p::volunteer::Live::new(engine, VolunteerNet { socket, visit }, eden_mainline_adapter::secure::relay::RelayForwarder::new(id)))
+}
+
+impl crate::p2p::volunteer::Engine for VolunteerEngine {
+    fn service(&mut self, now: u64, activity: crate::p2p::volunteer::Activity) -> io::Result<()> {
+        let crate::p2p::volunteer::Activity { opted_in, allow_new, reclaim, refresh } = activity;
+        let mut fill = entropy;
+        self.room.volunteer_service(now, eden_mainline_adapter::secure::VolunteerActivity { opted_in, allow_new, reclaim, refresh }, &mut fill)
+    }
+
+    fn forward(&mut self, relay: &mut eden_mainline_adapter::secure::relay::RelayForwarder, now: u64, from: SocketAddrV4, wire: &[u8], send: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) -> Option<usize> {
+        self.room.volunteer_forward(relay, now, (from, wire), &mut self.out[..], |to, bytes| send(to, bytes))
+    }
+
+    fn ingest(&mut self, from: SocketAddrV4, wire: &[u8]) -> Ingress { self.ingress.ingest(from, wire) }
+
+    fn seed(&mut self, seeds: &[SocketAddrV4]) -> io::Result<()> { self.room.seed(seeds) }
+
+    #[inline(never)]
+    fn tick(&mut self, now: u64) -> io::Result<()> {
+        let utc = self.utc.at(now).ok_or(io::ErrorKind::NotConnected)?;
+        let mut fill = entropy;
+        let ticked = self.room.tick(utc, now, &mut fill);
+        // A code-free worker keeps no timing row and no room: its marks are drained unread.
+        while self.room.next_mark().is_some() {}
+        while self.room.next_room_full().is_some() {}
+        ticked
+    }
+
+    fn counts(&self) -> (u64, u64) { self.room.volunteer_counts() }
+}
+
+impl crate::p2p::volunteer::Net for VolunteerNet {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        if !(normal_io() && local_scene::MODE.permits(Some(self.visit))) { return Err(io::ErrorKind::NotConnected.into()); }
+        self.socket.read_unlogged(buffer)
+    }
+
+    fn write(&mut self, to: SocketAddrV4, bytes: &[u8]) -> bool {
+        normal_io() && local_scene::MODE.permits(Some(self.visit)) && self.socket.write_unlogged(to, bytes).is_ok_and(|n| n == bytes.len())
+    }
+}
+
+/// The volunteer's turn on the shared bootstrap resolver, the names in order from `next`: the
+/// answer it got (a search's leftover answer, `next == 0`, is dropped) and the next index.
+pub(super) fn volunteer_seed(resolver: &mut Resolver, next: usize, visit: NonZeroU64) -> (Option<Vec<SocketAddrV4>>, usize) {
+    if next > SEEDS.len() { return (None, next); }
+    let answer = match resolver.0.take() {
+        Poll::Busy => return (None, next),
+        Poll::Done(seeds) => (next != 0).then_some(seeds),
+        Poll::Idle | Poll::Lost => None,
+    };
+    if let Some(&(name, port)) = SEEDS.get(next) { resolver.0.post((name, port, visit)); }
+    (answer, next + 1)
+}
+
 /// A guest verified its host: the host's address and what proves this guest's seat to the
 /// host's room.
 pub(super) struct Connected {
@@ -955,6 +1059,8 @@ pub(super) struct Attempt {
     lost: [u32; 5],
     /// R1265 D: the creator's tunnel counts last logged.
     tunnel_logged: crate::p2p::carried::TunnelCounts,
+    /// 0.3.2 outside admission: refresh calls the core failed.
+    outside_errors: u32,
     /// 0.3.2 admission: a guest's worker queue, kept after its join with member admission.
     dht: DhtGate,
     /// The coordinator's permit to admit, from the frame hook's positive observations.
@@ -1009,7 +1115,7 @@ impl Attempt {
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
-            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), dht: DhtGate::default(),
+            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), outside_errors: 0, dht: DhtGate::default(),
             permit: Default::default(), eligible: true, hosted: false,
         }))
     }
@@ -1065,7 +1171,7 @@ impl Attempt {
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
-            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), dht: DhtGate::default(),
+            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), outside_errors: 0, dht: DhtGate::default(),
             permit, eligible, hosted: true,
         }))
     }
@@ -1161,38 +1267,37 @@ impl Attempt {
         let now = now_ms();
         // Ruling 1285 E: without wall-clock time only nominations wait; carried seats go on.
         let utc = self.utc.at(now);
-        let Self { room, hub, carried, held, socket, visit, tunnel_logged, lost, .. } = self;
-        let nominates = hub.nominates();
+        let Self { room, hub, carried, held, socket, visit, tunnel_logged, lost, outside_errors, .. } = self;
         let Some(room) = room.as_deref_mut() else { return };
         let budget = server.budget.clone();
-        let mut message = [0u8; 1 + eden_mainline_adapter::secure::ADMISSION_CONTROL_MAX];
-        message[0] = crate::model::CONTROL_MESSAGE;
-        let mut carriers = false;
-        for (seat, member, control) in hub.admission_carriers() {
-            carriers = true;
-            let Some(id) = SeatId::from_raw(seat) else { continue };
-            // Ruling 1285 B: from the start of a hand-over, and in a room taken over, nobody.
-            if let Some(utc) = utc.filter(|_| nominates && budget.fits(message.len())) {
-                if let Some(n) = room.admission_nominate(id, control, (utc, now), &mut message[1..]) {
-                    server.send_member(&member, Some(&message[..1 + n]));
-                }
-            }
-            room.admission_service((id, control), now, |wire| {
-                let mut sealed = Vec::with_capacity(1 + wire.len());
-                sealed.push(crate::model::CONTROL_MESSAGE);
-                sealed.extend_from_slice(wire);
-                budget.fits(sealed.len()) && server.send_member(&member, Some(&sealed))
-            });
+        // Ruling 1295 B: every capable carrier is asked on every pass (`Hub::admission_pass`).
+        let carriers = hub.admission_pass(room, (utc, now), &|len| budget.fits(len), &mut |member, message| server.send_member(member, Some(message)));
+        // 0.3.2 outside admission (Ruling 1289 C3): the existing refresh opportunity on every
+        // pass, as Eden's hub gives it; the core spaces the standby ticket's renewals itself.
+        // This room does not volunteer (`opted_in` false). A failed call is counted.
+        let mut fill = entropy;
+        let refresh = eden_mainline_adapter::secure::VolunteerActivity { opted_in: false, allow_new: false, reclaim: false, refresh: true };
+        if room.volunteer_service(now, refresh, &mut fill).is_err() {
+            *outside_errors = outside_errors.saturating_add(1);
+            event(&format!("p2p outside service_error={outside_errors}"));
+        }
+        // 0.3.2 outside admission: a guest that joined through an outside volunteer, committed
+        // to a seat by the core, takes its place as a carried seat does (the held place first).
+        while let Some(attachment) = room.next_outside_attachment(now) {
+            let slot = held.iter().position(Option::is_none);
+            let Some(local) = carried.attach(attachment.seat.get(), attachment.observed, slot.is_some(), true) else { continue };
+            let Some(slot) = slot else { continue };
+            held[slot] = Some((attachment.seat, local));
         }
         // Ruling 1284: a room with no carrier and no carried seat makes the calls of 0.3.1 and
-        // no others. A carried seat comes only through a carrier and has a hint entry from
-        // its attachment to its release.
+        // the one outside attachment poll above, and no others. A carried seat comes only
+        // through a carrier or a volunteer and has a hint entry from its attachment to its release.
         if !carried.active(carriers) { return; }
         while let Some(attachment) = room.next_carried_attachment(now) {
             // The held place first: a carried address taken for a seat that then finds no
             // place would stay taken.
             let slot = held.iter().position(Option::is_none);
-            let Some(local) = carried.attach(attachment.seat.get(), attachment.observed, slot.is_some()) else { continue };
+            let Some(local) = carried.attach(attachment.seat.get(), attachment.observed, slot.is_some(), false) else { continue };
             let Some(slot) = slot else { continue };
             held[slot] = Some((attachment.seat, local));
         }
@@ -1494,6 +1599,11 @@ impl Attempt {
         // room and by a guest alike; an older peer simply does not agree it.
         // A refused enable (no discovery target free) leaves the join as without it; counted.
         if !room.enable_member_admission(true) { event("p2p member admission off"); }
+        // 0.3.2 outside admission (Rulings 1289 C2, 1294 B): every room by code, creator and
+        // guest alike, needs no setting to use a volunteer; a room by address never gets here,
+        // and a room taken over (`taken`) never enables it. A refused enable is counted (the core
+        // refuses it also when member admission is off).
+        if !room.enable_volunteer_admission(true) { event("p2p outside admission off"); }
         // A creator outside the LAN can still broker a pair's two reports.
         if LOCAL_ENDPOINT_REPORTS && (self.host || (self.lan.is_some() && report_interface(&self.socket).is_some())) {
             room.enable_local_endpoint_reports();
@@ -1957,8 +2067,11 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         if !self.may_admit() { return None; }
         // 0.3.2 admission: a seat that joined through a carrier proves its Join on its route.
         if self.carried.holds(seat) {
+            let outside = self.carried.outside(seat);
             let (seat, room) = (SeatId::from_raw(seat)?, self.room.as_mut()?);
-            return (report.is_empty() && room.verify_carried_attach(seat, now_ms(), (challenge, join, proof))).then_some(None);
+            // 0.3.2 outside admission: a seat that joined through a volunteer proves it on its route.
+            let verified = if outside { room.verify_outside_attach(seat, now_ms(), (challenge, join, proof)) } else { room.verify_carried_attach(seat, now_ms(), (challenge, join, proof)) };
+            return (report.is_empty() && verified).then_some(None);
         }
         let (seat, room) = (SeatId::from_raw(seat)?, self.room.as_mut()?);
         if report.is_empty() {
@@ -1979,8 +2092,10 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         }
         // The final attach of a new member: the permit is checked again at this commit.
         if !self.may_admit() { return false; }
-        let carried = self.carried.holds(seat);
+        let (carried, outside) = (self.carried.holds(seat), self.carried.outside(seat));
         let attached = match (SeatId::from_raw(seat), self.room.as_mut()) {
+            // 0.3.2 outside admission: committed by the creator's outside admission.
+            (Some(seat), Some(room)) if outside => room.commit_outside(seat, now_ms()),
             // 0.3.2 admission: a carried seat is committed by the creator's admission.
             (Some(seat), Some(room)) if carried => room.commit_carried(seat, now_ms()),
             (Some(seat), Some(room)) => room.attached(seat, now_ms()),
