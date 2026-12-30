@@ -363,7 +363,9 @@ impl Carried {
             None => queues.direct.iter().any(|&(_, at)| at == to),
         };
         if !held { return false; }
-        if datagram.len() > ADMISSION_DATAGRAM_MAX { queues.counts.oversize += 1; return false; }
+        // The tunnel's size is a carried seat's limit. A direct seat on its plain path has none: a
+        // 0.3.1 guest joins by code with ENet's stock size, and what the core cannot seal goes plain.
+        if Self::slot_of(to).is_some() && datagram.len() > ADMISSION_DATAGRAM_MAX { queues.counts.oversize += 1; return false; }
         if queues.from_enet.len() >= HELD { queues.from_enet.pop_front(); queues.counts.dropped += 1; }
         queues.from_enet.push_back((to, datagram.into()));
         true
