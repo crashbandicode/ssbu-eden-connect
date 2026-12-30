@@ -1054,6 +1054,8 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             // its session). Both before `seat` goes to the join's proof below.
             let creator_room = seat.creator_room();
             let tunneled = tunnel.is_some();
+            // Ruling 1407 (R1407b): the seat handle's gate, filled by the links with its own lookups' replies.
+            let seat_gate = join.as_ref().map(p2p::JoinRoom::gate);
             // §4a: with the join's rendezvous, for the volunteer lane.
             let route = tunnel.unwrap_or_else(|| crate::p2p::tunnel::GuestTunnel::plain(peer)).with_session(seat.take_seat_session())
                 .with_worker(join.map(|join| Box::new(join) as Box<dyn crate::p2p::tunnel::JoinWorker>));
@@ -1072,7 +1074,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
                         if let Some(window) = guest.socket_mut().6.as_deref().filter(|_| tunneled).map(crate::p2p::tunnel::GuestTunnel::game_window) {
                             guest.game_gate = Some(Box::new(move |len| window.admit(len, mode_provider::now_ms())));
                         }
-                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer, (tunneled, creator_room), kept)); }
+                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer, (tunneled, creator_room), kept, seat_gate)); }
                         *session = Some(Session::Guest(guest, peer));
                     }
                     Err(reason) => {
