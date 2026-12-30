@@ -238,7 +238,8 @@ impl Hub {
     /// creator's own game.
     #[inline(never)]
     pub(crate) fn own_relayed(&mut self, from: &Id, sealed: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
-        let Own { links, frame, packet, room, .. } = self.own.as_deref_mut()?;
+        let Self { own, participant, .. } = self;
+        let Own { links, frame, packet, room, .. } = own.as_deref_mut()?;
         let own = Some(*room);
         let link = links.iter_mut().find(|link| link.member == *from)?;
         let Some(opened) = link.session.open(Transport::Hub, sealed, &mut packet[..]) else {
@@ -254,7 +255,7 @@ impl Hub {
         // A member's authority message is never for the creator on a pair.
         if matches!(opened, PairPacket::Authority(_)) { return None; }
         if matches!(opened, PairPacket::Data(_)) { link.trace.received(sealed); }
-        let n = link.opened(opened, &packet[..], own, now, &mut frame[..], send)?;
+        let n = link.opened(participant.as_deref_mut(), opened, &packet[..], own, now, &mut frame[..], send)?;
         Some(&packet[..n])
     }
 
@@ -292,7 +293,7 @@ impl Hub {
                     link.learn_route();
                     let offered = link.early_offer.take().and_then(|early| link.session.open(Transport::Hub, &early, &mut packet[..]));
                     if let Some(opened @ PairPacket::AcceptedOffer(_)) = offered {
-                        link.opened(opened, &packet[..], own, now, &mut frame[..], send);
+                        link.opened(participant.as_deref_mut(), opened, &packet[..], own, now, &mut frame[..], send);
                         break;
                     }
                     if action.reply.is_none() {
@@ -313,11 +314,12 @@ impl Hub {
                 if opened.is_some() { link.route = Some(from); }
                 link.trace.direct(&datagram, matches!(opened, Some(PairPacket::Data(_))), opened.is_some(), now);
                 if let Some(PairPacket::Stream(n)) = opened {
+                    link.stream_completed(participant.as_deref_mut());
                     if let Some(n) = link.streamed(&datagram, &packet[..], n, own) { return Some(&packet[..n]); }
                     continue;
                 }
                 if matches!(opened, Some(PairPacket::Authority(_))) { continue; }
-                let carried = opened.and_then(|opened| link.opened(opened, &packet[..], own, now, &mut frame[..], send));
+                let carried = opened.and_then(|opened| link.opened(participant.as_deref_mut(), opened, &packet[..], own, now, &mut frame[..], send));
                 if let Some(n) = carried { return Some(&packet[..n]); }
             }
         }

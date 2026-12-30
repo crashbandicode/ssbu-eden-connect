@@ -2470,17 +2470,33 @@ impl Link {
 
     /// A link that recovers is direct again once both directions are: the member's
     /// packets may come straight and this guest's go straight.
-    // OPEN (co8 core e414884, not in this pin): the core can also finish the cutover inside
-    // `open_stream` (pair_session.rs `complete_on_peer_stream`) without an AcceptedOffer or
-    // DirectActive from `open`. Then `direct`/`inbound` stay false and `ended` stays true here,
-    // as the reader of e414884 found in Eden. When the core surfaces that completion, the stream
-    // open path sets both and calls this, as the two arms in `opened` do.
     fn recovered(&mut self) {
         if self.ended && self.direct && self.inbound {
             // The outgoing direction may have started sending before the peer's
             // offer arrived. Do not discard those frames or restart their deadline.
             self.ended = false;
         }
+    }
+
+    /// This end's direction is direct again: the core's DirectActive (the peer's ACCEPT), or
+    /// a completion on the peer's direct stream (FFI-CHANGES-batch1 row 5). One place for
+    /// both, as Eden's case 3 (15c4ef2db9). A relay route still waiting for this pair gives
+    /// its prefix back to the ordered hub at once, since a fallback can come before the next
+    /// relay turn; then the link recovers when both directions are direct.
+    fn direct_again(&mut self, party: Option<&mut Participant>) {
+        if let Some(party) = party {
+            if let Some(slot) = party.carrying(&self.member) {
+                if party.carrier(slot).and_then(|carrier| carrier.waiting.take()).is_some() { self.session.relay_lost(); }
+            }
+        }
+        self.direct = true;
+        self.recovered();
+    }
+
+    /// After an opened direct stream frame: the core says once (`take_direct_active`) when
+    /// that frame finished this end's return to direct, the peer's ACCEPT being lost or late.
+    pub(super) fn stream_completed(&mut self, party: Option<&mut Participant>) {
+        if self.ended && self.session.take_direct_active() { self.direct_again(party); }
     }
 
     /// After this end proved the route again: a member's offer that came first is
@@ -2491,7 +2507,7 @@ impl Link {
             match self.session.open(Transport::Hub, &early, packet) {
                 Some(opened @ PairPacket::AcceptedOffer(_)) => {
                     self.early_offer = None;
-                    self.opened(opened, packet, own, now, frame, send);
+                    self.opened(None, opened, packet, own, now, frame, send);
                     return;
                 }
                 Some(_) => self.early_offer = None,
@@ -2517,7 +2533,8 @@ impl Link {
     /// the room: one from the room address the host's map gives this member, to this
     /// guest's own address and no other. A member cannot speak for another's address over
     /// its own link, nor to everybody.
-    fn opened(&mut self, packet: PairPacket, out: &[u8], own: Option<Ipv4Addr>, now: u64, frame: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<usize> {
+    #[allow(clippy::too_many_arguments)]
+    fn opened(&mut self, party: Option<&mut Participant>, packet: PairPacket, out: &[u8], own: Option<Ipv4Addr>, now: u64, frame: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<usize> {
         match packet {
             PairPacket::Data(n) => {
                 let wire = out.get(..n).filter(|wire| wire.first() == Some(&PACKET))?;
@@ -2546,8 +2563,7 @@ impl Link {
                 None
             }
             PairPacket::DirectActive => {
-                self.direct = true;
-                self.recovered();
+                self.direct_again(party);
                 None
             }
             PairPacket::Fallback => {
@@ -4345,7 +4361,7 @@ impl Pairs {
     pub(crate) fn relayed(&mut self, body: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
         let (member, sealed) = body.split_first_chunk::<MEMBER_ID>()?;
         let own = self.own();
-        let Self { links, frame, packet, mail, control, .. } = self;
+        let Self { links, frame, packet, mail, control, participant: party, .. } = self;
         let link = links.iter_mut().find(|link| link.member == *member)?;
         if control.room_routing() && matches!(wire_view::classify(sealed),
             Some(FrameView::Pair(view)) if view.kind == PairKind::Stream)
@@ -4373,7 +4389,7 @@ impl Pairs {
             return None;
         }
         if matches!(opened, PairPacket::Data(_)) { link.trace.received(sealed); }
-        let n = link.opened(opened, &packet[..], own, now, &mut frame[..], send)?;
+        let n = link.opened(party.as_deref_mut(), opened, &packet[..], own, now, &mut frame[..], send)?;
         Some(&packet[..n])
     }
 
@@ -4430,7 +4446,7 @@ impl Pairs {
                     link.route = Some(endpoint);
                     let offered = link.early_offer.take().and_then(|early| link.session.open(Transport::Hub, &early, &mut packet[..]));
                     if let Some(opened @ PairPacket::AcceptedOffer(_)) = offered {
-                        link.opened(opened, &packet[..], own, now, &mut frame[..], send);
+                        link.opened(party.as_deref_mut(), opened, &packet[..], own, now, &mut frame[..], send);
                         break;
                     }
                     // Each end offers the route for its own packets, over the host. The end
@@ -4467,6 +4483,7 @@ impl Pairs {
                 link.trace.direct(&datagram, matches!(opened, Some(PairPacket::Data(_))), opened.is_some(), now);
                 // Ruling 1002 C5: a stream copy is handed on like a hub packet, on this pass.
                 if let Some(PairPacket::Stream(n)) = opened {
+                    link.stream_completed(party.as_deref_mut());
                     if let Some(n) = link.streamed(&datagram, &packet[..], n, own) { return Some(&packet[..n]); }
                     continue;
                 }
@@ -4474,7 +4491,7 @@ impl Pairs {
                     if mail.len() < MAIL { mail.push_back((link.member, packet[..*n].into())); }
                     continue;
                 }
-                let carried = opened.and_then(|opened| link.opened(opened, &packet[..], own, now, &mut frame[..], send));
+                let carried = opened.and_then(|opened| link.opened(party.as_deref_mut(), opened, &packet[..], own, now, &mut frame[..], send));
                 if let Some(n) = carried { return Some(&packet[..n]); }
             }
         }
@@ -5073,7 +5090,7 @@ impl Pairs {
                     return None;
                 }
                 if matches!(opened, PairPacket::Data(_)) { pair.trace.received(&frame[..n]); }
-                pair.opened(opened, packet, own, now, frame, send)
+                pair.opened(Some(&mut *party), opened, packet, own, now, frame, send)
             }
         }
     }
@@ -6500,7 +6517,7 @@ mod tests {
         let link = &mut room.members[0].pairs.links[0];
         let mut frame = [0; PAIR_FRAME];
         let mut ack = |link: &mut Link, delivered: u64| {
-            link.opened(PairPacket::DeliveryAcknowledged(delivered), &[], None, now, &mut frame, &mut |_, _| true);
+            link.opened(None, PairPacket::DeliveryAcknowledged(delivered), &[], None, now, &mut frame, &mut |_, _| true);
             link.strikes
         };
         (link.strikes, link.hedged, link.delivered) = (1, 3, 2);
@@ -7026,6 +7043,9 @@ mod tests {
 
     /// Ruling 1250 Goal B: a healthy return drains the copies already on their way.
     mod return_drain;
+
+    /// FFI-CHANGES-batch1 row 5: a return to direct by a late ACCEPT or by the peer's stream.
+    mod direct_again;
 
     /// Ruling 1250 Goal A: the creator's own pair links.
     mod creator_links;
