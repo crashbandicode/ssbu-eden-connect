@@ -103,16 +103,26 @@ fn a_tuple_that_answers_after_ten_seconds_cuts_the_creator_pair_over() {
         assert!(own.candidates[0].is_none(), "the creator learned nothing from a silent tuple");
     }
     room.apart.retain(|&(from, to)| (from, to) != (b_socket, host) && (from, to) != (host, b_socket));
+    let (opened, carried_before) = (room.now, room.direct);
     let mut held = 0;
+    let mut proved_at = None;
     for _ in 0..240 {
         play(&mut room, n, &mut sent);
         n += 1;
         step(&mut room);
+        if proved_at.is_none() && own_link(&room, B).route.is_some() && guest_link(&room, B).route.is_some() { proved_at = Some(room.now - opened); }
         held = if direct(&room) { held + 1 } else { 0 };
         if held >= 4 { break; }
     }
-    assert!(held >= 4, "the pair proved on the creator's tuple and cut over: own direct {} ended {}, guest direct {} ended {}",
-        own_link(&room, B).direct, own_link(&room, B).ended, guest_link(&room, B).direct, guest_link(&room, B).ended);
+    // Where it stopped, if it did: B's recovery sends and the direct datagrams carried since the
+    // tuple opened, the proof (both routes), then the cutover.
+    let (own, guest) = (own_link(&room, B), guest_link(&room, B));
+    let state = format!(
+        "B recovery sends {}, direct datagrams carried {}, proved after {proved_at:?} ms; own direct {} inbound {} ended {} route {:?} candidates {:?}; guest direct {} inbound {} ended {} route {:?}",
+        room.recoveries.iter().filter(|(when, who)| *who == B && *when >= opened).count(), room.direct - carried_before,
+        own.direct, own.inbound, own.ended, own.route, own.candidates, guest.direct, guest.inbound, guest.ended, guest.route);
+    assert!(proved_at.is_some(), "the pair proved on the creator's tuple: {state}");
+    assert!(held >= 4, "the proved pair cut over to direct at both ends: {state}");
     let (own, guest) = (own_link(&room, B), guest_link(&room, B));
     assert_eq!(own.candidates[0], Some(b_socket), "the creator's end is B's proved tuple");
     assert_eq!(own.route, Some(b_socket));
@@ -150,25 +160,40 @@ fn a_silent_tuple_leaves_the_creator_pair_on_the_room_connection() {
     assert!(room.retired.is_empty() && room.ended.is_empty());
 }
 
-/// (d) An unproven datagram teaches the creator nothing: a forged route probe from a stranger
-/// is neither answered nor taken as B's end.
+/// (d) An unproven datagram teaches the creator nothing. A stranger's forged route probe, recovery
+/// probe or check naming B's pair reaches the creator's link and is neither answered nor taken as
+/// B's end, in the first proof's lifetime and after the fallback (recovery armed). A datagram of
+/// no probe kind never reaches the pair inbox at all.
 #[test]
 fn an_unproven_probe_teaches_the_creator_no_address() {
     let mut room = Room::secure_carried_direct(3, ALL, ALL, 1 << B, CarriedDirect { silent: true });
     let stranger = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 66), 6_066);
     let pair = own_link(&room, B).session.identity().pair;
-    for flight in 1..=4u8 {
+    let forged = |kind: u8| {
         let mut forged = [0x5a; PROBE_LEN];
         forged[..4].copy_from_slice(b"EDMP");
-        forged[4] = flight;
-        forged[8..24].copy_from_slice(&pair);
-        let inbox = room.hub.own_inbox().expect("the creator reads its links' datagrams");
-        assert!(inbox.offer(stranger, &forged));
-        let (now, mut sent) = (room.now, Vec::new());
-        assert!(room.hub.own_direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_none());
-        assert!(sent.is_empty(), "nothing answers an unproven probe");
-        let own = own_link(&room, B);
-        assert_eq!(own.candidates, [None; PAIR_CANDIDATES_MAX], "an unproven datagram is no candidate");
-        assert!(own.route.is_none());
+        forged[4] = kind;
+        // Every probe kind names its pair here (`Inbox::offer`).
+        forged[24..40].copy_from_slice(&pair);
+        forged
+    };
+    let inbox = room.hub.own_inbox().expect("the creator reads its links' datagrams");
+    assert!(!inbox.offer(stranger, &forged(4)), "a datagram of no probe kind is refused at the gate");
+    for fallen in [false, true] {
+        if fallen {
+            for _ in 0..30 { step(&mut room); }
+            assert!(own_link(&room, B).on_host(), "past the first proof's lifetime the creator's end fell back");
+        }
+        for kind in 1..=3u8 {
+            let inbox = room.hub.own_inbox().expect("the creator reads its links' datagrams");
+            assert!(inbox.offer(stranger, &forged(kind)), "a probe kind naming a held pair is the creator's to judge");
+            let (now, mut sent) = (room.now, Vec::new());
+            assert!(room.hub.own_direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).is_none());
+            room.hub.own_recover(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            assert!(!sent.iter().any(|wire| matches!(wire, Wire::Direct(to, _) if *to == stranger)), "nothing answers an unproven probe (kind {kind}, fallen {fallen})");
+            let own = own_link(&room, B);
+            assert_eq!(own.candidates, [None; PAIR_CANDIDATES_MAX], "an unproven datagram is no candidate");
+            assert!(own.route.is_none());
+        }
     }
 }
