@@ -12,7 +12,7 @@ use crate::Rendezvous;
 const KIND: u8 = 28;
 const LEN: usize = 64;
 /// Addresses remembered across lookup answers, so a flood of junk values is walked, not repeated.
-const MEMORY: usize = 64;
+pub(super) const MEMORY: usize = 64;
 
 pub(super) fn is_knock(bytes: &[u8]) -> bool {
     bytes.len() == LEN && bytes[..6] == [b'E', b'D', b'V', b'T', 1, KIND]
@@ -114,7 +114,8 @@ impl SecureRendezvous {
     /// A newcomer or creator announces itself where the volunteers of this scope knock. Spare places only.
     pub(super) fn announce_knock(&mut self, scope: &[u8; 20], generation: u64) {
         // Beside the main publication's first round, as a LAN word: helpers must find it while the Hello is fresh.
-        let _ = self.dht.0.stage_beside_main(knock_id(scope).into(), generation);
+        // Ruling 1409: of the player's discovery class, so its early directory read never takes this place.
+        let _ = self.dht.0.stage_beside_main_class(knock_id(scope).into(), generation, crate::room::CLASS_DISCOVERY);
     }
 
     /// Knock the usable new addresses of one lookup answer from the worker's own socket.

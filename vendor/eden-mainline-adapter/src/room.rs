@@ -11,6 +11,10 @@ const MAX_TARGETS: usize = 16;
 /// the next free one; a higher class takes a lower one's place, which then waits. Highest first.
 pub(crate) const CLASS_ROOM: u8 = 3;
 pub(crate) const CLASS_ADMISSION: u8 = 1;
+/// Ruling 1409: a player's volunteer directory read before its volunteer stage, and its member knock: below every
+/// room lookup, above the LAN words' tries, so the one early read takes at most one of their places and never the
+/// member knock's.
+pub(crate) const CLASS_DISCOVERY: u8 = 2;
 pub(crate) const CLASS_BACKGROUND: u8 = 0;
 /// Every fourth place that becomes free goes to the longest waiting target of any class (no starvation).
 const FAIR_EVERY: u32 = 4;
@@ -326,6 +330,12 @@ impl Room {
 
     pub(crate) fn routing_start(&mut self, target: Id, hints: Vec<crate::secure::routing::Contact>, had_blob: bool) {
         self.rpc.routing_start(target, hints.into_iter().map(|hint| (hint.id, hint.address, hint.seen, hint.misses)).collect(), had_blob);
+    }
+
+    /// Placed or waiting for a place.
+    #[cfg(test)]
+    pub(crate) fn fixture_wanted(&self, id: Id) -> bool {
+        self.targets.iter().any(|target| target.id == id) || self.waiting.iter().any(|wanted| wanted.id == id)
     }
 
     #[cfg(test)]
@@ -1989,6 +1999,33 @@ mod tests {
         );
         assert!(room.waiting.iter().any(|wanted| wanted.id == background), "which still waits for the next free place");
     }
+    /// Ruling 1409: a player's early directory read takes one LAN word's place on a full table, never the place of a
+    /// room lookup or of its member knock; the LAN word waits and comes back.
+    #[test]
+    fn an_early_directory_read_takes_one_lan_words_place_only() {
+        let (mut room, _) = buffered_room();
+        let id = |n: u8| Id::from([n; 20]);
+        let knock = id(1);
+        assert!(room.stage_beside_main_class(knock, 1, CLASS_DISCOVERY));
+        for i in 2..12 {
+            assert!(room.start(id(i), 1, None));
+        }
+        for i in 12..=MAX_TARGETS as u8 {
+            assert!(room.register_lan_word(id(i), 1, None));
+        }
+        assert_eq!(room.targets.len(), MAX_TARGETS);
+        let read = id(0x90);
+        assert!(room.start_outside_class(read, 1, false, CLASS_DISCOVERY));
+        room.fill_places();
+        let placed = |room: &Room, id: Id| room.targets.iter().any(|target| target.id == id);
+        assert!(placed(&room, read) && (1..12).all(|i| placed(&room, id(i))));
+        let words = |room: &Room| (12..=MAX_TARGETS as u8).filter(|&i| placed(room, id(i))).count();
+        assert_eq!(words(&room), MAX_TARGETS - 12, "one LAN word waits");
+        room.stop_outside(read, 1);
+        room.fill_places();
+        assert_eq!(words(&room), MAX_TARGETS - 11, "and is back");
+    }
+
     /// Ruling 1407: a lookup that loses its place to a higher class waits and comes back once a place is free.
     #[test]
     fn a_target_that_loses_its_place_comes_back() {

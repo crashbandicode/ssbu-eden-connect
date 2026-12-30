@@ -45,6 +45,8 @@ pub(super) struct Visit {
     decision: Open,
     /// Ruling 1405: the volunteer knocked and got its Selector again.
     knocked: bool,
+    /// Ruling 1409: a visit to this volunteer already ended while it had no ticket of the creator.
+    pub again: bool,
 }
 
 impl Visit {
@@ -79,6 +81,7 @@ impl Visit {
             early_decision: None,
             decision: Open::default(),
             knocked: false,
+            again: false,
         })
     }
 
@@ -92,9 +95,10 @@ impl Visit {
     }
 
     /// R1366 row 6, read only: the volunteer left this visit's first Hello unanswered for the schedule's third step
-    /// (a volunteer that already carries a route stays silent, row 9).
+    /// (a volunteer that already carries a route stays silent, row 9). Ruling 1409: or, asked again, it still has no
+    /// ticket (nomination 0).
     pub(super) fn hello_unanswered(&self, now: u64) -> bool {
-        self.cookie.is_none() && self.guest.hello_unanswered(now)
+        self.cookie.is_none_or(|(nomination, _, _)| self.again && nomination == 0) && self.guest.hello_unanswered(now)
     }
 
     pub(super) fn matches(&self, source: SocketAddrV4, wire: &[u8]) -> bool {

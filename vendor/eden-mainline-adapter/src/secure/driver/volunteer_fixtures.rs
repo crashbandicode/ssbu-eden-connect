@@ -119,9 +119,29 @@ struct Fabric {
     first_at: BTreeMap<(usize, usize), u64>,
     /// Extra delay of every DHT reply (rig co14n: a real DHT's round trip).
     dht_delay: u64,
+    /// Ruling 1409: listed volunteers that never answer (`listed`), with the time of the first datagram to each.
+    asked_listed: BTreeMap<SocketAddrV4, u64>,
+    /// Ruling 1409: the newcomer has a home network of its own, so its join also has LAN words.
+    guest_lan: Option<LanConfig>,
+}
+
+/// A volunteer the directory lists that never answers anybody.
+fn listed(index: u8) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, index + 1), 4200)
 }
 
 impl Fabric {
+    /// The directory lists these silent volunteers, in every ordinal of every issuer.
+    fn list_silent(&mut self, count: u8) {
+        let issuers: Vec<_> = self.seeds.keys().copied().collect();
+        for issuer in issuers {
+            for ordinal in 0..CANDIDATES as u8 {
+                let bucket = (issuer, super::volunteer_discovery::directory(ordinal));
+                self.values.entry(bucket).or_default().extend((0..count).map(listed));
+            }
+        }
+    }
+
     fn is_guest(&self, seat: usize) -> bool {
         seat == GUEST || self.second_pair && seat == GUEST2
     }
@@ -146,6 +166,13 @@ impl Fabric {
     }
 
     fn send(&mut self, seat: usize, to: SocketAddrV4, bytes: &[u8]) {
+        if to.ip().octets()[..3] == [127, 0, 1] {
+            self.asked_listed.entry(to).or_insert(self.now);
+            return;
+        }
+        if to.ip().is_private() || to.ip().is_broadcast() {
+            return; // The newcomer's own network: nobody of the room is there.
+        }
         if let Some((destination, _)) = (0..ACTORS)
             .map(|i| (i, actor(i)))
             .find(|(_, endpoint)| *endpoint == to)
@@ -379,6 +406,7 @@ fn worker_with_code(
         Side::Guest
     };
     let seats = fabric.lock().unwrap().room_capacity;
+    let lan = fabric.lock().unwrap().guest_lan.filter(|_| seat == GUEST);
     let capacity = (seat == HOST).then_some(if seats == 0 { 4 } else { seats });
     let mut clock = WorkerClock::new(now);
     clock.fixed = Some(now);
@@ -388,7 +416,7 @@ fn worker_with_code(
         return worker;
     }
     let mut room =
-        SecureRendezvous::open(dht, (side, capacity), Some(code), None, UTC, clock, random)
+        SecureRendezvous::open(dht, (side, capacity), Some(code), lan, UTC, clock, random)
             .unwrap();
     assert!(room.enable_member_admission(true));
     assert!(room.enable_volunteer_admission(true));

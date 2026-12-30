@@ -117,6 +117,11 @@ fn a_member_behind_a_restricted_router_carries_a_newcomer() {
     };
     drop(wire);
     assert!(admitted.admission_tunneled(), "through the member");
+    // Ruling 1409: admitted through a member, nothing of the volunteer search is left.
+    let left = (0..CANDIDATES as u8).map(super::super::volunteer_discovery::directory)
+        .chain([super::super::knock::volunteer_key(actor(VOLUNTEER))])
+        .filter(|&key| guest.dht.0.fixture_wanted(key.into())).count();
+    assert_eq!((left, guest.search_sizes()[1..].to_vec()), (0, vec![0, 0]), "the volunteer search ended with the join");
     // Point 4: the nomination withdrawn, the lookup and the knock memory go with it.
     member.withdraw_admission_publications();
     assert!(member.member_knock.live().is_none(), "no lookup after the nomination");

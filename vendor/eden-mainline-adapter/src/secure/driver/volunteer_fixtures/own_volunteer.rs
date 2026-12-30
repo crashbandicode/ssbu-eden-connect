@@ -43,10 +43,19 @@ impl Room {
 /// Three volunteers publish in the directory; the creator opens its room and registers its two idle lanes. The
 /// volunteer it did not pick, and the time.
 fn open_room() -> (Room, usize, u64) {
+    open_room_over(8)
+}
+
+/// The same over a DHT of `issuers` nodes (each takes four requests a second of one worker).
+fn open_room_over(issuers: u8) -> (Room, usize, u64) {
     let began = Instant::now();
     let fabric = new_fabric(false, false);
     {
         let mut wire = fabric.lock().unwrap();
+        for n in 9..=issuers {
+            let ip = Ipv4Addr::new(127, 2, 0, n);
+            wire.seeds.insert(SocketAddrV4::new(ip, 4300), Id::eden_fixture_ipv4(ip, n));
+        }
         wire.second_pair = true;
         wire.third_volunteer = true;
     }
@@ -101,6 +110,7 @@ fn join_through(room: &mut Room, actor_index: usize, reach: usize, start: u64, s
         if (now - start).is_multiple_of(1_000) {
             room.views.push(format!("{} ms: {}", now - start, guest.outside_view()));
         }
+        within_limits(&guest, now - start);
         guest.take_handoff().map(|handoff| (now, handoff.authenticated))
     });
     let (now, admitted) = joined?;
@@ -308,4 +318,238 @@ fn the_creators_wanted_lookup_that_loses_its_place_starts_again() {
     }
     let took = join_through(&mut room, GUEST, free, start + STEP, 81);
     assert!(took.is_some(), "the creator never found the player's volunteer after its lookup lost its place (filled {fillers})");
+}
+
+/// Ruling 1409: what the search holds never exceeds what it held before: seven names, four volunteers announced to,
+/// one asked, sixteen DHT targets.
+fn within_limits(guest: &SecureRendezvous, at: u64) {
+    let [own, announced, asked] = guest.search_sizes();
+    let targets = guest.dht.0.fixture_targets().0;
+    assert!(
+        own <= MAX_ROOM_PEERS && announced <= CANDIDATES && asked <= 1 && targets <= 16,
+        "at {at} ms: {own} names, {announced} announced to, {asked} asked, {targets} targets",
+    );
+}
+
+/// The DHT targets of the volunteer search this player still holds, placed or waiting.
+fn search_targets(guest: &SecureRendezvous) -> usize {
+    let keys = (0..CANDIDATES as u8).map(super::super::volunteer_discovery::directory);
+    let volunteers = [V1, V2, V3].map(actor).into_iter().chain((0..20).map(listed)).map(super::super::knock::volunteer_key);
+    keys.chain(volunteers).filter(|&key| guest.dht.0.fixture_wanted(key.into())).count()
+}
+
+/// Ruling 1409: twenty volunteers are listed and only the last one can help. The seven names the player remembers are
+/// a working set: failed ones make room for new ones, and the player is in within the volunteer stage's 30 s.
+fn joins_through_the_last_of_twenty(set_up: impl FnOnce(&mut Fabric, usize)) {
+    let _restore = RestoreClock;
+    let (mut room, free, start) = open_room();
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        wire.list_silent(17);
+        set_up(&mut wire, free);
+    }
+    let took = join_through(&mut room, GUEST, free, start, 81);
+    let wire = room.fabric.lock().unwrap();
+    eprintln!("last of twenty: joined after {took:?} ms, {} silent ones asked", wire.asked_listed.len());
+    assert!(
+        took.is_some(),
+        "the player never reached the one volunteer of twenty that helps; it asked {} silent ones; outside join {:#?}",
+        wire.asked_listed.len(), room.views,
+    );
+}
+
+#[test]
+fn a_player_works_through_twenty_volunteers_to_the_one_that_helps() {
+    joins_through_the_last_of_twenty(|_, _| {});
+}
+
+/// The same with the helpful one behind a restricted router: it can only be reached once this player was announced to
+/// it, so a name must not lose its place before that.
+#[test]
+fn a_player_works_through_twenty_volunteers_to_a_restricted_one() {
+    joins_through_the_last_of_twenty(|wire, free| {
+        wire.restricted.extend([free, HOST, GUEST]);
+    });
+}
+
+/// The same over a DHT that answers late (500 ms per reply).
+#[test]
+fn a_player_works_through_twenty_volunteers_over_a_slow_dht() {
+    joins_through_the_last_of_twenty(|wire, free| {
+        wire.restricted.extend([free, HOST, GUEST]);
+        wire.dht_delay = 500;
+    });
+}
+
+/// Ruling 1409: volunteers that answer the player but cannot reach the creator are incompatible. Their places go to
+/// new names as well.
+#[test]
+fn a_volunteer_that_cannot_reach_the_creator_makes_room_for_another() {
+    let _restore = RestoreClock;
+    let (mut room, _, start) = open_room();
+    let began = room.began;
+    {
+        // The player reaches all three; only the last one listed reaches the creator.
+        let mut wire = room.fabric.lock().unwrap();
+        wire.list_silent(8);
+        wire.pair_blocked.extend([(HOST, V1), (HOST, V3)]);
+    }
+    advance(&room.fabric, began, start);
+    let mut guest_rng = rng(81);
+    let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
+    let took = (start..start + JOIN_WINDOW_MS + VOLUNTEER_STAGE_MS).step_by(STEP as usize).find_map(|now| {
+        room.tick(now);
+        turn(&mut guest, now, &mut guest_rng);
+        within_limits(&guest, now - start);
+        if (now - start).is_multiple_of(1_000) {
+            room.views.push(format!("{} ms: {}", now - start, guest.outside_view()));
+        }
+        guest.take_handoff().map(|_| now - start)
+    });
+    eprintln!("incompatible: joined after {took:?} ms");
+    assert!(took.is_some(), "never joined; outside join {:#?}", room.views);
+}
+
+/// Ruling 1409: the directory is read while the join still tries the creator and the members, and nothing goes to or
+/// about a volunteer before the volunteer stage: no datagram, no announcement for one, no volunteer announcing itself
+/// for the room. The stage then asks one at once.
+#[test]
+fn no_volunteer_is_told_of_the_player_before_the_stage() {
+    the_directory_is_read_before_the_stage(false);
+}
+
+/// The same while the join's own lookups hold all sixteen places.
+#[test]
+fn the_volunteer_directory_is_read_early_although_every_place_is_taken() {
+    the_directory_is_read_before_the_stage(true);
+}
+
+fn the_directory_is_read_before_the_stage(full: bool) {
+    let _restore = RestoreClock;
+    let (mut room, free, start) = open_room_over(48);
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        wire.dht_delay = 500;
+        wire.guest_lan = LanConfig::new(Ipv4Addr::new(10, 9, 0, 2), Ipv4Addr::new(255, 255, 255, 0));
+        for seat in [V1, V2] {
+            wire.pair_blocked.insert((GUEST, seat));
+        }
+    }
+    advance(&room.fabric, room.began, start);
+    let mut guest_rng = rng(81);
+    let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
+    let (mut filled, mut stage_at, mut known, mut named_early) = (false, None, 0, 0);
+    let took = (start..start + JOIN_WINDOW_MS + VOLUNTEER_STAGE_MS).step_by(STEP as usize).find_map(|now| {
+        room.tick(now);
+        turn(&mut guest, now, &mut guest_rng);
+        within_limits(&guest, now - start);
+        if full && !filled {
+            // With the neighbouring hour's words, as near an hour's end, every place is taken.
+            filled = true;
+            let own = guest.dht.0.fixture_targets().0;
+            for i in 0..16 - own as u8 {
+                let word = Id::from([0x60 + i; 20]);
+                assert!(guest.dht.0.register_lan_word(word, guest.generation, None));
+                assert!(guest.dht.0.set_usable_route(word, guest.generation, true)); // Holds its place, sends nothing.
+            }
+        }
+        if (now - start).is_multiple_of(1_000) {
+            room.views.push(format!("{} ms: {}", now - start, guest.outside_view()));
+        }
+        if stage_at.is_none() && guest.outside_guest.as_ref().is_some_and(|outside| outside.stage_active()) {
+            stage_at = Some(now);
+            known = guest.search_sizes()[0];
+        }
+        if stage_at.is_none() {
+            let wire = room.fabric.lock().unwrap();
+            named_early += usize::from(guest.search_sizes()[0] != 0);
+            assert_eq!(wire.volunteer_join_packets, 0, "a datagram to a volunteer {} ms into the join", now - start);
+            assert_eq!(guest.search_sizes()[1..], [0, 0], "announced or asked {} ms into the join", now - start);
+            for seat in [V1, V2, V3] {
+                assert!(!wire.record_exists(super::super::knock::volunteer_key(actor(seat)), GUEST));
+                assert!(!wire.record_exists(crate::secure::volunteer_ticket::wanted_id(room.readiness), seat));
+            }
+        }
+        guest.take_handoff().map(|_| now - start)
+    });
+    let stage_at = stage_at.expect("the volunteer stage") - start;
+    let wire = room.fabric.lock().unwrap();
+    let asked = wire.first_volunteer_hello.map(|at| at - start);
+    eprintln!("early read, full table {full}: stage at {stage_at} ms, {known} names known, first asked at {asked:?}, joined after {took:?} ms");
+    assert!(took.is_some(), "never joined through actor {free}; outside join {:#?}", room.views);
+    assert!(named_early != 0 && known == 3, "the stage began with {known} of three volunteers known");
+    assert!(asked.is_some_and(|at| at <= stage_at + STEP), "the first one asked at {asked:?} ms, the stage at {stage_at} ms");
+}
+
+/// Ruling 1409: a join that ended leaves nothing of the volunteer search behind: admitted directly, and out of time.
+#[test]
+fn a_join_that_ended_leaves_no_volunteer_lookup_or_announcement() {
+    for direct in [true, false] {
+        let _restore = RestoreClock;
+        let (mut room, _, start) = open_room();
+        {
+            let mut wire = room.fabric.lock().unwrap();
+            wire.direct = direct;
+            wire.list_silent(20);
+            for seat in [V1, V2, V3] {
+                wire.pair_blocked.insert((GUEST, seat));
+            }
+        }
+        advance(&room.fabric, room.began, start);
+        let mut guest_rng = rng(81);
+        let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
+        let (mut admitted, mut searched) = (false, 0);
+        let end = start + JOIN_WINDOW_MS + VOLUNTEER_STAGE_MS;
+        for now in (start..end).step_by(STEP as usize) {
+            room.tick(now);
+            turn(&mut guest, now, &mut guest_rng);
+            searched = searched.max(search_targets(&guest));
+            within_limits(&guest, now - start);
+            admitted |= guest.take_handoff().is_some();
+            if admitted {
+                assert_eq!(search_targets(&guest), 0, "after the join {} ms", now - start);
+            }
+        }
+        assert_eq!(admitted, direct);
+        assert!(direct || searched > 1, "the search ran");
+        assert_eq!(search_targets(&guest), 0, "direct {direct}: after the join ended");
+        let last = room.fabric.lock().unwrap().asked_listed.values().max().copied();
+        assert!(!direct || last.is_none(), "a direct join asks no volunteer");
+    }
+}
+
+/// Ruling 1409: an ordinary direct join takes exactly as long with twenty volunteers listed as with none, over a DHT
+/// that answers late.
+#[test]
+fn a_direct_join_takes_the_same_time_with_a_full_directory() {
+    let took = [0, 20].map(|count| {
+        let _restore = RestoreClock;
+        let (mut room, _, start) = open_room();
+        {
+            let mut wire = room.fabric.lock().unwrap();
+            if count == 0 {
+                for ordinal in 0..CANDIDATES as u8 {
+                    let key = super::super::volunteer_discovery::directory(ordinal);
+                    wire.values.retain(|(_, id), _| *id != key);
+                }
+            } else {
+                wire.list_silent(count);
+            }
+            wire.dht_delay = 500;
+            wire.direct = true;
+        }
+        advance(&room.fabric, room.began, start);
+        let mut guest_rng = rng(81);
+        let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
+        (start..start + JOIN_WINDOW_MS).step_by(STEP as usize).find_map(|now| {
+            room.tick(now);
+            turn(&mut guest, now, &mut guest_rng);
+            guest.take_handoff().map(|handoff| {
+                assert!(!handoff.authenticated.admission_tunneled());
+                now - start
+            })
+        })
+    });
+    eprintln!("direct join: {took:?} ms without and with a full directory");
+    assert!(took[0].is_some() && took[0] == took[1], "direct join {took:?} ms");
 }

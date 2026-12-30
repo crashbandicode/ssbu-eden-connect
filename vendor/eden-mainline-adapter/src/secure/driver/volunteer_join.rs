@@ -50,6 +50,11 @@ impl Join {
         self.phase == Phase::Outside
     }
 
+    /// Ruling 1409: the join ended (admitted any way, refused, or out of time).
+    pub(super) fn finished(&self) -> bool {
+        self.phase == Phase::Finished
+    }
+
     /// The room's record was seen (it stays seen).
     pub(super) fn room_seen(&mut self) {
         self.room_seen = true;

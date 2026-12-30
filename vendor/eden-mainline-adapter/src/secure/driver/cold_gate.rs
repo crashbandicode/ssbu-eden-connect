@@ -461,6 +461,11 @@ fn cold_guest_looks_up_current_member_nomination_when_enabled() {
     }
 }
 fn row(shape: Shape, persistent: bool) -> Sample {
+    row_with(shape, persistent, None)
+}
+
+/// `volunteers`: the guest's member and volunteer admission is on, and this many volunteers are listed.
+fn row_with(shape: Shape, persistent: bool, volunteers: Option<u8>) -> Sample {
     let began = Instant::now();
     mainline::eden_set_test_time(Some(began));
     let _clock = RestoreClock;
@@ -499,6 +504,20 @@ fn row(shape: Shape, persistent: bool) -> Sample {
     let (mut guest, _) = start(1, JOIN);
     if persistent {
         guest.require_grant();
+    }
+    if let Some(count) = volunteers {
+        assert!(guest.enable_member_admission(true) && guest.enable_volunteer_admission(true));
+        let mut wire = wire.lock().unwrap();
+        for seed in &seeds {
+            for ordinal in 0..CANDIDATES as u8 {
+                let values = (0..count)
+                    .map(|i| Replica { endpoint: SocketAddrV4::new(Ipv4Addr::new(45, 9, 8, i + 1), 4200), written: 0 })
+                    .collect::<Vec<_>>();
+                if !values.is_empty() {
+                    wire.published.insert((*seed, volunteer_discovery::directory(ordinal)), values);
+                }
+            }
+        }
     }
     let mut foreign = (shape == Shape::TwoRooms).then(|| start(2, JOIN).0);
     let mut confirmed = None;
@@ -671,6 +690,16 @@ fn cold_join_time_and_traffic_stay_within_the_recorded_ceilings() {
         );
     }
     assert!(baseline.next().is_none());
+}
+
+/// Ruling 1409: a player in the creator's own network joins exactly as fast with twenty volunteers listed as with none.
+#[test]
+fn a_same_network_join_takes_the_same_time_with_a_full_volunteer_directory() {
+    for shape in [Shape::SameNetwork, Shape::TwoAddressGuest, Shape::WanLanOn] {
+        let took = [0, 20].map(|count| row_with(shape, true, Some(count)).confirmed_ms);
+        eprintln!("{shape:?}: {took:?} ms without and with a full directory");
+        assert_eq!(took[0], took[1], "{shape:?}");
+    }
 }
 
 #[test]
