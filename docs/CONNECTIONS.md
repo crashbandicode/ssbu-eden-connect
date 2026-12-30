@@ -46,7 +46,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 
 **Stock upstream Eden.** v0.2.6 was tested on stock upstream Eden v0.2.1 for Linux on December 23, 2026, with Skyline, ARCropolis and this plugin only: upstream on a VPN exit with upstream on the home network, upstream with a Nintendo Switch, and upstream with a phone on mobile data. The maintainer confirmed all three connections by hand, without timing them. Upstream Eden's own room window has no room codes; the codes come from this plugin.
 
-**0.3.2** (December 30, 2026)
+**0.3.2** (December 30, 2026; on test builds made before the released file)
 
 | What was run | Result |
 | --- | --- |
@@ -58,6 +58,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | A player's direct path to the creator breaks during play (*library*, **simulated**) | Went on through another player in the same session |
 | Two players lose their connection for three seconds and come back on new ports (*library*, **simulated**) | Both kept their seats; one round of messages to the creator was lost |
 
+<!-- TODO(final session): change the next line only if the filmed match shows a join through a player or a volunteer. -->
 Joining through another player or a volunteer was tested on a simulated network, not yet on a Switch.
 
 **0.3.1** (December 29, 2026)

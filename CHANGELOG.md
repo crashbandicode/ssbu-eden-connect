@@ -8,6 +8,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - New setting **Volunteering**, off by default. Volunteering lets you carry another room’s connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it.
 - New menu: **Connect by** Room Code or IP Address, and **Online Settings**. Rooms by address hold eight. The Email and Password fields are gone.
 - While SSC looks for the room of a code, the black screen says **Searching for room**.
+- A player who leaves a room now frees the seat at once, unless someone else carries that player's connection.
 - **L3** on **Online** (GameCube: hold **X + Y**) opens a list of services instead of switching one step at a time.
 - Your chosen service is remembered after a restart and never changes to Nintendo by itself.
 - Sign-in moved to **Online Settings**; the QR code shows on the main menu.

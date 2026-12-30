@@ -22,7 +22,7 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 | How do I type it? | Capitals and the hyphen are optional. O counts as 0, I and L as 1. The letter U is not used. |
 | How long does it last? | A new one appears every 5 minutes. The old one still works for 60 seconds. |
 | What is **Refreshing code…**? | The next code is not ready yet. |
-| Can I stop a search? | Press **B** while it reads **Finding the room…**. That lasts up to 12 seconds. |
+| Can I stop a search? | Press **B** while it reads **Searching for room**. That lasts up to 12 seconds, or up to 42 seconds when it needs a volunteer. |
 
 <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/83d3d4d6d838316e3f93683ee2718bbb48635190" autoplay muted loop playsinline controls></video><br>[New code](media/ssc-031-new-code.mp4)
 
@@ -35,7 +35,8 @@ Another player in the room, or a volunteer, passes your request on and carries y
 | Good to know | Detail |
 | --- | --- |
 | Versions | The new player, the creator and whoever is in between all need 0.3.2. |
-| Whoever carries you leaves | You see **Connection lost**. Join again. |
+| A player in the room carries you and leaves | Another player takes over if one can reach you. Otherwise you see **Connection lost**. Join again. |
+| A volunteer carries you and leaves | Your connection ends. Join again with the room code. |
 | After an Eden creator hands the room over | Joining through a player is off until the room is made again. |
 
 *Clip follows*
@@ -100,7 +101,8 @@ Watch: the ping above each side (simulated network).
 | An Eden creator hands the room over instead | A pause of about a second. An SSC player can become the new host. |
 | During a hand-over | Lobbies and a match in progress are not carried over. A room is handed over only once. |
 | A hand-over fails | **This room can't take new players anymore.** Create a new room to add people. |
-| The player who carries you leaves | **Connection lost**. Join again. |
+| The player who carries you leaves | Another player takes over if one can reach you. Otherwise **Connection lost**. Join again. |
+| The volunteer who carries you leaves | **Connection lost**. Join again. |
 | The host leaves a local room | Communication error 2618-0006. **OK** returns to the main menu. |
 
 ## Messages when joining

@@ -2,9 +2,18 @@
 
 ## v0.3.2
 
-**The file to download** is `libsmash_switch_connect.nro`, 2,113,536 bytes, SHA-256 `4710fffe540882193d137313ec158a64e1c92e5a24603195018db84541f15d73`, built from `f5e46a55`. Its automated tests: 1613 passed, 0 failed, 1 skipped.
+**The file to download** is `libsmash_switch_connect.nro`, 2,117,632 bytes, SHA-256 `c434cbe414bbc9a172dda3e9ea2294c1ebbcd3f06d841b0c7d169311fc520eb1`, built from `c9080bcd` with networking core `875226c5`. Its automated tests: 1635 passed, 0 failed, 1 skipped.
 
-The Switch runs below are from December 30, 2026, with the build before this file (`76de342b`, SHA-256 `7765228939d3caff7b33813b604f0b4ac37ffb62d75f343773138fa4e09f3ff7`). This file changes one message: a player without an OpenSmash account now reads “Sign in to OpenSmash first”. “Eden” is our build with rooms by code, 0.3.2 unless marked.
+<!-- TODO(final session): fill these three rows from receipts, or say what did not run. -->
+| Check with this file | Result |
+| --- | --- |
+| In Eden on a PC: join by code, stop a search, leave a room | **Not run yet.** |
+| On a Nintendo Switch: start, version on the title screen | **Not run yet.** |
+| Filmed match with the Switch, two computers and a phone | **Not run yet.** |
+
+The runs below are from December 30, 2026, with earlier 0.3.2 test builds. Since build `76de342b`, the way a player finds a volunteer changed, the words **Searching for room** were added, and a player who leaves now tells the others at once. “Eden” is our build with rooms by code, 0.3.2 unless marked.
+
+**On a Switch, build `76de342b`** (SHA-256 `7765228939d3caff7b33813b604f0b4ac37ffb62d75f343773138fa4e09f3ff7`)
 
 | Row | Result |
 | --- | --- |
@@ -12,7 +21,26 @@ The Switch runs below are from December 30, 2026, with the build before this fil
 | A player still on 0.3.1 joins the Switch's room | Passed. Players with the published Eden 0.3.1 and SSC 0.3.1 joined, stayed, and left without an error; the Switch kept its room. |
 | The Switch joins a room made in Eden, with a second Eden player | Passed. In a match of three, the creator's connection dropped for two seconds; all three reached Results and nobody left the room. |
 | The Switch leaves a room | Passed. The Switch left with the ordinary menu and went back to the main menu; the game stayed open. |
-| Joining through another player or a volunteer | Tested on a simulated network in Eden, not yet on a Switch: see [Connections](docs/CONNECTIONS.md). |
+
+**Later test builds**
+
+| Row | Result |
+| --- | --- |
+| The Switch joins a room made in Eden, build `f5e46a55` | Passed. One match of two to Results. The Switch then left and was back at the main menu; our test tool took longer for that walk than its limit. |
+| The Switch creates a room; a player in Eden joins by code and leaves, build `5bcb8d07` | Passed, no match played. The seat was free again only about 16 seconds after the player left. The file to download has a fix for that, so far shown only in automated tests. |
+| In Eden, a search for a room that is gone, build `5bcb8d07` | It ended by itself after 36 seconds with **Could not connect. Check code, version and network.** In a second try **B** ended it in 0.4 seconds. |
+| In Eden, the words **Searching for room**, build `e4f860ee` | Shown docked and handheld. They went away after joining, after a failed search and after **B**. Not yet seen on a Switch. |
+
+**Simulated network.** Eden players only, no game running, networking core `875226c5`: four of four cases passed.
+
+| Case | Result |
+| --- | --- |
+| Direct join | Joined after 1.3 seconds |
+| Join through a player in the room | Joined after 4.2 seconds |
+| Two players who cannot reach the creator, each through a volunteer of their own | Joined after 11.4 and 14.5 seconds. When one volunteer disappeared, that player's connection ended and the seat was free again after about 10 seconds. |
+| Join when several volunteers cannot help and one can | Joined after 20.2 seconds |
+
+Joining through another player or a volunteer was not yet tried on a Switch: see [Connections](docs/CONNECTIONS.md).
 
 **Known:** when players' connections come back on a new port after a short loss, one round of messages to the room's creator can be lost while they move; nobody loses their seat.
 
