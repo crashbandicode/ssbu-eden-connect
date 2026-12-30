@@ -677,6 +677,30 @@ mod tests {
         assert!(!carried.send_from_enet(local, &[0x64; 10]));
     }
 
+    /// Reading the b4 fix: every direct seat's datagram now goes through the pass, and the pass's
+    /// door still turned away anything over the tunnel's size. A 0.3.1 guest joins by code with
+    /// ENet's stock size (1,392 B), so the creator's larger datagrams to it (a full room record)
+    /// were never written. The tunnel's size is a carried seat's limit; a direct seat on its
+    /// plain path has none.
+    #[test]
+    fn a_direct_seats_datagram_over_the_tunnels_size_still_goes_plain() {
+        let mut join = carried_join();
+        let carried = Carried::default();
+        let address = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 45), 4_045);
+        carried.add_direct(u64::MAX - 7, address); // a direct seat the core seals nothing for
+        let large = [0x5A; 1_300];
+        assert!(carried.send_from_enet(address, &large), "taken, whatever its size");
+        let mut writes = Vec::new();
+        assert_eq!(carried.pump(&mut join.creator, join.joined_at + 1, &mut |to, wire| { writes.push((to, wire.to_vec())); true }), (0, 0));
+        assert_eq!(writes.len(), 1, "written on the pass");
+        assert_eq!((writes[0].0, writes[0].1.len()), (address, large.len()), "plain, to its own address, whole");
+        assert_eq!(carried.counts().unwrap().plain, 1);
+        // A carried seat keeps the tunnel's limit.
+        let local = carried.add(join.seat.get(), false).unwrap();
+        assert!(!carried.send_from_enet(local, &large));
+        assert_eq!(carried.counts().unwrap().oversize, 1);
+    }
+
     /// §12 (R2): a direct seat (ENet knows it by its own address) whose path moved onto a lane.
     /// ENet's sends to it ask the core on the pass (b4: plain where the core seals nothing, see
     /// pairs/tests/direct_seat_paths.rs); once one opened through the lane, ENet hears it at that
