@@ -1098,9 +1098,15 @@ fn seat_path_turn(client: &mut Client<Udp>) {
         if due { tunnel.resume_pass(now, (members.as_slice(), context), &mut |bytes| crate::entropy::fill(bytes).is_ok(), &mut write); }
         tunnel.take_switched()
     };
+    // One line when a stall starts and when the seat's room connection moved (no address).
+    static RESUME_DUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RESUME_DUE.swap(due, Relaxed) != due { event(if due { "p2p seat resume due" } else { "p2p seat resume ended" }); }
     // FFI-CHANGES-paths row 8: the room connection's path changed; its reliable commands go
     // out again at once.
-    if switched { client.resend_now(); }
+    if switched {
+        event(if cutover.is_some() { "p2p seat path moved via=direct" } else { "p2p seat path moved via=resume" });
+        client.resend_now();
+    }
 }
 
 /// 0.3.2 outside admission (Ruling 1273 A): the lease renewal of a guest's route through an
