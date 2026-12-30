@@ -2,9 +2,9 @@
 
 ## v0.3.2
 
-**The file to download** is `libsmash_switch_connect.nro`, 2,113,536 bytes, SHA-256 `7765228939d3caff7b33813b604f0b4ac37ffb62d75f343773138fa4e09f3ff7`, built from `76de342b`. Its automated tests: 1612 passed, 0 failed, 1 skipped.
+**The file to download** is `libsmash_switch_connect.nro`, 2,113,536 bytes, SHA-256 `4710fffe540882193d137313ec158a64e1c92e5a24603195018db84541f15d73`, built from `f5e46a55`. Its automated tests: 1613 passed, 0 failed, 1 skipped.
 
-The Switch runs below are from December 30, 2026, all with this file. “Eden” is our build with rooms by code, 0.3.2 unless marked.
+The Switch runs below are from December 30, 2026, with the build before this file (`76de342b`, SHA-256 `7765228939d3caff7b33813b604f0b4ac37ffb62d75f343773138fa4e09f3ff7`). This file changes one message: a player without an OpenSmash account now reads “Sign in to OpenSmash first”. “Eden” is our build with rooms by code, 0.3.2 unless marked.
 
 | Row | Result |
 | --- | --- |
