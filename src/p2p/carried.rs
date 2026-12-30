@@ -664,6 +664,42 @@ mod tests {
         assert!(!carried.lane_data(&sealed), "no seat held: the core's ingress decides");
     }
 
+    /// Security read of the 0.3.2 path rows: a seat that moved to its own sealed path, or resumed
+    /// through a volunteer's lane, sends its whole room connection in from a tuple that is no
+    /// member's. Those datagrams shared the strangers' half of the queue, so anyone who knows the
+    /// creator's address could fill that half with frames of the right shape and starve the seat. A
+    /// tuple a seat's datagram has opened from is the seat's: it keeps the full queue, as a member's.
+    #[test]
+    fn a_strangers_flood_never_starves_a_tuple_a_seat_opened_from() {
+        let mut join = carried_join();
+        let carried = Carried::default();
+        carried.add_direct(join.seat.get(), SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 44), 4_044));
+        let now = join.joined_at + 1;
+        // The seat's datagram over its lane opens: the creator knows that tuple as the seat's.
+        let mut wire = [0; ADMISSION_WIRE_MAX];
+        let (to, n) = join.endpoint.seal(now, &[0x71; 40], &mut wire).unwrap();
+        assert!(join.send_raw(Side3::Guest, to, &wire[..n]));
+        let (from, packet) = join.next_raw(Side3::Member).unwrap();
+        let mut forwarded = [0; ADMISSION_WIRE_MAX];
+        let mut out = None;
+        join.forwarder.admission_forward(&mut join.carrier_control, now, (from, &packet), &mut forwarded, |to, wire| { out = Some((to, wire.to_vec())); true }).unwrap();
+        let (to, wire) = out.unwrap();
+        assert!(join.send_raw(Side3::Member, to, &wire));
+        let (seats_tuple, packet) = join.next_raw(Side3::Creator).unwrap();
+        assert!(carried.offer_outside(seats_tuple, &packet), "not known yet: a stranger's place");
+        assert_eq!(carried.pump(&mut join.creator, now, &mut |_, _| true), (1, 0));
+        // A stranger fills its half with frames of the right shape (a seat path frame, a sealed lane datagram).
+        let stranger = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 40_009);
+        let mut frame = [0u8; 60];
+        frame[..4].copy_from_slice(b"SEA1");
+        let kept = (0..HELD).filter(|_| carried.offer_seat_path(stranger, &frame)).count();
+        assert_eq!(kept, HELD / 2, "a stranger takes at most half of the places");
+        assert!(!carried.offer_outside(stranger, &packet), "and no more");
+        // The seat's own tuple is not a stranger's: both of its kinds are still kept.
+        assert!(carried.offer_seat_path(seats_tuple, &frame), "the seat's own sealed path frame is kept");
+        assert!(carried.offer_outside(seats_tuple, &packet), "and its lane's sealed datagram");
+    }
+
     /// Ruling 1333 C: only a carried seat's local address is asked. Its room packets take the
     /// window's game share and no more, what the pump writes to its carrier is charged to that
     /// seat's window, and a seat that leaves takes its window with it.
