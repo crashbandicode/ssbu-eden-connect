@@ -77,6 +77,10 @@ mod tests {
     fn the_13_0_5_header_gives_the_read_write_segment_end() {
         let got = bounds(8, &header(0x529e740, 0x52a9ff8, 0x74470f8), 0x4f17000).unwrap();
         assert_eq!(got, Bounds { bss_start: 0x52aa000, bss_end: 0x7447100, end: 0x7448000 });
+        // R107 (eden-connect, BSS-EQUIVALENCE.md): Skyline's getRegionAddress(Region::Bss) answered main+0x7448000 on
+        // 13.0.5 at both SSC callers. The MOD0 end must be that same address, so normal Skyline behaves exactly as before.
+        const SKYLINE_REGION_BSS_13_0_5: usize = 0x7448000;
+        assert_eq!(got.end, SKYLINE_REGION_BSS_13_0_5);
     }
 
     /// Anything that is not a whole, consistent header before `.data` is refused, never guessed.
