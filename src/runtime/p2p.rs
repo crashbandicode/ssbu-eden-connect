@@ -145,6 +145,9 @@ impl Gate {
             // §12: a volunteer lane's sealed tunnel datagram for a seat that resumed there.
             Self::Hub { carried: Some(carried), .. } if carried.lane_data(datagram) => false,
             Self::Hub { ingress, paused: false, .. } => ingress.ingest(from, datagram) != Ingress::NotMine,
+            // Core b949ac1: a paused creator (a match is on) still serves its volunteer lanes, so a
+            // held seat's switch to its spare reaches the core; volunteer datagrams only.
+            Self::Hub { ingress, paused: true, .. } if crate::p2p::admission::reaches_core_while_paused(datagram) => ingress.ingest(from, datagram) != Ingress::NotMine,
             _ => false,
         }
     }

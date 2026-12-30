@@ -180,9 +180,11 @@ pub fn must_pause(visible: bool, paused: bool, returned: &mut Option<u64>, now: 
     }
 }
 
-/// Whether a paused host's socket still hands `datagram` to the core's ingress (today's rule:
-/// nothing passes while admission is paused).
-pub fn reaches_core_while_paused(_datagram: &[u8]) -> bool { false }
+/// Whether a paused host's socket still hands `datagram` to the core's ingress. Core b949ac1
+/// serves its volunteer lanes while admission is paused (the spare's keepalive, a seat's switch
+/// to its spare through the volunteer's ticket control): volunteer datagrams (EDVT) pass, and
+/// only those; DHT replies and admission stay out while paused.
+pub fn reaches_core_while_paused(datagram: &[u8]) -> bool { datagram.starts_with(b"EDVT") }
 
 /// Whether a host may start key work and show its code: a code screen is up and a seat is
 /// free (committed seats only). The admission pause does not follow this: it follows the
