@@ -58,6 +58,9 @@ const DOWN: usize = 1;
 pub(super) struct Tunnel {
     pub(super) member: usize,
     pub(super) releasing: bool,
+    /// What is being released came down this tunnel: it crossed its sender's tunnel before, so no
+    /// tunnel takes it up again.
+    down: bool,
     queues: [VecDeque<Queued>; 2],
     crossed: [VecDeque<(u64, usize)>; 2],
     budgets: [Budget; 2],
@@ -85,7 +88,7 @@ pub(super) struct Tunnel {
 impl Tunnel {
     pub(super) fn new(member: usize) -> Box<Self> {
         Box::new(Self {
-            member, releasing: false, queues: Default::default(), crossed: Default::default(),
+            member, releasing: false, down: false, queues: Default::default(), crossed: Default::default(),
             budgets: [Budget::default(), Budget::default()], refused: [0; 2], carried: [0; 2], control_wait_ms: [0; 2], ended: None,
             peak: [0; 2], room_crossed: [0; 2], dropped: [0; 2], waited: [0; 2], dropped_packets: Default::default(), windows: Default::default(),
         })
@@ -147,54 +150,84 @@ fn is_stream(frame: &[u8]) -> bool {
 }
 
 impl Room {
-    /// The member at `at` reaches the room through a carrier's tunnel from here on.
-    pub(super) fn tunnel_member(&mut self, at: usize) { self.tunnel = Some(Tunnel::new(at)); }
+    /// The member at `at` reaches the room through a carrier's tunnel of its own from here on.
+    pub(super) fn tunnel_member(&mut self, at: usize) { self.tunnels.push(*Tunnel::new(at)); }
 
-    pub(super) fn tunnel(&self) -> &Tunnel { self.tunnel.as_deref().expect("a tunneled member") }
+    /// The first tunneled member's tunnel.
+    pub(super) fn tunnel(&self) -> &Tunnel { self.tunnels.first().expect("a tunneled member") }
 
-    /// `carry`'s hook: None when `wire` crosses the tunneled member's room connection (it is
-    /// carried when the tunnel lets it through), else `wire` as it was.
+    /// The tunnel of the member at `at`.
+    pub(super) fn tunnel_of(&self, at: usize) -> &Tunnel {
+        self.tunnels.iter().find(|tunnel| tunnel.member == at).expect("that member is tunneled")
+    }
+
+    /// The tunneled member at `index` of a room with a real creator worker leaves: the worker
+    /// releases its seat, its tunnel goes with it (the others keep theirs), and the creator
+    /// announces the change.
+    pub(super) fn leave_tunneled(&mut self, index: usize) -> Announced {
+        self.tunnels.retain(|tunnel| tunnel.member != index);
+        for tunnel in &mut self.tunnels { if tunnel.member > index { tunnel.member -= 1; } }
+        let seat = self.seats.remove(index);
+        let worker = &mut self.secure.as_deref_mut().expect("a room with a real creator worker").worker;
+        assert!(worker.release(SeatId::from_raw(seat).unwrap()));
+        self.generation = worker.roster_generation().unwrap();
+        self.hub.released(seat);
+        self.members.remove(index);
+        self.announce()
+    }
+
+    /// `carry`'s hook: None when `wire` crosses a tunneled member's room connection (it is
+    /// carried when the tunnel lets it through), else `wire` as it was. A sender's own tunnel
+    /// first (up), then the receiver's (down).
     pub(super) fn tunnel_take(&mut self, from: usize, wire: Wire) -> Option<Wire> {
         let now = self.now;
-        let Some(member) = self.tunnel.as_deref().filter(|tunnel| !tunnel.releasing).map(|tunnel| tunnel.member) else { return Some(wire) };
-        let id = self.members[member].id;
-        let (direction, kind, len) = match &wire {
-            Wire::Host(frame) if from == member => (UP, (true, false, false), 1 + frame.len()),
-            Wire::Room(packet) if from == member => (UP, (false, true, true), packet.len()),
-            Wire::Hub(_, frame) if from == member => (UP, (false, is_stream(frame), false), 1 + MEMBER_ID + frame.len()),
-            Wire::Hub(to, frame) if *to == id => (DOWN, (false, from == CREATOR && is_stream(frame), false), 1 + MEMBER_ID + frame.len()),
-            _ => return Some(wire),
-        };
-        let tunnel = self.tunnel.as_deref_mut()?;
-        tunnel.queue(direction, now, kind, len, Item::Wire(from, wire));
+        let crossed = self.tunnels.iter().any(|tunnel| tunnel.releasing && tunnel.down);
+        if let Some(at) = self.tunnels.iter().position(|tunnel| !crossed && !tunnel.releasing && tunnel.member == from) {
+            let (kind, len) = match &wire {
+                Wire::Host(frame) => ((true, false, false), 1 + frame.len()),
+                Wire::Room(packet) => ((false, true, true), packet.len()),
+                Wire::Hub(_, frame) => ((false, is_stream(frame), false), 1 + MEMBER_ID + frame.len()),
+                _ => return Some(wire),
+            };
+            self.tunnels[at].queue(UP, now, kind, len, Item::Wire(from, wire));
+            return None;
+        }
+        let Wire::Hub(to, frame) = &wire else { return Some(wire) };
+        let Some(at) = self.tunnels.iter().position(|tunnel| !tunnel.releasing && self.members[tunnel.member].id == *to) else { return Some(wire) };
+        let (kind, len) = ((false, from == CREATOR && is_stream(frame), false), 1 + MEMBER_ID + frame.len());
+        self.tunnels[at].queue(DOWN, now, kind, len, Item::Wire(from, wire));
         None
     }
 
-    /// `routed`'s hook: the tunneled member's own room packets go up its tunnel (None); a copy for
-    /// it goes down (None when it was only for it). Anything else as it was.
+    /// `routed`'s hook: a tunneled member's own room packets go up its tunnel (None); a copy for
+    /// each other tunneled member it is for goes down its tunnel (None when it was only for one).
+    /// Anything else as it was.
     pub(super) fn tunnel_routed(&mut self, from: usize, packet: Vec<u8>) -> Option<Vec<u8>> {
         let now = self.now;
-        let Some(member) = self.tunnel.as_deref().filter(|tunnel| !tunnel.releasing).map(|tunnel| tunnel.member) else { return Some(packet) };
-        if from == member {
+        if let Some(at) = self.tunnels.iter().position(|tunnel| !tunnel.releasing && tunnel.member == from) {
             let len = packet.len();
-            self.tunnel.as_deref_mut()?.queue(UP, now, (false, true, true), len, Item::Wire(from, Wire::Room(packet)));
+            self.tunnels[at].queue(UP, now, (false, true, true), len, Item::Wire(from, Wire::Room(packet)));
             return None;
         }
         let route = RoomAddressing::endpoints(&packet).unwrap();
-        let only = !route.broadcast && *route.to.ip() == self.members[member].room;
-        if !route.broadcast && !only { return Some(packet); }
-        let len = packet.len();
-        self.tunnel.as_deref_mut()?.queue(DOWN, now, (false, false, true), len, Item::Got(packet.clone()));
+        let mut only = false;
+        for at in 0..self.tunnels.len() {
+            let member = self.tunnels[at].member;
+            if self.tunnels[at].releasing || member == from { continue; }
+            let named = !route.broadcast && *route.to.ip() == self.members[member].room;
+            if !route.broadcast && !named { continue; }
+            only |= named;
+            self.tunnels[at].queue(DOWN, now, (false, false, true), packet.len(), Item::Got(packet.clone()));
+        }
         (!only).then_some(packet)
     }
 
-    /// `announce`'s hook: room control for the tunneled member waits in its tunnel (None).
+    /// `announce`'s hook: room control for a tunneled member waits in its tunnel (None).
     pub(super) fn tunnel_control(&mut self, to: Id, message: Vec<u8>) -> Option<Vec<u8>> {
         let now = self.now;
-        let Some(member) = self.tunnel.as_deref().filter(|tunnel| !tunnel.releasing).map(|tunnel| tunnel.member) else { return Some(message) };
-        if self.members[member].id != to { return Some(message); }
+        let Some(at) = self.tunnels.iter().position(|tunnel| !tunnel.releasing && self.members[tunnel.member].id == to) else { return Some(message) };
         let len = message.len();
-        self.tunnel.as_deref_mut()?.queue(DOWN, now, (true, false, false), len, Item::Control(message));
+        self.tunnels[at].queue(DOWN, now, (true, false, false), len, Item::Control(message));
         None
     }
 
@@ -215,18 +248,18 @@ impl Room {
         self.announce();
     }
 
-    /// Once per pass: what the tunnel's window lets cross, both ways, in the order sent.
+    /// Once per pass: what each tunnel's window lets cross, both ways, in the order sent.
     pub(super) fn tunnel_turn(&mut self) {
-        if self.tunnel.is_none() { return; }
         let now = self.now;
+        for at in 0..self.tunnels.len() {
         for direction in [UP, DOWN] {
-            while let Some(item) = self.tunnel.as_deref_mut().and_then(|tunnel| tunnel.next(direction, now)) {
-                let member = self.tunnel().member;
+            while let Some(item) = self.tunnels[at].next(direction, now) {
+                let member = self.tunnels[at].member;
                 match item {
                     Item::Wire(from, wire) => {
-                        self.tunnel.as_deref_mut().unwrap().releasing = true;
+                        (self.tunnels[at].releasing, self.tunnels[at].down) = (true, direction == DOWN);
                         let next = self.carry(from, vec![wire]);
-                        self.tunnel.as_deref_mut().unwrap().releasing = false;
+                        (self.tunnels[at].releasing, self.tunnels[at].down) = (false, false);
                         for (from, sent) in next { self.deliver(from, sent); }
                     }
                     Item::Got(packet) => self.members[member].got.push(packet),
@@ -240,6 +273,7 @@ impl Room {
                     }
                 }
             }
+        }
         }
     }
 }

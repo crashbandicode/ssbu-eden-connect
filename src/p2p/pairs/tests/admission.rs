@@ -451,6 +451,64 @@ fn a_carried_joiner_keeps_its_seat_and_its_control_through_30_seconds_of_overloa
     assert!(granted.is_some() && untunneled.is_some_and(|at| granted <= Some(at + 50)), "B-D's member route through C came later than one pass after the untunneled room's ({untunneled:?}): {report}");
 }
 
+/// Ruling 1407, topology B: two players that reach the room only through their own volunteer's
+/// tunnel (B and D), and reach nobody else directly (B, C and D are all apart), play 30 s at the
+/// rig's game load with C and the creator. Everything between B and D goes through the creator
+/// (the hub), each through its own tunnel with the tunnel's limits. Required: both seats stay; no
+/// copy B>D or D>B is missing, broadcasts and one-to-one; nothing waits in either tunnel at the
+/// end and neither sending end dropped a room packet; and when B leaves, D's roster and player
+/// count show it.
+#[test]
+fn two_players_each_only_through_its_own_tunnel_play_through_the_creator_and_see_a_leave() {
+    let all = (1 << B) | (1 << C) | (1 << D);
+    let mut room = Room::secure_tunneled_apart(3, &[(B, C), (B, D), (C, D)], all, all, (1 << B) | (1 << D));
+    room.settle();
+    room.tunnel_member(B);
+    room.tunnel_member(D);
+    let senders = [B, C, D, CREATOR];
+    let (mut sent, mut one) = (Vec::new(), Vec::new());
+    for step in 0..600u32 {
+        room.now += 50;
+        for (&from, copy) in senders.iter().flat_map(|from| (0..RIG.0).map(move |copy| (from, copy))) {
+            let mut payload = vec![0xa5, from as u8];
+            payload.extend_from_slice(&(step * RIG.0 + copy).to_be_bytes());
+            payload.resize(RIG.1, 0x5a);
+            let wire = if from == CREATOR { room.host_broadcast(&payload) } else { room.broadcast(from, &payload) };
+            if from == CREATOR { room.host_send(&wire); } else { room.stream(from, &wire); }
+            sent.push((from, wire));
+        }
+        if step % 5 == 0 {
+            for (from, to) in [(B, D), (D, B)] {
+                let mut payload = vec![0xb6, from as u8, to as u8];
+                payload.extend_from_slice(&step.to_be_bytes());
+                payload.resize(190, 0x5b);
+                let wire = room.packet(from, to, &payload);
+                room.stream(from, &wire);
+                one.push((from, to, wire));
+            }
+        }
+        room.play_pass();
+    }
+    for _ in 0..20 { room.now += 50; room.play_pass(); }
+    let (tb, td) = (room.tunnel_of(B), room.tunnel_of(D));
+    let report = format!("B: ended {:?} queued {:?} dropped {:?} refused {:?}; D: ended {:?} queued {:?} dropped {:?} refused {:?}",
+        tb.ended, tb.queued(), tb.dropped, tb.refused, td.ended, td.queued(), td.dropped, td.refused);
+    assert!(tb.ended.is_none() && td.ended.is_none() && room.ended.is_empty(), "a seat ended: {report}; {:?}", room.ended);
+    assert_eq!((tb.queued(), td.queued()), ([0, 0], [0, 0]), "something waits in a tunnel: {report}");
+    assert_eq!((tb.dropped, td.dropped), ([0, 0], [0, 0]), "a sending end dropped a room packet at the game load: {report}");
+    let lost = |from: usize, to: usize| sent.iter().filter(|(by, wire)| *by == from && arrived(&room, to, wire) == 0).count();
+    let lost_one = |from: usize, to: usize| one.iter().filter(|(by, at, wire)| (*by, *at) == (from, to) && arrived(&room, to, wire) == 0).count();
+    assert_eq!([lost(B, D), lost(D, B), lost_one(B, D), lost_one(D, B)], [0; 4], "broadcasts B>D D>B, one-to-one B>D D>B missing: {report}");
+    // B leaves; D (one place lower once B is gone) sees it in its roster and its player count.
+    let (b, before) = (room.members[B].id, room.members[D].pairs.roster.map(|roster| roster.members().len()));
+    room.leave_tunneled(B);
+    for _ in 0..4 { room.now += 50; room.play_pass(); }
+    let d = &room.members[D - 1].pairs;
+    let after = d.roster.map(|roster| roster.members().len());
+    assert_eq!((before, after), (Some(4), Some(3)), "D's player count before and after B left");
+    assert!(d.roster.is_some_and(|roster| !roster.members().contains(&b)), "B is still in D's roster");
+}
+
 /// Every broadcast sent, with its sender.
 type Sent = Vec<(usize, Vec<u8>)>;
 

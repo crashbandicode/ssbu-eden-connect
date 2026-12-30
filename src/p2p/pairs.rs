@@ -5365,8 +5365,8 @@ mod tests {
         dice: u32,
         /// Ruling 1250 Goal A: where the guests' room connections reach the host's socket.
         host_socket: SocketAddrV4,
-        /// R1332 5: one member's room connection through a carrier's tunnel, with its limits.
-        tunnel: Option<Box<tunnel_limits::Tunnel>>,
+        /// R1332 5: members' room connections through a carrier's tunnel, with its limits (one tunnel each).
+        tunnels: Vec<tunnel_limits::Tunnel>,
         /// co11: direct datagrams to a socket no member or creator holds: who sent them, where to.
         strays: Vec<(SocketAddrV4, SocketAddrV4)>,
     }
@@ -5406,7 +5406,7 @@ mod tests {
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
-                topology: None, tunnel: None, recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(), lag: 0, jitter: 0, loss: 0, late: Vec::new(), dice: 0x2545_f491,
+                topology: None, tunnels: Vec::new(), recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(), lag: 0, jitter: 0, loss: 0, late: Vec::new(), dice: 0x2545_f491,
                 host_socket: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 200), 4_000), strays: Vec::new(),
             };
             for number in 1..=guests { room.join(number); }
@@ -5762,9 +5762,9 @@ mod tests {
             let route = RoomAddressing::endpoints(&packet).unwrap();
             if route.broadcast {
                 if from != CREATOR { self.host_got.push(packet.clone()); }
-                let tunneled = self.tunnel.as_deref().filter(|tunnel| !tunnel.releasing).map(|tunnel| tunnel.member);
+                let tunneled: Vec<usize> = self.tunnels.iter().filter(|tunnel| !tunnel.releasing).map(|tunnel| tunnel.member).collect();
                 for (at, member) in self.members.iter_mut().enumerate() {
-                    if at != from && Some(at) != tunneled { member.got.push(packet.clone()); }
+                    if at != from && !tunneled.contains(&at) { member.got.push(packet.clone()); }
                 }
             } else if *route.to.ip() == HOST {
                 self.host_got.push(packet);
