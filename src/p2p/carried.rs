@@ -128,7 +128,14 @@ struct Queues {
     /// path from another tuple). A moved direct seat is sent through `seal_carried` like a
     /// carried one.
     direct: Vec<(u64, SocketAddrV4, bool)>,
+    /// The tuples a seat's datagram has opened from (seat and tuple; the newest `SEEN` of them): a
+    /// lane's or the seat's own path's. Such a tuple is the seat's, not a stranger's: it keeps the
+    /// full queue, so a stranger's flood of the right shape cannot starve it (`from_a_seat`).
+    seen: Vec<(u64, SocketAddrV4)>,
 }
+
+/// The most tuples kept in `Queues::seen`: two for each seat (a seat between two paths).
+const SEEN: usize = 2 * (SEATS + 1);
 
 /// R1265 D: one end of the admission tunnel, counts only (no address, no identity), for the
 /// existing trace path. The creator's for all its carried seats, or a joined guest's.
@@ -203,6 +210,7 @@ impl Carried {
     /// The seat left: its local address is free again, and nothing queued for it stays.
     pub(crate) fn remove(&self, seat: u64) {
         let Some(mut queues) = self.queues() else { LOST.count(REMOVE_BUSY); return };
+        queues.seen.retain(|(held, _)| *held != seat);
         Self::remove_direct(&mut queues, seat);
         let Some(slot) = queues.seats.iter().position(|held| *held == Some(seat)) else { return };
         queues.seats[slot] = None;
@@ -276,7 +284,19 @@ impl Carried {
         if !datagram.starts_with(b"EDRA") || datagram.len() > ADMISSION_WIRE_MAX { return false; }
         let Some(mut queues) = self.queues() else { LOST.count(OFFER_BUSY); return false };
         queues.counts.read += 1;
-        if queues.inbound.len() >= HELD / 2 { queues.counts.dropped += 1; return false; }
+        Self::keep(&mut queues, from, datagram)
+    }
+
+    /// A datagram from a tuple that is no member's. From a tuple a seat's datagram has opened from
+    /// it is that seat's and gets the full queue (the oldest gives way, as for a member); from
+    /// anyone else it never pushes a queued datagram out and takes at most half of the places.
+    fn keep(queues: &mut Queues, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        if queues.seen.iter().any(|(_, tuple)| *tuple == from) {
+            if queues.inbound.len() >= HELD { queues.inbound.pop_front(); queues.counts.dropped += 1; }
+        } else if queues.inbound.len() >= HELD / 2 {
+            queues.counts.dropped += 1;
+            return false;
+        }
         queues.inbound.push_back((from, datagram.into()));
         true
     }
@@ -290,9 +310,7 @@ impl Carried {
         let Some(mut queues) = self.queues() else { LOST.count(OFFER_BUSY); return false };
         if !Self::any_seat(&queues) { return false; }
         queues.counts.read += 1;
-        if queues.inbound.len() >= HELD / 2 { queues.counts.dropped += 1; return false; }
-        queues.inbound.push_back((from, datagram.into()));
-        true
+        Self::keep(&mut queues, from, datagram)
     }
 
     /// 0.3.2 outside admission: whether a tunnel datagram from `from`, who is no member, may be
@@ -375,6 +393,11 @@ impl Carried {
                     address
                 }
             };
+            // The tuple this seat's datagram opened from is the seat's from now on (`keep`).
+            if !queues.seen.contains(&(seat.get(), from)) {
+                if queues.seen.len() >= SEEN { queues.seen.remove(0); }
+                queues.seen.push((seat.get(), from));
+            }
             queues.counts.opened += 1;
             if queues.to_enet.len() >= HELD { queues.to_enet.pop_front(); queues.counts.dropped += 1; }
             queues.to_enet.push_back((at, plain[..n].into()));
