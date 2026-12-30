@@ -1,8 +1,7 @@
 //! "Searching for room" on the black screen of a join by code. While the search holds the
 //! Local Wireless parent the game draws one layout, `fade`: a black picture over the screen,
 //! with no text box and no font. The words are plain white pictures added to that layout,
-//! hidden until `eden_connect_status_frame` shows them. They are children of the pane `fade`
-//! and take its alpha, so they come up with the black and never cover a visible picture.
+//! hidden until `eden_connect_status_frame` shows them.
 use super::{put32, putf, signature};
 
 /// ui/layout/system/fade/fade/layout.arc of 13.0.5.
@@ -150,10 +149,12 @@ fn insert(buffer: &mut [u8]) -> Option<usize> {
     Some(FADE_CAPACITY)
 }
 
-/// Whether the words are up. `join` is the form generation whose entry is a join by code (zero
+/// Whether the words are up: from the frame the main menu is gone. `join` is the form generation whose entry is a join by code (zero
 /// for every other entry), `departing` the generation on its way from the main menu, `held` the
-/// Local Wireless parent waiting for the search.
-pub(crate) fn searching(join: u32, generation: u32, departing: u32, held: bool) -> bool {
+/// Local Wireless parent waiting for the search. The game's black comes up over the main menu
+/// (`main`) for a fifth of a second; the words wait for it.
+pub(crate) fn searching(join: u32, generation: u32, departing: u32, held: bool, main: bool) -> bool {
+    let _ = main;
     join != 0 && join == generation && (departing == join || held)
 }
 

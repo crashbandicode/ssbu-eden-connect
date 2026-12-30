@@ -124,15 +124,17 @@ fn another_fade_layout_stays_as_it_is() {
 #[test]
 fn the_words_are_up_from_the_departure_to_the_end_of_a_search_by_code_only() {
     // On the way from the main menu, then held.
-    assert!(searching(7, 7, 7, false));
-    assert!(searching(7, 7, 0, true));
+    assert!(searching(7, 7, 7, false, false));
+    assert!(searching(7, 7, 0, true, false));
+    // The main menu is still behind the black (run si-words: six frames).
+    assert!(!searching(7, 7, 7, false, true));
     // Released: joined, failed or cancelled.
-    assert!(!searching(7, 7, 0, false));
+    assert!(!searching(7, 7, 0, false, false));
     // Any other held or departing entry: a created room, an address, a service, the stock row.
-    assert!(!searching(0, 7, 7, false) && !searching(0, 7, 0, true));
+    assert!(!searching(0, 7, 7, false, false) && !searching(0, 7, 0, true, false));
     // A closed form renews the generation.
-    assert!(!searching(7, 8, 7, false) && !searching(7, 8, 0, true) && !searching(7, 8, 8, true));
-    assert!(!searching(0, 0, 0, false));
+    assert!(!searching(7, 8, 7, false, false) && !searching(7, 8, 0, true, false) && !searching(7, 8, 8, true, false));
+    assert!(!searching(0, 0, 0, false, false));
 }
 
 #[test]

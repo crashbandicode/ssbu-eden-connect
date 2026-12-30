@@ -53,10 +53,10 @@ pub(super) fn awaiting_admission(visit: std::num::NonZeroU64) -> bool {
     ADMITTING.load(Ordering::Acquire) == visit.get()
 }
 
-/// Frame: a join by code is on its way from the main menu, or its parent waits for the search.
+/// Frame: a join by code has left the main menu, or its parent waits for the search.
 pub(super) fn searching(visit: Option<std::num::NonZeroU64>) -> bool {
     crate::dashboard_layout::search::searching(CODE_JOIN.load(Ordering::Acquire), VISIT.load(Ordering::Acquire),
-        DEPARTING.load(Ordering::Acquire), visit.is_some_and(awaiting_admission))
+        DEPARTING.load(Ordering::Acquire), visit.is_some_and(awaiting_admission), super::local_scene::main_menu())
 }
 
 pub(super) fn release_native() {
