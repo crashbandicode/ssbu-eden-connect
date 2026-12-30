@@ -4,12 +4,11 @@
 
 **The file to download** is `libsmash_switch_connect.nro`, 2,117,632 bytes, SHA-256 `c434cbe414bbc9a172dda3e9ea2294c1ebbcd3f06d841b0c7d169311fc520eb1`, built from `c9080bcd` with networking core `875226c5`. Its automated tests: 1635 passed, 0 failed, 1 skipped.
 
-<!-- TODO(final session): fill these three rows from receipts, or say what did not run. -->
 | Check with this file | Result |
 | --- | --- |
-| In Eden on a PC: join by code, stop a search, leave a room | **Not run yet.** |
-| On a Nintendo Switch: start, version on the title screen | **Not run yet.** |
-| Filmed match with the Switch, two computers and a phone | **Not run yet.** |
+| In Eden on a PC: join by code, stop a search | Passed. The first **Join Room** after a fresh start opened the keyboard. A search for a room that was gone showed **Searching for room** until it ended by itself after 36 seconds. In a second try **B** ended it in 0.4 seconds. |
+| On a Nintendo Switch: start, create, join and leave rooms by code | Passed. The title screen shows version 0.3.2, and a search shows **Searching for room**. A player in Eden left the Switch's room, and the seat was free after 0.5 seconds. The Switch left a room made in Eden, and its seat was free after 0.6 seconds. The console refused the first start after the file was copied with "Unable to start software"; the second start worked. |
+| Filmed match with the Switch, two computers and a phone | Passed. Eden 0.3.2 on Linux created the room. Eden on an Android phone with mobile data, Eden on Windows and the Switch joined by code, after 3.4, 9.5 and 40 seconds; the Switch's time includes its menus. One match of four to Results. The phone reached the creator directly, so this match shows no join through another player or a volunteer. |
 
 The runs below are from December 30, 2026, with earlier 0.3.2 test builds. Since build `76de342b`, the way a player finds a volunteer changed, the words **Searching for room** were added, and a player who leaves now tells the others at once. “Eden” is our build with rooms by code, 0.3.2 unless marked.
 
@@ -27,9 +26,9 @@ The runs below are from December 30, 2026, with earlier 0.3.2 test builds. Since
 | Row | Result |
 | --- | --- |
 | The Switch joins a room made in Eden, build `f5e46a55` | Passed. One match of two to Results. The Switch then left and was back at the main menu; our test tool took longer for that walk than its limit. |
-| The Switch creates a room; a player in Eden joins by code and leaves, build `5bcb8d07` | Passed, no match played. The seat was free again only about 16 seconds after the player left. The file to download has a fix for that, so far shown only in automated tests. |
+| The Switch creates a room; a player in Eden joins by code and leaves, build `5bcb8d07` | Passed, no match played. The seat was free again only about 16 seconds after the player left. The file to download has a fix for that; see the first table. |
 | In Eden, a search for a room that is gone, build `5bcb8d07` | It ended by itself after 36 seconds with **Could not connect. Check code, version and network.** In a second try **B** ended it in 0.4 seconds. |
-| In Eden, the words **Searching for room**, build `e4f860ee` | Shown docked and handheld. They went away after joining, after a failed search and after **B**. Not yet seen on a Switch. |
+| In Eden, the words **Searching for room**, build `e4f860ee` | Shown docked and handheld. They went away after joining, after a failed search and after **B**. The file to download shows them on a Switch too. |
 
 **Simulated network.** Eden players only, no game running, networking core `875226c5`: four of four cases passed.
 

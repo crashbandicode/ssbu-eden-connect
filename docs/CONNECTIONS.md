@@ -46,10 +46,11 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 
 **Stock upstream Eden.** v0.2.6 was tested on stock upstream Eden v0.2.1 for Linux on December 23, 2026, with Skyline, ARCropolis and this plugin only: upstream on a VPN exit with upstream on the home network, upstream with a Nintendo Switch, and upstream with a phone on mobile data. The maintainer confirmed all three connections by hand, without timing them. Upstream Eden's own room window has no room codes; the codes come from this plugin.
 
-**0.3.2** (December 30, 2026; on test builds made before the released file)
+**0.3.2** (December 30, 2026; the first row with the released files, the others on earlier test builds)
 
 | What was run | Result |
 | --- | --- |
+| Eden on Linux creates a room; an Android phone on mobile data, a Windows PC and a Nintendo Switch join by code | One match of four to Results |
 | A Nintendo Switch creates a room; a player in Eden joins, loses their connection for two seconds during the match, and leaves afterwards | The match went to Results; nobody was disconnected |
 | Players on 0.3.1 join a Switch room made with 0.3.2 | They joined and left; the room stayed |
 | The Switch joins a room made in Eden with a second Eden player; the creator loses its connection for two seconds during the match | All three reached Results |
@@ -58,7 +59,6 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | A player's direct path to the creator breaks during play (*library*, **simulated**) | Went on through another player in the same session |
 | Two players lose their connection for three seconds and come back on new ports (*library*, **simulated**) | Both kept their seats; one round of messages to the creator was lost |
 
-<!-- TODO(final session): change the next line only if the filmed match shows a join through a player or a volunteer. -->
 Joining through another player or a volunteer was tested on a simulated network, not yet on a Switch.
 
 **0.3.1** (December 29, 2026)
