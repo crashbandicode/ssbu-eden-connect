@@ -269,6 +269,12 @@ pub(crate) fn game_token_request(session: &Session) -> io::Result<Scratch> {
     super::request_with_auth(host, "/api/game-token", Some(body.bytes()), Some((None, Some(session.bearer))), Some(USER_AGENT))
 }
 
+/// `POST /api/oauth/revoke`: ends the sign-in this bearer belongs to. It has no body.
+pub(crate) fn revoke_request(session: &Session) -> io::Result<Scratch> {
+    let host = session.account_host()?;
+    super::request_with_auth(host, "/api/oauth/revoke", Some(b""), Some((None, Some(session.bearer))), Some(USER_AGENT))
+}
+
 /// What one account answer means for the session.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Answer<T> {

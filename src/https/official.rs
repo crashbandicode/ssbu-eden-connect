@@ -17,6 +17,9 @@ pub const ORIGIN: &str = match std::str::from_utf8(SDK_ORIGIN.to_bytes()) {
 };
 const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
 const TICKET: &str = "/rest/v1/rpc/lobby_ticket";
+// Without a scope the issuer ends every sign-in of the account.
+#[cfg(any(target_os = "switch", test))]
+const LOGOUT: &str = "/auth/v1/logout?scope=local";
 
 struct Grant {
     access: Scratch,
@@ -188,6 +191,13 @@ impl Session {
             .and_then(|t| t.grant.as_ref())
             .filter(|g| now < g.expires_at)
             .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+    }
+
+    /// Ends this sign-in, and only this one, at the issuer.
+    #[cfg(any(target_os = "switch", test))]
+    pub(super) fn logout_request(&self, key: &[u8], now: u64) -> io::Result<Scratch> {
+        let access = self.grant(now)?.access.bytes();
+        request_with_auth(ORIGIN, LOGOUT, Some(b"{}"), Some((Some(key), Some(access))), None)
     }
 
     #[cfg(any(target_os = "switch", test))]
