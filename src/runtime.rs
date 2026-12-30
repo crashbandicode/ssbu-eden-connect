@@ -349,7 +349,9 @@ impl Socket for Udp {
         if matches!(self.4, p2p::Gate::Retiring { .. }) { return self.send_retiring(to, bytes); }
         // 0.3.2 admission: a creator's carried seat is reached by its local address, through the
         // room worker's queue to its carrier; nothing is written to that address.
-        if let Some(carried) = self.4.carried().filter(|carried| carried.routes(to)) {
+        // b4: a direct seat's datagrams too (sealed by the core where its path moved, plain
+        // otherwise), except in the closing window, whose terminal goes plain below as before.
+        if let Some(carried) = self.4.carried().filter(|carried| (self.2.is_none() || crate::p2p::carried::Carried::local(to)) && carried.routes(to)) {
             return Ok(if carried.send_from_enet(to, bytes) { bytes.len() } else { 0 });
         }
         // 0.3.2 admission: the room connection through a carrier is sealed for the tunnel; §12: so

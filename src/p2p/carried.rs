@@ -123,11 +123,11 @@ struct Queues {
     /// Ruling 1333 C: each carried seat's down direction of its carrier's window, as this room
     /// sends into it (`tunnel_budget`), by slot.
     windows: [TunnelBudget; SEATS],
-    /// §12 (R2): the direct seats: seat, the address ENet knows it by, and whether its path
-    /// moved (an opened datagram of it came through the core: a lane's tunnel or its own sealed
-    /// path from another tuple). A moved direct seat is sent through `seal_carried` like a
-    /// carried one.
-    direct: Vec<(u64, SocketAddrV4, bool)>,
+    /// §12 (R2): the direct seats: seat and the address ENet knows it by. b4 (as Eden's creator,
+    /// hub.cpp:899-923): ENet's every datagram to one asks the core on the worker's pass; what
+    /// the core seals goes sealed to the core's target (a moved path, a member's tunnel, a
+    /// volunteer's lane), anything else plain to that address. No guess of SSC's own.
+    direct: Vec<(u64, SocketAddrV4)>,
     /// §12 (co6): the direct seats that resumed onto a volunteer's lane; the creator keeps that
     /// lane's lease for them, as for an outside seat (`outside`).
     direct_outside: Vec<u64>,
@@ -167,6 +167,8 @@ pub(crate) struct TunnelCounts {
     /// before ENet for want of it.
     pub(crate) game_admitted: u32,
     pub(crate) game_dropped: u32,
+    /// b4: ENet's datagrams to a direct seat the core sealed nothing for, written plain to it.
+    pub(crate) plain: u32,
 }
 
 impl TunnelCounts {
@@ -180,13 +182,13 @@ impl TunnelCounts {
             || (was.game_dropped == 0 && self.game_dropped != 0) || self.game_dropped >= was.game_dropped.saturating_add(256);
         if quiet(self) == quiet(*was) && !moved { return None; }
         *was = self;
-        Some(format!("p2p admission tunnel side={side} read={} opened={} unopened={} sealed={} oversize={} unsealed={} unsent={} dropped={} renewals={} renewal_unsent={} renewal_acks={} foreign={} game_admitted={} game_dropped={}",
-            self.read, self.opened, self.unopened, self.sealed, self.oversize, self.unsealed, self.unsent, self.dropped, self.renewals, self.renewal_unsent, self.renewal_acks, self.foreign, self.game_admitted, self.game_dropped))
+        Some(format!("p2p admission tunnel side={side} read={} opened={} unopened={} sealed={} oversize={} unsealed={} unsent={} dropped={} renewals={} renewal_unsent={} renewal_acks={} foreign={} game_admitted={} game_dropped={} plain={}",
+            self.read, self.opened, self.unopened, self.sealed, self.oversize, self.unsealed, self.unsent, self.dropped, self.renewals, self.renewal_unsent, self.renewal_acks, self.foreign, self.game_admitted, self.game_dropped, self.plain))
     }
 }
 
-/// Shared by the room socket and the room worker. `.1`: some direct seat's path moved (one load
-/// before any lock on ENet's send to a direct seat).
+/// Shared by the room socket and the room worker. `.1`: a direct seat was held in this room (one
+/// load before any lock on ENet's send to an address that is no carried seat's).
 #[derive(Clone, Default)]
 pub(crate) struct Carried(Arc<Mutex<Queues>>, Arc<AtomicBool>);
 
@@ -228,24 +230,30 @@ impl Carried {
     pub(crate) fn add_direct(&self, seat: u64, address: SocketAddrV4) {
         let Some(mut queues) = self.queues() else { LOST.count(ADD_BUSY); return };
         queues.direct.retain(|(held, ..)| *held != seat);
-        queues.direct.push((seat, address, false));
+        queues.direct.push((seat, address));
+        self.1.store(true, Relaxed);
     }
 
     /// A direct seat left: nothing queued for it stays.
     fn remove_direct(queues: &mut Queues, seat: u64) {
         queues.direct_outside.retain(|held| *held != seat);
         let Some(at) = queues.direct.iter().position(|(held, ..)| *held == seat) else { return };
-        let (_, gone, _) = queues.direct.swap_remove(at);
+        let (_, gone) = queues.direct.swap_remove(at);
         queues.to_enet.retain(|(at, _)| *at != gone);
         queues.from_enet.retain(|(at, _)| *at != gone);
     }
 
     /// Whether ENet's datagram to `to` goes through the room worker's pass: a carried seat's
-    /// local address, or (§12, R2) a direct seat whose path moved.
+    /// local address, or (§12, R2; b4) a direct seat's address, whose datagrams the core seals
+    /// when its path moved and the pass writes plain otherwise.
     pub(crate) fn routes(&self, to: SocketAddrV4) -> bool {
         if Self::slot_of(to).is_some() { return self.seat_of(to).is_some(); }
-        self.1.load(Relaxed) && self.queues().is_some_and(|queues| queues.direct.iter().any(|&(_, at, moved)| at == to && moved))
+        self.1.load(Relaxed) && self.queues().is_some_and(|queues| queues.direct.iter().any(|&(_, at)| at == to))
     }
+
+    /// Whether `to` is a carried seat's local address (never written to as such).
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn local(to: SocketAddrV4) -> bool { Self::slot_of(to).is_some() }
 
     /// Whether a seat of any kind is held (carried or direct).
     fn any_seat(queues: &Queues) -> bool { queues.seats.iter().any(Option::is_some) || !queues.direct.is_empty() }
@@ -351,8 +359,8 @@ impl Carried {
         let Some(mut queues) = self.queues() else { return false };
         let held = match Self::slot_of(to) {
             Some(slot) => queues.seats[slot].is_some(),
-            // §12 (R2): a direct seat whose path moved.
-            None => queues.direct.iter().any(|&(_, at, moved)| at == to && moved),
+            // §12 (R2; b4): a direct seat, whatever its path.
+            None => queues.direct.iter().any(|&(_, at)| at == to),
         };
         if !held { return false; }
         if datagram.len() > ADMISSION_DATAGRAM_MAX { queues.counts.oversize += 1; return false; }
@@ -396,18 +404,13 @@ impl Carried {
                     }
                     local_address(slot)
                 }
-                // §12 (R2): a direct seat's datagram through the core: its path moved, and ENet
-                // hears it at the address it knows the seat by.
+                // §12 (R2): a direct seat's datagram through the core; ENet hears it at the
+                // address it knows the seat by.
                 None => {
                     // §12 (co6): a direct seat on a volunteer's lane keeps that lane's lease too.
                     queues.direct_outside.retain(|held| *held != seat.get());
                     if via_outside { queues.direct_outside.push(seat.get()); }
-                    let address = queues.direct.iter_mut().find(|(held, ..)| *held == seat.get()).map(|(_, address, moved)| {
-                        *moved = true;
-                        *address
-                    });
-                    let Some(address) = address else { queues.counts.unopened += 1; continue };
-                    self.1.store(true, Relaxed);
+                    let Some(&(_, address)) = queues.direct.iter().find(|(held, ..)| *held == seat.get()) else { queues.counts.unopened += 1; continue };
                     address
                 }
             };
@@ -417,17 +420,20 @@ impl Carried {
                 queues.seen.push((seat.get(), from));
             }
             queues.counts.opened += 1;
+            // b4: a direct seat's empty seat-path frame (an Eden guest proves its own tuple at every
+            // join) is no ENet datagram; Eden's creator skips it too (hub.cpp:1000).
+            if n == 0 && Self::slot_of(at).is_none() { continue; }
             if queues.to_enet.len() >= HELD { queues.to_enet.pop_front(); queues.counts.dropped += 1; }
             queues.to_enet.push_back((at, plain[..n].into()));
             opened += 1;
         }
         let mut wire = vec![0u8; ADMISSION_WIRE_MAX];
         while let Some((to, datagram)) = queues.from_enet.pop_front() {
-            // A carried seat by its local address; §12 (R2) a moved direct seat by its own.
+            // A carried seat by its local address; §12 (R2) a direct seat by its own.
             let slot = Self::slot_of(to);
             let seat = match slot {
                 Some(slot) => queues.seats[slot],
-                None => queues.direct.iter().find(|&&(_, at, moved)| at == to && moved).map(|&(seat, ..)| seat),
+                None => queues.direct.iter().find(|&&(_, at)| at == to).map(|&(seat, _)| seat),
             };
             let Some(seat) = seat.and_then(SeatId::from_raw) else { continue };
             // R2 (§12): `seal_carried` picks a moved seat's own path itself, whatever carried it
@@ -435,7 +441,15 @@ impl Carried {
             // outside route's.
             let sealed_for = room.seal_carried(seat, now, &datagram, &mut wire)
                 .or_else(|| room.seal_outside(seat, now, &datagram, &mut wire));
-            let Some((carrier, n)) = sealed_for else { queues.counts.unsealed += 1; continue };
+            let Some((carrier, n)) = sealed_for else {
+                // b4 (Eden's creator, hub.cpp:910-927): a direct seat the core seals nothing for
+                // is on its first, plain path: ENet's datagram goes there as it is. A carried seat
+                // has no plain path; its datagram is counted as unsealed.
+                if slot.is_none() {
+                    if write(to, &datagram) { queues.counts.plain += 1; } else { queues.counts.unsent += 1; }
+                } else { queues.counts.unsealed += 1; }
+                continue;
+            };
             if write(carrier, &wire[..n]) {
                 sealed += 1;
                 queues.counts.sealed += 1;
@@ -664,18 +678,19 @@ mod tests {
     }
 
     /// §12 (R2): a direct seat (ENet knows it by its own address) whose path moved onto a lane.
-    /// Until the core opens a datagram of it, ENet's sends to it are not the queue's (they go in
-    /// the clear as before); once one opened through the lane, ENet hears it at that same
-    /// address, and ENet's answers to it are sealed by `seal_carried` for the lane. It leaves:
-    /// nothing is routed for its address any more.
+    /// ENet's sends to it ask the core on the pass (b4: plain where the core seals nothing, see
+    /// pairs/tests/direct_seat_paths.rs); once one opened through the lane, ENet hears it at that
+    /// same address, and ENet's answers to it are sealed by `seal_carried` for the lane. It
+    /// leaves: nothing is routed for its address any more.
     #[test]
     fn a_moved_direct_seat_is_heard_and_sent_through_the_core() {
         let mut join = carried_join();
         let carried = Carried::default();
         let address = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 44), 4_044);
+        assert!(!carried.routes(address), "no direct seat yet");
         carried.add_direct(join.seat.get(), address);
         let now = join.joined_at + 1;
-        assert!(!carried.routes(address) && !carried.send_from_enet(address, &[0x70; 20]), "on its clear path: not the queue's");
+        assert!(carried.routes(address), "a direct seat's datagrams ask the core");
         // The seat's datagram over the lane (its carrier), read by the creator's gate.
         let mut wire = [0; ADMISSION_WIRE_MAX];
         let (to, n) = join.endpoint.seal(now, &[0x71; 40], &mut wire).unwrap();
