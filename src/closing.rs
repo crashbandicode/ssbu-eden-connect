@@ -229,6 +229,12 @@ pub fn drain<T,R>(mut socket: T, mut should_service: impl FnMut(&mut T)->bool,
     close(socket)
 }
 
+/// A visit's last step (`end_visit`): the room socket is closed by `close` while this session
+/// holds it alone.
+pub fn close_exclusive<S, T>(socket: &mut std::sync::Arc<S>, close: impl FnOnce(&mut S) -> T) -> T {
+    close(std::sync::Arc::get_mut(socket).expect("exclusive ENet socket"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

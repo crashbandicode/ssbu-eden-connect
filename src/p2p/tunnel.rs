@@ -401,6 +401,10 @@ impl GuestTunnel {
         if let Some(step) = step { self.switched_to(None, step); }
     }
 
+    /// The seat's visit ends (`end_visit`), before its closing window: what of this room path
+    /// holds the room socket beside the session. Nothing goes today.
+    pub(crate) fn before_closing_window(&mut self) {}
+
     /// §4a: whether a volunteer resume is under way on the join's rendezvous.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn volunteering(&self) -> bool { self.volunteering }
@@ -1031,5 +1035,95 @@ mod tests {
         let mut route = GuestTunnel::plain(creator);
         let mut enet = [0; 1_400];
         assert_eq!(route.receive(now, creator, &[0x80, 0, 0x12, 0x34], &mut enet, &mut |_, _| panic!("nothing answers")), TunnelRead::NotMine, "the creator's datagrams pass on");
+    }
+
+    /// The room socket as the runtime's `BoundUdp` holds it: a descriptor, -1 once the closing
+    /// window's last step took it, and closed by the last holder's drop otherwise. `closes`
+    /// counts every close.
+    #[derive(Debug)]
+    struct RoomSocket { fd: i32, closes: Arc<std::sync::atomic::AtomicUsize> }
+
+    impl Drop for RoomSocket {
+        fn drop(&mut self) {
+            if self.fd >= 0 { self.closes.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        }
+    }
+
+    /// The runtime's `Shim`: the DHT node's view of the room socket, a clone of its `Arc`.
+    #[derive(Debug)]
+    struct Shim(Arc<RoomSocket>);
+
+    impl eden_mainline_adapter::DatagramSocket for Shim {
+        fn local_addr(&self) -> std::io::Result<SocketAddrV4> { Ok(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 4_000)) }
+        fn send_to(&mut self, _: &[u8], _: SocketAddrV4) -> std::io::Result<()> { Ok(()) }
+        fn recv_from(&mut self, _: &mut [u8]) -> std::io::Result<Option<(SocketAddrV4, usize)>> { Ok(None) }
+    }
+
+    /// The runtime's `JoinShared`: the join's own rendezvous, shared by the room path's worker
+    /// (`JoinRoom`) and a direct guest's member-admission worker (`KeptWorker`).
+    type JoinShared = Arc<Mutex<Box<SecureRendezvous>>>;
+
+    /// The runtime's `JoinRoom`, as it keeps the join's rendezvous in the room path.
+    struct JoinRoom { room: JoinShared }
+
+    impl JoinWorker for JoinRoom {
+        fn tick(&mut self, _: u64) {}
+        fn offer(&mut self, _: SocketAddrV4, _: &[u8]) -> bool { false }
+        fn with_room(&mut self, call: &mut dyn FnMut(&mut SecureRendezvous)) {
+            if let Ok(mut room) = self.room.try_lock() { call(&mut room); }
+        }
+    }
+
+    /// A guest's join as the runtime makes it: the DHT node on a clone of the room socket
+    /// (`Rendezvous::new(Shim(..))`) and the guest's `SecureRendezvous` on it.
+    fn join_on(socket: &Arc<RoomSocket>) -> JoinShared {
+        let mut seed = 0x5eed_u32;
+        let mut crypto = |bytes: &mut [u8]| -> std::io::Result<()> {
+            for byte in bytes { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); *byte = (seed >> 16) as u8; }
+            Ok(())
+        };
+        let dht = eden_mainline_adapter::Rendezvous::new(Shim(socket.clone()), &[]).unwrap();
+        let code = eden_mainline_adapter::secure::RoomCode::parse([b'2'; 8]).unwrap();
+        let room = SecureRendezvous::new(dht, eden_mainline_adapter::secure::Side::Guest, code, None, 24 * 3600 + 900, 0, &mut crypto).unwrap();
+        Arc::new(Mutex::new(room))
+    }
+
+    /// Ruling 1390: a guest by code leaves its room after a match (`end_visit`), a direct one
+    /// whose control agreed member admission (its links keep a `KeptWorker` on the join's
+    /// rendezvous) and a carried one (its tunnel). In the runtime's order: the links go, the room
+    /// path's `before_closing_window`, the closing window (`drain`), then `close_exclusive` on the
+    /// room socket. The socket closes there exactly once, the game never aborts (RC1 did: the
+    /// room path's `JoinRoom` still held the socket through the join's DHT node), and the tunnel
+    /// stays for the carried guest's disconnect through its carrier.
+    #[test]
+    fn a_guest_by_code_closes_its_room_socket_once_with_its_join_kept() {
+        let creator = SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 1), 5_000);
+        for carried in [false, true] {
+            let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let socket = Arc::new(RoomSocket { fd: 7, closes: closes.clone() });
+            let join = join_on(&socket);
+            // A direct guest with member admission: its links' `KeptWorker` (none when carried).
+            let links: Option<JoinShared> = (!carried).then(|| join.clone());
+            let route = if carried { tunnel(&mut carried_join()) } else { GuestTunnel::plain(creator) };
+            let route = route.with_worker(Some(Box::new(JoinRoom { room: join })));
+            // `end_visit`: the links go first, then what the room path holds.
+            drop(links);
+            let mut session = (socket, route);
+            session.1.before_closing_window();
+            let closed_here = crate::closing::drain(session, |_| false, |_| (), |mut session| {
+                let mut closed_here = false;
+                crate::closing::close_exclusive(&mut session.0, |bound| {
+                    bound.fd = -1;
+                    closes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    closed_here = true;
+                });
+                // The tunnel lived through the window: a carried guest's goodbye rode it.
+                assert_eq!(session.1.carries(), carried);
+                drop(session);
+                closed_here
+            });
+            assert!(closed_here, "the closing window's last step closes the socket (carried={carried})");
+            assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1, "closed exactly once (carried={carried})");
+        }
     }
 }

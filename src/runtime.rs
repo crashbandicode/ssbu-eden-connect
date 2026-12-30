@@ -455,6 +455,7 @@ impl Session {
                 // nothing of theirs is sent in the closing window, and the socket is this
                 // session's alone when it is closed. Loss of the scene ends voting.
                 c.links=None;
+                if let Some(route) = c.socket_mut().6.as_deref_mut() { route.before_closing_window(); }
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
                 if local_scene::closing_window(c.socket_mut().1) { c.start_disconnect(); }
             }
@@ -475,9 +476,11 @@ impl Session {
             },
             |mut session| {
                 let socket=session.socket();
-                let fd=std::mem::replace(&mut std::sync::Arc::get_mut(&mut socket.0).expect("exclusive ENet socket").0,-1);
-                crate::wake::horizon::before_close(fd);
-                let rc=unsafe {close_udp(fd)};
+                let rc=crate::closing::close_exclusive(&mut socket.0, |bound| {
+                    let fd=std::mem::replace(&mut bound.0,-1);
+                    crate::wake::horizon::before_close(fd);
+                    unsafe {close_udp(fd)}
+                });
                 let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
                 drop(session);
                 event(&format!("room_socket_closed ok={} acknowledged={acknowledged} unacknowledged={unacknowledged}",rc==0));
