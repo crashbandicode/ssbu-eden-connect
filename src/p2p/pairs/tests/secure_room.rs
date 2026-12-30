@@ -51,6 +51,21 @@ pub(super) const UTC: u64 = 24 * 3600 + 900;
 /// 0.3.2 admission: the observed address a carrier reported for a tunneled guest.
 pub(super) const TUNNELED_HINT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 40_007);
 
+/// co11: the carrier's tuple. A carried seat's room transport address on the creator (and the
+/// tunneled guest's room connection), never a candidate of the creator pair at either end.
+pub(super) const CARRIER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 5_009);
+
+/// co11/R6: the second creator endpoint of the room record, where nothing answers.
+pub(super) const RECORD_SECOND: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 4_020);
+
+/// co11: how a room's carried members reach the creator's room tuple.
+#[derive(Clone, Copy)]
+pub(super) struct CarriedDirect {
+    /// The creator's tuple drops the carried members' direct datagrams both ways from the
+    /// first introduction on (lift it with `room.apart`).
+    pub(super) silent: bool,
+}
+
 /// The real host of a `Room::secure` and its creator's voter.
 pub(super) struct Secure {
     pub(super) worker: Box<SecureRendezvous>,
@@ -110,35 +125,42 @@ impl Room {
     }
 
     pub(super) fn secure_with_routing(guests: u8, apart: &[(usize, usize)], routing: u8) -> Self {
-        Self::secure_with_links(guests, apart, routing, 0, 0, 0)
+        Self::secure_with_links(guests, apart, routing, 0, 0, 0, None)
     }
 
     /// Ruling 1250 Goal A: as `secure_with_routing`; the host and the guests in `creator` also
     /// enable creator links (bit 3), and every guest knows where its room connection reaches the host.
     pub(super) fn secure_with_creator_links(guests: u8, routing: u8, creator: u8) -> Self {
-        Self::secure_with_links(guests, &[], routing, creator, 0, 0)
+        Self::secure_with_links(guests, &[], routing, creator, 0, 0, None)
     }
 
     /// 0.3.2 admission: as `secure_with_routing`; the host and the guests in `admission` also agree
     /// member admission (bit 4), so those guests can carry joins.
     pub(super) fn secure_admission(guests: u8, routing: u8, admission: u8) -> Self {
-        Self::secure_with_links(guests, &[], routing, 0, 0, admission)
+        Self::secure_with_links(guests, &[], routing, 0, 0, admission, None)
     }
 
     /// As `secure_tunneled`, with the direct datagrams of each listed pair lost both ways, as
     /// `secure_apart` (a carried joiner that reaches only its carrier).
     pub(super) fn secure_tunneled_apart(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8, tunneled: u8) -> Self {
-        Self::secure_with_links(guests, apart, routing, creator, tunneled, 0)
+        Self::secure_with_links(guests, apart, routing, creator, tunneled, 0, None)
     }
 
     /// 0.3.2 admission: as `secure_with_creator_links`; the guests in `tunneled` joined through a
     /// carrying member, so their room connection has no direct leg. The creator holds their
     /// observed address `TUNNELED_HINT` as a hint only.
     pub(super) fn secure_tunneled(guests: u8, routing: u8, creator: u8, tunneled: u8) -> Self {
-        Self::secure_with_links(guests, &[], routing, creator, tunneled, 0)
+        Self::secure_with_links(guests, &[], routing, creator, tunneled, 0, None)
     }
 
-    fn secure_with_links(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8, tunneled: u8, admission: u8) -> Self {
+    /// co11: as `secure_tunneled`, and each guest in `tunneled` knows the creator's room tuple
+    /// (`host_socket`) from the room record it searched; the creator holds its seat at the
+    /// carrier's tuple `CARRIER`, which is no address of the guest's.
+    pub(super) fn secure_carried_direct(guests: u8, routing: u8, creator: u8, tunneled: u8, direct: CarriedDirect) -> Self {
+        Self::secure_with_links(guests, &[], routing, creator, tunneled, 0, Some(direct))
+    }
+
+    fn secure_with_links(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8, tunneled: u8, admission: u8, direct: Option<CarriedDirect>) -> Self {
         let started = std::time::Instant::now();
         let sent: Sent = Arc::default();
         let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
@@ -263,14 +285,22 @@ impl Room {
             let address = Ipv4Addr::new(10, 0, 0, 1 + number);
             let carried = tunneled & (1 << (number - 1)) != 0;
             let control = worker.take_seat_control(seat, now).unwrap();
+            // co11: a carried seat's transport address is the carrier's tuple, not the guest's.
+            let transport = if carried && direct.is_some() { CARRIER } else { socket };
+            if carried && direct.is_some_and(|direct| direct.silent) {
+                room.apart.extend([(socket, room.host_socket), (room.host_socket, socket)]);
+            }
             let id = if carried {
-                room.hub.seated_tunneled(seat.get(), socket, address, control, Some(TUNNELED_HINT)).unwrap()
+                room.hub.seated_tunneled(seat.get(), transport, address, control, Some(TUNNELED_HINT)).unwrap()
             } else {
                 room.hub.seated(seat.get(), socket, address, control).unwrap()
             };
             room.seats.push(seat.get());
             let mut pairs = Pairs::new(admitted.take_member_control().unwrap());
             if carried { pairs.set_tunneled(); } else { pairs.set_host(room.host_socket); }
+            // co11/R6: the creator's room endpoints from the room record this guest searched, in
+            // record order: its socket, then a second endpoint that never answers.
+            if carried && direct.is_some() { pairs.set_creator_room([Some(room.host_socket), Some(RECORD_SECOND), None, None]); }
             room.members.push(Member { id, socket, room: address, pairs, got: Vec::new() });
             room.announce();
         }

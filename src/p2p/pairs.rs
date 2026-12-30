@@ -5234,6 +5234,8 @@ mod tests {
         host_socket: SocketAddrV4,
         /// R1332 5: one member's room connection through a carrier's tunnel, with its limits.
         tunnel: Option<Box<tunnel_limits::Tunnel>>,
+        /// co11: direct datagrams to a socket no member or creator holds: who sent them, where to.
+        strays: Vec<(SocketAddrV4, SocketAddrV4)>,
     }
 
     /// The host as the sender of what `carry` carries (its own links' frames and datagrams).
@@ -5272,7 +5274,7 @@ mod tests {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
                 topology: None, tunnel: None, recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(), lag: 0, jitter: 0, loss: 0, late: Vec::new(), dice: 0x2545_f491,
-                host_socket: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 200), 4_000),
+                host_socket: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 200), 4_000), strays: Vec::new(),
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == capacity));
@@ -5450,6 +5452,7 @@ mod tests {
                         // The core's check datagram: its probe length and reachability magic.
                         if frame.len() == PROBE_LEN && frame.starts_with(b"EDMP\x03") { self.checks += 1; }
                         let known = to == self.host_socket || self.members.iter().any(|member| member.socket == to);
+                        if !known { self.strays.push((socket, to)); }
                         if !known || !self.reach || self.apart.contains(&(socket, to)) { continue; }
                         if let Some(skip) = self.skip {
                             self.skip = skip.checked_sub(1);
@@ -6976,6 +6979,9 @@ mod tests {
 
     /// 0.3.2: joining through a room member (no direct leg, control buffer, refused control).
     mod admission;
+
+    /// co11: a carried member's direct creator pair on the creator's room tuple.
+    mod carried_creator_direct;
 
     /// R1332 5: a tunneled member's room connection with the tunnel's limits.
     mod tunnel_limits;
