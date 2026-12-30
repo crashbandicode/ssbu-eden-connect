@@ -51,6 +51,7 @@ pub(super) fn relaying_event(value: Status) {
 /// publication before either the Skyline log or the SD append can hold up the worker.
 pub(super) fn store(value: Status) -> Option<String> {
     form_status(value);
+    take_slot(value);
     let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
     let visit=super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get);
     if guard.0 == value && guard.2==visit { return None; }
@@ -122,6 +123,17 @@ fn text(value: Status) -> String {
             "p2p_memory" => "Not enough memory for a room by code",
             _ => "Room connection failed",
         }.into(),
+    }
+}
+
+/// The take export's copy of the creator's code (take.rs): only a published code with seconds left on a host's
+/// line; any other line withdraws it. Atomics only, before the lock; nothing is logged.
+fn take_slot(value: Status) {
+    match value {
+        Status::ByCode(Some(Shown::Code(code, true, Some(seconds))), _, true) => crate::take::SLOT.publish(
+            code, seconds, super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get), super::mode_provider::now_ms(),
+        ),
+        _ => crate::take::SLOT.clear(),
     }
 }
 

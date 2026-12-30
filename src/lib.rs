@@ -62,6 +62,9 @@ mod menu_model;
 pub mod relay;
 #[cfg(any(test, target_os = "switch"))]
 mod p2p;
+/// The Bridge's take exports: their pure half (Ruling 1328).
+#[cfg(any(test, target_os = "switch"))]
+mod take;
 // Game integration (Smash on the Switch): what `p2p` asks of a title, kept out of it.
 #[cfg(any(test, target_os = "switch"))]
 mod game_integration;
