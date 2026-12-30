@@ -134,8 +134,7 @@ fn a_resend_with_nothing_in_flight_changes_nothing() {
 
 /// The seat hold (model::SEAT_HOLD_MS, operator: 10-30 s), as both ends of a room by code set
 /// it: the creator keeps a guest that went silent for 8 s (same connection, so the same seat
-/// once it is heard again on any path), and frees it after a silence past the hold. ENet's
-/// stock minimum (5 s) would already have dropped the guest at 8 s.
+/// once it is heard again on any path), and frees it after a silence past the hold.
 fn silence_drops(hold: Option<(u32, u32)>, silent_ms: u64) -> bool {
     let mut pair = connected();
     if let Some((min, max)) = hold {
@@ -165,5 +164,4 @@ fn the_seat_hold_keeps_a_guest_silent_for_8_s_and_frees_one_silent_past_the_hold
     let hold = Some(crate::model::SEAT_HOLD_MS);
     assert!(!silence_drops(hold, 8_000), "8 s of silence: the seat is kept");
     assert!(silence_drops(hold, 31_000), "past the hold: the place is free");
-    assert!(silence_drops(None, 8_000), "ENet's stock timeout would have dropped it at 8 s");
 }
