@@ -880,6 +880,33 @@ mod tests {
         assert!(!guest.volunteering());
     }
 
+    /// Ruling 1407 (R1407b, as Eden 0bb8e964e0): a seated player's spare volunteer is looked up on
+    /// the join's rendezvous on every pass, not only during a resume, and that volunteer is one
+    /// the creator never listed. Its Cookie (EDRA kind 2, 64 B) must reach the rendezvous while the
+    /// seat is simply seated: no stall, no resume due, any volunteer address.
+    #[test]
+    fn a_seated_players_volunteer_cookie_reaches_its_rendezvous_without_a_resume() {
+        let mut join = carried_join();
+        join.roster();
+        let session = join.guest_session.take();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new((0, Writes::new())));
+        let room = std::mem::replace(&mut join.guest, carried_join().guest);
+        let mut guest = tunnel(&mut join).with_session(session).with_worker(Some(Box::new(Kept { room, seen: seen.clone() })));
+        let volunteer = SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 77), 40_077);
+        let now = join.joined_at + 10_000;
+        assert!(!guest.detect(None, now), "seated, nothing unacknowledged: no resume");
+        let mut cookie = vec![0u8; 64];
+        cookie[..8].copy_from_slice(b"EDRA\x01\x02\x00\x00");
+        let mut enet = [0; 1_400];
+        assert_eq!(guest.receive(now + 10, volunteer, &cookie, &mut enet, &mut |_, _| panic!("nothing answers it here")), TunnelRead::Skip);
+        assert_eq!(seen.borrow().1.iter().map(|(from, _)| *from).collect::<Vec<_>>(), [volunteer], "the cookie went to the rendezvous");
+        // Sealed room traffic (kind 5) is never the rendezvous's.
+        let mut sealed = cookie.clone();
+        sealed[5] = SEALED_KIND;
+        assert_ne!(guest.receive(now + 20, volunteer, &sealed, &mut enet, &mut |_, _| true), TunnelRead::Skip);
+        assert_eq!(seen.borrow().1.len(), 1);
+    }
+
     /// §4a fault (reader's check): the lane the room connection rides is also in the creator's
     /// lane list, and the resume stays due until ENet's data is acknowledged again. The room
     /// traffic that lane carries (EDRA kind 5, Sealed) must still reach ENet then; only the
