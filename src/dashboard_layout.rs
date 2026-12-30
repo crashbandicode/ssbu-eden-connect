@@ -361,6 +361,7 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
 }
 
 mod waiting;
+pub(crate) mod search;
 
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) enum BannerMode {
