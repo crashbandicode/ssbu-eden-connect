@@ -102,6 +102,14 @@ struct Fabric {
     first_cookie_due: BTreeMap<usize, u64>,
     /// R1366 row 6: actors GUEST2 and VOLUNTEER2 are a second newcomer and volunteer (else ordinary actors).
     second_pair: bool,
+    /// Ruling 1385: actor SEATED_MEMBER is a third volunteer, one the creator may not pick.
+    third_volunteer: bool,
+    /// Datagrams delivered between two actors (after every block), for diagnostics.
+    delivered: BTreeMap<(usize, usize), usize>,
+    /// When the first datagram between two actors was delivered.
+    first_at: BTreeMap<(usize, usize), u64>,
+    /// Extra delay of every DHT reply (rig co14n: a real DHT's round trip).
+    dht_delay: u64,
 }
 
 impl Fabric {
@@ -110,7 +118,7 @@ impl Fabric {
     }
 
     fn is_volunteer(&self, seat: usize) -> bool {
-        seat == VOLUNTEER || self.second_pair && seat == VOLUNTEER2
+        seat == VOLUNTEER || self.second_pair && seat == VOLUNTEER2 || self.third_volunteer && seat == SEATED_MEMBER
     }
 
     fn record_exists(&self, target: [u8; 20], seat: usize) -> bool {
@@ -196,6 +204,8 @@ impl Fabric {
             } else {
                 0
             };
+            *self.delivered.entry((seat, destination)).or_insert(0) += 1;
+            self.first_at.entry((seat, destination)).or_insert(self.now);
             let due = self.now + STEP + extra;
             if cookie {
                 self.first_cookie_due.entry(seat).or_insert(due);
@@ -250,7 +260,11 @@ impl Fabric {
         reply.extend(b"e1:t4:");
         reply.extend(field::<4>(bytes, b"1:t4:").expect("native transaction"));
         reply.extend(b"1:y1:re");
-        self.queue[seat].push_back((self.now + STEP, to, reply));
+        // A real DHT answers late (rig co14n); in due order, so it holds back nothing else.
+        let due = self.now + STEP + self.dht_delay;
+        let queue = &mut self.queue[seat];
+        let at = queue.iter().position(|(other, ..)| *other > due).unwrap_or(queue.len());
+        queue.insert(at, (due, to, reply));
     }
 }
 
@@ -1187,7 +1201,7 @@ fn two_newcomers_come_in_through_two_volunteers() {
     let mut second_endpoint = second.take_admission_endpoint().unwrap();
     let (second_through, _) = second_endpoint.seal(now, &payload, &mut sealed).unwrap();
     assert_eq!(second_through, actor(other), "one route per volunteer");
-    assert!(first_endpoint.attached(now), "the first route still carries");
+    assert!(first_endpoint.attached(now), "the first route still carries (second join took {} ms after {} ms of waiting; {})", now - second_start, second_start - first_start, guest2.outside_view());
     assert!(host.seal_outside(attach.seat, now, &payload, &mut sealed).is_some());
     assert!(host.seal_outside(attach2.seat, now, &payload, &mut sealed).is_some());
 }
@@ -1813,6 +1827,9 @@ fn authenticated_full_from_the_creator_suppresses_outside_join() {
 
 /// DESIGN-paths §12: the closing table, every start to every end in one full room.
 mod resume_table;
+
+/// Ruling 1385: a newcomer that reaches no creator-picked volunteer finds its own.
+mod own_volunteer;
 
 /// Rig co14 (coordinator, 12-30): two volunteers publish; the newcomer cannot reach the one the readiness lookup
 /// names first (its datagrams are dropped, no error) and can reach the other. It must pass on and come in through

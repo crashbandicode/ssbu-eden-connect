@@ -1,0 +1,223 @@
+//! Ruling 1385 (operator, 12-29): "The party who can't connect should just find a volunteer who can connect to the
+//! room maker." The creator keeps its two lanes with volunteers of its own choice. A newcomer that reaches neither
+//! picks a volunteer from the public directory; that volunteer announces itself for the room, the creator finds it
+//! and registers a lane with it, and the newcomer comes in through it, inside one join window.
+use super::*;
+
+const V1: usize = VOLUNTEER;
+const V2: usize = VOLUNTEER2;
+/// The third volunteer (an actor that is an ordinary seat in other tests).
+const V3: usize = SEATED_MEMBER;
+
+type Rng = Box<dyn FnMut(&mut [u8]) -> io::Result<()>>;
+
+fn rng(seed: u8) -> Rng {
+    let mut source = entropy(seed);
+    Box::new(move |out: &mut [u8]| source.fill(out))
+}
+
+struct Room {
+    fabric: Arc<Mutex<Fabric>>,
+    began: Instant,
+    host: Box<SecureRendezvous>,
+    host_rng: Rng,
+    volunteers: Vec<(usize, Box<SecureRendezvous>, Rng)>,
+    readiness: [u8; 20],
+    /// The newcomer's outside join, once a second, for diagnostics.
+    views: Vec<String>,
+}
+
+impl Room {
+    fn tick(&mut self, now: u64) {
+        advance(&self.fabric, self.began, now);
+        turn(&mut self.host, now, &mut self.host_rng);
+        for (_, volunteer, rng) in &mut self.volunteers {
+            turn(volunteer, now, rng);
+        }
+    }
+
+    fn published(&self) -> Vec<usize> {
+        let wire = self.fabric.lock().unwrap();
+        [V1, V2, V3].into_iter().filter(|&seat| wire.record_exists(self.readiness, seat)).collect()
+    }
+}
+
+/// Three volunteers publish in the directory; the creator opens its room and registers its two idle lanes. The
+/// volunteer it did not pick, and the time.
+fn open_room() -> (Room, usize, u64) {
+    let began = Instant::now();
+    let fabric = new_fabric(false, false);
+    {
+        let mut wire = fabric.lock().unwrap();
+        wire.second_pair = true;
+        wire.third_volunteer = true;
+    }
+    advance(&fabric, began, 0);
+    let activity = VolunteerActivity { opted_in: true, allow_new: true, ..VolunteerActivity::default() };
+    let mut volunteers = [(V1, 151), (V2, 171), (V3, 191)]
+        .map(|(seat, seed)| {
+            let mut rng = rng(seed);
+            let mut worker = worker(&fabric, seat, 0, &mut rng);
+            worker.volunteer_service(0, activity, &mut rng).unwrap();
+            (seat, worker, rng)
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    let host_start = (0..6_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            advance(&fabric, began, now);
+            for (_, volunteer, rng) in &mut volunteers {
+                turn(volunteer, now, rng);
+            }
+            let wire = fabric.lock().unwrap();
+            [V1, V2, V3].iter().all(|&seat| {
+                (0..CANDIDATES as u8).any(|ordinal| wire.record_exists(super::super::volunteer_discovery::directory(ordinal), seat))
+            })
+        })
+        .expect("three volunteers publish a directory entry");
+    let mut host_rng = rng(11);
+    let host = worker(&fabric, HOST, host_start, &mut host_rng);
+    let readiness = readiness_id(host.current.volunteer_readiness_seed());
+    fabric.lock().unwrap().readiness = Some(readiness);
+    let mut room = Room { fabric, began, host, host_rng, volunteers, readiness, views: Vec::new() };
+    let ready = (host_start..host_start + 30_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            room.tick(now);
+            room.published().len() == 2
+        })
+        .expect("the creator registers its two idle lanes");
+    let picked = room.published();
+    let free = [V1, V2, V3].into_iter().find(|seat| !picked.contains(seat)).unwrap();
+    (room, free, ready + STEP)
+}
+
+/// A newcomer that reaches only `reach` among the volunteers (and not the creator) joins: the time it took.
+fn join_through(room: &mut Room, actor_index: usize, reach: usize, start: u64, seed: u8) -> Option<u64> {
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        for seat in [V1, V2, V3].into_iter().filter(|&seat| seat != reach) {
+            wire.pair_blocked.insert((actor_index, seat));
+        }
+    }
+    advance(&room.fabric, room.began, start);
+    let mut guest_rng = rng(seed);
+    let mut guest = worker(&room.fabric, actor_index, start, &mut guest_rng);
+    let joined = (start..start + JOIN_WINDOW_MS).step_by(STEP as usize).find_map(|now| {
+        room.tick(now);
+        turn(&mut guest, now, &mut guest_rng);
+        if (now - start).is_multiple_of(1_000) {
+            room.views.push(format!("{} ms: {}", now - start, guest.outside_view()));
+        }
+        guest.take_handoff().map(|handoff| (now, handoff.authenticated))
+    });
+    let (now, admitted) = joined?;
+    assert!(admitted.admission_tunneled(), "through a volunteer");
+    let attach = room.host.next_outside_attachment(now).expect("its outside attachment");
+    let proof = admitted.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+    assert!(room.host.verify_outside_attach(attach.seat, now, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+    assert!(room.host.commit_outside(attach.seat, now));
+    Some(now - start)
+}
+
+/// Test (a): the newcomer reaches neither of the creator's two volunteers, only a third one from the directory. It
+/// comes in through that one inside its join window.
+#[test]
+fn a_newcomer_that_reaches_no_creator_picked_volunteer_joins_through_its_own() {
+    let _restore = RestoreClock;
+    let (mut room, free, start) = open_room();
+    let took = join_through(&mut room, GUEST, free, start, 81);
+    let wire = room.fabric.lock().unwrap();
+    assert!(
+        took.is_some(),
+        "the newcomer never joined through its own volunteer (actor {free}); readiness published by {:?}; \
+         volunteer join packets {}; wanted announced by it {}; delivered guest->it {:?}, it->guest {:?}, \
+         creator->it {:?}, it->creator {:?}",
+        [V1, V2, V3].into_iter().filter(|&seat| wire.record_exists(room.readiness, seat)).collect::<Vec<_>>(),
+        wire.volunteer_join_packets,
+        wire.record_exists(crate::secure::volunteer_ticket::wanted_id(room.readiness), free),
+        wire.delivered.get(&(GUEST, free)), wire.delivered.get(&(free, GUEST)),
+        wire.delivered.get(&(HOST, free)), wire.delivered.get(&(free, HOST)),
+    );
+}
+
+/// Test (b): two newcomers at once, one reaching only a creator-picked volunteer, the other only its own: both come in.
+#[test]
+fn two_newcomers_with_different_volunteers_both_join() {
+    let _restore = RestoreClock;
+    let (mut room, free, start) = open_room();
+    let picked = room.published()[0];
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        for seat in [V1, V2, V3].into_iter().filter(|&seat| seat != picked) {
+            wire.pair_blocked.insert((GUEST2, seat));
+        }
+        for seat in [V1, V2, V3].into_iter().filter(|&seat| seat != free) {
+            wire.pair_blocked.insert((GUEST, seat));
+        }
+    }
+    advance(&room.fabric, room.began, start);
+    let (mut own_rng, mut picked_rng) = (rng(81), rng(83));
+    let mut own = worker(&room.fabric, GUEST, start, &mut own_rng);
+    let mut other = worker(&room.fabric, GUEST2, start, &mut picked_rng);
+    let mut joined = [None, None];
+    for now in (start..start + JOIN_WINDOW_MS).step_by(STEP as usize) {
+        room.tick(now);
+        turn(&mut own, now, &mut own_rng);
+        turn(&mut other, now, &mut picked_rng);
+        if joined[0].is_none() {
+            joined[0] = own.take_handoff().map(|_| now);
+        }
+        if joined[1].is_none() {
+            joined[1] = other.take_handoff().map(|_| now);
+        }
+        if joined.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    assert!(joined.iter().all(Option::is_some), "both newcomers join: [own volunteer, creator's] at {joined:?}");
+}
+
+/// Rig co14n: the same over a DHT that answers late (500 ms per reply, as a real one). The newcomer must not need a
+/// fresh readiness lookup between the volunteers it passes; it still comes in inside its join window.
+#[test]
+fn a_newcomer_reaches_its_own_volunteer_in_time_over_a_slow_dht() {
+    let _restore = RestoreClock;
+    let (mut room, free, start) = open_room();
+    room.fabric.lock().unwrap().dht_delay = 500;
+    let took = join_through(&mut room, GUEST, free, start, 81);
+    let wire = room.fabric.lock().unwrap();
+    let at = |a: usize, b: usize| wire.first_at.get(&(a, b)).map(|t| t.saturating_sub(start));
+    assert!(
+        took.is_some(),
+        "over a slow DHT the newcomer never joined through its own volunteer (actor {free}): guest->it {:?}, \
+         it->guest {:?}, creator->it {:?}; outside join {:#?}",
+        at(GUEST, free), at(free, GUEST), at(HOST, free), room.views,
+    );
+}
+/// Coordinator (rig co14n): the newcomer's own directory lookups never delay an ordinary direct join. With the
+/// creator reachable and a DHT that answers late (500 ms per reply), the direct join's time is the same with the
+/// directory step as without it (it starts only after the join's own lookups, in free places).
+#[test]
+fn an_ordinary_direct_join_is_not_delayed_by_the_directory() {
+    let _restore = RestoreClock;
+    let (mut room, _, start) = open_room();
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        wire.dht_delay = 500;
+        wire.direct = true;
+    }
+    advance(&room.fabric, room.began, start);
+    let mut guest_rng = rng(81);
+    let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
+    let joined = (start..start + JOIN_WINDOW_MS).step_by(STEP as usize).find_map(|now| {
+        room.tick(now);
+        turn(&mut guest, now, &mut guest_rng);
+        guest.take_handoff().map(|handoff| (now, handoff.authenticated))
+    });
+    let (now, admitted) = joined.expect("the direct join");
+    assert!(!admitted.admission_tunneled(), "direct, not through a volunteer");
+    let took = now - start;
+    assert!(took < JOIN_WINDOW_MS, "direct join took {took} ms");
+}

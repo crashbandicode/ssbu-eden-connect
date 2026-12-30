@@ -12,11 +12,11 @@ use super::{
         host::OutsideAttachment,
         relay::RelayForwarder,
         volunteer_creator::VolunteerCreator,
-        volunteer_ticket::{CONTROL_BODY_MAX, Kind, is_ticket_wire, readiness_id},
+        volunteer_ticket::{CONTROL_BODY_MAX, Kind, READINESS_MS, is_ticket_wire, readiness_id, wanted_id},
     },
     CANDIDATES, Entropy, EpochWindow, JOIN_WINDOW_MS, RendezvousEvent, SecureRendezvous, Side,
     admission_guest::Outcome,
-    volunteer_discovery::{CreatorDiscovery, Invitation, Target},
+    volunteer_discovery::{CreatorDiscovery, Invitation, Target, choose, directory},
     volunteer_guest::Visit,
     volunteer_join::{Action, Join, Path, Reply},
     volunteer_worker::Volunteering,
@@ -33,6 +33,15 @@ pub(super) struct OutsideJoin {
     visit: Option<Box<Visit>>,
     /// R1366 row 6: volunteers this newcomer already visited without an answer; it does not ask them again.
     passed: Vec<SocketAddrV4>,
+    /// Ruling 1385: the public volunteer directory, looked up beside the room's readiness, and the volunteers it named.
+    directory: [Option<Target>; CANDIDATES],
+    /// Rig co14n: directory ordinals already looked up (stopped once finished, so they free their lookup place).
+    directory_done: [bool; CANDIDATES],
+    own: Vec<SocketAddrV4>,
+    /// Rig co14n: every volunteer the readiness lookup named, with its id and epoch, so passing one moves on to the
+    /// next (and then to an own pick) at once, without a fresh lookup; and whether a readiness lookup has finished.
+    named: Vec<(SocketAddrV4, [u8; 20], u64)>,
+    readiness_done: bool,
 }
 
 impl OutsideJoin {
@@ -50,6 +59,9 @@ impl OutsideJoin {
 
     fn stop(&mut self, dht: &mut Rendezvous) {
         for (target, _) in self.targets.iter_mut().filter_map(Option::take) {
+            target.stop(dht);
+        }
+        for target in self.directory.iter_mut().filter_map(Option::take) {
             target.stop(dht);
         }
         self.visit = None;
@@ -75,6 +87,14 @@ impl OutsideJoin {
     }
 
     fn record(&mut self, event: &RendezvousEvent, allow: impl Fn(SocketAddrV4) -> bool) {
+        if self.directory.iter().flatten().any(|target| target.matches(event)) {
+            for peer in event.values.iter().copied().filter(|&peer| allow(peer)) {
+                if !self.own.contains(&peer) && self.own.len() < super::MAX_ROOM_PEERS {
+                    self.own.push(peer);
+                }
+            }
+            return;
+        }
         if self.hint.is_some() || self.issued {
             return;
         }
@@ -86,6 +106,11 @@ impl OutsideJoin {
         else {
             return;
         };
+        for peer in event.values.iter().copied().filter(|&peer| allow(peer)) {
+            if !self.named.iter().any(|(named, ..)| *named == peer) && self.named.len() < super::MAX_ROOM_PEERS {
+                self.named.push((peer, target.id, epoch));
+            }
+        }
         let passed = &self.passed;
         self.hint = event
             .values
@@ -105,11 +130,17 @@ const IDLE_LANES: usize = 2;
 /// co14), and the room is open (the room limit bounds them).
 pub(super) struct OutsideCreator {
     lanes: Vec<Lane>,
+    /// Ruling 1385: the lookup of this room's wanted id, and the volunteers it found (at most CANDIDATES).
+    wanted: Option<Target>,
+    asked: Vec<SocketAddrV4>,
 }
 
 struct Lane {
     discovery: CreatorDiscovery,
     tunnel: VolunteerCreator,
+    /// Ruling 1385: a lane for a volunteer a newcomer asked, beside the idle ones: given up at this time unless a
+    /// visit has started through it.
+    asked_until: Option<u64>,
 }
 
 impl Lane {
@@ -117,7 +148,15 @@ impl Lane {
         Self {
             discovery: CreatorDiscovery::new(now),
             tunnel: VolunteerCreator::default(),
+            asked_until: None,
         }
+    }
+
+    fn asked(now: u64, peer: SocketAddrV4) -> Self {
+        let mut lane = Self::new(now);
+        lane.discovery.asked = Some(peer);
+        lane.asked_until = Some(now.saturating_add(READINESS_MS));
+        lane
     }
 
     /// Carries a newcomer's route, or a visit through this lane's ticket is still completing.
@@ -141,6 +180,8 @@ impl OutsideCreator {
     fn new(now: u64) -> Self {
         Self {
             lanes: vec![Lane::new(now)],
+            wanted: None,
+            asked: Vec::new(),
         }
     }
 
@@ -254,6 +295,13 @@ impl SecureRendezvous {
         };
         if let Some(state) = &mut self.outside_creator {
             let held = state.held();
+            if state.wanted.is_some_and(|target| target.matches(event)) {
+                for peer in event.values.iter().copied().filter(|&peer| allow(peer) && !held.contains(&peer)) {
+                    if !state.asked.contains(&peer) && state.asked.len() < CANDIDATES {
+                        state.asked.push(peer);
+                    }
+                }
+            }
             for lane in &mut state.lanes {
                 lane.discovery.record(event, |peer| allow(peer) && !held.contains(&peer));
             }
@@ -329,9 +377,38 @@ impl SecureRendezvous {
                 && self.guest_edge.as_ref().is_none_or(|edge| {
                     self.dht.0.lookup_finished(edge.keys.member_admission_id().into(), edge.generation)
                 });
+        // Ruling 1385: only a newcomer that has seen the room's own record asks a volunteer of its own (a mistyped code
+        // never makes a volunteer announce anything).
+        let room_seen = self.progress.peer_record_seen;
         let Some(outside) = &mut self.outside_guest else {
             return Ok(());
         };
+        // Ruling 1385, rig co14n: once the room's own record was seen (so a mistyped code asks no directory), the
+        // directory is looked up beside the join, in free lookup places only: the join's own lookups came first, and
+        // two places stay free for the room's readiness lookups (current and edge). An ordinal counts only when the DHT
+        // took it; a finished one is stopped to free its place; once all are done with no volunteer found, again.
+        // Only after the join's own lookups, which have the DHT's query credit first: the room's record seen and the room's
+        // readiness lookup finished (the volunteers it named are then visited without any lookup).
+        let directory_now = room_seen && outside.readiness_done;
+        if directory_now && outside.own.is_empty() && outside.directory_done.iter().all(|&done| done) {
+            outside.directory_done = [false; CANDIDATES];
+        }
+        for ordinal in (0..CANDIDATES).filter(|_| directory_now) {
+            match outside.directory[ordinal] {
+                Some(target) if target.complete(&self.dht) => {
+                    target.stop(&mut self.dht);
+                    outside.directory[ordinal] = None;
+                    outside.directory_done[ordinal] = true;
+                }
+                None if !outside.directory_done[ordinal] && self.dht.0.free_targets() > 2 => {
+                    let target = Target::new(directory(ordinal as u8), self.generation);
+                    if target.start(&mut self.dht, false) {
+                        outside.directory[ordinal] = Some(target);
+                    }
+                }
+                _ => {}
+            }
+        }
         let progress = self
             .candidates
             .iter()
@@ -403,6 +480,34 @@ impl SecureRendezvous {
         let live = self.candidates.iter()
             .filter(|candidate| !candidate.guest.as_ref().is_some_and(|guest| guest.hello_unanswered(now)))
             .count();
+        // Ruling 1385: the room's readiness lookup came back naming no volunteer this newcomer has not passed: it asks one
+        // of its own from the directory (chosen at random, never one it passed), which then announces itself for the room.
+        if outside.targets.iter().flatten().next().is_some()
+            && outside.targets.iter().flatten().all(|(target, _)| target.complete(&self.dht))
+        {
+            outside.readiness_done = true;
+        }
+        // Rig co14n: the next volunteer the readiness lookup already named, at once.
+        if outside.hint.is_none() && outside.visit.is_none() && !outside.issued {
+            outside.hint = outside.named.iter().copied().find(|(peer, ..)| !outside.passed.contains(peer));
+        }
+        let room = outside.named.first().map(|&(_, id, epoch)| (id, epoch))
+            .or_else(|| outside.targets.iter().flatten().next().map(|(target, epoch)| (target.id, *epoch)));
+        if room_seen
+            && outside.hint.is_none()
+            && outside.visit.is_none()
+            && !outside.issued
+            && outside.readiness_done
+        {
+            let free = outside.own.iter().copied().filter(|peer| !outside.passed.contains(peer)).collect::<Vec<_>>();
+            if let (false, Some((id, epoch))) = (free.is_empty(), room) {
+                match choose(entropy, free.len()) {
+                    Ok(index) => outside.hint = Some((free[index], id, epoch)),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         if !outside.issued
             && live + usize::from(self.admission_visit.is_some()) < CANDIDATES
         {
@@ -552,6 +657,20 @@ impl SecureRendezvous {
                 .is_some_and(|join| join.visit.is_some()),
         )
     }
+
+    /// The outside join's state, for test diagnostics.
+    #[cfg(test)]
+    pub(super) fn outside_view(&self) -> String {
+        self.outside_guest.as_ref().map_or_else(String::new, |join| {
+            format!(
+                "stage {} issued {} visit {:?} hint {:?} named {} passed {} own {} done {} room_seen {} targets {} dir {} dir_done {}",
+                join.schedule.active(), join.issued, join.visit.as_ref().map(|visit| visit.peer),
+                join.hint.map(|(peer, ..)| peer), join.named.len(), join.passed.len(), join.own.len(),
+                join.readiness_done, self.progress.peer_record_seen, join.targets.iter().flatten().count(),
+                join.directory.iter().flatten().count(), join.directory_done.iter().filter(|&&done| done).count(),
+            )
+        })
+    }
 }
 
 impl SecureRendezvous {
@@ -560,6 +679,9 @@ impl SecureRendezvous {
             let now = self.monotonic;
             for lane in &mut state.lanes {
                 lane.stop(self.host.as_mut(), &mut self.dht, now);
+            }
+            if let Some(target) = state.wanted.take() {
+                target.stop(&mut self.dht);
             }
         }
     }
@@ -590,6 +712,18 @@ impl SecureRendezvous {
         let others = host
             .occupancy(now)
             .map_or(0, |counts| usize::from(counts.capacity).saturating_sub(1));
+        // Ruling 1385: a lane for an asked volunteer becomes an ordinary lane once a visit starts through it; one through
+        // which none started is given up at the end of its readiness period (one false announcer holds nothing longer).
+        let mut index = state.lanes.len();
+        while index > 0 {
+            index -= 1;
+            if state.lanes[index].busy(host, now) {
+                state.lanes[index].asked_until = None;
+            } else if state.lanes[index].asked_until.is_some_and(|until| now >= until) {
+                let mut lane = state.lanes.remove(index);
+                lane.stop(Some(&mut *host), &mut self.dht, now);
+            }
+        }
         let busy = state
             .lanes
             .iter_mut()
@@ -597,13 +731,14 @@ impl SecureRendezvous {
             .collect::<Vec<_>>();
         // Rig co14: up to IDLE_LANES idle lanes, each on its own volunteer, so a newcomer that cannot reach one
         // volunteer finds the room through another. A further idle lane opens only once every lane holds its ticket
-        // (`held` then keeps its volunteer apart).
-        let idle = busy.iter().filter(|&&busy| !busy).count();
-        let ticketed = state.lanes.iter().all(|lane| lane.discovery.ticket.is_some());
+        // (`held` then keeps its volunteer apart). Lanes for asked volunteers stand beside these and are not counted.
+        let ordinary = |index: usize| state.lanes[index].asked_until.is_none();
+        let idle = (0..busy.len()).filter(|&index| !busy[index] && ordinary(index)).count();
+        let ticketed = (0..busy.len()).filter(|&index| ordinary(index)).all(|index| state.lanes[index].discovery.ticket.is_some());
         if allowed && (room_open || full) && (idle == 0 || idle < IDLE_LANES && ticketed) && state.lanes.len() < others {
             state.lanes.push(Lane::new(now));
         } else if idle > IDLE_LANES {
-            let mut idle_lanes = (0..busy.len()).filter(|&index| !busy[index]).collect::<Vec<_>>();
+            let mut idle_lanes = (0..busy.len()).filter(|&index| !busy[index] && ordinary(index)).collect::<Vec<_>>();
             // The ones holding a ticket first; stable, so the oldest of each kind stays.
             idle_lanes.sort_by_key(|&index| state.lanes[index].discovery.ticket.is_none());
             let keep = &idle_lanes[..IDLE_LANES];
@@ -615,6 +750,42 @@ impl SecureRendezvous {
                     lane.stop(Some(&mut *host), &mut self.dht, now);
                 }
             }
+        }
+        // Ruling 1385: look up this room's wanted id while the room is open (the same restart-after-finish rule as the
+        // newcomer's readiness lookup), and give a volunteer that announced itself there its own lane, chosen at random
+        // among those found, within the room's other seats. If the ceiling is reached it is not used.
+        let wanted = Target::new(wanted_id(readiness_id(self.current.volunteer_readiness_seed())), self.generation);
+        if allowed && room_open {
+            match state.wanted {
+                Some(target) if target == wanted => {
+                    if target.complete(&self.dht) {
+                        target.stop(&mut self.dht);
+                        target.start(&mut self.dht, false);
+                    }
+                }
+                _ => {
+                    if let Some(old) = state.wanted.replace(wanted) {
+                        old.stop(&mut self.dht);
+                    }
+                    state.asked.clear();
+                    wanted.start(&mut self.dht, false);
+                }
+            }
+            let held = state.held();
+            state.asked.retain(|peer| !held.contains(peer));
+            if !state.asked.is_empty() && state.lanes.len() < others {
+                match super::volunteer_discovery::choose(entropy, state.asked.len()) {
+                    Ok(index) => {
+                        let peer = state.asked.swap_remove(index);
+                        state.lanes.push(Lane::asked(now, peer));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        } else if let Some(old) = state.wanted.take() {
+            old.stop(&mut self.dht);
+            state.asked.clear();
         }
         let invite = if allowed && room_open {
             Self::host_invites(

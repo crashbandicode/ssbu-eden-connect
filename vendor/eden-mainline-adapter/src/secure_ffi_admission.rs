@@ -426,17 +426,37 @@ pub unsafe extern "C" fn eden_room_m3b_open_carried(
         seat.write(0);
         written.write(0);
     }
-    if frame.is_null()
-        || out.is_null()
-        || !(OVERHEAD + 1..=ADMISSION_WIRE_MAX).contains(&length)
-        || capacity < length - OVERHEAD
-    {
+    if frame.is_null() || out.is_null() || !(1..=ADMISSION_WIRE_MAX).contains(&length) {
         return INVALID;
     }
     let wire = unsafe { slice::from_raw_parts(frame, length) };
+    // §12 (R1/R5, co11): a seat's own-path frame (SEA1/SEC1/SEH1) is shorter than a tunnel's overhead. The core
+    // writes its opened payload or its answer (never larger than what came in) into out, so it gets the frame's
+    // length; a tunnel frame keeps its opened size.
+    // Only the seat-path lengths (vendor/mainline seat_path_shape): a data frame 53 B to 1,133 B, a cookie 28 B, a
+    // challenge 36 B.
+    let seat_path = match wire.get(..4) {
+        Some(b"SEA1") => (53..=1_133).contains(&length),
+        Some(b"SEC1") => length == 28,
+        Some(b"SEH1") => length == 36,
+        _ => false,
+    };
+    if !seat_path && matches!(wire.get(..4), Some(b"SEA1" | b"SEC1" | b"SEH1")) {
+        return INVALID;
+    }
+    let needed = if seat_path {
+        length
+    } else if length > OVERHEAD {
+        length - OVERHEAD
+    } else {
+        return INVALID;
+    };
+    if capacity < needed {
+        return INVALID;
+    }
     let plain = unsafe {
-        out.write_bytes(0, length - OVERHEAD);
-        slice::from_raw_parts_mut(out, length - OVERHEAD)
+        out.write_bytes(0, needed);
+        slice::from_raw_parts_mut(out, needed)
     };
     call(handle, |handle| {
         let mut scratch = [0; ADMISSION_WIRE_MAX];

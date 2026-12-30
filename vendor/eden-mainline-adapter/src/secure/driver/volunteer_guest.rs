@@ -90,6 +90,9 @@ impl Visit {
             let zero = [0; EDRA_TAIL_BYTES];
             let (kind, nomination, cookie, body, tail) = match (hello, self.cookie.as_ref()) {
                 (true, None) => (Kind::Selector, 0, [0; 8], &self.readiness[..], &zero),
+                // Ruling 1385: a volunteer without this room's ticket gave a cookie (nomination 0). The Selector goes
+                // on with it, so the volunteer announces itself; once it holds the ticket it answers with its own.
+                (true, Some((0, cookie, tail))) => (Kind::Selector, 0, *cookie, &self.readiness[..], tail),
                 (true, Some((nomination, cookie, tail))) => {
                     (Kind::ReturnedHello, *nomination, *cookie, &packet[..], tail)
                 }
@@ -130,7 +133,9 @@ impl Visit {
             return Outcome::Pending;
         }
         if frame.header.kind == Kind::Cookie {
-            if self.cookie.is_none() && self.guest.waiting_for_challenge() && self.guest.sent_any()
+            if self.cookie.is_none_or(|(nomination, _, _)| nomination == 0)
+                && self.guest.waiting_for_challenge()
+                && self.guest.sent_any()
             {
                 self.cookie = Some((frame.header.nomination, frame.header.cookie, *frame.tail));
             }

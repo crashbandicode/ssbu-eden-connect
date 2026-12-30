@@ -329,3 +329,54 @@ fn proven_ports_with_full_size_datagrams_cause_no_aead_open() {
     }
     assert_eq!(OPENS.with(std::cell::Cell::get) - before, 0, "no AEAD open for anything but an echo-sized datagram");
 }
+/// co11 (rig, 4e9051b): a seat's move proof through the C entry the products call. The seat-path frames are shorter
+/// than a tunnel's overhead; the entry must hand each step to the core (cookie, challenge, echo, then the session's
+/// data on the new tuple), and the core's answer is never larger than what came in.
+#[test]
+fn a_seat_moves_its_path_through_the_c_entry() {
+    use crate::secure_ffi::admission::eden_room_m3b_open_carried;
+    let mut direct = direct_join();
+    let now = direct.joined_at + 3_000;
+    let mut session = direct.authenticated.take_seat_session().expect("a session for path changes");
+    let moved = SocketAddrV4::new(Ipv4Addr::LOCALHOST, direct.member.bound().port().wrapping_add(1));
+    let seat_id = direct.seat;
+    let handle = crate::secure_ffi::test_handle::wrap(direct.creator, None);
+    let open = |wire: &[u8], out: &mut [u8], at: u64| -> (u32, u64, usize) {
+        let (mut seat, mut written) = (0, 0);
+        let rc = unsafe {
+            eden_room_m3b_open_carried(handle, moved.into(), at, wire.as_ptr(), wire.len(), out.as_mut_ptr(), out.len(),
+                &mut seat, &mut written)
+        };
+        (rc, seat, written)
+    };
+    let (mut wire, mut out) = ([0; 1_500], [0; 1_500]);
+
+    let len = session.seal(now, b"after a NAT rebind", &mut wire).unwrap();
+    let (rc, ..) = open(&wire[..len], &mut out, now);
+    assert_eq!(rc, 6, "the core answered with its cookie (no payload yet), not a refused size");
+    assert_eq!(&out[..4], b"SEC1");
+    assert!(session.accept_cookie(&out[..28]), "the core's cookie is in the output");
+
+    let len = session.seal(now, b"with the cookie", &mut wire).unwrap();
+    assert_eq!(open(&wire[..len], &mut out, now).0, 6);
+    assert_eq!(&out[..4], b"SEH1", "the challenge");
+    let challenge = out[..36].to_vec();
+    let len = session.echo(&challenge, &mut wire).unwrap();
+    assert_eq!(open(&wire[..len], &mut out, now).0, 6, "the echo moves the path");
+
+    let len = session.seal(now + 1, b"game copy", &mut wire).unwrap();
+    assert_eq!(open(&wire[..len], &mut out, now + 1), (0, seat_id.get(), 9), "the same session on the new tuple");
+    assert_eq!(&out[..9], b"game copy");
+    // A data frame longer than a tunnel's overhead (120 B): its whole payload comes out.
+    let big = [0x47u8; 100];
+    let len = session.seal(now + 2, &big, &mut wire).unwrap();
+    assert!(len > 120);
+    assert_eq!(open(&wire[..len], &mut out, now + 2), (0, seat_id.get(), 100));
+    assert_eq!(&out[..100], &big[..]);
+
+    // Only the seat-path lengths: a cookie or challenge frame of another length is refused at the entry.
+    let mut short = [0u8; 27];
+    short[..4].copy_from_slice(b"SEC1");
+    assert_eq!(open(&short, &mut out, now + 2).0, 1);
+    crate::secure_ffi::test_handle::free(handle);
+}

@@ -356,6 +356,11 @@ impl Room {
         true
     }
 
+    /// Lookup places still free (rig co14n: optional lookups take only these).
+    pub fn free_targets(&self) -> usize {
+        MAX_TARGETS - self.targets.len()
+    }
+
     pub fn outside_live(&self, id: Id, generation: u64) -> bool {
         self.targets.iter().any(|target| {
             target.outside && target.id == id && target.generation == generation

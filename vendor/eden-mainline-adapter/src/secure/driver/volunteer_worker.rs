@@ -10,7 +10,7 @@ use super::super::{
     volunteer_carrier::{VolunteerCarrier, is_selector},
     volunteer_renewal::{Repeat, Replies},
     volunteer_ticket::{
-        CONTROL_BODY_MAX, Counts, Kind, VolunteerTickets, WIRE_MAX, serial_from_wire,
+        CONTROL_BODY_MAX, Counts, Kind, READINESS_MS, VolunteerTickets, WIRE_MAX, serial_from_wire, wanted_id,
     },
 };
 use super::{
@@ -39,6 +39,9 @@ pub(super) struct Volunteering {
     replies: [Option<(u64, RenewalReplies)>; CANDIDATES],
     eligible: bool,
     generation: u64,
+    /// Ruling 1385: the one room a newcomer asked this volunteer for: its announcement under the room's wanted id,
+    /// the readiness id, and when the existing readiness period ends.
+    wanted: Option<(Target, [u8; 20], u64)>,
 }
 
 impl Volunteering {
@@ -52,6 +55,7 @@ impl Volunteering {
             replies: std::array::from_fn(|_| None),
             eligible: false,
             generation,
+            wanted: None,
         })
     }
 
@@ -62,6 +66,9 @@ impl Volunteering {
     pub(super) fn stop(&mut self, dht: &mut Rendezvous) {
         self.directory.stop(dht);
         for target in self.readiness.iter_mut().filter_map(Option::take) {
+            target.stop(dht);
+        }
+        if let Some((target, _, _)) = self.wanted.take() {
             target.stop(dht);
         }
         self.carrier.revoke();
@@ -120,6 +127,15 @@ impl Volunteering {
         for target in next.into_iter().flatten() {
             target.start(dht, true);
         }
+        // Ruling 1385: the announcement ends with the room's ticket, the readiness period, or this volunteer's capacity.
+        if let Some((target, id, until)) = self.wanted {
+            if !capacity || now >= until || self.tickets.ticket_for_readiness(id, now).is_some() {
+                target.stop(dht);
+                self.wanted = None;
+            } else {
+                target.start(dht, true);
+            }
+        }
     }
 
     pub(super) fn guest(
@@ -130,13 +146,23 @@ impl Volunteering {
         wire: &[u8],
     ) -> bool {
         let selector = is_selector(wire);
-        self.carrier.receive(
+        let taken = self.carrier.receive(
             now,
             (source, wire),
             &mut self.tickets,
             self.eligible,
             |peer, packet| dht.send_raw(peer, packet).is_ok(),
-        ) || selector
+        ) || selector;
+        // Ruling 1385: a newcomer returned the cookie for a room this volunteer holds no ticket for. Announce this
+        // volunteer (its own address only) for that room, one room at a time, while it can take a route.
+        if let Some(id) = self.carrier.take_asked() {
+            if self.wanted.is_none() && self.eligible && self.carrier.live_route(now).is_none() {
+                let target = Target::new(wanted_id(id), self.generation);
+                target.start(dht, true);
+                self.wanted = Some((target, id, now.saturating_add(READINESS_MS)));
+            }
+        }
+        taken
     }
 
     pub(super) fn control(

@@ -90,6 +90,16 @@ pub(super) fn readiness_id(seed: ReadinessId) -> ReadinessId {
     digest[..20].try_into().expect("fixed digest truncation")
 }
 
+/// Ruling 1385: where a volunteer a newcomer picked announces itself for that room, so the creator finds it. Derived
+/// from the readiness id alone; the volunteer learns nothing more of the room.
+pub(super) fn wanted_id(readiness: ReadinessId) -> ReadinessId {
+    let mut hash = Sha256::new();
+    hash.update(b"multi/v1/DHT volunteer wanted");
+    hash.update(readiness);
+    let digest = hash.finalize();
+    digest[..20].try_into().expect("fixed digest truncation")
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Side {
     Creator,

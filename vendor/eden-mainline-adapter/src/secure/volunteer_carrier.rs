@@ -81,6 +81,8 @@ pub(super) struct VolunteerCarrier {
     allowance: Admission,
     visits: [Option<Box<OutsideVisit>>; PENDING_LIMIT],
     active: Option<usize>,
+    /// Ruling 1385: a newcomer returned this volunteer's cookie for a room it holds no ticket for.
+    asked: Option<[u8; 20]>,
 }
 
 impl VolunteerCarrier {
@@ -95,6 +97,7 @@ impl VolunteerCarrier {
             allowance: Admission::new(now)?,
             visits: std::array::from_fn(|_| None),
             active: None,
+            asked: None,
         })
     }
 
@@ -311,7 +314,7 @@ impl VolunteerCarrier {
             Some(ticket) => ticket,
             None => match tickets.ticket_for_resume(id, now) {
                 Some(ticket) => ticket,
-                None => return false,
+                None => return self.asked_for(now, source, frame, id, send_udp),
             },
         };
         if source == ticket.peer() || self.hello_credit < HELLO_INTERVAL_MS {
@@ -334,6 +337,51 @@ impl VolunteerCarrier {
         };
         self.hello_credit -= HELLO_INTERVAL_MS;
         send_udp(source, &output[..len])
+    }
+
+    /// Ruling 1385: a Selector for a room this volunteer holds no ticket for. The first one gets a cookie (no ticket:
+    /// nomination 0), no larger than the Selector, to its source only, keeping nothing per ask. The Selector that brings
+    /// that cookie back marks the room asked for; the worker then announces itself for it.
+    fn asked_for(
+        &mut self,
+        now: u64,
+        source: SocketAddrV4,
+        frame: &Datagram<'_>,
+        id: [u8; 20],
+        send_udp: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
+    ) -> bool {
+        let Some(cookie) = &self.cookie else {
+            return false;
+        };
+        let at = u64::from_be_bytes(frame.header.cookie);
+        if frame.header.nomination == 0
+            && now.checked_sub(at).is_some_and(|age| age < CONFIRM_MS)
+            && bool::from(cookie.tag(id, 0, frame.header.route, source, at).ct_eq(frame.tail))
+        {
+            self.asked = Some(id);
+            return true;
+        }
+        if self.hello_credit < HELLO_INTERVAL_MS {
+            return false;
+        }
+        let header = Header {
+            kind: Kind::Cookie,
+            nomination: 0,
+            cookie: now.to_be_bytes(),
+            ..frame.header
+        };
+        let tail = cookie.tag(id, 0, header.route, source, now);
+        let mut output = [0; EDRA_HEADER_BYTES + EDRA_TAIL_BYTES];
+        let Some(len) = encode_volunteer_datagram(header, &[], &tail, &mut output) else {
+            return false;
+        };
+        self.hello_credit -= HELLO_INTERVAL_MS;
+        send_udp(source, &output[..len])
+    }
+
+    /// Ruling 1385: the room a newcomer asked this volunteer for, once.
+    pub(super) fn take_asked(&mut self) -> Option<[u8; 20]> {
+        self.asked.take()
     }
 
     fn begin(

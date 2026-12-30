@@ -151,6 +151,9 @@ pub(super) struct CreatorDiscovery {
     keep: bool,
     /// The volunteer acknowledged the keep (the lane is in the members' list).
     pub kept: bool,
+    /// Ruling 1385: the volunteer a newcomer picked, which announced itself for this room; this lane registers with it
+    /// instead of sampling the directory.
+    pub asked: Option<SocketAddrV4>,
 }
 
 impl CreatorDiscovery {
@@ -167,6 +170,7 @@ impl CreatorDiscovery {
             last_sample: None,
             keep: false,
             kept: false,
+            asked: None,
         }
     }
 
@@ -263,6 +267,18 @@ impl CreatorDiscovery {
             self.registration = None;
         }
         if self.registration.is_some() {
+            return Ok(());
+        }
+        if let Some(peer) = self.asked {
+            let mut output = [0; WIRE_MAX];
+            if others.contains(&peer) {
+                return Ok(());
+            }
+            if let Some((registration, len)) = Registration::start(now, peer, entropy, &mut output)? {
+                if dht.send_raw(peer, &output[..len]).is_ok() {
+                    self.registration = Some((now.saturating_add(CONFIRM_MS), registration));
+                }
+            }
             return Ok(());
         }
         if let Some(sample) = &self.sample {

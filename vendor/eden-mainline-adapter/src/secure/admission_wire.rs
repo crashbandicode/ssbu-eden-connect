@@ -389,10 +389,14 @@ impl Header {
         // §12 through a member: a held seat's first kind 7 asks for the member's cookie like a Hello
         // (no nomination, no cookie, no body); the returned one carries both and the proof.
         let resume_ask = self.kind == Kind::ReturnedResume && self.nomination == 0 && self.cookie == [0; 8];
+        // Ruling 1385: a volunteer without the room's ticket answers a Selector with a cookie under no nomination; the
+        // Selector that returns it carries that cookie.
+        let no_ticket_cookie = self.kind == Kind::Cookie && self.nomination == 0;
         self.route != [0; 16]
-            && (resume_ask || (self.nomination == 0) == matches!(self.kind, Kind::Hello | Kind::Selector))
+            && (resume_ask || no_ticket_cookie || (self.nomination == 0) == matches!(self.kind, Kind::Hello | Kind::Selector))
             && (self.sequence != 0) == (self.kind == Kind::Sealed)
-            && (matches!(self.kind, Kind::Cookie | Kind::ReturnedHello | Kind::ReturnedResume) || self.cookie == [0; 8])
+            && (matches!(self.kind, Kind::Cookie | Kind::ReturnedHello | Kind::ReturnedResume | Kind::Selector)
+                || self.cookie == [0; 8])
     }
 }
 
@@ -432,7 +436,10 @@ impl<'a> Datagram<'a> {
                 && (permitted(body, FlightDirection::GuestToCreator)
                     || permitted(body, FlightDirection::CreatorToGuest)),
             Kind::Sealed => !body.is_empty(),
-            Kind::Selector => outside && body.len() == 20 && body != [0; 20] && *tail == [0; EDRA_TAIL_BYTES],
+            Kind::Selector => {
+                outside && body.len() == 20 && body != [0; 20]
+                    && (*tail == [0; EDRA_TAIL_BYTES]) == (header.cookie == [0; 8])
+            }
             // A volunteer's comes after its Selector's cookie, always with the proof. A member's is first
             // the empty ask (Hello-style, member carriers only), then the proof after the cookie.
             Kind::ReturnedResume if header.nomination == 0 => !outside && body.is_empty() && *tail == [0; EDRA_TAIL_BYTES],
