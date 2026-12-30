@@ -154,8 +154,7 @@ fn insert(buffer: &mut [u8]) -> Option<usize> {
 /// Local Wireless parent waiting for the search. The game's black comes up over the main menu
 /// (`main`) for a fifth of a second; the words wait for it.
 pub(crate) fn searching(join: u32, generation: u32, departing: u32, held: bool, main: bool) -> bool {
-    let _ = main;
-    join != 0 && join == generation && (departing == join || held)
+    !main && join != 0 && join == generation && (departing == join || held)
 }
 
 /// How many dots are up: one more every half second, then none.
