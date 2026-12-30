@@ -84,8 +84,6 @@ pub(crate) struct GuestTunnel {
     /// resume is under way on it.
     worker: Option<Box<dyn JoinWorker>>,
     volunteering: bool,
-    /// §12 direct → direct: this stall's one proof of the creator's room tuple has started.
-    direct_tried: bool,
 }
 
 /// §12: what a seat last knew for its resume: room id, the grant's coordinator generation, the
@@ -137,7 +135,7 @@ impl GuestTunnel {
         Box::new(Self {
             endpoint: None, plain: false, carrier: peer, peer, wire: Box::new([0; ADMISSION_WIRE_MAX]), joined: false, counts: Default::default(), logged: Default::default(), window: Arc::default(),
             session: None, direct: None, switched: false, unproven: false, seat_wire: Box::new([0; SEAT_WIRE]), resume: None, lanes: 0, context: None,
-            worker: None, volunteering: false, direct_tried: false,
+            worker: None, volunteering: false,
         })
     }
 
@@ -329,7 +327,7 @@ impl GuestTunnel {
             // way) until everything is acknowledged or its own give-up time.
             let waiting = since.is_some() && self.resume.as_ref().is_some_and(|lane| !lane.given_up(now));
             if !waiting { self.resume = None; }
-            (self.lanes, self.direct_tried) = (0, false);
+            self.lanes = 0;
             self.end_volunteer();
         }
         due
@@ -353,16 +351,15 @@ impl GuestTunnel {
         if volunteers && !self.switched { self.volunteer_pass(now, entropy); }
     }
 
-    /// §12 direct → direct: ONE proof of the creator's room tuple per stall (none while one is
-    /// under way; `proof_pass` sends its steps again). The tuple is the one ENet joined by for a
+    /// §12 direct → direct: a proof of the creator's room tuple on every pass while the resume is
+    /// due (co9: a link silent past the proof's give-up asks again); the core starts none while one is
+    /// under way, and `proof_pass` sends its steps again. The tuple is the one ENet joined by for a
     /// direct seat on its clear path, or the creator's tuple a moved seat rides. The creator's
     /// answers come through `seat_path` (`open_from`); `Moved` puts the room connection there.
     fn direct_pass(&mut self, now: u64, write: &mut dyn FnMut(SocketAddrV4, &[u8]) -> bool) {
-        if self.direct_tried { return; }
         let Some(to) = (if self.plain { Some(self.peer) } else { self.direct }) else { return };
         let Some(session) = self.session.as_mut() else { return };
         let Some(n) = session.start_direct_proof(to, now, &mut self.seat_wire[..]) else { return };
-        self.direct_tried = true;
         write(to, &self.seat_wire[..n]);
     }
 
