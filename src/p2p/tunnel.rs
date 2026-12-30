@@ -845,7 +845,9 @@ mod tests {
         join.roster();
         let session = join.guest_session.take();
         let seen = std::rc::Rc::new(std::cell::RefCell::new((0, Writes::new())));
-        let room = std::mem::replace(&mut join.guest, carried_join().guest);
+        // The fixture keeps the guest's room socket (the carrier forwards to it, and `carry` reads
+        // it); the kept rendezvous here is another join's, which this test only hands datagrams to.
+        let room = carried_join().guest;
         let mut guest = tunnel(&mut join).with_session(session).with_worker(Some(Box::new(Kept { room, seen: seen.clone() })));
         let rides = join.member_addr;
         let context = seat_context(&join, ResumeLanes::new([ResumeLane { volunteer: rides, id: [9; 20] }]));
