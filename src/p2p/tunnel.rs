@@ -1055,7 +1055,8 @@ mod tests {
 
     /// The runtime's `Shim`: the DHT node's view of the room socket, a clone of its `Arc`.
     #[derive(Debug)]
-    struct Shim(Arc<RoomSocket>);
+    // Held only to keep the room socket's Arc alive, as the runtime's Shim does.
+    struct Shim(#[allow(dead_code)] Arc<RoomSocket>);
 
     impl eden_mainline_adapter::DatagramSocket for Shim {
         fn local_addr(&self) -> std::io::Result<SocketAddrV4> { Ok(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 4_000)) }
