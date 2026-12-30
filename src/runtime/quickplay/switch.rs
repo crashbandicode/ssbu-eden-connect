@@ -287,7 +287,7 @@ impl Change {
         } else if !session {
             // The existing texts: "No Pando account" or "No OpenSmash account".
             held = Some(if chosen == ServiceId::Pando { crate::relay::quickplay::pando::text::SIGN_IN_FIRST }
-                        else { "Sign in from Account first" });
+                        else { crate::relay::quickplay::pando::text::OPENSMASH_SIGN_IN_FIRST });
         } else if chosen != from && chosen != ServiceId::Nintendo && !warm_preinstalled() {
             // The route has not moved yet, so name the service that was asked for.
             CAUSE.store(Cause::row_bits(file_row(Some(chosen))), Release);

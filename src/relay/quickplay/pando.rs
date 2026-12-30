@@ -61,6 +61,8 @@ pub mod text {
     pub const TIMED_OUT: &str = "Pando timed out";
     /// Status text behind "No Pando account".
     pub const SIGN_IN_FIRST: &str = "Sign in to Pando first";
+    /// OpenSmash's status text behind "No OpenSmash account" (shared here, beside Pando's).
+    pub const OPENSMASH_SIGN_IN_FIRST: &str = "Sign in to OpenSmash first";
     /// Status text behind "Pando not set up" on Eden.
     pub const NOT_ACTIVE: &str = "Pando Online is not active in this emulator";
     /// Not in the DESIGN table (added in P1, also a proposal): the Nintendo row's banner while

@@ -373,7 +373,7 @@ impl Trial {
         let resuming = initial.is_some();
         if require_saved && !resuming {
             BUSY.store(false, Ordering::Release);
-            self.message = Some("Sign in from Account first");
+            self.message = Some(crate::relay::quickplay::pando::text::OPENSMASH_SIGN_IN_FIRST);
             return;
         }
         // 24 state bytes and two independent port bytes.

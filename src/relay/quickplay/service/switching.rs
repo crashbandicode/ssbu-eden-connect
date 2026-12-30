@@ -307,7 +307,7 @@ pub(crate) const STATUS: [(&str, Cause); 33] = [
     (crate::relay::quickplay::pando::text::UNREACHABLE, Cause::PandoUnreachable),
     (crate::relay::quickplay::pando::text::OPEN_FAILED, Cause::PandoOpenFailed),
     ("Private save not set up for this service", Cause::NotSetUp),
-    ("Sign in from Account first", Cause::NoAccount),
+    (crate::relay::quickplay::pando::text::OPENSMASH_SIGN_IN_FIRST, Cause::NoAccount),
     ("Sign in first", Cause::LoginFailed),
     ("Sign-in ended", Cause::LoginFailed),
     ("Applet already active", Cause::SignInBusy),
@@ -1003,7 +1003,7 @@ mod tests {
         let restored = Restored::new();
         for (status, cause, label) in [
             (text::SIGN_IN_FIRST, Cause::PandoNoAccount, "No Pando account"),
-            ("Sign in from Account first", Cause::NoAccount, "No OpenSmash account"),
+            (text::OPENSMASH_SIGN_IN_FIRST, Cause::NoAccount, "No OpenSmash account"),
         ] {
             assert_eq!(Cause::of(status), Some(cause));
             assert_eq!(cause.label(), label);
@@ -1048,7 +1048,7 @@ mod tests {
     #[test]
     fn a_choice_without_a_session_is_refused_with_its_text_and_nothing_moves_by_itself() {
         use crate::relay::quickplay::pando::text;
-        for (status, cause) in [(text::SIGN_IN_FIRST, Cause::PandoNoAccount), ("Sign in from Account first", Cause::NoAccount)] {
+        for (status, cause) in [(text::SIGN_IN_FIRST, Cause::PandoNoAccount), (text::OPENSMASH_SIGN_IN_FIRST, Cause::NoAccount)] {
             assert_eq!(Cause::of(status), Some(cause));
         }
         let (clock, mut s) = (Deadline::new(), Request::new());
