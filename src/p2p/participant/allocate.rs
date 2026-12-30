@@ -1088,3 +1088,66 @@ impl consent::Coordinator {
     /// Fix the pool clock at `now` (report pacing is the core's, on this clock).
     pub(crate) fn at(&mut self, now: u64) { self.routes.fixed = Some(now); }
 }
+
+/// 0.3.2 (core 799edd2): the creator's own route row, as `chair_legs` stores it with the willing
+/// flag (`CHAIR_SPARE`), carries the pool's MEASURED headroom, not the 16,384 cap. The pool
+/// exposes no reader for a stored row, so the row is read through the route decision it feeds:
+/// the core holds a helper's measured spare (at most 374,850 B / 32 = 11,714 units) against the
+/// pool's pair figure (`peaks`, given to the pool when it is made) and takes 16,384 as an older
+/// helper's fixed value that always fits. Below the measured headroom the creator is the carried
+/// pair's detour; above it never, where a stored 16,384 would still be.
+#[cfg(test)]
+mod creator_row {
+    use super::super::consent::Coordinator;
+    use eden_mainline_adapter::secure::{admission_fixture::carried_join, relay::{RelayLegSample, RelayRouteEvidence, ROUTE_REPORT_V2_BYTES}};
+
+    /// Whether the pool took the creator as the carrier–guest pair's detour, with `pair` as the
+    /// application's pair figure (None: no decision at all).
+    fn creator_detour(pair: u32) -> Option<bool> {
+        let mut join = carried_join();
+        let roster = join.roster();
+        let index = |id: [u8; 16]| roster.members().binary_search(&id).unwrap();
+        let (carrier_id, guest_id) = (join.carrier_control.grant().member, join.guest_control.grant().member);
+        let (chair, carrier, guest) = (index(roster.coordinator()), index(carrier_id), index(guest_id));
+        let grant = join.guest_at_creator.grant();
+        // `peaks` is process-wide: set only around the pool's creation, which reads it once.
+        let was = crate::p2p::peaks::get();
+        crate::p2p::peaks::set(pair, 0);
+        let coordinator = Coordinator::new(roster, grant.room, grant.coordinator_generation, 4);
+        crate::p2p::peaks::set(was.0, was.1);
+        let mut coordinator = coordinator.expect("a pool for the room");
+        coordinator.room_capable([carrier_id, guest_id].into_iter());
+        let mut evidence = RelayRouteEvidence { roster_generation: roster.generation(), capable: 0b111, ..Default::default() };
+        evidence.proved[chair] = (1 << carrier) | (1 << guest);
+        evidence.proved[carrier] = (1 << chair) | (1 << guest);
+        evidence.proved[guest] = (1 << chair) | (1 << carrier);
+        let leg = |ms: u16| RelayLegSample { srtt_ms: ms, ..Default::default() };
+        let mut chosen = None;
+        for round in 0..8u64 {
+            let now = 6 * 60 * 60 * 1_000 + round * 2_000;
+            coordinator.at(now);
+            // The creator's own row, through the product's call.
+            assert!(coordinator.chair_legs([(carrier_id, leg(15)), (guest_id, leg(15))].into_iter()), "round {round}: the creator's row stored");
+            for (member, at_creator, own) in [
+                (&mut join.carrier_control, &mut join.carrier_at_creator, carrier),
+                (&mut join.guest_control, &mut join.guest_at_creator, guest),
+            ] {
+                let mut legs = [RelayLegSample::default(); 8];
+                legs[chair] = leg(15);
+                legs[if own == carrier { guest } else { carrier }] = leg(62);
+                let mut report = [0; ROUTE_REPORT_V2_BYTES];
+                let len = member.seal_route_report_v2(coordinator.pool.consent(), legs, 2_048, 0, now, now, &mut report).expect("a report sealed");
+                assert!(coordinator.pool.accept_route_report_v2(at_creator, &report[..len], now), "round {round}: a member's report taken");
+            }
+            if let Some(decision) = coordinator.pool.relay_route_step(&evidence, now) { chosen = chosen.or(Some(decision.relay == roster.coordinator())); }
+        }
+        chosen
+    }
+
+    #[test]
+    fn the_creators_own_row_carries_the_measured_headroom_not_the_cap() {
+        assert_eq!(creator_detour(0), Some(true), "no pair figure: the creator is the detour (the case is real)");
+        assert_eq!(creator_detour(300_000), Some(true), "a pair figure below the measured headroom fits");
+        assert_ne!(creator_detour(400_000), Some(true), "above the measured headroom (374,850 B) it never fits; a stored 16,384 always would");
+    }
+}

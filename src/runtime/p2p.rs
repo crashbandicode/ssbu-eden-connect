@@ -142,6 +142,8 @@ impl Gate {
             // 0.3.2 outside admission: a tunnel datagram that may be an outside seat's route is
             // the carried queue's (`pair_or_relay`), also while admission is paused.
             Self::Hub { carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && carried.outside_from(from) => false,
+            // §12: a volunteer lane's sealed tunnel datagram for a seat that resumed there.
+            Self::Hub { carried: Some(carried), .. } if carried.lane_data(datagram) => false,
             Self::Hub { ingress, paused: false, .. } => ingress.ingest(from, datagram) != Ingress::NotMine,
             _ => false,
         }
@@ -176,6 +178,13 @@ impl Gate {
             Self::Hub { members, carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && members.passes(from) => { carried.offer(from, datagram); return true; }
             // Someone who is no member takes no place from the room's own carried seats.
             Self::Hub { carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && carried.outside_from(from) => { carried.offer_outside(from, datagram); return true; }
+            // §12: a seat that resumed through a volunteer's lane is heard from that volunteer, who is
+            // no member; its sealed data take no place from the room's own carried seats either.
+            Self::Hub { carried: Some(carried), .. } if carried.lane_data(datagram) => { carried.offer_outside(from, datagram); return true; }
+            // R1 (§12): a seat's own sealed path frame, from whatever tuple the seat proves; the
+            // core answers a new tuple itself (cookie, then challenge) on the worker's pass and
+            // opens room traffic only from the seat's proven tuple.
+            Self::Hub { carried: Some(carried), .. } if crate::p2p::tunnel::seat_path_frame(datagram) => { carried.offer_seat_path(from, datagram); return true; }
             // One prefix compare first: an ordinary game datagram costs no member lookup.
             Self::Hub { members, relay, own: Some(own), .. } if crate::p2p::pairs::pair_prefix(datagram) && members.passes(from) && !(relay.is_some() && crate::p2p::participant::envelope(datagram)) && own.offer(from, datagram) => return true,
             // Every other datagram costs this one prefix compare, before any member lookup.
@@ -275,16 +284,16 @@ fn block_direct(mut pairs: Pairs) -> Pairs {
 }
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
-pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, tunneled: bool, kept: Option<(KeptWorker, DhtGate)>) -> Box<dyn crate::client::Links> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, (tunneled, creator_room): (bool, [Option<SocketAddrV4>; 4]), kept: Option<(KeptWorker, DhtGate)>) -> Box<dyn crate::client::Links> {
     let mut pairs = Pairs::new(control);
     // Ruling 1250 Goal A: a link to the creator uses this room connection's address only.
     // 0.3.2 (R1260 A): through a carrier that address is the carrier's, never a candidate.
     if tunneled { pairs.set_tunneled(); } else { pairs.set_host(host); }
-    // co11/R6: Authenticated::creator_room(), core 58220e3, next pin. A tunneled (member- or
-    // volunteer-carried) guest then passes the joined room record's creator endpoints, in record
-    // order and never `host` (the carrier's tuple):
-    // `if tunneled { pairs.set_creator_room(creator_room.map(|room| room.filter(|room| *room != host))); }`
-    // Until then all None: the creator link has no direct leg, as before.
+    // co11/R6: a tunneled (member- or volunteer-carried) guest passes the joined room record's
+    // creator endpoints (`Authenticated::creator_room()`), in record order and never `host` (the
+    // carrier's tuple). All None (no record endpoint): the creator link has no direct leg.
+    if tunneled { pairs.set_creator_room(creator_room.map(|room| room.filter(|room| *room != host))); }
     pairs.set_local_interface(local);
     // Offer to forward within this room, including when its coordinator speaks the older protocol.
     pairs.relay_consent(true);
@@ -380,6 +389,12 @@ impl crate::client::Links for GuestLinks {
 
     fn take_reclaim(&mut self, now: u64) -> bool { self.pairs.take_reclaim(now) }
 
+    fn take_creator_direct(&mut self) -> Option<SocketAddrV4> { self.pairs.take_creator_direct() }
+
+    fn seat_context(&self) -> Option<crate::p2p::tunnel::SeatContext> { self.pairs.seat_context() }
+
+    fn resume_members(&self) -> Vec<SocketAddrV4> { self.pairs.resume_members() }
+
     fn control(&mut self, own: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
         let Self { pairs, socket, visit, message, .. } = self;
         let done = {
@@ -417,7 +432,7 @@ impl crate::client::Links for GuestLinks {
         // while a nomination is published.
         if let (Some(dht), Some(utc)) = (self.dht.as_mut(), self.utc.at(now)) {
             let pairs = &mut self.pairs;
-            dht.turn(|worker| pairs.admission_sync(|forwarder, control| { worker.room.sync_admission_publications(forwarder, control, now); }), utc, now);
+            dht.turn(|worker| pairs.admission_sync(|forwarder, control| { if let Ok(mut room) = worker.room.try_lock() { room.sync_admission_publications(forwarder, control, now); } }), utc, now);
         }
         self.note();
     }
@@ -828,18 +843,47 @@ fn end_of(error: &io::Error) -> End {
 
 /// 0.3.2 admission (R1270 A): a carrying member's kept worker. The DHT work it does after the
 /// join is this one function's: a tick, its marks and FULL decisions drained unread.
-pub(super) struct KeptWorker { room: Box<SecureRendezvous> }
+/// §4a: the join's rendezvous is shared with the seat's room path (`JoinRoom`), which keeps it
+/// for the volunteer lane. Only the room worker locks it, never while it holds it already.
+pub(super) struct KeptWorker { room: JoinShared }
+
+/// The join's `SecureRendezvous`, kept after the handoff (§4a, binding: the same one, not a new one).
+type JoinShared = Arc<std::sync::Mutex<Box<SecureRendezvous>>>;
+
+/// One tick of the join's rendezvous; its marks and FULL decisions drained unread.
+fn join_tick(room: &mut SecureRendezvous, utc: u64, now: u64) {
+    let mut fill = entropy;
+    let _ = room.tick(utc, now, &mut fill);
+    while room.next_mark().is_some() {}
+    while room.next_room_full().is_some() {}
+}
 
 impl crate::p2p::member_dht::Worker for KeptWorker {
-    fn publishing(&self) -> bool { self.room.admission_publishing() }
+    fn publishing(&self) -> bool { self.room.try_lock().is_ok_and(|room| room.admission_publishing()) }
     #[inline(never)]
     fn tick(&mut self, utc: u64, now: u64) {
-        let mut fill = entropy;
-        let _ = self.room.tick(utc, now, &mut fill);
-        while self.room.next_mark().is_some() {}
-        while self.room.next_room_full().is_some() {}
+        if let Ok(mut room) = self.room.try_lock() { join_tick(&mut room, utc, now); }
     }
-    fn withdraw(&mut self) { self.room.withdraw_admission_publications(); }
+    fn withdraw(&mut self) {
+        // A withdrawal is never skipped: the lock is taken, poisoned or not.
+        self.room.lock().unwrap_or_else(std::sync::PoisonError::into_inner).withdraw_admission_publications();
+    }
+}
+
+/// §4a: the join's rendezvous as the seat's room path keeps it for the volunteer lane: ticked on
+/// that lane's passes, fed by the room socket's gate (its queue, `DhtGate`).
+pub(super) struct JoinRoom { room: JoinShared, gate: DhtGate, utc: Utc }
+
+impl crate::p2p::tunnel::JoinWorker for JoinRoom {
+    #[inline(never)]
+    fn tick(&mut self, now: u64) {
+        let Some(utc) = self.utc.at(now) else { return };
+        if let Ok(mut room) = self.room.try_lock() { join_tick(&mut room, utc, now); }
+    }
+    fn offer(&mut self, from: SocketAddrV4, datagram: &[u8]) -> bool { self.gate.offer_resume(from, datagram) }
+    fn with_room(&mut self, call: &mut dyn FnMut(&mut SecureRendezvous)) {
+        if let Ok(mut room) = self.room.try_lock() { call(&mut room); }
+    }
 }
 
 /// 0.3.2 volunteering: the core's code-free worker (`SecureRendezvous::new_volunteer`) on its
@@ -948,6 +992,8 @@ pub(super) struct Connected {
     /// 0.3.2 admission (R1270 A1): a direct guest whose control agreed member admission keeps
     /// its worker, idle until nominated, with the worker's queue.
     pub(super) kept: Option<(KeptWorker, DhtGate)>,
+    /// §4a (binding): every guest keeps its join's rendezvous for the volunteer lane.
+    pub(super) join: Option<JoinRoom>,
 }
 
 /// What the helper thread prepared for a host's admission.
@@ -1310,8 +1356,11 @@ impl Attempt {
         // Ruling 1284: a room with no carrier and no carried seat makes the calls of 0.3.1 and
         // the one outside attachment poll above, and no others. A carried seat comes only
         // through a carrier or a volunteer and has a hint entry from its attachment to its release.
-        if !carried.active(carriers) { return; }
-        while let Some(attachment) = room.next_carried_attachment(now) {
+        // §12 (R2): a direct seat whose path moved has datagrams in the queues too.
+        let active = carried.active(carriers);
+        if !active && !carried.queues.pending() { return; }
+        while active {
+            let Some(attachment) = room.next_carried_attachment(now) else { break };
             // The held place first: a carried address taken for a seat that then finds no
             // place would stay taken.
             let slot = held.iter().position(Option::is_none);
@@ -1384,6 +1433,9 @@ impl Attempt {
         };
         // Ruling 1250 Goal A: after the guests' introductions, the creator's own.
         self.hub.own_introductions(now, self.own, &mut |bytes| entropy(bytes).is_ok(), send);
+        // R7: after this pass's own roster sends, each seated member's roster again where only
+        // the creator's volunteer lane list changed.
+        self.hub.reseal_lanes(&mut |control, out| control.reseal_lanes(out), send);
         if done != Announced::default() {
             event(&format!("p2p roster members={} introduced={} unsent={}", done.rosters, done.introductions, done.failed));
         }
@@ -2029,14 +2081,15 @@ impl Attempt {
             // room transport alone and frees the workspace now.
             let mut seat = handoff.authenticated;
             let tunnel = seat.take_admission_endpoint().map(|endpoint| crate::p2p::tunnel::GuestTunnel::new(endpoint, peer));
-            // R1270 A1: kept only by a direct guest whose control agreed member admission; from
-            // here its socket reads only its queue. Any other guest drops it as before.
-            let kept = self.room.take().filter(|_| tunnel.is_none() && seat.member_admission()).map(|room| {
-                self.dht.keep();
-                (KeptWorker { room }, self.dht.clone())
-            });
+            // §4a (binding): every guest keeps its join's rendezvous for the volunteer lane; from
+            // here its socket reads only its queue (`DhtGate`), which the room socket's gate fills.
+            // R1270 A1: a direct guest whose control agreed member admission also publishes on it.
+            let room: Option<JoinShared> = self.room.take().map(|room| Arc::new(std::sync::Mutex::new(room)));
+            if room.is_some() { self.dht.keep(); }
+            let kept = room.clone().filter(|_| tunnel.is_none() && seat.member_admission()).map(|room| (KeptWorker { room }, self.dht.clone()));
+            let join = room.map(|room| JoinRoom { room, gate: self.dht.clone(), utc: Utc::default() });
             connected(peer);
-            return Ok(Some(Box::new(Connected { peer, seat, tunnel, kept })));
+            return Ok(Some(Box::new(Connected { peer, seat, tunnel, kept, join })));
         }
         if let Some(end) = state::ended(false, availability, false, progress.peer_record_seen, self.answered, self.worked) {
             return Err(crate::p2p::lan_online::ending(state::guest_end(end, room.guest_full(), room.incompatible_frames()), self.visit));
@@ -2143,6 +2196,8 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
             if let Some(hint) = self.carried.hint(seat) {
                 return self.hub.seated_tunneled(seat, address, room.into(), control, hint);
             }
+            // §12 (R2): a direct seat, known by its address, for when its path moves.
+            self.carried.queues.add_direct(seat, address);
             self.hub.seated_with_report(seat, address, room.into(), control, report)
         });
         member.map_or(crate::server::Sealed::Lost, crate::server::Sealed::Member)

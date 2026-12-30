@@ -102,7 +102,8 @@ pub(crate) fn room_queued(wire: &[u8]) {
 }
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
 struct BoundUdp(i32, Option<crate::relay::park_transport::ManagedSocket<'static>>);
-/// `.6`: 0.3.2 admission, a guest's room connection through a carrying member (its tunnel).
+/// `.6`: 0.3.2 admission, a guest's room connection through a carrying member (its tunnel); §12,
+/// for a direct guest its room path (`GuestTunnel::plain`), which holds the seat's session.
 struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>, p2p::Gate, crate::p2p::gate::Budget, Option<Box<crate::p2p::tunnel::GuestTunnel>>);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
@@ -298,8 +299,12 @@ impl Udp {
         if self.4.discovery(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
         // 0.3.2 admission: the carrier's tunnel datagrams are the room connection's.
         if let Some(tunnel) = self.6.as_deref_mut() {
-            match tunnel.receive(mode_provider::now_ms(), from, &wire[..n.min(wire.len())], &mut buf[..]) {
-                crate::p2p::tunnel::TunnelRead::Deliver(len) => return Ok(Some(SocketRead::Deliver((from, PacketReceived::Complete(len))))),
+            // R5: a proof step's answer goes back on the same socket.
+            let socket = &self.0;
+            let mut answer = |at: SocketAddrV4, bytes: &[u8]| socket.write(at, bytes).is_ok_and(|sent| sent == bytes.len());
+            match tunnel.receive(mode_provider::now_ms(), from, &wire[..n.min(wire.len())], &mut buf[..], &mut answer) {
+                // ENet knows the room by one address, whichever path carried the datagram (R5).
+                crate::p2p::tunnel::TunnelRead::Deliver(len) => return Ok(Some(SocketRead::Deliver((tunnel.peer(), PacketReceived::Complete(len))))),
                 crate::p2p::tunnel::TunnelRead::Skip => return Ok(Some(SocketRead::Skip)),
                 crate::p2p::tunnel::TunnelRead::NotMine => {}
             }
@@ -307,7 +312,7 @@ impl Udp {
         // Pair and relay frames share one classification before standby and ENet.
         if self.4.pair_or_relay(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
         // Nothing else from a carrier reaches ENet: its room connection is the tunnel.
-        if self.6.as_deref().is_some_and(|tunnel| tunnel.carrier() == from) { return Ok(Some(SocketRead::Skip)); }
+        if self.6.as_deref().is_some_and(|tunnel| tunnel.owns(from)) { return Ok(Some(SocketRead::Skip)); }
         // A hand-over with members that follow: the datagrams of this guest's replacement
         // legs are its standby host's, on the same pass and the same budget (stage 3b).
         if self.4.standby(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
@@ -344,11 +349,12 @@ impl Socket for Udp {
         if matches!(self.4, p2p::Gate::Retiring { .. }) { return self.send_retiring(to, bytes); }
         // 0.3.2 admission: a creator's carried seat is reached by its local address, through the
         // room worker's queue to its carrier; nothing is written to that address.
-        if let Some(carried) = self.4.carried().filter(|carried| carried.seat_of(to).is_some()) {
+        if let Some(carried) = self.4.carried().filter(|carried| carried.routes(to)) {
             return Ok(if carried.send_from_enet(to, bytes) { bytes.len() } else { 0 });
         }
-        // 0.3.2 admission: the room connection through a carrier is sealed for the tunnel.
-        if let Some(tunnel) = self.6.as_deref_mut() {
+        // 0.3.2 admission: the room connection through a carrier is sealed for the tunnel; §12: so
+        // is a seat whose path moved (a direct seat on its clear path sends as before).
+        if let Some(tunnel) = self.6.as_deref_mut().filter(|tunnel| tunnel.carries()) {
             if !(normal_io() && local_scene::MODE.permits(Some(self.1))) { return Err(io::ErrorKind::NotConnected.into()); }
             let socket = &self.0;
             return Ok(tunnel.send(mode_provider::now_ms(), bytes, &mut |at, wire| socket.write(at, wire).is_ok_and(|n| n == wire.len())));
@@ -1020,7 +1026,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             // is the only reader, and it hears only that host.
             let (socket, visit) = (search.socket(), search.visit());
             *attempt = None;
-            let p2p::Connected { peer, mut seat, tunnel, kept } = *done;
+            let p2p::Connected { peer, mut seat, tunnel, kept, join } = *done;
             let Some((report, local)) = p2p::local_report(&mut seat, &socket) else {
                 crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
                 room_error("p2p_socket"); local_scene::clear();
@@ -1028,24 +1034,31 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             };
             // Transfer the channel after sealing the report, so its sequence carries on.
             let (control, linked) = (seat.take_member_control(), socket.clone());
+            // co11/R6: the joined room record's creator endpoints, for a carried guest's creator
+            // pair; R5/§12: the seat's session kept across paths (given out once), for its room
+            // path: the tunnel through its carrier, or a direct seat's clear path (every seat holds
+            // its session). Both before `seat` goes to the join's proof below.
+            let creator_room = seat.creator_room();
+            let tunneled = tunnel.is_some();
+            // §4a: with the join's rendezvous, for the volunteer lane.
+            let route = tunnel.unwrap_or_else(|| crate::p2p::tunnel::GuestTunnel::plain(peer)).with_session(seat.take_seat_session())
+                .with_worker(join.map(|join| Box::new(join) as Box<dyn crate::p2p::tunnel::JoinWorker>));
             match session {
                 Some(_) => (),
                 None => match {
                     // 0.3.2 admission: through a carrier, ENet offers the tunnel's size before CONNECT.
-                    let tunneled = tunnel.is_some();
-                    let udp = Udp(socket, visit, None, None, p2p::Gate::host(peer), crate::p2p::gate::Budget::handed_off(), tunnel);
+                    let udp = Udp(socket, visit, None, None, p2p::Gate::host(peer), crate::p2p::gate::Budget::handed_off(), Some(route));
                     let prove: crate::client::Prove = Box::new(move |challenge, join| seat.attach_proof(challenge, join));
                     if tunneled { Client::by_code_tunneled(udp, peer, nick, prove, report) } else { Client::by_code_with_report(udp, peer, nick, prove, report) }
                 } {
                     Ok(mut guest) => {
                         guest.profile = Profile::Eden;
-                        let tunneled = guest.socket_mut().6.is_some();
                         // Ruling 1333 C: through a carrier, a room packet goes to ENet only while the
                         // tunnel's up window has game room for it; nothing is asked otherwise.
-                        if let Some(window) = guest.socket_mut().6.as_deref().map(crate::p2p::tunnel::GuestTunnel::game_window) {
+                        if let Some(window) = guest.socket_mut().6.as_deref().filter(|_| tunneled).map(crate::p2p::tunnel::GuestTunnel::game_window) {
                             guest.game_gate = Some(Box::new(move |len| window.admit(len, mode_provider::now_ms())));
                         }
-                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer, tunneled, kept)); }
+                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local, peer, (tunneled, creator_room), kept)); }
                         *session = Some(Session::Guest(guest, peer));
                     }
                     Err(reason) => {
@@ -1057,6 +1070,37 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             None
         }
     }
+}
+
+/// R5 (co11) and §12, once per full pass: a carried guest's room connection proves the creator's
+/// tuple once its pair with the creator completed a direct cutover, and the proof's steps are
+/// sent again when due. When the transport's own acknowledgements stall past the detection time
+/// the seat resumes one lane at a time, keeping its seat: each other member's lane, then the
+/// volunteer lane on the join's kept rendezvous (§4a). Every by-code guest has a room path.
+#[inline(never)]
+fn seat_path_turn(client: &mut Client<Udp>) {
+    if client.socket_mut().6.is_none() { return; }
+    let now = mode_provider::now_ms();
+    let unacked = client.unacked_since(now);
+    let cutover = client.links.as_mut().and_then(|links| links.take_creator_direct());
+    let due = client.socket_mut().6.as_deref_mut().is_some_and(|tunnel| tunnel.detect(unacked, now));
+    let (members, context) = match client.links.as_deref().filter(|_| due) {
+        Some(links) => (links.resume_members(), links.seat_context()),
+        None => (Vec::new(), None),
+    };
+    let switched = {
+        let Udp(udp, visit, _, _, _, _, tunnel) = client.socket_mut();
+        let Some(tunnel) = tunnel.as_deref_mut() else { return };
+        if !(normal_io() && local_scene::MODE.permits(Some(*visit))) { return; }
+        let mut write = |at: SocketAddrV4, wire: &[u8]| udp.write(at, wire).is_ok_and(|n| n == wire.len());
+        if let Some(to) = cutover { tunnel.cut_over(to, now, &mut write); }
+        tunnel.proof_pass(now, &mut write);
+        if due { tunnel.resume_pass(now, (members.as_slice(), context), &mut |bytes| crate::entropy::fill(bytes).is_ok(), &mut write); }
+        tunnel.take_switched()
+    };
+    // FFI-CHANGES-paths row 8: the room connection's path changed; its reliable commands go
+    // out again at once.
+    if switched { client.resend_now(); }
 }
 
 /// 0.3.2 outside admission (Ruling 1273 A): the lease renewal of a guest's route through an
@@ -1421,7 +1465,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         // 0.3.2 outside admission: a guest whose room connection runs through a volunteer
         // keeps that route's lease, on every full pass's refresh opportunity (Ruling 1289 C3).
-        if full { if let Some(Session::Guest(client, _)) = &mut session { renew_lease(client); } }
+        if full { if let Some(Session::Guest(client, _)) = &mut session { renew_lease(client); seat_path_turn(client); } }
         // A room by code: the search runs on this worker until it ends or hands the socket on.
         let p2p_failure = if full { search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing, &mut keys) } else { None };
         if full {

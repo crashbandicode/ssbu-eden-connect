@@ -32,6 +32,9 @@ pub(crate) trait Worker {
 struct Held {
     open: bool,
     queue: VecDeque<(SocketAddrV4, Box<[u8]>)>,
+    /// §4a: a volunteer lane's datagrams for a held seat's resume on the join's rendezvous. Kept
+    /// apart from the DHT queue: a shut gate (no nomination) never drops them.
+    resume: VecDeque<(SocketAddrV4, Box<[u8]>)>,
     /// DHT datagrams left out for a full queue.
     full: u32,
     /// The worker's socket reads only from this queue (after the member's join).
@@ -59,10 +62,19 @@ impl DhtGate {
         true
     }
 
-    /// The worker's next datagram, copied into `out`.
+    /// §4a: a volunteer lane's datagram for the join's rendezvous while the seat's resume is due
+    /// (the caller checked the lane and the time), within the same bounds. Whether it was kept.
+    pub(crate) fn offer_resume(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        let Ok(mut held) = self.0.try_lock() else { return false };
+        if datagram.len() > DHT_BYTES || held.resume.len() >= DHT_HELD { return false; }
+        held.resume.push_back((from, datagram.into()));
+        true
+    }
+
+    /// The worker's next datagram, copied into `out`: a resume lane's first, then the DHT's.
     pub(crate) fn take(&self, out: &mut [u8]) -> Option<(SocketAddrV4, usize)> {
         let mut held = self.0.try_lock().ok()?;
-        let (from, datagram) = held.queue.pop_front()?;
+        let (from, datagram) = match held.resume.pop_front() { Some(next) => next, None => held.queue.pop_front()? };
         let into = out.get_mut(..datagram.len())?;
         into.copy_from_slice(&datagram);
         Some((from, datagram.len()))
@@ -218,6 +230,24 @@ mod tests {
         assert!(dropped.turn(|worker| worker.published = true, 1, 16));
         drop(dropped);
         assert!(!gate.is_open());
+    }
+
+    /// §4a: a volunteer lane's datagram for a held seat's resume reaches the join's rendezvous
+    /// whether or not a nomination is published: a shut gate (and its shutting) never drops it,
+    /// and it comes before the DHT's. Within the same bounds.
+    #[test]
+    fn a_resume_lanes_datagram_is_kept_through_a_shut_gate() {
+        let (mut member, gate) = member();
+        const COOKIE: &[u8] = b"EDRA\x01\x02\x00\x00 the volunteer's cookie";
+        assert!(!gate.is_open());
+        assert!(gate.offer_resume(NODE, COOKIE));
+        assert!(!member.turn(|_| {}, 1, 16), "no nomination: the gate shuts again");
+        let mut out = [0; DHT_BYTES];
+        assert_eq!(gate.take(&mut out), Some((NODE, COOKIE.len())));
+        assert_eq!(&out[..COOKIE.len()], COOKIE);
+        assert!(!gate.offer_resume(NODE, &[0; DHT_BYTES + 1]));
+        for _ in 0..DHT_HELD { assert!(gate.offer_resume(NODE, COOKIE)); }
+        assert!(!gate.offer_resume(NODE, COOKIE), "bounded");
     }
 }
 

@@ -74,6 +74,17 @@ impl<S: Socket> Peer<S> {
         unsafe { crate::enet_peer_resend_now(self.0) }
     }
 
+    /// SSC patch (FFI-CHANGES-paths R3): how long the oldest reliable command that ran out its
+    /// retransmission timeout has waited for its acknowledgement, on the host's service clock;
+    /// `None` once an acknowledgement arrived (ENet's `earliestTimeout`, cleared by every
+    /// acknowledgement). A one-way failure shows here at the sender without any message over
+    /// the dead direction.
+    #[must_use]
+    pub fn unacked_for(&self) -> Option<Duration> {
+        let (earliest, now) = unsafe { ((*self.0).earliest_timeout, (*(*self.0).host).service_time) };
+        (earliest != 0).then(|| Duration::from_millis(u64::from(now.wrapping_sub(earliest))))
+    }
+
     /// Queues a packet to be sent to this peer on the specified channel.
     ///
     /// # Errors

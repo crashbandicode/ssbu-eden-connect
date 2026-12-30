@@ -110,6 +110,12 @@ const _: () = assert!(crate::model::ADMISSION_MTU as usize == eden_mainline_adap
 const _: () = assert!(ADMISSION_FRAME_MAX == eden_mainline_adapter::secure::ADMISSION_CONTROL_MAX);
 /// The largest control the creator seals for one member: a roster, or an admission flight.
 const CONTROL_FRAME: usize = if ADMISSION_FRAME_MAX > ROSTER_FRAME { ADMISSION_FRAME_MAX } else { ROSTER_FRAME };
+/// R7: the roster frame bound a lane-list refresh is sealed into (largest roster and full lane
+/// list: 367 bytes).
+const LANES_FRAME: usize = 512;
+/// R7: a roster frame's header (control magic, version 1, roster kind 2). A frame of this kind
+/// the core opens to no new roster is a lane-list refresh it already took.
+const ROSTER_HEADER: &[u8; 6] = b"EDMI\x01\x02";
 /// The largest pair frame.
 pub(crate) const PAIR_FRAME: usize = PAIR_OVERHEAD + PAIR_PAYLOAD_MAX;
 /// The first byte of a room packet, the only thing a pair frame carries.
@@ -1758,6 +1764,24 @@ impl Hub {
         done
     }
 
+    /// R7 (Ruling b'): once per pass, after that pass's own roster sends. Each seated member's
+    /// control reseals its current roster when only the creator's volunteer lane list changed
+    /// (`reseal`: the core's `MemberControl::reseal_lanes`, None when nothing changed, at no
+    /// cost); the frame goes on the same control channel and kind as a roster. No timer and no
+    /// new frame. How many members were told.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn reseal_lanes(&mut self, reseal: &mut dyn FnMut(&mut MemberControl, &mut [u8]) -> Option<usize>, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> usize {
+        // The cohort of a hand-over is the room's last roster under this creator.
+        if self.transfer.is_some() { return 0; }
+        let (mut message, mut told) = ([0; 1 + LANES_FRAME], 0);
+        message[0] = CONTROL_MESSAGE;
+        for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away) {
+            let Some(n) = reseal(&mut seat.control, &mut message[1..]) else { continue };
+            if send(&seat.member, Some(&message[..1 + n])) { told += 1; } else { seat.retired = true; }
+        }
+        told
+    }
+
     /// The coordinator's reachability collection (step S6c, Ruling 814): the core's collection
     /// (EDAE 9) on each current member's control, once per collection. Only members that hold
     /// the pool's current snapshot are asked, as for grants. Charged to the room's reliable
@@ -2218,6 +2242,9 @@ struct Link {
     /// tuple (the seat's room transport address), never the seat's. The link has no candidate;
     /// the pair's own authenticated proof names the seat's tuple (`may_learn`, `learn_route`).
     carried: Option<SocketAddrV4>,
+    /// co11/R5: this end's direction completed a direct cutover (`direct_again`) since the product
+    /// last asked (`Pairs::take_creator_direct`). Only the creator link's is ever taken.
+    cut_over: bool,
 }
 
 /// The sequence of a pair frame this end sealed, from the core's clear-header view.
@@ -2228,7 +2255,7 @@ fn sequence_of(frame: &[u8]) -> u64 {
 impl Link {
     #[allow(clippy::too_many_arguments)]
     fn new(member: Id, address: Option<Ipv4Addr>, session: PairSession, candidates: [Option<SocketAddrV4>; PAIR_CANDIDATES_MAX], local: Option<super::local_pair::Hint>, now: u64, proof_until: u64, room_only: bool) -> Self {
-        Self { member, address, session, chair_stream: None, chair_drain: None, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default(), room_only, carried: None }
+        Self { member, address, session, chair_stream: None, chair_drain: None, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default(), room_only, carried: None, cut_over: false }
     }
 
     fn permits(&self, to: SocketAddrV4, recovering: bool) -> bool {
@@ -2490,6 +2517,9 @@ impl Link {
             }
         }
         self.direct = true;
+        // co11/R5: the core's completed cutover (never a product counter), for the seat's room
+        // connection to prove the same tuple once.
+        self.cut_over = true;
         self.recovered();
     }
 
@@ -3212,6 +3242,34 @@ impl Pairs {
         self.creator_room = kept;
     }
 
+    /// co11/R5: the creator's tuple once this guest's pair with the creator completed a direct
+    /// cutover (the core's `DirectActive`, or a completion on its direct stream), once per
+    /// cutover. The seat proves that tuple for its room connection (`GuestTunnel::cut_over`).
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn take_creator_direct(&mut self) -> Option<SocketAddrV4> {
+        let creator = self.roster?.coordinator();
+        let link = self.links.iter_mut().find(|link| link.member == creator && link.cut_over)?;
+        link.cut_over = false;
+        link.route.filter(|_| link.direct && !link.ended)
+    }
+
+    /// §12: what this seat last knew for its resume: the room, the grant's coordinator
+    /// generation, the roster generation, and the creator's volunteer lanes from its last roster
+    /// frame (`MemberControl::resume_lanes`).
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn seat_context(&self) -> Option<([u8; 16], u64, u64, eden_mainline_adapter::secure::member_control::ResumeLanes)> {
+        let grant = self.control.grant();
+        Some((grant.room, grant.coordinator_generation, self.roster?.generation(), self.control.resume_lanes()))
+    }
+
+    /// §12: the other members' proved tuples (never the creator's), each a member lane a held
+    /// seat may resume through (`MemberResume`).
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn resume_members(&self) -> Vec<SocketAddrV4> {
+        let creator = self.roster.map(|roster| roster.coordinator());
+        self.links.iter().filter(|link| Some(link.member) != creator).filter_map(|link| link.route).collect()
+    }
+
     /// Test seats only (feature `test-block-direct`): drop the direct path to the member at
     /// room address `peer`, chosen when the seat's links start.
     #[cfg(feature = "test-block-direct")]
@@ -3348,6 +3406,11 @@ impl Pairs {
             if !self.succession.as_ref().is_some_and(|s| s.owed) { self.post(send); }
             return Ok(());
         }
+        // R7: a roster frame that opened to no new roster is the creator's lane-list refresh (the
+        // same roster with a new list, taken by the core for `resume_lanes`), or one the core
+        // refused. Either way nothing to apply here, nothing counted, and no other kind's
+        // handler sees it.
+        if frame.starts_with(ROSTER_HEADER) { return Ok(()); }
         if let Some(map) = self.control.open_addresses(frame) {
             let Some(roster) = self.roster else { return Ok(()) };
             self.map.clear();
@@ -7064,6 +7127,10 @@ mod tests {
 
     /// 0.3.2 volunteering: the pass's outside places, nominations after a full room, reclaim.
     mod volunteer;
+
+    /// R7: the creator's lane-list refresh on the roster frame reaches every member, and a
+    /// list-only refresh is no refusal.
+    mod reseal_lanes;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

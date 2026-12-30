@@ -130,6 +130,15 @@ pub trait Links {
     fn outside(&mut self, _forward: &mut dyn FnMut(&mut eden_mainline_adapter::secure::relay::RelayForwarder, bool) -> bool) -> Option<bool> { None }
     /// Ruling 1292: a room grant for a blocked pair was installed since the last read.
     fn take_reclaim(&mut self, _now: u64) -> bool { false }
+    /// co11/R5: the creator's tuple once this guest's pair with the creator completed a direct
+    /// cutover, once per cutover: the room connection proves it (its tunnel's `cut_over`).
+    fn take_creator_direct(&mut self) -> Option<std::net::SocketAddrV4> { None }
+    /// §12: what this seat last knew for its resume: room id, the grant's coordinator
+    /// generation, the roster generation, and the creator's volunteer lanes.
+    #[cfg(any(test, target_os = "switch"))]
+    fn seat_context(&self) -> Option<([u8; 16], u64, u64, eden_mainline_adapter::secure::member_control::ResumeLanes)> { None }
+    /// §12: the other members' proved tuples, each a member lane a held seat may resume through.
+    fn resume_members(&self) -> Vec<std::net::SocketAddrV4> { Vec::new() }
     /// A guest that took its room over and has installed it: its sealed note for the
     /// creator, on the channel it still has to it. Whether the host's queue took it; once.
     fn report(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }
@@ -292,8 +301,13 @@ impl<S: Socket> Client<S> {
         Self::by_code_with_report(sock, addr, nick, prove, None)
     }
 
+    /// §12 (coordinator, 0.3.2): every guest of a room by code, a direct one too, offers the
+    /// tunnel's datagram size (1,024 B, not ENet's stock 1,392 B) before CONNECT. ENet's size is
+    /// fixed at connect, and the seat's room connection may move onto a lane at any time, where a
+    /// larger datagram would never seal. Match traffic's largest datagram (810 B) fits; a room by
+    /// address keeps the stock size.
     pub fn by_code_with_report(sock: S, addr: S::Address, nick: &str, prove: Prove, report: Option<Box<[u8]>>) -> Result<Self,&'static str> {
-        Self::open(sock, addr, Join::Proof(nick.into(), prove, report))
+        Self::open_sized(sock, addr, Join::Proof(nick.into(), prove, report), Some(model::ADMISSION_MTU))
     }
     /// 0.3.2 admission: a join whose room connection runs through a carrying member. ENet offers
     /// the tunnel's datagram size before CONNECT; the creator's other peers keep the stock size.
@@ -688,6 +702,14 @@ impl<S: Socket> Client<S> {
     pub fn resend_now(&mut self) {
         for peer in self.host.peers_mut().filter(|peer| peer.connected()) { peer.resend_now(); }
     }
+    /// FFI-CHANGES-paths R3 (§12 requirement 5): since when, on the worker's clock `now`, the
+    /// room connection has a reliable command its timeout ran out on without an acknowledgement
+    /// (the transport's own acks); None while everything timed out was acknowledged.
+    #[allow(dead_code)]
+    pub fn unacked_since(&mut self, now: u64) -> Option<u64> {
+        let waited = self.host.peers_mut().filter(|peer| peer.connected()).filter_map(|peer| peer.unacked_for()).max()?;
+        Some(now.saturating_sub(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX)))
+    }
 }
 #[cfg(test)] mod tests {
     use super::*;
@@ -823,9 +845,10 @@ impl<S: Socket> Client<S> {
     }
 
     /// 0.3.2 admission: a join through a carrying member offers the tunnel's 1,024 B datagram
-    /// size before CONNECT; an ordinary join keeps ENet's stock size.
+    /// size before CONNECT, and (§12) so does a direct join by code, whose path may move onto a
+    /// lane later; a room by address keeps ENet's stock 1,392 B.
     #[test]
-    fn a_tunneled_join_offers_the_tunnel_size_before_connect() {
+    fn a_join_by_code_offers_the_tunnel_size_before_connect() {
         let link = |port: u16| UdpLink { from: std::net::SocketAddr::from(([127, 0, 0, 1], port)), input: LinkQueue::default(), output: LinkQueue::default() };
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
         let prove = || -> Prove { Box::new(|_, _| None) };
@@ -833,7 +856,9 @@ impl<S: Socket> Client<S> {
         assert_eq!(usize::from(tunneled.host.mtu()), eden_mainline_adapter::secure::ADMISSION_DATAGRAM_MAX);
         assert_eq!(tunneled.host.mtu(), model::ADMISSION_MTU);
         let direct = Client::by_code_with_report(link(2), addr, "n", prove(), None).unwrap();
-        assert_eq!(direct.host.mtu(), 1_392);
+        assert_eq!(direct.host.mtu(), model::ADMISSION_MTU, "a direct seat by code may move onto a lane");
+        let by_address = Client::new(link(3), addr, "n", "").unwrap();
+        assert_eq!(by_address.host.mtu(), 1_392, "a room by address keeps the stock size");
     }
 
     #[test]

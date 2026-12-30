@@ -144,9 +144,16 @@ fn a_tuple_that_answers_after_ten_seconds_cuts_the_creator_pair_over() {
     assert_eq!(own.candidates[0], Some(b_socket), "the creator's end is B's proved tuple");
     assert_eq!(own.route, Some(b_socket));
     assert_eq!(guest.route, Some(host));
-    // R5 (core resume, next pin): the room connection moves onto the proved pair and the
-    // carrier's (helper's) tunnel then carries 0 B for B. Assert both here once the core's
-    // `start_direct_proof` API (p23/core-0.3.2-resume e80d22e) is in the pin.
+    // R5: the completed cutover is the product's trigger for the room connection's proof of the
+    // creator's room tuple, handed over once (never the carrier's tuple). The proof itself, the
+    // room connection's move and the helper's tunnel carrying 0 B afterwards run on the core's
+    // carried-join fixture: tunnel.rs `r5_the_creator_pairs_cutover_moves_the_room_connection_off_the_tunnel`.
+    assert_eq!(room.members[B].pairs.take_creator_direct(), Some(host), "the cutover hands the creator's room tuple to the room connection");
+    assert_eq!(room.members[B].pairs.take_creator_direct(), None, "once per cutover");
+    // §12: what B's resume would use: its room and roster generation, and member lanes that are
+    // never the creator's tuple nor the carrier's.
+    assert_eq!(room.members[B].pairs.seat_context().map(|(_, _, generation, _)| generation), Some(room.generation));
+    assert!(room.members[B].pairs.resume_members().iter().all(|tuple| *tuple != host && *tuple != CARRIER));
     let wrong = not_once(&room, &sent);
     assert!(wrong.is_empty(), "game packets lost or doubled at the switch: {wrong:?}");
     nothing_to_the_carrier(&room);
