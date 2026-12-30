@@ -11,7 +11,7 @@ fn private_admission_vectors() {
     assert_eq!(&w[44..76], &nick);
     assert_eq!(
         &w[76..],
-        b"21450C647B8C5940ED5B68218EA128FD3C5D597DWS\0\0\0\x01\0CV\0\x01"
+        b"21450C647B8C5940ED5B68218EA128FD3C5D597DWS\0\0\0\x05\0CV\0\x03"
     );
     for n in 0..w.len() {
         assert!(admission(&w[..n]).is_none());
@@ -22,6 +22,10 @@ fn private_admission_vectors() {
         bad[at] ^= 1;
         assert!(matches!(admission(&bad),Some(Admission::Refuse(n,why)) if n==nonce && why==code));
     }
+    // The simulation number of OpenSmash 0.6.3 and SSC 0.3.2.
+    let mut old = w;
+    old[121] = 1;
+    assert!(matches!(admission(&old),Some(Admission::Refuse(n,6)) if n==nonce));
     let mut other = w;
     other[12] = b'S';
     assert!(admission(&other).is_none());

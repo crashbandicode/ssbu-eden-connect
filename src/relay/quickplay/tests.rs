@@ -73,7 +73,7 @@ fn regional_relay_is_signed_visit_bound_and_expires_without_fallback() {
             assert_eq!(&bytes[12..17], b"smash");
             assert_eq!(&bytes[123..127], b"TK\0\x0e");
             assert_eq!(&bytes[127..127 + ticket.len()], ticket);
-            assert!(bytes.ends_with(b"CV\0\x02"));
+            assert!(bytes.ends_with(b"CV\0\x03"));
             sent += 1;
             Ok(())
         })
@@ -98,24 +98,31 @@ fn regional_relay_is_signed_visit_bound_and_expires_without_fallback() {
         .is_err());
 
     // A server refusal ends the visit and hands its reason byte to the caller once.
-    let mut editor = make(game, [3; 8], live).unwrap();
-    let mut turned_away = editor.split_outer().unwrap();
-    turned_away.tick(current, 0, local, |_, _| Ok(())).unwrap();
-    let mut refuse = [0; 77];
-    refuse[..4].copy_from_slice(b"SN\x02\x03");
-    refuse[4..12].fill(3);
-    refuse[12] = 6;
-    let mut reason = None;
-    let error = turned_away.receive_reporting(current, 1, endpoint(), &refuse, |byte| {
-        // At the publication point the editor must still see a pending admission.
-        assert!(!editor.confirmed(current, 1).unwrap());
-        reason = Some(byte);
-    }).unwrap_err();
-    assert!(editor.confirmed(current, 1).is_err());
-    assert_eq!((error.kind(), reason), (io::ErrorKind::PermissionDenied, Some(6)));
-    assert_eq!(crate::relay::official::refusal_message(6, "OpenSmash Online closed"), "Mods don't match this server");
-    assert!(turned_away.receive_reporting(current, 2, endpoint(), &refuse,
-        |_| panic!("a retired admission cannot publish another refusal")).is_err());
+    for (code, message, banner) in [
+        (6, "Mods don't match this server", "Mods don't match"),
+        (8, "OpenSmash was updated. Update Smash Switch Connect.", "Update required"),
+    ] {
+        let mut editor = make(game, [3; 8], live).unwrap();
+        let mut turned_away = editor.split_outer().unwrap();
+        turned_away.tick(current, 0, local, |_, _| Ok(())).unwrap();
+        let mut refuse = [0; 77];
+        refuse[..4].copy_from_slice(b"SN\x02\x03");
+        refuse[4..12].fill(3);
+        refuse[12] = code;
+        let mut reason = None;
+        let error = turned_away.receive_reporting(current, 1, endpoint(), &refuse, |byte| {
+            // At the publication point the editor must still see a pending admission.
+            assert!(!editor.confirmed(current, 1).unwrap());
+            reason = Some(byte);
+        }).unwrap_err();
+        assert!(editor.confirmed(current, 1).is_err());
+        assert_eq!((error.kind(), reason), (io::ErrorKind::PermissionDenied, Some(code)));
+        let shown = crate::relay::official::refusal_message(code, "OpenSmash Online closed");
+        let cause = crate::relay::quickplay::service::switching::Cause::of(shown);
+        assert_eq!((shown, cause.map(|cause| cause.label())), (message, Some(banner)));
+        assert!(turned_away.receive_reporting(current, 2, endpoint(), &refuse,
+            |_| panic!("a retired admission cannot publish another refusal")).is_err());
+    }
 
     let mut pong = [0; 29];
     outer.tick(current, 2, local, |_, bytes| {
@@ -166,7 +173,7 @@ fn welcome<S>(relay: &mut NativeRelay<S>) {
             assert!(bytes[33..44].iter().all(|&b| b == 0));
             assert_eq!(
                 &bytes[116..],
-                b"WS\0\0\0\x01\x01\x01\x02\x03\x04\x03ModCV\0\x02"
+                b"WS\0\0\0\x05\x01\x01\x02\x03\x04\x03ModCV\0\x03"
             );
             Ok(())
         })

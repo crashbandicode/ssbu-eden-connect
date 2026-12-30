@@ -8,6 +8,14 @@ pub const CONTROL: u16 = 65511;
 pub const HOST: Ipv4Addr = Ipv4Addr::new(10, 13, 0, 2);
 pub const BROADCAST: Ipv4Addr = Ipv4Addr::new(10, 13, 255, 255);
 const BUILD: &[u8; 40] = b"21450C647B8C5940ED5B68218EA128FD3C5D597D";
+/// The two numbers of the newest OpenSmash, 0.6.5 (651a4cb6): `SIM_VERSION` in its
+/// `runtime/sim_version.h` and `NET_CLIENT_LEVEL` in its `runtime/net.h`. OpenSmash pairs only
+/// equal simulation numbers, and its official lobby refuses a lower level with reason 8. Every
+/// JOIN of ours takes both from here. Compare the two files at each OpenSmash release.
+const SIMULATION: [u8; 4] = 5u32.to_be_bytes();
+const CLIENT_LEVEL: [u8; 2] = 3u16.to_be_bytes();
+/// The end of every JOIN: `CV` and the online level.
+pub(crate) const LEVEL: [u8; 4] = [b'C', b'V', CLIENT_LEVEL[0], CLIENT_LEVEL[1]];
 pub type Nonce = [u8; 8];
 pub type Name = [u8; 32];
 
@@ -46,7 +54,9 @@ pub fn join(nonce: Nonce, nick: Name) -> [u8; 127] {
     w[12..17].copy_from_slice(b"smash");
     w[44..76].copy_from_slice(&nick);
     w[76..116].copy_from_slice(BUILD);
-    w[116..].copy_from_slice(b"WS\0\0\0\x01\0CV\0\x01");
+    w[116..118].copy_from_slice(b"WS");
+    w[118..122].copy_from_slice(&SIMULATION);
+    w[123..].copy_from_slice(&LEVEL);
     w
 }
 pub enum Admission {
@@ -88,7 +98,7 @@ pub fn admission(w: &[u8]) -> Option<Admission> {
     if w.get(off..off + 2)? != b"CV" || w.len() != off + 4 {
         return None;
     }
-    if sim != 1u32.to_be_bytes() || count != 0 {
+    if sim != SIMULATION || count != 0 {
         return Some(Admission::Refuse(nonce, 6));
     }
     Some(Admission::Join(nonce, nick))

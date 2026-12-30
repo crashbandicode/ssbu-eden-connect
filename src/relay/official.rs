@@ -15,6 +15,8 @@ use std::{
 // Ticket limit                   stock truncates; approved rule rejects empty or >319 bytes.
 pub const PORT: u16 = 39421;
 pub(crate) const MOD_MISMATCH: &str = "Mods don't match this server";
+/// Reason 8: our online level is below the lobby's minimum. Provisional wording.
+pub(crate) const UPDATE_NEEDED: &str = "OpenSmash was updated. Update Smash Switch Connect."; // restriction: CODED-RELAY
 
 #[cfg(any(target_os = "switch", test))]
 pub(crate) fn native_probe_io<T>(
@@ -48,7 +50,11 @@ fn native_probe_opens_on_its_exact_owner_without_a_room_and_refuses_stale_visits
 }
 
 pub(crate) fn refusal_message(reason: u8, fallback: &'static str) -> &'static str {
-    if reason == 6 { MOD_MISMATCH } else { fallback }
+    match reason {
+        6 => MOD_MISMATCH,
+        8 => UPDATE_NEEDED,
+        _ => fallback,
+    }
 }
 pub const JOIN_OVERHEAD: usize = 131;
 pub const MAX_TICKET: usize = 319; // released client ticket staging capacity, excluding NUL
@@ -189,8 +195,7 @@ impl Region {
         }
         let mut base = namespace_join(nonce, nick, code.as_bytes())?;
         let len = (ticket.len() as u16).to_be_bytes();
-        // CV belongs to the client of this route. Private relay v0.5.9 keeps CV 1.
-        let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, b"CV\0\x02"]);
+        let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, &super::LEVEL]);
         crate::https::wipe(&mut base);
         Ok(RegionalJoin {
             region: self,
@@ -638,7 +643,7 @@ impl Connection {
             return Err(io::ErrorKind::PermissionDenied.into());
         };
         let prefix = &join.bytes.bytes()[..join.ticket_at];
-        join.bytes = Scratch::concat(&[prefix, &(ticket.len() as u16).to_be_bytes(), ticket, b"CV\0\x02"]);
+        join.bytes = Scratch::concat(&[prefix, &(ticket.len() as u16).to_be_bytes(), ticket, &super::LEVEL]);
         self.ticket_until = now.saturating_add(remaining_ms);
         self.renew_at = now.saturating_add(refresh_delay(remaining_ms));
         Ok(())
@@ -815,11 +820,15 @@ mod directory_tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     #[test]
-    fn only_mod_mismatch_changes_the_refusal_message() {
+    fn only_the_mods_and_an_update_change_the_refusal_message() {
         for fallback in ["join_declined", "Official lobby refused admission"] {
             for reason in 0..=u8::MAX {
                 assert_eq!(super::refusal_message(reason, fallback),
-                    if reason == 6 { "Mods don't match this server" } else { fallback });
+                    match reason {
+                        6 => "Mods don't match this server",
+                        8 => "OpenSmash was updated. Update Smash Switch Connect.",
+                        _ => fallback,
+                    });
             }
         }
     }
@@ -945,7 +954,7 @@ fn ticket_rotation_changes_only_the_credential_and_local_deadlines() {
     let mut second = Vec::new();
     connection.tick(10_000, endpoint, |_,p| {second.extend_from_slice(p);Ok(())}).unwrap();
     assert_eq!(&first[..125], &second[..125]);
-    assert_eq!(&second[125..], b"\x00\x0breplacementCV\x00\x02");
+    assert_eq!(&second[125..], b"\x00\x0breplacementCV\x00\x03");
     assert_eq!(connection.ticket_until, 160_000);
     assert_eq!(connection.renew_at, 85_000);
     assert!(!connection.renewal_due(100_000), "no renewal before WELCOME");
@@ -969,6 +978,6 @@ fn v3_ticket_rotation_preserves_the_active_declaration_across_fallback() {
         connection.set_version(version);
         let bytes = connection.join.bytes();
         assert_eq!(&bytes[at..at+rows.len()], rows);
-        assert_eq!(&bytes[at+rows.len()..], b"TK\x00\x07rotatedCV\x00\x02");
+        assert_eq!(&bytes[at+rows.len()..], b"TK\x00\x07rotatedCV\x00\x03");
     }
 }

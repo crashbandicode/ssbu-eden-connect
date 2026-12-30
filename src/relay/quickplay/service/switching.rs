@@ -126,6 +126,10 @@ pub(crate) fn successor(
         .then_some(super::BoundService { service: retired.service, generation })
 }
 
+/// `Cause::pack` counts file rows in steps of this many cause codes.
+pub(crate) const ROW_STEP: u8 = 48;
+const _: () = assert!(Cause::ALL.len() < ROW_STEP as usize && (super::FILE_ROWS + 1) * ROW_STEP as usize <= 256);
+
 /// Why a switch, or the open after it, did not finish. The banner names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -134,11 +138,11 @@ pub(crate) enum Cause {
     NoTicket, NotSetUp, SaveMissing, SaveInvalid, OpenFailed, SaveRestoring, EdenNso, Records,
     ServiceClosed, OnlineClosing, Unavailable, Ownership, Busy, LeftMain, StillOpen,
     TimedOut, ParkTimedOut, OpenTimedOut, Resume, ModsDiffer, PandoNotSetUp, Redirected,
-    PandoUnreachable, PandoOpenFailed, PandoNoAccount,
+    PandoUnreachable, PandoOpenFailed, PandoNoAccount, UpdateNeeded,
 }
 
 impl Cause {
-    pub(crate) const ALL: [Cause; 31] = [
+    pub(crate) const ALL: [Cause; 32] = [
         Cause::NoAccount, Cause::LoginFailed, Cause::Unreachable, Cause::SignInBusy,
         Cause::AccountStorage, Cause::SignInUnavailable, Cause::NoTicket, Cause::NotSetUp,
         Cause::SaveMissing, Cause::SaveInvalid, Cause::OpenFailed, Cause::SaveRestoring,
@@ -146,7 +150,7 @@ impl Cause {
         Cause::Unavailable, Cause::Ownership, Cause::Busy, Cause::LeftMain, Cause::StillOpen,
         Cause::TimedOut, Cause::ParkTimedOut, Cause::OpenTimedOut, Cause::Resume,
         Cause::ModsDiffer, Cause::PandoNotSetUp, Cause::Redirected, Cause::PandoUnreachable,
-        Cause::PandoOpenFailed, Cause::PandoNoAccount,
+        Cause::PandoOpenFailed, Cause::PandoNoAccount, Cause::UpdateNeeded,
     ];
     /// Longest banner text of a cause, in bytes.
     #[cfg(test)]
@@ -185,6 +189,8 @@ impl Cause {
             Cause::Resume => Self::resume_prompt(super::gc_switch()),
             // The server's own reason for refusing the admission (reply reason 6).
             Cause::ModsDiffer => "Mods don't match",
+            // The server's reply reason 8: OpenSmash moved on and this build did not.
+            Cause::UpdateNeeded => "Update required", // restriction: CODED-RELAY
             // Pando stage P1: the emulator's redirect is not seen (or this is a console).
             Cause::PandoNotSetUp => crate::relay::quickplay::pando::text::NOT_SET_UP,
             // Pando stage P1: the emulator sends the retail path to Pando; Nintendo stays closed.
@@ -256,16 +262,16 @@ impl Cause {
         Self::ALL.into_iter().find(|cause| *cause as u8 == code)
     }
 
-    /// One byte for the cause and the file row it happened on. The cause is
-    /// the low five bits; the high three are the file row plus one, 0 for none.
+    /// One byte for the cause and the file row it happened on: the cause plus
+    /// `ROW_STEP` times the file row plus one, 0 for none.
     pub(crate) fn pack(self, file_row: Option<usize>) -> u8 {
-        self as u8 | Self::row_bits(file_row)
+        self as u8 + Self::row_part(file_row)
     }
-    pub(crate) fn row_bits(file_row: Option<usize>) -> u8 {
-        file_row.filter(|row| *row < 7).map_or(0, |row| (row as u8 + 1) << 5)
+    pub(crate) fn row_part(file_row: Option<usize>) -> u8 {
+        file_row.filter(|row| *row < super::FILE_ROWS).map_or(0, |row| (row as u8 + 1) * ROW_STEP)
     }
     pub(crate) fn unpack(byte: u8) -> (Option<Self>, Option<usize>) {
-        (Self::from_code(byte & 0x1f), (byte >> 5).checked_sub(1).map(usize::from))
+        (Self::from_code(byte % ROW_STEP), (byte / ROW_STEP).checked_sub(1).map(usize::from))
     }
 
     /// The cause behind a status text of the editor. A text that is not
@@ -300,8 +306,7 @@ impl Cause {
 /// Status texts whose cause is known, with the cause the banner shows. A
 /// text that is a refusal under docs/RESTRICTIONS.md cites the same entry as
 /// the place that reports it.
-const _: () = assert!(Cause::ALL.len() < 32);
-pub(crate) const STATUS: [(&str, Cause); 33] = [
+pub(crate) const STATUS: [(&str, Cause); 34] = [
     (crate::relay::quickplay::pando::text::NOT_ACTIVE, Cause::PandoNotSetUp),
     (crate::relay::quickplay::pando::text::SIGN_IN_FIRST, Cause::PandoNoAccount),
     (crate::relay::quickplay::pando::text::UNREACHABLE, Cause::PandoUnreachable),
@@ -335,6 +340,7 @@ pub(crate) const STATUS: [(&str, Cause); 33] = [
     ("Online menu changed", Cause::LeftMain),
     ("Previous Online visit is still open", Cause::StillOpen),
     (crate::relay::official::MOD_MISMATCH, Cause::ModsDiffer),
+    (crate::relay::official::UPDATE_NEEDED, Cause::UpdateNeeded), // restriction: CODED-RELAY
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -752,11 +758,11 @@ mod tests {
             for row in 0..4 {
                 assert_eq!(Cause::unpack(cause.pack(Some(row))), (Some(cause), Some(row)));
             }
-            // A row that does not fit the three bits is stored as none.
+            // A row the table does not have is stored as none.
             assert_eq!(Cause::unpack(cause.pack(Some(7))), (Some(cause), None));
         }
         assert_eq!(Cause::unpack(0), (None, None));
-        assert_eq!(Cause::unpack(Cause::row_bits(Some(2))), (None, Some(2)));
+        assert_eq!(Cause::unpack(Cause::row_part(Some(2))), (None, Some(2)));
     }
 
     #[test]

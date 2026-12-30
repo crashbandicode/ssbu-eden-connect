@@ -141,7 +141,7 @@ impl Class {
             "wrong_password" => Self::Auth,
             "room_full" | "p2p_room_full" => Self::Full,
             "version_mismatch" | "p2p_update_needed" => Self::Version,
-            _ if reason == crate::relay::official::MOD_MISMATCH => Self::Version,
+            crate::relay::official::MOD_MISMATCH | crate::relay::official::UPDATE_NEEDED => Self::Version,
             "banned" | "kicked" => Self::Host,
             "name_collision" | "ip_collision" => Self::Name,
             "unreachable" | "socket_open" | "p2p_no_room" | "p2p_no_direct_path" | "p2p_unverified" | "p2p_dht_unreachable" | "p2p_lan_online" => Self::Unreachable,
