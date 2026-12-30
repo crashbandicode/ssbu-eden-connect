@@ -60,8 +60,7 @@ impl Ending {
         };
         match request {
             Ok(request) => Ended::of(&send(&request)),
-            // The renewal's 400 or 401.
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ended::Gone,
+            Err(error) if service_said_no(&error) => Ended::Gone,
             Err(_) => Ended::Unconfirmed,
         }
     }
@@ -77,6 +76,12 @@ impl Ending {
             (Service::OpenSmash, Ended::Unconfirmed) => "opensmash sign-in end=unconfirmed",
         }
     }
+}
+
+/// The issuer's own 400 or 401 (`official::Session::checked`). A socket error can have the same
+/// kind (EACCES, EPERM) and says nothing about the account; it carries its errno.
+pub(crate) fn service_said_no(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
 }
 
 /// A store whose sessions can be ended at their service.
@@ -147,7 +152,7 @@ impl Unsaved {
     /// The sign-in ended with `error`: what the store does not hold is queued. After the
     /// issuer's own 400 or 401 there is nothing left to end.
     pub(crate) fn ended(self, error: &io::Error, queue: &Queue) {
-        if error.kind() == io::ErrorKind::PermissionDenied { return; }
+        if service_said_no(error) { return; }
         if let Some(value) = self.0 { queue.push(store::OpenSmash::ending(value)); }
     }
 }

@@ -643,7 +643,7 @@ fn run(
         |_, _| Ok(()),
     );
     // A new sign-in the service turned down (400 or 401) is not kept, here or at OpenSmash.
-    if !resuming && checked.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+    if !resuming && checked.as_ref().is_err_and(ending::service_said_no) {
         // An erase that failed is finished by the store's next load.
         let _ = ending::turned_down(&mut storage.saved.lock().unwrap(), Path::new(STORE), storage.generation, &storage.ends);
     }

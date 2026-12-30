@@ -243,6 +243,18 @@ fn the_log_line_is_a_class_only() {
     }
 }
 
+/// EACCES and EPERM have the kind of the service's own no. They must not end a sign-in.
+#[test]
+fn a_socket_error_is_not_the_services_answer() {
+    let denied = io::Error::from_raw_os_error(13);
+    assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!service_said_no(&denied) && service_said_no(&io::ErrorKind::PermissionDenied.into()));
+    let queue = Queue::default();
+    Unsaved::new(&Scratch::concat(&[b"fixture-browser"])).ended(&denied, &queue);
+    assert_eq!(values(&queue), [b"fixture-browser"]);
+    assert_eq!(sent(&only(&queue), [Err(io::Error::from_raw_os_error(13))]).1, Ended::Unconfirmed);
+}
+
 /// Both accounts sign out through here, and an ending is one bounded pass with no second try.
 #[test]
 fn both_accounts_end_their_sign_ins_through_the_one_bounded_path() {
