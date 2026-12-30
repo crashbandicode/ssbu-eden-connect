@@ -165,6 +165,11 @@ pub const PAIR_FRAME_MAX: usize = 40 + 1_024 + 16;
 /// 0.3.2 admission: the ENet datagram size a join through a carrying member offers before
 /// CONNECT (the core's ADMISSION_DATAGRAM_MAX; checked where the adapter is built in).
 pub const ADMISSION_MTU: u16 = 1_024;
+/// The seat hold (operator: at least 10 s, at most 30 s): how long a room by code keeps a
+/// silent seat. A seat resumes while its ENet peer still exists, so the hold is ENet's own
+/// silence timeout, (minimum, maximum) in ms, on both ends of a by-code connection. ENet's
+/// stock values (5 s, 30 s) stay for rooms by address. A leave still frees the place at once.
+pub const SEAT_HOLD_MS: (u32, u32) = (10_000, 30_000);
 
 /// The fixed sealed EDMI endpoint report after a code Join's empty token.
 pub(crate) const LOCAL_REPORT_BYTES: usize = 38;

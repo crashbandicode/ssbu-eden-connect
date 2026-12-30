@@ -1141,6 +1141,12 @@ impl<S: Socket> Server<S> {
                     let (id, from) = (peer.id(), peer.address());
                     self.supersede_standing(id, from.as_ref());
                     let peer = self.host.peer_mut(id);
+                    // The seat hold: a room by code keeps a silent guest's connection for
+                    // 10-30 s (model::SEAT_HOLD_MS), so its seat can resume on a new path;
+                    // a room by address keeps ENet's stock timeout. A leave still ends it at once.
+                    if matches!(self.access, Access::Granted(_)) {
+                        peer.set_timeout(0, crate::model::SEAT_HOLD_MS.0, crate::model::SEAT_HOLD_MS.1);
+                    }
                     // A room by code answers a connection with its challenge, and only one
                     // from an address a seat is held for.
                     let welcome = if self.retiring || self.pending.len() >= self.pending_limit { Err(Turned::Closed) } else { match &mut self.access {

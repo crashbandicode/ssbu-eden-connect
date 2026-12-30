@@ -410,7 +410,11 @@ impl<S: Socket> Client<S> {
         let socket = ClientSocket { inner: sock, leg };
         let mut host=Host::new(socket, HostSettings {peer_limit:1,channel_limit:channels,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
         if let Some(mtu) = mtu { host.set_mtu(mtu).map_err(|_| "transport_init")?; }
-        host.connect(addr,channels,0).map_err(|_| "transport_connect")?;
+        let by_code = matches!(join, Join::Proof(..));
+        let peer = host.connect(addr,channels,0).map_err(|_| "transport_connect")?;
+        // The seat hold: a guest of a room by code keeps its connection through a silence of
+        // up to 10-30 s, so its seat can resume on a new path (model::SEAT_HOLD_MS).
+        if by_code { peer.set_timeout(0, model::SEAT_HOLD_MS.0, model::SEAT_HOLD_MS.1); }
         Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join),links:None,order:Box::default(),game_gate:None})
     }
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }

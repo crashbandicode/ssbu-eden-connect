@@ -131,3 +131,39 @@ fn a_resend_with_nothing_in_flight_changes_nothing() {
     assert!(!pair.first_service_delivers(false));
     assert!(pair.a.peers_mut().next().unwrap().connected());
 }
+
+/// The seat hold (model::SEAT_HOLD_MS, operator: 10-30 s), as both ends of a room by code set
+/// it: the creator keeps a guest that went silent for 8 s (same connection, so the same seat
+/// once it is heard again on any path), and frees it after a silence past the hold. ENet's
+/// stock minimum (5 s) would already have dropped the guest at 8 s.
+fn silence_drops(hold: Option<(u32, u32)>, silent_ms: u64) -> bool {
+    let mut pair = connected();
+    if let Some((min, max)) = hold {
+        for peer in pair.a.peers_mut() { peer.set_timeout(0, min, max); }
+        for peer in pair.b.peers_mut() { peer.set_timeout(0, min, max); }
+    }
+    // The guest (A) goes silent: nothing it sends arrives, so the creator's (B's) pings stay
+    // unacknowledged.
+    pair.cut.set(true);
+    let mut dropped = false;
+    for _ in 0..silent_ms / 50 {
+        pair.clock.set(pair.clock.get() + 50);
+        while let Some(event) = pair.b.service().unwrap() { dropped |= matches!(event, Event::Disconnect { .. }); }
+        while pair.a.service().unwrap().is_some() {}
+    }
+    pair.cut.set(false);
+    for _ in 0..20 {
+        pair.clock.set(pair.clock.get() + 50);
+        while let Some(event) = pair.b.service().unwrap() { dropped |= matches!(event, Event::Disconnect { .. }); }
+        while pair.a.service().unwrap().is_some() {}
+    }
+    dropped || !pair.b.peers_mut().next().is_some_and(|peer| peer.connected())
+}
+
+#[test]
+fn the_seat_hold_keeps_a_guest_silent_for_8_s_and_frees_one_silent_past_the_hold() {
+    let hold = Some(crate::model::SEAT_HOLD_MS);
+    assert!(!silence_drops(hold, 8_000), "8 s of silence: the seat is kept");
+    assert!(silence_drops(hold, 31_000), "past the hold: the place is free");
+    assert!(silence_drops(None, 8_000), "ENet's stock timeout would have dropped it at 8 s");
+}
