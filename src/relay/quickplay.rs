@@ -95,7 +95,7 @@ impl InternalService {
 
     fn admit<S>(self, visit: Visit, nonce: Nonce, nick: Name, vector: &[u8]) -> io::Result<NativeRelay<S>> {
         let mut base = official::namespace_join(nonce, nick, self.code.bytes())?;
-        let frame = Scratch::concat(&[&base[..122], vector, b"CV\0\x02"]);
+        let frame = Scratch::concat(&[&base[..122], vector, &super::LEVEL]);
         crate::https::wipe(&mut base);
         Ok(NativeRelay {
             visit,

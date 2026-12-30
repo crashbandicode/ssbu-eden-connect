@@ -93,7 +93,7 @@ fn text(value: Status) -> String {
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
             "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
-            crate::relay::official::MOD_MISMATCH => reason,
+            crate::relay::official::MOD_MISMATCH | crate::relay::official::UPDATE_NEEDED => reason,
             "wrong_password" => "Wrong password",
             "unreachable" => "Host unreachable",
             "admission_timeout" => "Host did not answer the join request",

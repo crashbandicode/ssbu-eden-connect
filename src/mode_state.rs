@@ -56,8 +56,7 @@ pub enum Shown {
     Refused,
     RestartForSwitch,
     RecoveryClosed,
-    /// A switch or open that failed, named by its cause: the byte is `Cause::pack`
-    /// (the cause in the low five bits, the file row plus one in the high three).
+    /// A switch or open that failed, named by its cause: the byte is `Cause::pack`.
     Failed(u8),
 }
 

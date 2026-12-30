@@ -281,7 +281,7 @@ impl Change {
         if !offered {
             // The list does not offer the chosen row now (taken out, or not readable this time).
             // It stays chosen and is not opened; Nintendo's row stays closed by the choice.
-            CAUSE.store(Cause::row_bits(file_row(Some(chosen))), Release);
+            CAUSE.store(Cause::row_part(file_row(Some(chosen))), Release);
             // restriction: INTERNAL-ONLINE
             held = Some("Private Online unavailable");
         } else if !session {
@@ -290,7 +290,7 @@ impl Change {
                         else { crate::relay::quickplay::pando::text::OPENSMASH_SIGN_IN_FIRST });
         } else if chosen != from && chosen != ServiceId::Nintendo && !warm_preinstalled() {
             // The route has not moved yet, so name the service that was asked for.
-            CAUSE.store(Cause::row_bits(file_row(Some(chosen))), Release);
+            CAUSE.store(Cause::row_part(file_row(Some(chosen))), Release);
             // restriction: INTERNAL-ONLINE
             return Err("Private Online unavailable");
         } else if chosen == ServiceId::Pando {
