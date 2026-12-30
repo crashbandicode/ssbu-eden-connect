@@ -1015,6 +1015,31 @@ mod tests {
         assert!(matches!(Cause::PandoNoAccount.banner(Some("Row")), BannerMode::Cause(l) if l == text::NO_ACCOUNT));
     }
 
+    /// The 0.3.2 menu has no "Account" item (it is Online Settings), so no text a player can see
+    /// may send them to one. Every string literal in src is read; the phrases are put together
+    /// here so this test does not find itself.
+    #[test]
+    fn no_player_text_names_the_account_item_the_menu_no_longer_has() {
+        let needles = [["from ", "Account"].concat(), ["Account", " first"].concat()];
+        let mut found = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() { dirs.push(path); continue; }
+                if path.extension().is_none_or(|e| e != "rs") { continue; }
+                let source = std::fs::read_to_string(&path).unwrap();
+                for (n, line) in source.lines().enumerate() {
+                    let literals = line.split('"').skip(1).step_by(2);
+                    if literals.into_iter().any(|text| needles.iter().any(|needle| text.contains(needle.as_str()))) {
+                        found.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "player text names a menu item that no longer exists: {found:?}");
+    }
+
     /// Were `l3`, `rows_without_a_session_show_their_notice_and_move_on_by_themselves_to_nintendo` and
     /// `a_press_during_a_pass_through_notice_moves_on_at_once`: a row without a session was passed
     /// through and the cycle moved on by itself to Nintendo. Rulings 1319/1321 replace that: the
