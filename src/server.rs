@@ -2475,7 +2475,6 @@ mod tests {
         let (visit, release) = (7, 9_000);
         let departure = crate::closing::RoomDeparture::new();
         departure.begin(visit);
-        departure.released();
         departure.next_parent(true);
         // `Session::end_visit`: the disconnect only inside the window.
         if departure.open(visit, release, release + 46_080) { full.guests[0].start_disconnect(); }

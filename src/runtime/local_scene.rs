@@ -89,7 +89,7 @@ unsafe extern "C" fn exit(scene: usize) {
     }
     let original:unsafe extern "C" fn(usize)=unsafe{std::mem::transmute(base+RELEASE)};
     unsafe{original(scene)};
-    if owned { EXITING.store(0,Release); ROOM_DEPARTURE.released(); }
+    if owned { EXITING.store(0,Release); }
 }
 
 const MAIN_TABLE: usize = 0x50b8cf8;

@@ -13,6 +13,9 @@ pub fn window_open(owner: u64, visit: u64, release_tick: u64, now: u64) -> bool 
 /// The visit whose room may still send its terminal (`Closing::terminal`) once Local Wireless is
 /// left: a guest's disconnect, a creator's room close. `window_open` bounds it in time. Set and
 /// ended by the game's scene hooks, read by the room worker: atomics only.
+/// It outlives the native release: the worker sees the ended visit on its own pass, 2.4 and
+/// 3.0 ms after that release was over when it was measured (2026-12-15), so a terminal tied
+/// to the release was never sent and the others kept the seat until the transport timed out.
 #[derive(Default)]
 pub struct RoomDeparture(std::sync::atomic::AtomicU64);
 
@@ -20,8 +23,6 @@ impl RoomDeparture {
     pub const fn new() -> Self { Self(std::sync::atomic::AtomicU64::new(0)) }
     /// The native parent's release begins for `visit` (0: none).
     pub fn begin(&self, visit: u64) { self.0.store(visit, std::sync::atomic::Ordering::Release); }
-    /// The native parent's release returned.
-    pub fn released(&self) { self.revoke(); }
     pub fn pending(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Acquire) != 0 }
     /// Main is left, a new visit begins, or another scene than Main comes next.
     pub fn revoke(&self) { self.0.store(0, std::sync::atomic::Ordering::Release); }
@@ -389,7 +390,7 @@ mod tests {
     #[test]
     fn a_rooms_departure_ends_at_the_deadline_or_when_another_scene_than_main_comes_next() {
         let release = 9_000;
-        let departed = || { let room = RoomDeparture::new(); room.begin(7); room.released(); room };
+        let departed = || { let room = RoomDeparture::new(); room.begin(7); room };
         let room = RoomDeparture::new();
         assert!(!room.pending() && !room.open(7, release, release) && !room.open(0, release, release));
         room.begin(7);
