@@ -8,7 +8,7 @@ Pando and OpenSmash are community online services. Each needs its own account. Y
 
 | You need | Why |
 | --- | --- |
-| An account with the service | OpenSmash signs in through Discord. |
+| An account with the service | OpenSmash takes an e-mail address or Discord. |
 | A phone on the **same Wi-Fi** as the Switch | The phone opens a page served by the Switch. |
 | Wi-Fi you trust | Others on the network could swap the link or the account. |
 | The right date and time on the Switch | Sign-in fails when the date is wrong. |
@@ -18,16 +18,16 @@ Pando and OpenSmash are community online services. Each needs its own account. Y
 
 The steps are the same for Pando and OpenSmash.
 
-| Step | What to do | Watch |
-| --- | --- | --- |
-| 1. Open the menu | At the main menu press **ZR**, highlight **Local Wireless**, press **Left**, then **A**. | *Clip follows* |
-| 2. Pick the service | Choose **Online Settings**, then set **Service** with **Left** or **Right**. | *Clip follows* |
-| 3. Start | Choose **Sign In**. A QR code appears on the main menu. Leave it open; **B** ends the sign-in. | *Clip follows* |
-| 4. Scan | Scan the QR code with your phone. A page called **Switch sign-in** opens. | *Clip follows* |
-| 5. Log in | Tap **Sign in** and finish the login. For Pando tap **Allow**; OpenSmash goes through Discord. | *Clip follows: password blocked out.* |
-| 6. Copy the address | The phone then opens an address that starts with `http://127.0.0.1`. **It does not load. That is expected.** Copy the whole address. | *Clip follows: address hidden.* |
-| 7. Send it | Go back to the first page, paste it into **Return address** and tap **Send**. | *Clip follows* |
-| 8. Done | The phone says **Received. Go back to the game.** **Online Settings** shows your **Account**. | *Clip follows* |
+| Step | What to do |
+| --- | --- |
+| 1. Open the menu | At the main menu press **ZR**, highlight **Local Wireless**, press **Left**, then **A**. |
+| 2. Pick the service | Choose **Online Settings**, then set **Service** with **Left** or **Right**. |
+| 3. Start | Choose **Sign In**. A QR code appears on the main menu. Leave it open; **B** ends the sign-in. |
+| 4. Scan | Scan the QR code with your phone. A page called **Switch sign-in** opens. |
+| 5. Log in | Tap **Sign in** and finish the login. For Pando then tap **Authorize**. |
+| 6. Copy the address | The phone then opens an address that starts with `http://127.0.0.1`. **It does not load. That is expected.** Copy the whole address. |
+| 7. Send it | Go back to the first page, paste it into **Return address** and tap **Send**. |
+| 8. Done | The phone says **Received. Go back to the game.** **Online Settings** shows your **Account**. |
 
 You stay signed in, also after a restart, until you choose **Sign Out**.
 
