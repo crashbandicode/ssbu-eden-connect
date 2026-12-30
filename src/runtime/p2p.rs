@@ -278,8 +278,13 @@ fn block_direct(mut pairs: Pairs) -> Pairs {
 pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, tunneled: bool, kept: Option<(KeptWorker, DhtGate)>) -> Box<dyn crate::client::Links> {
     let mut pairs = Pairs::new(control);
     // Ruling 1250 Goal A: a link to the creator uses this room connection's address only.
-    // 0.3.2 (R1260 A): through a carrier that address is the carrier's: no direct leg at all.
+    // 0.3.2 (R1260 A): through a carrier that address is the carrier's, never a candidate.
     if tunneled { pairs.set_tunneled(); } else { pairs.set_host(host); }
+    // co11/R6: Authenticated::creator_room(), core 58220e3, next pin. A tunneled (member- or
+    // volunteer-carried) guest then passes the joined room record's creator endpoints, in record
+    // order and never `host` (the carrier's tuple):
+    // `if tunneled { pairs.set_creator_room(creator_room.map(|room| room.filter(|room| *room != host))); }`
+    // Until then all None: the creator link has no direct leg, as before.
     pairs.set_local_interface(local);
     // Offer to forward within this room, including when its coordinator speaks the older protocol.
     pairs.relay_consent(true);

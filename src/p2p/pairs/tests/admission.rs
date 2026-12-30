@@ -1,8 +1,9 @@
 //! 0.3.2: joining through a room member (CONTRACT-admission-through-member.md, Rulings
 //! 1259–1261), the SSC parts that need no new core call:
 //! - a room connection through a carrier has no direct leg: neither end of the creator link
-//!   takes the room transport's address (the carrier's) as a candidate, and the pair starts
-//!   on the room connection, blocked (R1260 A);
+//!   takes the room transport's address (the carrier's) as a candidate, and without a creator
+//!   endpoint from the room record the pair stays on the room connection (R1260 A; co11 in
+//!   `carried_creator_direct`);
 //! - the creator's control buffer holds an admission flight (R1259 F);
 //! - an optional control that the room connection's queue cannot take is not sealed, and the
 //!   member keeps its seat and its control order (R1259 E).
@@ -27,9 +28,10 @@ fn link_to(room: &Room, at: usize, to: usize) -> Option<&Link> {
     room.members[at].pairs.links.iter().find(|link| link.member == member)
 }
 
-/// B joined through a carrier. The creator link has no candidate on either end, never takes
-/// the transport address (the carrier's), sends nothing straight and starts on the room
-/// connection. The other members get B's observed hint, never that address. Packets between
+/// B joined through a carrier and has no creator endpoint from its room record. The creator link
+/// has no candidate on either end, never takes the transport address (the carrier's) and sends
+/// nothing straight; B's end starts on the room connection, the creator's falls back there at the
+/// first proof's deadline (co11: it is not started blocked). The other members get B's observed hint, never that address. Packets between
 /// the creator and B still arrive once, on the room connection.
 #[test]
 fn a_tunneled_member_has_no_direct_leg_and_never_the_carriers_address() {
@@ -40,7 +42,10 @@ fn a_tunneled_member_has_no_direct_leg_and_never_the_carriers_address() {
     let (own, guest) = (own_link(&room, B).expect("the creator holds its link to B"), guest_link(&room, B).expect("B holds its link to the creator"));
     assert_eq!(own.candidates, none, "the creator takes no address for B: its transport is the carrier's");
     assert_eq!(guest.candidates, none, "B takes no address for the creator: its room connection is the carrier's");
-    assert!(own.on_host() && guest.on_host(), "a pair with no direct leg starts on the room connection");
+    assert!(guest.on_host(), "a guest with no creator endpoint from its room record starts on the room connection");
+    // co11: the creator's end is not started blocked; with no address it waits for the pair's own
+    // proof, which this guest never starts, and falls back at the first proof's deadline.
+    assert!(!own.direct && own.route.is_none(), "nothing straight from the creator's end");
     for (link, address) in [(own, b_socket), (guest, host)] {
         for recovering in [false, true] { assert!(!link.permits(address, recovering)); }
     }
@@ -61,6 +66,7 @@ fn a_tunneled_member_has_no_direct_leg_and_never_the_carriers_address() {
         assert!(sent.iter().all(|wire| !matches!(wire, Wire::Direct(to, _) if *to == b_socket || *to == host)), "nothing straight between the creator and B");
         room.deliver(B, Vec::new());
     }
+    assert!(own_link(&room, B).is_some_and(|link| link.on_host() && link.candidates == none), "past the proof's lifetime the creator's end is on the room connection, with no address");
     let one = room.host_packet(B, b"through the room connection");
     assert_eq!(room.host_send(&one), Some(true));
     assert_eq!(room.members[B].got.iter().filter(|got| **got == one).count(), 1);

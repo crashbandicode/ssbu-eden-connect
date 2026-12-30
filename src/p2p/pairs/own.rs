@@ -102,12 +102,16 @@ impl Hub {
                 seat.retired = true;
                 continue;
             }
-            // A member that joined through a carrier has no direct leg (R1260 A): no candidate (its
-            // transport address is the carrier's), and the pair starts blocked on the room connection.
+            // A member that joined through a carrier (a member or a volunteer) starts with no
+            // candidate: its transport address is the carrier's (R1260 A). co11: the pair is not
+            // started blocked. The member probes the creator's room tuple from its room record,
+            // and the seat's tuple becomes this link's candidate only when the pair's own
+            // authenticated proof names it (`Link::may_learn`). A silent tuple leaves the pair to
+            // fall back at the first proof's deadline, on the room connection as before.
             let mut candidates = [None; PAIR_CANDIDATES_MAX];
             candidates[0] = seat.direct.then_some(seat.address);
             let mut link = Link::new(seat.member, Some(seat.room), session, candidates, None, now, now.saturating_add(u64::from(PROVE_MS)), true);
-            link.ended = !seat.direct;
+            link.carried = (!seat.direct).then_some(seat.address);
             self.own.get_or_insert_with(|| Own::new(own)).links.push(link);
             made += 1;
         }
@@ -266,18 +270,26 @@ impl Hub {
         mail.clear();
         while let Some((from, datagram)) = inbox.take() {
             if is_direct_recovery(&datagram) {
-                let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]).filter(|link| !quiet && link.permits(from, true)) else { continue };
+                // co11: a carried seat's link hands the core a recovery datagram from any source but
+                // the carrier's; only the core's authenticated reply goes back there (`own_recover`).
+                let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]).filter(|link| !quiet && (link.permits(from, true) || link.may_learn(from))) else { continue };
                 let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
-                if link.session.receive_direct_recovery(from, &datagram, now, &mut fill) { link.proof_flight(from, datagram[5]); }
+                if link.session.receive_direct_recovery(from, &datagram, now, &mut fill) {
+                    link.proof_flight(from, datagram[5]);
+                    link.learn_route();
+                }
             } else if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP") {
                 // The creator asks no on-demand check of itself (EDMP 3 is a guest's).
                 if quiet || datagram.starts_with(b"EDMP\x03") { continue; }
                 for link in links.iter_mut() {
-                    if !link.permits(from, false) { continue; }
+                    // co11: a carried seat's link, before its route is proved, gives the core the
+                    // probe from any source but the carrier's; the core authenticates it.
+                    if !link.permits(from, false) && !link.may_learn(from) { continue; }
                     let Some(action) = link.session.receive_probe(from, &datagram, now) else { continue };
-                    if let Some(reply) = action.reply { link.send_direct(from, &reply[..], send); }
+                    if let Some(reply) = action.reply { link.send_proof(from, &reply[..], send); }
                     let Some(endpoint) = action.established else { break };
                     link.route = Some(endpoint);
+                    link.learn_route();
                     let offered = link.early_offer.take().and_then(|early| link.session.open(Transport::Hub, &early, &mut packet[..]));
                     if let Some(opened @ PairPacket::AcceptedOffer(_)) = offered {
                         link.opened(opened, &packet[..], own, now, &mut frame[..], send);
@@ -342,8 +354,10 @@ impl Hub {
                 let links = &*links;
                 coordinator.creator_legs(&|member| {
                     let Some(seat) = seats.iter().find(|seat| seat.member == *member && !seat.retired) else { return Some(CreatorLeg::Gone) };
-                    if !seat.direct { return Some(CreatorLeg::Carried); }
-                    let link = links.iter().find(|link| link.member == *member)?;
+                    let link = links.iter().find(|link| link.member == *member);
+                    // co11: a carried seat's pair that proved and cut over is a live direct leg.
+                    if !seat.direct && !link.is_some_and(|link| link.direct && !link.ended) { return Some(CreatorLeg::Carried); }
+                    let link = link?;
                     Some(if link.direct && !link.ended { CreatorLeg::Direct } else { CreatorLeg::Down })
                 });
             }
@@ -416,10 +430,13 @@ impl Hub {
                 Some(route) if link.permits(route, true) => None,
                 _ => link.candidates[0],
             };
+            // co11: a carried seat's link without a candidate polls with none: the core then only
+            // answers a recovery the pair's key authenticated, at that datagram's source.
             if let Some(probe) = link.session.poll_direct_recovery(recovery, candidate, now, &mut fill) {
-                if link.permits(probe.peer, true) {
+                if link.permits(probe.peer, true) || link.may_learn(probe.peer) {
                     link.proof_flight(probe.peer, probe.packet[5]);
-                    link.send_direct(probe.peer, &probe.packet[..], send);
+                    link.learn_route();
+                    link.send_proof(probe.peer, &probe.packet[..], send);
                 }
             }
             link.reoffer(&mut packet[..], own, now, &mut frame[..], send);

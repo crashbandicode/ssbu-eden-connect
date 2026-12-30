@@ -2212,7 +2212,12 @@ struct Link {
     stream: StreamTrace,
     /// Ruling 1250 Goal A: a link between the creator and a guest. Its one candidate is the
     /// room connection's own address, and no other source or destination is ever used.
+    /// co11/R6: a tunneled guest's are the creator's endpoints from the room record instead.
     room_only: bool,
+    /// co11: the creator's link to a carried seat, until its route is proved: the carrier's
+    /// tuple (the seat's room transport address), never the seat's. The link has no candidate;
+    /// the pair's own authenticated proof names the seat's tuple (`may_learn`, `learn_route`).
+    carried: Option<SocketAddrV4>,
 }
 
 /// The sequence of a pair frame this end sealed, from the core's clear-header view.
@@ -2223,17 +2228,40 @@ fn sequence_of(frame: &[u8]) -> u64 {
 impl Link {
     #[allow(clippy::too_many_arguments)]
     fn new(member: Id, address: Option<Ipv4Addr>, session: PairSession, candidates: [Option<SocketAddrV4>; PAIR_CANDIDATES_MAX], local: Option<super::local_pair::Hint>, now: u64, proof_until: u64, room_only: bool) -> Self {
-        Self { member, address, session, chair_stream: None, chair_drain: None, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default(), room_only }
+        Self { member, address, session, chair_stream: None, chair_drain: None, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, struck: 0, trace: AckTrace::default(), stream: StreamTrace::default(), room_only, carried: None }
     }
 
     fn permits(&self, to: SocketAddrV4, recovering: bool) -> bool {
         // The core cannot know the room address: SSC holds a creator link to it (R1251).
-        if self.room_only { return self.candidates[0] == Some(to); }
+        // co11/R6: a tunneled guest's creator link holds the record's creator endpoints.
+        if self.room_only { return self.candidates.contains(&Some(to)); }
         self.local.as_ref().is_none_or(|hint| hint.permits(to, recovering))
     }
 
     fn send_direct(&self, to: SocketAddrV4, frame: &[u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         self.permits(to, false) && send(Path::Direct(to), frame)
+    }
+
+    /// co11: the creator's link to a carried seat with no proved route yet may hand the core a
+    /// proof datagram from `from` (never the carrier's tuple) and send the core's own proof
+    /// reply there. The core answers only what the pair's key authenticated, within its bounded
+    /// source tuples, so an unproven datagram gets nothing.
+    fn may_learn(&self, from: SocketAddrV4) -> bool {
+        self.candidates[0].is_none() && self.carried.is_some_and(|carrier| carrier != from)
+    }
+
+    /// co11: the route the pair's own proof established becomes the carried seat's one candidate.
+    fn learn_route(&mut self) {
+        if let Some(route) = self.route.filter(|route| self.may_learn(*route)) {
+            self.candidates[0] = Some(route);
+            self.carried = None;
+        }
+    }
+
+    /// A proof flight the core produced for `to`: to a permitted address, or (co11) to the source
+    /// of an authenticated proof datagram on a carried seat's link.
+    fn send_proof(&self, to: SocketAddrV4, packet: &[u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        (self.permits(to, false) || self.may_learn(to)) && send(Path::Direct(to), packet)
     }
 
     /// A data frame that goes straight: copied until the member acknowledges it. Only
@@ -2322,7 +2350,9 @@ impl Link {
         let link = self;
         if !quiet && !link.ended && now >= link.probe_at && (link.candidates.iter().any(Option::is_some) || link.local.as_ref().is_some_and(|hint| hint.permits(hint.endpoint, false))) {
             if let Some(probe) = link.session.probe(now) {
-                for candidate in link.candidates[..1].iter().flatten().copied()
+                // The second slot holds a candidate only on a tunneled guest's creator link (co11/R6:
+                // the record's endpoints in order); elsewhere it became the local hint.
+                for candidate in link.candidates[..2].iter().flatten().copied()
                     .chain(link.local.as_ref().map(|hint| hint.endpoint))
                     .chain(link.candidates[2..].iter().flatten().copied()) {
                     // Test seats only: no route probe to the dropped pair.
@@ -2772,8 +2802,12 @@ pub(crate) struct Pairs {
     /// guest's link to the creator. None: such a link stays on the hub path.
     host: Option<SocketAddrV4>,
     /// 0.3.2 admission (R1260 A): this guest's room connection runs through a carrying member.
-    /// Its creator link then has no direct leg at all; `host` is never set (it would be the carrier).
+    /// `host` is never set (it would be the carrier): see `creator_room`.
     tunneled: bool,
+    /// co11/R6: a tunneled guest's creator endpoints from the room record it searched, in record
+    /// order, Somes first. Its creator link's direct candidates, never the carrier's tuple. All
+    /// None: that link has no direct leg and starts on the room connection (R1260 A).
+    creator_room: [Option<SocketAddrV4>; PAIR_CANDIDATES_MAX],
     /// Test seats only (feature `test-block-direct`, Ruling 799): the room address of the
     /// member whose direct path this guest drops.
     #[cfg(feature = "test-block-direct")]
@@ -3140,7 +3174,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), host: None, tunneled: false, #[cfg(feature = "test-block-direct")] blocked: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), host: None, tunneled: false, creator_room: [None; PAIR_CANDIDATES_MAX], #[cfg(feature = "test-block-direct")] blocked: None }
     }
 
     /// Ruling 1250 Goal A: where this guest's room connection reaches the creator.
@@ -3150,6 +3184,17 @@ impl Pairs {
     /// 0.3.2 admission (R1260 A): this guest's room connection runs through a carrying member.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_tunneled(&mut self) { self.tunneled = true; }
+
+    /// co11/R6: the creator's room endpoints from the record of the room this guest joined
+    /// (core `Authenticated::creator_room()`), in record order. A tunneled guest's creator link
+    /// takes them as its direct candidates: nothing it did not already know from the record.
+    /// The caller leaves out the room connection's address (for a tunneled guest the carrier's).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_creator_room(&mut self, endpoints: [Option<SocketAddrV4>; 4]) {
+        let mut kept = [None; PAIR_CANDIDATES_MAX];
+        for (slot, endpoint) in kept.iter_mut().zip(endpoints.into_iter().flatten()) { *slot = Some(endpoint); }
+        self.creator_room = kept;
+    }
 
     /// Test seats only (feature `test-block-direct`): drop the direct path to the member at
     /// room address `peer`, chosen when the seat's links start.
@@ -3472,9 +3517,16 @@ impl Pairs {
         let member = identity.members[usize::from(identity.members[0] == own)];
         // Ruling 1250 Goal A: an introduction naming the creator carries no candidates; the
         // link's only one is where the room connection reaches the creator, no local hint.
+        // co11/R6: a tunneled guest's room connection reaches the carrier, never the creator: its
+        // candidates are the creator's endpoints from the room record it searched, in that order.
         let room_only = self.roster.is_some_and(|roster| roster.coordinator() == member);
-        if room_only { candidates = [None; PAIR_CANDIDATES_MAX]; candidates[0] = self.host.filter(|_| !self.tunneled); }
-        let local = self.local.filter(|_| !room_only).zip(candidates[1].take().filter(|candidate| Some(*candidate) != candidates[0]))
+        if room_only {
+            let mut connection = [None; PAIR_CANDIDATES_MAX];
+            connection[0] = self.host;
+            candidates = if self.tunneled { self.creator_room } else { connection };
+        }
+        let hinted = if room_only { None } else { candidates[1].take() };
+        let local = self.local.filter(|_| !room_only).zip(hinted.filter(|candidate| Some(*candidate) != candidates[0]))
             .map(|(interface, endpoint)| super::local_pair::Hint::new(interface, endpoint));
         // The host introduces a pair once and the other guest has its end by now.
         let mut challenge = [0; 16];
@@ -3483,8 +3535,9 @@ impl Pairs {
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
             let mut link = Link::new(member, address, session, candidates, local, now, proof_until, room_only);
-            // No direct leg (R1260 A): the pair starts blocked, on the room connection.
-            link.ended = room_only && self.tunneled;
+            // No direct leg (R1260 A) without a creator endpoint from the record: the pair starts
+            // blocked, on the room connection. With one it proves there first (co11).
+            link.ended = room_only && self.tunneled && link.candidates[0].is_none();
             self.links.push(link);
         }
         self.watch();
