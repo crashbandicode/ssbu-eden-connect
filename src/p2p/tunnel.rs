@@ -984,6 +984,35 @@ mod tests {
         assert_eq!(carried.take_for_enet(&mut enet), Some((local, 2)));
     }
 
+    /// co9 (Wi-Fi gone for three seconds): a direct seat whose own link stayed silent past its
+    /// proof's give-up (1 s) asks again on the next pass while the resume is due: a fresh proof
+    /// of the creator's tuple, which the creator answers. In a room of two there is no member to
+    /// go through, so without it the seat would be lost.
+    #[test]
+    fn a_direct_seat_silent_past_its_proofs_give_up_asks_again() {
+        let mut join = carried_join();
+        join.roster();
+        let session = join.guest_session.take();
+        let creator = join.creator_addr;
+        let mut route = GuestTunnel::plain(creator).with_session(session);
+        let carried = crate::p2p::carried::Carried::default();
+        let _local = carried.add(join.seat.get(), false).unwrap();
+        let context = seat_context(&join, ResumeLanes::default());
+        let now = join.joined_at + 10_000;
+        assert!(route.detect(Some(now), now + 500));
+        let lost = resume_turn(&mut route, now + 500, &[], context);
+        assert_eq!(lost.iter().map(|(to, _)| *to).collect::<Vec<_>>(), [creator], "the first proof, lost in the silence");
+        assert!(resume_turn(&mut route, now + 510, &[], context).is_empty(), "none while that one is under way");
+        assert!(route.detect(Some(now), now + 3_500));
+        let again = resume_turn(&mut route, now + 3_500, &[], context);
+        assert_eq!(again.iter().map(|(to, _)| *to).collect::<Vec<_>>(), [creator], "asked again after the silence");
+        let (to, wire) = again.into_iter().next().unwrap();
+        assert!(join.send_raw(Side3::Guest, to, &wire));
+        let read = join.next_raw(Side3::Creator).unwrap();
+        assert_eq!(creator_reads(&mut join, &carried, read, now + 3_500).0, (0, 0), "nothing reaches ENet before the proof");
+        assert!(join.next_raw(Side3::Guest).is_some(), "the creator answers the fresh proof");
+    }
+
     /// Coordinator (0.3.2 has no seat-keeping takeover): a seat whose join gave no session behaves
     /// exactly as today. Its stall is never due here, no resume or direct-proof datagram is ever
     /// sent, the cutover starts nothing, and the creator's datagrams pass on as before.
