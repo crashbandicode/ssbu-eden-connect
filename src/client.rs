@@ -702,9 +702,15 @@ impl<S: Socket> Client<S> {
     /// reliable commands go out at the next service with a fresh timeout, not at their doubled
     /// retransmission timeout. BATCH 2: called when the core raises `take_path_restored` for
     /// the creator's seat; that call is not in the pinned core yet.
+    /// `proven`: the creator's own word that the new path works (a member's grant, its datagram
+    /// on a proven tuple) restarts the transport's timeout clock. A volunteer lane switches
+    /// when its proof goes out, with no such word: the resend then keeps the clock, or a guest
+    /// whose creator is gone would never time out while a volunteer still answers.
     #[allow(dead_code)]
-    pub fn resend_now(&mut self) {
-        for peer in self.host.peers_mut().filter(|peer| peer.connected()) { peer.resend_now(); }
+    pub fn resend_now(&mut self, proven: bool) {
+        for peer in self.host.peers_mut().filter(|peer| peer.connected()) {
+            if proven { peer.resend_now_restarting_clock(); } else { peer.resend_now(); }
+        }
     }
     /// FFI-CHANGES-paths R3 (§12 requirement 5): since when, on the worker's clock `now`, the
     /// room connection has a reliable command its timeout ran out on without an acknowledgement

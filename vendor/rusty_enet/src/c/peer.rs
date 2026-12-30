@@ -487,11 +487,16 @@ pub(crate) unsafe fn enet_peer_reset<S: Socket>(peer: *mut ENetPeer<S>) {
 /// every reliable command in flight goes back to the front of the outgoing queues for the next
 /// service, as a timeout would move it (`enet_protocol_check_timeouts`), but without counting a
 /// loss or doubling its timeout. Its timeout restarts from the peer's current round trip
-/// (rtt + 4 x variance, set when it is sent again) and the peer's earliest timeout is cleared.
+/// (rtt + 4 x variance, set when it is sent again).
 /// The send that follows counts one attempt; one is taken off here so the resend does not age
 /// the command toward the timeout limit (never below 1, which would count its reliable
 /// window a second time).
-pub(crate) unsafe fn enet_peer_resend_now<S: Socket>(peer: *mut ENetPeer<S>) {
+///
+/// `restart_clock`: also clear the peer's earliest timeout, the clock its timeout disconnect
+/// counts from. Only when the caller has the peer's own word that the path works again. A
+/// resend on a hope keeps the clock: resent often enough, a dead peer would otherwise never
+/// time out.
+pub(crate) unsafe fn enet_peer_resend_now<S: Socket>(peer: *mut ENetPeer<S>, restart_clock: bool) {
     let mut current_command: ENetListIterator = (*peer).sent_reliable_commands.sentinel.next;
     let insert_position = (*peer).outgoing_commands.sentinel.next;
     let insert_send_reliable_position = (*peer).outgoing_send_reliable_commands.sentinel.next;
@@ -517,7 +522,9 @@ pub(crate) unsafe fn enet_peer_resend_now<S: Socket>(peer: *mut ENetPeer<S>) {
             );
         }
     }
-    (*peer).earliest_timeout = 0;
+    if restart_clock {
+        (*peer).earliest_timeout = 0;
+    }
 }
 
 pub(crate) unsafe fn enet_peer_ping<S: Socket>(peer: *mut ENetPeer<S>) {

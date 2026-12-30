@@ -69,6 +69,10 @@ pub(crate) struct GuestTunnel {
     /// The room connection's path changed since the room socket last asked (R4: the transport
     /// resends at once).
     switched: bool,
+    /// The last switch came without the creator's word (a volunteer lane switches when its proof
+    /// goes out): the transport resends at once but keeps its timeout clock, or a guest whose
+    /// creator is gone would never time out while a volunteer answers (`take_unproven`).
+    unproven: bool,
     seat_wire: Box<[u8; SEAT_WIRE]>,
     /// §12: the member lane a held seat resumes through now (beside the volunteer lane), and how
     /// many member lanes this stall started.
@@ -132,7 +136,7 @@ impl GuestTunnel {
     fn new_parts(peer: SocketAddrV4) -> Box<Self> {
         Box::new(Self {
             endpoint: None, plain: false, carrier: peer, peer, wire: Box::new([0; ADMISSION_WIRE_MAX]), joined: false, counts: Default::default(), logged: Default::default(), window: Arc::default(),
-            session: None, direct: None, switched: false, seat_wire: Box::new([0; SEAT_WIRE]), resume: None, lanes: 0, context: None,
+            session: None, direct: None, switched: false, unproven: false, seat_wire: Box::new([0; SEAT_WIRE]), resume: None, lanes: 0, context: None,
             worker: None, volunteering: false, direct_tried: false,
         })
     }
@@ -257,6 +261,7 @@ impl GuestTunnel {
                 // A direct seat that proved its creator's tuple anew rides it sealed from now on, and
                 // any lane still asked for it ends (the first switch ends the others).
                 (self.direct, self.endpoint, self.switched, self.plain, self.resume) = (Some(from), None, true, false, None);
+                self.unproven = false; // the creator's own sealed datagram from the proven tuple
                 self.end_volunteer();
                 TunnelRead::Deliver(n)
             }
@@ -296,6 +301,8 @@ impl GuestTunnel {
         // may take the member lane's proof first: that lane stays under way, and its grant moves
         // the seat again (`detect` ends it). A member's grant is the creator's word: it ends both.
         if let Some(member) = member { (self.carrier, self.resume) = (member, None); }
+        // Only a member's grant is the creator's word; a volunteer's switch is not proven yet.
+        self.unproven = member.is_none();
         (self.direct, self.switched, self.plain) = (None, true, false);
         self.end_volunteer();
     }
@@ -425,6 +432,11 @@ impl GuestTunnel {
     /// The room connection's path changed since the last call: the transport resends at once
     /// (FFI-CHANGES-paths row 8).
     pub(crate) fn take_switched(&mut self) -> bool { std::mem::take(&mut self.switched) }
+
+    /// Whether the switch just taken came without the creator's word (a volunteer lane's proof
+    /// going out): the transport then resends at once and keeps its timeout clock. A member's
+    /// grant and a proven direct tuple are the creator's word: they restart it.
+    pub(crate) fn take_unproven(&mut self) -> bool { std::mem::take(&mut self.unproven) }
 
     /// 0.3.2 outside admission (Ruling 1273 A, Ruling 1289 C3): once per full pass after the
     /// Join, the existing refresh opportunity. The core seals a renewal of the route's 60 s
@@ -682,6 +694,7 @@ mod tests {
         assert_eq!(guest.receive(now + 1, from, &packet, &mut enet, &mut |_, _| panic!("no answer to room traffic")), TunnelRead::Deliver(9));
         assert_eq!(&enet[..9], b"room copy");
         assert_eq!((guest.direct(), guest.take_switched(), guest.take_switched()), (Some(creator), true, false), "moved once; the transport resends once");
+        assert!(!guest.take_unproven(), "the creator's own datagram on the proven tuple: its word");
 
         // The seat's room traffic on the direct path, opened for the same seat's ENet address.
         for n in 0..3u8 {
@@ -909,6 +922,7 @@ mod tests {
         // The volunteer lane's proof went out: the seat's end is on that lane.
         guest.switched_to(None, ResumeStep::Switched(None));
         assert!(guest.take_switched(), "the transport resends at once");
+        assert!(guest.take_unproven(), "without the creator's word: the transport's timeout clock keeps running");
         assert_eq!(guest.resuming(), Some(member), "the member lane's grant may still come");
         // The resend restarts the transport's clock: not due again yet, and nothing acknowledged.
         assert!(!guest.detect(Some(now + 510), now + 520));

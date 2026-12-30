@@ -69,9 +69,17 @@ impl<S: Socket> Peer<S> {
     /// SSC patch: send every reliable command still waiting for its acknowledgement again at
     /// the next service, with a fresh timeout and without counting a loss. For a path that was
     /// silent and has just come back: the doubled retransmission timeout would otherwise hold
-    /// the first copy back for seconds.
+    /// the first copy back for seconds. The timeout clock keeps running (see
+    /// [`Self::resend_now_restarting_clock`]): a resend is no word from the peer.
     pub fn resend_now(&mut self) {
-        unsafe { crate::enet_peer_resend_now(self.0) }
+        unsafe { crate::enet_peer_resend_now(self.0, false) }
+    }
+
+    /// SSC patch: as [`Self::resend_now`], and the peer's timeout clock starts afresh. Only when
+    /// the peer itself has just shown that the path works (its grant, its datagram on a proven
+    /// tuple). Called on a hope instead, and often, it would keep a dead peer from timing out.
+    pub fn resend_now_restarting_clock(&mut self) {
+        unsafe { crate::enet_peer_resend_now(self.0, true) }
     }
 
     /// SSC patch (FFI-CHANGES-paths R3): how long the oldest reliable command that ran out its

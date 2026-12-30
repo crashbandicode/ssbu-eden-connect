@@ -1787,8 +1787,11 @@ unsafe fn enet_protocol_check_timeouts<S: Socket>(
             } else {
                 ((*host).service_time).wrapping_sub((*peer).earliest_timeout)
             }) >= (*peer).timeout_maximum
-                || (1_i32 << ((*outgoing_command).send_attempts as i32 - 1_i32)) as u32
-                    >= (*peer).timeout_limit
+                // SSC patch: a command resent often (`enet_peer_resend_now`) can pass 32 attempts;
+                // a shift that wide is past every limit, not an overflow.
+                || 1_u32
+                    .checked_shl(u32::from((*outgoing_command).send_attempts).wrapping_sub(1))
+                    .is_none_or(|tries| tries >= (*peer).timeout_limit)
                     && (if ((*host).service_time).wrapping_sub((*peer).earliest_timeout)
                         >= 86400000_i32 as u32
                     {
