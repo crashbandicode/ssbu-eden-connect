@@ -128,6 +128,9 @@ struct Queues {
     /// path from another tuple). A moved direct seat is sent through `seal_carried` like a
     /// carried one.
     direct: Vec<(u64, SocketAddrV4, bool)>,
+    /// §12 (co6): the direct seats that resumed onto a volunteer's lane; the creator keeps that
+    /// lane's lease for them, as for an outside seat (`outside`).
+    direct_outside: Vec<u64>,
     /// The tuples a seat's datagram has opened from (seat and tuple; the newest `SEEN` of them): a
     /// lane's or the seat's own path's. Such a tuple is the seat's, not a stranger's: it keeps the
     /// full queue, so a stranger's flood of the right shape cannot starve it (`from_a_seat`).
@@ -230,6 +233,7 @@ impl Carried {
 
     /// A direct seat left: nothing queued for it stays.
     fn remove_direct(queues: &mut Queues, seat: u64) {
+        queues.direct_outside.retain(|held| *held != seat);
         let Some(at) = queues.direct.iter().position(|(held, ..)| *held == seat) else { return };
         let (_, gone, _) = queues.direct.swap_remove(at);
         queues.to_enet.retain(|(at, _)| *at != gone);
@@ -364,13 +368,14 @@ impl Carried {
         let (mut opened, mut sealed) = (0, 0);
         let mut scratch = vec![0u8; ADMISSION_WIRE_MAX];
         let mut plain = [0u8; ADMISSION_DATAGRAM_MAX];
-        let outside = queues.outside.iter().any(Option::is_some);
+        let outside = queues.outside.iter().any(Option::is_some) || !queues.direct_outside.is_empty();
         while let Some((from, datagram)) = queues.inbound.pop_front() {
             // A member's route first; then the outside route's data (an outside seat, or §12 any
             // seat resumed through a volunteer's lane) and its lease acknowledgement (typed
             // control, never ENet's).
-            let got = room.open_carried(from, now, &datagram, &mut scratch, &mut plain)
-                .or_else(|| room.open_outside(from, now, &datagram, &mut scratch, &mut plain));
+            let carried = room.open_carried(from, now, &datagram, &mut scratch, &mut plain);
+            let via_outside = carried.is_none();
+            let got = carried.or_else(|| room.open_outside(from, now, &datagram, &mut scratch, &mut plain));
             let Some((seat, n)) = got else {
                 if outside && room.open_outside_renewal(from, now, &datagram) { queues.counts.renewal_acks += 1; } else { queues.counts.unopened += 1; }
                 continue;
@@ -378,12 +383,25 @@ impl Carried {
             let at = match queues.seats.iter().position(|held| *held == Some(seat.get())) {
                 Some(slot) => {
                     // The outside seat's volunteer tuple, from the first datagram that opened for it.
-                    if let Some(tuple @ None) = &mut queues.outside[slot] { *tuple = Some(from); }
+                    // §12 (co6): a seat that resumed onto a volunteer's lane becomes an outside seat
+                    // (its lease kept), and one back on a member's tunnel or its own path is not.
+                    if via_outside {
+                        match &mut queues.outside[slot] {
+                            Some(tuple @ None) => *tuple = Some(from),
+                            Some(Some(_)) => {}
+                            none => *none = Some(Some(from)),
+                        }
+                    } else {
+                        queues.outside[slot] = None;
+                    }
                     local_address(slot)
                 }
                 // §12 (R2): a direct seat's datagram through the core: its path moved, and ENet
                 // hears it at the address it knows the seat by.
                 None => {
+                    // §12 (co6): a direct seat on a volunteer's lane keeps that lane's lease too.
+                    queues.direct_outside.retain(|held| *held != seat.get());
+                    if via_outside { queues.direct_outside.push(seat.get()); }
                     let address = queues.direct.iter_mut().find(|(held, ..)| *held == seat.get()).map(|(_, address, moved)| {
                         *moved = true;
                         *address
@@ -433,6 +451,11 @@ impl Carried {
             let Some(seat) = queues.seats[slot].and_then(SeatId::from_raw) else { continue };
             let Some((volunteer, n)) = room.seal_outside_renewal(seat, now, true, &mut wire) else { continue };
             if write(volunteer, &wire[..n]) { queues.counts.renewals += 1; queues.windows[slot].sent(n, now); } else { queues.counts.renewal_unsent += 1; }
+        }
+        for seat in queues.direct_outside.clone() {
+            let Some(seat) = SeatId::from_raw(seat) else { continue };
+            let Some((volunteer, n)) = room.seal_outside_renewal(seat, now, true, &mut wire) else { continue };
+            if write(volunteer, &wire[..n]) { queues.counts.renewals += 1; } else { queues.counts.renewal_unsent += 1; }
         }
         (opened, sealed)
     }
