@@ -180,6 +180,10 @@ pub fn must_pause(visible: bool, paused: bool, returned: &mut Option<u64>, now: 
     }
 }
 
+/// Whether a paused host's socket still hands `datagram` to the core's ingress (today's rule:
+/// nothing passes while admission is paused).
+pub fn reaches_core_while_paused(_datagram: &[u8]) -> bool { false }
+
 /// Whether a host may start key work and show its code: a code screen is up and a seat is
 /// free (committed seats only). The admission pause does not follow this: it follows the
 /// screen alone (`must_pause`), because a paused host reads no discovery datagram and could
@@ -204,6 +208,20 @@ pub fn retry_after_key_error(now: u64) -> u64 { now.saturating_add(RESUME_RETRY_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Core b949ac1 (core-032-slots): a paused creator (a match is on) still serves its volunteer
+    /// lanes: the spare's keepalive and a seat's switch to its spare through the volunteer's ticket
+    /// control, both volunteer datagrams (EDVT). Those reach the core's ingress while paused; KRPC
+    /// and everything else stay out, as before.
+    #[test]
+    fn a_paused_creator_still_hands_volunteer_datagrams_to_the_core() {
+        let mut edvt = [0u8; 64];
+        edvt[..6].copy_from_slice(&[b'E', b'D', b'V', b'T', 1, 28]);
+        assert!(reaches_core_while_paused(&edvt), "a volunteer datagram");
+        assert!(!reaches_core_while_paused(b"d1:ad2:id20:abcdefghijklmnopqrste1:q4:ping1:t2:aa1:y1:qe"), "no DHT while paused");
+        assert!(!reaches_core_while_paused(b"EDRA\x01\x01 hello"), "no admission while paused");
+        assert!(!reaches_core_while_paused(b"EDV"), "a header, not a prefix of one");
+    }
 
     /// A scene clock with the figures the permit has always had (19.2 MHz ticks).
     enum Ticks {}
