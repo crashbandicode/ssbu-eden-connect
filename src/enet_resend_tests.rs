@@ -165,3 +165,27 @@ fn the_seat_hold_keeps_a_guest_silent_for_8_s_and_frees_one_silent_past_the_hold
     assert!(!silence_drops(hold, 8_000), "8 s of silence: the seat is kept");
     assert!(silence_drops(hold, 31_000), "past the hold: the place is free");
 }
+/// Security read of the path rows: a volunteer lane switches the seat when its proof goes OUT, with
+/// no word from the creator, and every switch resends (`resend_now`). The resend restarted the
+/// transport's timeout clock, so a guest whose creator is gone, with one volunteer still answering
+/// its cookie, switched every second or two and never timed out. A resend makes the copies go out
+/// at once; it is no evidence that the peer lives, so the peer still ends at its hold.
+#[test]
+fn a_resend_every_two_seconds_never_keeps_a_dead_peer_alive() {
+    let mut pair = connected();
+    let (min, max) = crate::model::SEAT_HOLD_MS;
+    for peer in pair.a.peers_mut() { peer.set_timeout(0, min, max); }
+    // Nothing A sends arrives any more (its creator is gone); A has reliable data out.
+    pair.cut.set(true);
+    pair.a.peers_mut().next().unwrap().send(0, &Packet::reliable(&b"into the void"[..])).unwrap();
+    let mut dropped = false;
+    for tick in 0..(u64::from(max) + 10_000) / 50 {
+        pair.clock.set(pair.clock.get() + 50);
+        while let Some(event) = pair.a.service().unwrap() { dropped |= matches!(event, Event::Disconnect { .. }); }
+        // A switch onto a lane that never answers, every 2 s.
+        if tick % 40 == 39 && !dropped {
+            if let Some(peer) = pair.a.peers_mut().next() { peer.resend_now(); }
+        }
+    }
+    assert!(dropped || !pair.a.peers_mut().next().is_some_and(|peer| peer.connected()), "a dead peer ends at its hold, however often the seat resends");
+}
