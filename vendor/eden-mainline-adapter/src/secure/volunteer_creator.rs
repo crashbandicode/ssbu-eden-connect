@@ -456,8 +456,8 @@ impl VolunteerCreator {
         host: &mut Host,
         ticket: &mut Ticket,
         flight: &Flight,
-        take: impl FnOnce(&mut Host, SeatId) -> Option<MovedEndpoint>,
-        (now, entropy): (u64, &mut impl Entropy),
+        _take: impl FnOnce(&mut Host, SeatId) -> Option<MovedEndpoint>,
+        (now, _entropy): (u64, &mut impl Entropy),
         mut submit: impl FnMut(&[u8]) -> bool,
     ) -> bool {
         if !ticket.live(now) || flight.nomination != ticket.serial() || flight.route == [0; 16] {
@@ -469,106 +469,17 @@ impl VolunteerCreator {
             ticket: ticket.serial(),
             route: flight.route,
         };
-        if let Some(visit) = &self.visit {
-            // A copy of the proof whose grant went out already: the grant again, nothing else.
-            return visit.id == id
-                && visit.completed.as_ref().is_some_and(|done| {
-                    done.tunnel.as_ref().is_some_and(|tunnel| tunnel.verified)
-                        && Self::send_grant(done, id, ticket, now, &mut submit)
-                });
-        }
-        // Ruling b': a resume is scoped by the registration's resume id (the one the seat named), published or kept.
-        let resume_id = ticket.resume_id();
-        let proof = flight.inner();
-        let Some((_, counter, _)) = super::seat_path::parse_resume(proof) else {
+        // Ruling 1408: no seat moves onto a lane that does not carry it already (no handover to another volunteer in
+        // 0.3.2); a lane without a visit takes no resume at all.
+        let Some(visit) = &self.visit else {
             return false;
         };
-        let Some(seat) = host.open_resume(proof, (id.ticket, id.route), now) else {
-            return false;
-        };
-        let Some(scope) = Scope::for_volunteer(host.room_id(), id.term, id.ticket, id.route, join_group(id.route), resume_id)
-        else {
-            return false;
-        };
-        let Some((guest_key, inner)) = host.seat_keys(seat).and_then(|keys| {
-            let root = super::seat_path::resume_hop_root(keys, &id.route, counter)?;
-            Some((scope.guest_hop_key(&root), super::seat_path::seat_inner_root(keys)?))
-        }) else {
-            return false;
-        };
-        let mut creator_key = Zeroizing::new([0; 32]);
-        if entropy.fill(&mut creator_key[..]).is_err() {
-            return false;
-        }
-        let until = now.saturating_add(CONFIRM_MS);
-        let owner = Arc::new(());
-        let (mut endpoint, member) = match take(host, seat) {
-            Some(mut moved) => {
-                if !moved.endpoint.rebind(scope, &creator_key, id.endpoint, (now, until), Arc::downgrade(&owner)) {
-                    return false;
-                }
-                (moved.endpoint, moved.member)
-            }
-            None => {
-                let Some(member) = host.seat_member(seat) else {
-                    return false;
-                };
-                let Some(endpoint) = Endpoint::new(
-                    scope,
-                    EndpointRole::Creator,
-                    id.endpoint,
-                    (&creator_key, &inner),
-                    (now, until),
-                    Arc::downgrade(&owner),
-                ) else {
-                    return false;
-                };
-                (endpoint, member)
-            }
-        };
-        // The seat rides this lane from now on: no carrier member, no hold, its silence clock starts afresh.
-        if !host.seat_resumed_outside(seat, id, now) {
-            return false;
-        }
-        let attached = endpoint.attached(now);
-        let done = Completion {
-            response: [0; super::wire::PACKET_LEN],
-            decision: [0; WRAPPED_BYTES],
-            grant: Some(RouteGrant {
-                attach: id.route,
-                guest_key,
-                creator_key,
-            }),
-            tunnel: Some(Tunnel {
-                attachment: OutsideAttachment {
-                    seat,
-                    visit: id,
-                    observed: None,
-                    until_ms: until,
-                },
-                member,
-                endpoint,
-                _owner: owner,
-                // The seat is the room's already: nothing to report, verify or commit again.
-                reported: true,
-                verified: true,
-                attached,
-            }),
-        };
-        let _ = ticket.keep_route_until(now, Some(until));
-        let sent = Self::send_grant(&done, id, ticket, now, &mut submit);
-        self.visit = Some(Box::new(Visit {
-            id,
-            invite: InviteStamp {
-                readiness: resume_id,
-                epoch: 0,
-                serial: 0,
-            },
-            last: now,
-            until,
-            completed: Some(done),
-        }));
-        sent
+        // A copy of the proof whose grant went out already: the grant again, nothing else.
+        visit.id == id
+            && visit.completed.as_ref().is_some_and(|done| {
+                done.tunnel.as_ref().is_some_and(|tunnel| tunnel.verified)
+                    && Self::send_grant(done, id, ticket, now, &mut submit)
+            })
     }
 
     fn send_grant(

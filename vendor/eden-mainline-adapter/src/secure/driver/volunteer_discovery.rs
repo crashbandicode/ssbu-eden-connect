@@ -19,7 +19,7 @@ use crate::{Rendezvous, RendezvousEvent};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Target {
     pub id: [u8; 20],
-    generation: u64,
+    pub generation: u64,
 }
 
 impl Target {

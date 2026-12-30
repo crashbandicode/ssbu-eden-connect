@@ -457,8 +457,6 @@ pub struct SecureRendezvous {
     knocks: knock::Knocks,
     outside_guest: Option<Box<volunteer::OutsideJoin>>,
     outside_creator: Option<Box<volunteer::OutsideCreator>>,
-    /// DESIGN-paths §4a: a held seat's resume through a volunteer (the seat's side).
-    seat_resume: Option<Box<volunteer_resume::SeatResume>>,
     volunteering: Option<Box<volunteer_worker::Volunteering>>,
     volunteer_only: bool,
     volunteer_refresh: bool,
@@ -505,6 +503,8 @@ impl SecureRendezvous {
             dht, (Side::Guest, None), None, None, utc_seconds, WorkerClock::new(now_ms), entropy,
         )?;
         worker.volunteer_only = true;
+        // Rig R1407b: its only traffic may be its directory entry (outside work); those replies tell it its address.
+        worker.dht.0.set_outside_votes(true);
         Ok(worker)
     }
 
@@ -875,7 +875,6 @@ impl SecureRendezvous {
             knocks: knock::Knocks::default(),
             outside_guest: None,
             outside_creator: None,
-            seat_resume: None,
             volunteering: None,
             volunteer_only: false,
             volunteer_refresh: false,
@@ -2000,7 +1999,7 @@ impl SecureRendezvous {
         self.monotonic = now;
         if self.volunteer_only && self.volunteering.is_none() { return Ok(()); }
         // Ruling 1407: a volunteer keeps looking where players announce for it, on every pass.
-        let own = self.observed.filter(|_| !self.symmetric);
+        let own = self.observed;
         if let Some(worker) = self.volunteering.as_mut() {
             worker.knock_tick(&mut self.dht, now, own);
         }

@@ -248,3 +248,64 @@ fn a_symmetric_newcomer_asks_its_restricted_volunteer_again_and_joins() {
         wire.restricted_drops.get(&free), room.views,
     );
 }
+
+/// Rig R1407b (run 3): the player's table is full and ordinary lookups take the places of its running directory
+/// lookups. A lookup that lost its place starts again once one is free (the members' lookups give theirs at the
+/// volunteer stage), and the player still finds its volunteer.
+#[test]
+fn a_directory_lookup_that_loses_its_place_starts_again() {
+    let _restore = RestoreClock;
+    let (mut room, free, start) = open_room();
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        for seat in [V1, V2, V3].into_iter().filter(|&seat| seat != free) {
+            wire.pair_blocked.insert((GUEST, seat));
+        }
+    }
+    advance(&room.fabric, room.began, start);
+    let mut guest_rng = rng(81);
+    let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
+    let (mut filled, mut seen_at) = (None, None);
+    let joined = (start..start + JOIN_WINDOW_MS + VOLUNTEER_STAGE_MS).step_by(STEP as usize).find_map(|now| {
+        room.tick(now);
+        turn(&mut guest, now, &mut guest_rng);
+        if guest.progress().peer_record_seen {
+            seen_at.get_or_insert(now);
+        }
+        // A few passes after the record was seen, when its directory lookups run.
+        if filled.is_none() && seen_at.is_some_and(|at| now >= at + 3 * STEP) {
+            // Fill every place: each ordinary lookup past the last free place takes an outside lookup's place.
+            let generation = guest.generation;
+            filled = Some((now, (0..64u8).take_while(|i| guest.dht.lookup([0xA0 ^ i; 20], generation)).count()));
+        }
+        // Two seconds later the ordinary lookups that took the places are gone again.
+        if let Some((at, count)) = filled.filter(|(at, _)| now == at + 2_000) {
+            let _ = at;
+            for i in 0..count as u8 {
+                guest.dht.0.stop_target([0xA0 ^ i; 20].into(), guest.generation);
+            }
+        }
+        guest.take_handoff().map(|_| now - start)
+    });
+    assert!(
+        joined.is_some(),
+        "the player never found its volunteer after its directory lookups lost their places (filled {filled:?}); {}",
+        guest.outside_view(),
+    );
+}
+
+/// Rig R1407b, the creator's side: ordinary lookups fill the creator's table and take the place of its wanted(room)
+/// lookup; once they are gone, that lookup starts again and the player's own volunteer is still registered.
+#[test]
+fn the_creators_wanted_lookup_that_loses_its_place_starts_again() {
+    let _restore = RestoreClock;
+    let (mut room, free, start) = open_room();
+    let generation = room.host.generation;
+    let fillers = (0..64u8).take_while(|i| room.host.dht.lookup([0xC0 ^ i; 20], generation)).count();
+    room.tick(start);
+    for i in 0..fillers as u8 {
+        room.host.dht.0.stop_target([0xC0 ^ i; 20].into(), generation);
+    }
+    let took = join_through(&mut room, GUEST, free, start + STEP, 81);
+    assert!(took.is_some(), "the creator never found the player's volunteer after its lookup lost its place (filled {fillers})");
+}

@@ -150,9 +150,6 @@ impl SecureRendezvous {
         if self.admission_visit.as_mut().is_some_and(|visit| visit.knocked(&mut self.dht, now, source)) {
             return true;
         }
-        if self.seat_resume.as_mut().is_some_and(|resume| resume.knocked(source)) {
-            return true;
-        }
         self.outside_guest.as_mut().is_some_and(|outside| outside.knocked(&mut self.dht, now, source))
     }
 
@@ -174,11 +171,12 @@ impl SecureRendezvous {
     }
 }
 
-/// Ruling 1407: a volunteer's endpoint as a knock scope (IPv4 and port, zero padded).
+/// Ruling 1407: a volunteer's public IPv4 address as a knock scope (zero padded). The address only: a volunteer whose
+/// router maps each destination to another port (rig R1407b, V1) still knows it, and a knock opens a home router for
+/// the address anyway; volunteers sharing one address share the key and each knocks.
 pub(super) fn endpoint_scope(endpoint: SocketAddrV4) -> [u8; 20] {
     let mut scope = [0; 20];
     scope[..4].copy_from_slice(&endpoint.ip().octets());
-    scope[4..6].copy_from_slice(&endpoint.port().to_be_bytes());
     scope
 }
 

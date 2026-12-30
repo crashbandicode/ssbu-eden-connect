@@ -6,6 +6,28 @@ use std::time::{Duration, Instant};
 
 pub const MAX_CONTACTS: usize = 64;
 const MAX_TARGETS: usize = 16;
+
+/// Ruling 1407 (operator, 12-30): one scheduler for the sixteen places. A target that finds no place waits and gets
+/// the next free one; a higher class takes a lower one's place, which then waits. Highest first.
+pub(crate) const CLASS_ROOM: u8 = 3;
+pub(crate) const CLASS_ADMISSION: u8 = 1;
+pub(crate) const CLASS_BACKGROUND: u8 = 0;
+/// Every fourth place that becomes free goes to the longest waiting target of any class (no starvation).
+const FAIR_EVERY: u32 = 4;
+
+/// A wanted target without a place.
+#[derive(Clone, Copy)]
+struct Wanted {
+    id: Id,
+    generation: u64,
+    publish: Option<Option<u16>>,
+    lan_word: bool,
+    outside: bool,
+    class: u8,
+    sustain: bool,
+    /// Places filled by others while this one waited.
+    skipped: u32,
+}
 const MAX_CANDIDATES: usize = 64;
 const MAX_EVENTS: usize = 64;
 pub(crate) const MAX_RAW_EVENTS: usize = 8;
@@ -100,6 +122,10 @@ struct Target {
     traversed: bool,
     publish: Option<Publication>,
     candidates: Vec<Candidate>,
+    /// Ruling 1407: its class in the shared scheduler (`CLASS_*`).
+    class: u8,
+    /// Placed by its fair turn: no higher class takes its place before its first traversal has finished.
+    fair: bool,
 }
 
 struct Publication {
@@ -207,6 +233,8 @@ pub struct Room {
     pub events: VecDeque<Event>,
     /// Ruling 1405: knock announces (id, generation) whose first replica skips the early-credit wait.
     beside: Vec<(Id, u64)>,
+    /// Ruling 1407 (operator, 12-30): wanted targets without a place, oldest first; and the places filled so far.
+    waiting: Vec<Wanted>,
     pub deferred: u32,
     created: Instant,
     last_credit: Instant,
@@ -244,7 +272,7 @@ impl Room {
     fn from_rpc(rpc: EdenRpc, lan: bool) -> Self {
         let created = mainline::eden_now();
         Self {
-            rpc, targets: Vec::new(), main: None, pending: HashMap::new(), events: VecDeque::new(), beside: Vec::new(),
+            rpc, targets: Vec::new(), main: None, pending: HashMap::new(), events: VecDeque::new(), beside: Vec::new(), waiting: Vec::new(),
             preview: None, preview_reserve: Duration::ZERO,
             deferred: 0, created, last_credit: created,
             fast_pending: HashMap::new(),
@@ -345,28 +373,136 @@ impl Room {
     }
 
     pub fn start(&mut self, id: Id, generation: u64, publish: Option<Option<u16>>) -> bool {
-        self.register(id, generation, publish, true, false)
+        self.register(id, generation, publish, true, false, CLASS_ROOM)
     }
 
     /// Start an optional public directory or readiness traversal, keyed by
     /// its exact scope. Ordinary room targets always own an overlapping ID.
     pub fn start_outside(&mut self, id: Id, generation: u64, publish: bool) -> bool {
+        self.start_outside_class(id, generation, publish, CLASS_ADMISSION)
+    }
+
+    /// Ruling 1407: an optional traversal of `class`. Without a free place it takes a lower class's place or waits for
+    /// the next free one (it is wanted until stopped); true unless the waiting list is full.
+    pub(crate) fn start_outside_class(&mut self, id: Id, generation: u64, publish: bool, class: u8) -> bool {
         if let Some(target) = self.targets.iter().find(|target| target.id == id) {
             return target.outside && target.generation == generation
                 && target.publish.is_some() == publish;
         }
-        if self.targets.len() == MAX_TARGETS {
-            return false;
+        if self.waiting.iter().any(|wanted| wanted.id == id && wanted.generation == generation) {
+            return true;
         }
-        self.targets.push(Target::new(id, generation, publish.then_some(None), false, true));
-        self.rpc.set_outside(id, true);
+        let wanted = Wanted {
+            id, generation, publish: publish.then_some(None), lan_word: false, outside: true, class, sustain: false, skipped: 0,
+        };
+        // Others wait already: take a turn among them (the next tick fills by class and age).
+        if !self.waiting.is_empty() || self.targets.len() == MAX_TARGETS && !self.make_place(class) {
+            return self.wait(wanted);
+        }
+        self.place(wanted);
         true
     }
 
+    /// Ruling 1407: give a place to `class` by sending the oldest target of the lowest class below it to the waiting
+    /// list. False when every target is of `class` or higher.
+    fn make_place(&mut self, class: u8) -> bool {
+        let rpc = &self.rpc;
+        let open = |target: &&Target| Self::gives_place(rpc, target, class);
+        let Some(lowest) = self.targets.iter().filter(open).map(|target| target.class).min() else {
+            return false;
+        };
+        let target = self.targets.iter().filter(open).find(|target| target.class == lowest).expect("a target of that class");
+        let wanted = Wanted {
+            id: target.id, generation: target.generation,
+            publish: target.publish.as_ref().map(|publication| publication.port),
+            lan_word: target.lan_word, outside: target.outside, class: target.class, sustain: target.sustain_lookup,
+            skipped: 0,
+        };
+        self.stop_target(wanted.id, wanted.generation);
+        self.wait(wanted)
+    }
+
+    /// A target that gives its place to class: of a lower class, and not inside a fair turn's first traversal.
+    fn gives_place(rpc: &EdenRpc, target: &Target, class: u8) -> bool {
+        target.class < class && (!target.fair || target.traversed && !rpc.has_traversal(target.id))
+    }
+
+    fn wait(&mut self, wanted: Wanted) -> bool {
+        self.waiting.retain(|held| held.id != wanted.id);
+        if self.waiting.len() == MAX_TARGETS {
+            return false;
+        }
+        self.waiting.push(wanted);
+        true
+    }
+
+    fn place(&mut self, wanted: Wanted) {
+        if wanted.outside {
+            let mut target = Target::new(wanted.id, wanted.generation, wanted.publish, false, true);
+            target.class = wanted.class;
+            self.targets.push(target);
+            self.rpc.set_outside(wanted.id, true);
+        } else if self.register(wanted.id, wanted.generation, wanted.publish, false, wanted.lan_word, wanted.class)
+            && wanted.sustain
+        {
+            self.sustain_lookup(wanted.id, wanted.generation);
+        }
+    }
+
+    /// Ruling 1407: fill the free places from the waiting list, by class and oldest first; every fourth place goes to
+    /// the longest waiting target of any class, so no class waits for ever.
+    fn fill_places(&mut self) {
+        while !self.waiting.is_empty() {
+            // One that saw FAIR_EVERY - 1 places go to others goes first, whatever its class.
+            // Only those that can have a place now: any of them while one is free, otherwise one that a lower class
+            // gives its place to. One that cannot (its fair turn included) waits on and stands in nobody's way.
+            let free = self.targets.len() < MAX_TARGETS;
+            let (rpc, targets) = (&self.rpc, &self.targets);
+            let placeable = |wanted: &Wanted| free || targets.iter().any(|target| Self::gives_place(rpc, target, wanted.class));
+            let fair = self.waiting.iter().position(|wanted| wanted.skipped + 1 >= FAIR_EVERY && placeable(wanted));
+            let Some(index) = fair.or_else(|| {
+                let best = self.waiting.iter().filter(|wanted| placeable(wanted)).map(|wanted| wanted.class).max()?;
+                self.waiting.iter().position(|wanted| wanted.class == best && placeable(wanted))
+            }) else {
+                break;
+            };
+            let wanted = self.waiting.remove(index);
+            if !free && !self.make_place(wanted.class) {
+                self.waiting.insert(index, wanted);
+                break;
+            }
+            for other in &mut self.waiting {
+                other.skipped = other.skipped.saturating_add(1);
+            }
+            let fair = wanted.skipped + 1 >= FAIR_EVERY;
+            let (id, generation) = (wanted.id, wanted.generation);
+            self.place(wanted);
+            if let Some(target) = self.targets.iter_mut().find(|target| target.id == id && target.generation == generation) {
+                target.fair = fair;
+            }
+        }
+    }
+
+    /// Ruling 1407: the LAN words' tries are over (a player in its volunteer stage): they become background.
+    pub(crate) fn demote_lan_words(&mut self) {
+        for target in self.targets.iter_mut().filter(|target| target.lan_word) {
+            target.class = CLASS_BACKGROUND;
+        }
+        for wanted in self.waiting.iter_mut().filter(|wanted| wanted.lan_word) {
+            wanted.class = CLASS_BACKGROUND;
+        }
+    }
+
+    /// Ruling 1407: a volunteer-only worker learns its address from its outside replies too.
+    pub(crate) fn set_outside_votes(&mut self, enabled: bool) {
+        self.rpc.set_outside_votes(enabled);
+    }
+
+    /// Placed or waiting for a place (Ruling 1407: a wanted target is never dropped for want of a place).
     pub fn outside_live(&self, id: Id, generation: u64) -> bool {
         self.targets.iter().any(|target| {
             target.outside && target.id == id && target.generation == generation
-        })
+        }) || self.waiting.iter().any(|wanted| wanted.outside && wanted.id == id && wanted.generation == generation)
     }
 
     pub fn stop_outside(&mut self, id: Id, generation: u64) {
@@ -376,22 +512,31 @@ impl Room {
     }
 
     pub(crate) fn stage_publication(&mut self, id: Id, generation: u64) -> bool {
-        self.register(id, generation, Some(None), false, false)
+        self.register(id, generation, Some(None), false, false, CLASS_ROOM)
     }
 
     /// Ruling 1405: a publication that shares the main's first round as a LAN word does (implied port).
     pub(crate) fn stage_beside_main(&mut self, id: Id, generation: u64) -> bool {
+        self.stage_beside_main_class(id, generation, CLASS_ADMISSION)
+    }
+
+    /// The same, of `class` in the room's scheduler.
+    pub(crate) fn stage_beside_main_class(&mut self, id: Id, generation: u64, class: u8) -> bool {
         let targets = &self.targets;
         self.beside.retain(|&(id, generation)| targets.iter().any(|t| t.id == id && t.generation == generation));
-        let staged = self.register(id, generation, Some(None), false, true);
+        let staged = self.register(id, generation, Some(None), false, true, class);
         if staged && !self.beside.contains(&(id, generation)) {
             self.beside.push((id, generation)); // bounded by the live targets
         }
         staged
     }
 
+    /// The current code's LAN words are admission work (players in the same home join through them); a previous or
+    /// next code's are background.
     pub(crate) fn register_lan_word(&mut self, id: Id, generation: u64, port: Option<u16>) -> bool {
-        self.register(id, generation, port.map(Some), false, true)
+        let current = self.main.is_none_or(|(_, main)| main == generation);
+        let class = if current { CLASS_ADMISSION } else { CLASS_BACKGROUND };
+        self.register(id, generation, port.map(Some), false, true, class)
     }
 
     // The host supplies the remaining interval from its display clock. Bank
@@ -440,6 +585,7 @@ impl Room {
     }
 
     pub(crate) fn stop_target(&mut self, id: Id, generation: u64) {
+        self.waiting.retain(|wanted| wanted.id != id || wanted.generation != generation);
         let Some(index) = self.targets.iter().position(|target| {
             target.id == id && target.generation == generation
         }) else { return; };
@@ -486,20 +632,23 @@ impl Room {
 
     fn register(
         &mut self, id: Id, generation: u64, publish: Option<Option<u16>>, foreground: bool,
-        lan_word: bool,
+        lan_word: bool, class: u8,
     ) -> bool {
-        // Optional work never prevents staging an invite or another ordinary
-        // target. Cancel an alias first so tokens and replies cannot migrate.
-        let existing = self.targets.iter().find(|target| target.id == id);
-        let optional = match existing {
-            Some(target) if target.outside => Some(target),
-            None if self.targets.len() == MAX_TARGETS => {
-                self.targets.iter().find(|target| target.outside)
-            }
-            _ => None,
-        }.map(|target| (target.id, target.generation));
-        if let Some((id, generation)) = optional {
-            self.stop_outside(id, generation);
+        // Cancel an outside alias first so tokens and replies cannot migrate.
+        if let Some((alias, alias_generation)) = self.targets.iter()
+            .find(|target| target.id == id && target.outside).map(|target| (target.id, target.generation))
+        {
+            self.stop_outside(alias, alias_generation);
+        }
+        self.waiting.retain(|wanted| wanted.id != id);
+        // Ruling 1407: on a full table a lower class gives its place and waits; a target of the room's own class that
+        // finds none fails as before, any other waits for the next free place.
+        if self.targets.iter().all(|target| target.id != id) && self.targets.len() == MAX_TARGETS
+            && !self.make_place(class)
+        {
+            return class != CLASS_ROOM && self.wait(Wanted {
+                id, generation, publish, lan_word, outside: false, class, sustain: false, skipped: 0,
+            });
         }
         if let Some(target) = self.targets.iter_mut().find(|t| t.id == id) {
             if target.generation != generation {
@@ -523,6 +672,7 @@ impl Room {
                 target.publish = target.publish.take().map(|state| Publication::new(state.port));
             }
             target.lan_word = lan_word;
+            target.class = class;
             if let Some(port) = publish {
                 if target.publish.as_ref().is_some_and(|state| state.port != port) {
                     target.candidates.clear();
@@ -551,7 +701,9 @@ impl Room {
             if self.targets.len() == MAX_TARGETS {
                 return false;
             }
-            self.targets.push(Target::new(id, generation, publish, lan_word, false));
+            let mut target = Target::new(id, generation, publish, lan_word, false);
+            target.class = class;
+            self.targets.push(target);
         }
         if foreground && publish == Some(None) {
             self.main = Some((id, generation));
@@ -664,6 +816,7 @@ impl Room {
     }
 
     pub fn cancel(&mut self, generation: u64) {
+        self.waiting.retain(|wanted| wanted.outside || wanted.generation != generation);
         if self.main.is_some_and(|(_, main_generation)| main_generation == generation) {
             self.main = None;
         }
@@ -757,6 +910,7 @@ impl Room {
     }
 
     pub fn tick(&mut self) {
+        self.fill_places();
         let raw_full = self.events.iter().filter(|entry| entry.kind == RAW).count() >= MAX_RAW_EVENTS;
         for _ in 0..RX_DATAGRAMS_PER_TICK {
             // Reserve room before reading: a consumed reply may not be repeated.
@@ -1546,6 +1700,8 @@ impl Target {
             sustain_lookup: false, lan_word, outside, has_value: false, usable_route: false,
             requested: true, traversed: false, publish: publish.map(Publication::new),
             candidates: Vec::new(),
+            class: if outside { CLASS_ADMISSION } else { CLASS_ROOM },
+            fair: false,
         }
     }
 
@@ -1770,10 +1926,82 @@ mod tests {
         for index in 1..=MAX_TARGETS {
             assert!(room.start(Id::from([index as u8; 20]), 1, None));
         }
-        assert!(!room.outside_live(outside, 1));
+        // Ruling 1407: it gave its place and waits for the next free one.
+        assert!(room.targets.iter().all(|target| target.id != outside));
+        assert!(room.outside_live(outside, 1));
         assert_eq!(room.targets.len(), MAX_TARGETS);
     }
 
+    /// Ruling 1407 (operator: "preventing starvation"): admission work keeps refilling a full table, and a background
+    /// target still gets a place within four freed places.
+    #[test]
+    fn a_background_target_gets_its_turn_while_admission_refills() {
+        let (mut room, _) = buffered_room();
+        for i in 0..MAX_TARGETS as u8 {
+            assert!(room.start_outside(Id::from([i + 1; 20]), 1, false));
+        }
+        let background = Id::from([0xEE; 20]);
+        assert!(room.register_lan_word(background, 1, None), "it waits");
+        room.demote_lan_words();
+        assert!(room.targets.iter().all(|target| target.id != background));
+        let placed = (0..FAIR_EVERY as u8).find(|&round| {
+            room.stop_target(Id::from([round + 1; 20]), 1);
+            assert!(room.start_outside(Id::from([0x80 + round; 20]), 1, false), "admission waits for its turn");
+            room.fill_places();
+            room.targets.iter().any(|target| target.id == background)
+        });
+        assert!(
+            placed.is_some(),
+            "the background target never got a place: waiting {:?}, classes {:?}",
+            room.waiting.iter().map(|wanted| (wanted.id.as_bytes()[0], wanted.class)).collect::<Vec<_>>(),
+            room.targets.iter().map(|target| target.class).collect::<Vec<_>>(),
+        );
+    }
+
+    /// A waiting target whose fair turn has come but which cannot take a place (the table is full and nothing of a
+    /// lower class holds one) must not stand in the way of a higher class behind it: a seat's recovery lookup still
+    /// takes an admission target's place at once.
+    #[test]
+    fn a_fair_turn_that_cannot_be_placed_does_not_block_recovery() {
+        let (mut room, _) = buffered_room();
+        for i in 0..MAX_TARGETS as u8 {
+            assert!(room.start_outside(Id::from([i + 1; 20]), 1, false));
+        }
+        let background = Id::from([0xEE; 20]);
+        assert!(room.register_lan_word(background, 1, None), "it waits");
+        room.demote_lan_words();
+        // Three places go to admission work that came later: the background target's fair turn is next.
+        for round in 0..FAIR_EVERY as u8 - 1 {
+            room.stop_target(Id::from([round + 1; 20]), 1);
+            assert!(room.start_outside(Id::from([0x80 + round; 20]), 1, false));
+            room.fill_places();
+        }
+        assert_eq!(room.targets.len(), MAX_TARGETS);
+        assert!(room.waiting.iter().any(|wanted| wanted.id == background && wanted.skipped + 1 >= FAIR_EVERY));
+        // A held seat's lookup arrives. Sixteen admission targets hold the places.
+        let recovery = Id::from([0xDD; 20]);
+        // A class above admission (recovery in the 0.3.3 hand-over; Ruling 1408 keeps none in 0.3.2).
+        assert!(room.start_outside_class(recovery, 1, false, CLASS_ADMISSION + 1));
+        room.fill_places();
+        assert!(
+            room.targets.iter().any(|target| target.id == recovery),
+            "the recovery lookup waits behind a background target that cannot be placed",
+        );
+        assert!(room.waiting.iter().any(|wanted| wanted.id == background), "which still waits for the next free place");
+    }
+    /// Ruling 1407: a lookup that loses its place to a higher class waits and comes back once a place is free.
+    #[test]
+    fn a_target_that_loses_its_place_comes_back() {
+        let (mut room, _) = buffered_room();
+        for i in 0..MAX_TARGETS as u8 {
+            assert!(room.start_outside(Id::from([i + 1; 20]), 1, false));
+        }
+        assert!(room.start(Id::from([0x40; 20]), 1, None), "the room's own lookup takes a place");
+        assert!(room.outside_live(Id::from([1; 20]), 1), "the one it pushed out is still wanted");
+        room.stop_target(Id::from([0x40; 20]), 1);
+        room.fill_places();
+        assert!(room.targets.iter().any(|target| target.id == Id::from([1; 20])), "and placed again");
+    }
     #[test]
     fn outside_reply_does_not_vote_and_late_reply_is_discarded() {
         let (mut room, queue) = buffered_room();
@@ -2566,7 +2794,7 @@ mod tests {
         room.fixture_ack(main, 1);
         for i in 2u8..=5 {
             let port = (i < 5).then_some(u16::from(i));
-            assert!(room.register(Id::from([i; 20]), u64::from(i), Some(port), false, false));
+            assert!(room.register(Id::from([i; 20]), u64::from(i), Some(port), false, false, CLASS_ROOM));
             let target = room.targets.last_mut().unwrap();
             target.publish.as_mut().unwrap().traversal_completed = true;
             for j in 1..=4 {

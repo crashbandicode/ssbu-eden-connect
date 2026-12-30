@@ -492,26 +492,8 @@ fn resume_step(room: &mut Room, seat: &mut Seat, end: Lane, member: &mut Option<
             }
             false
         }
-        Lane::Volunteer => {
-            // Ruling 1407: the creator looks for the seat's own pick while it holds the seat.
-            let _ = room.host.seat_held(seat.seat, now);
-            let (room_id, term) = (seat.control.grant().room, seat.control.grant().coordinator_generation);
-            let generation = room.host.roster_generation().unwrap();
-            let step = seat
-                .worker
-                .volunteer_resume(&mut seat.session, seat.endpoint.as_deref_mut(), seat.control.resume_lanes(), (room_id, term, generation), now, &mut seat.rng)
-                .unwrap();
-            if let ResumeStep::Switched(new) = step {
-                if let Some(new) = new {
-                    seat.endpoint = Some(new);
-                }
-                let mut probe = [0; ADMISSION_WIRE_MAX];
-                let (to, _) = seat.endpoint.as_mut().unwrap().seal(now, b"probe", &mut probe).unwrap();
-                seat.path = Path::Volunteer(if to == actor(VOLUNTEER2) { VOLUNTEER2 } else { VOLUNTEER });
-                return true;
-            }
-            false
-        }
+        // Ruling 1408: a seat never moves to another volunteer in 0.3.2 (its volunteer gone, it drops).
+        Lane::Volunteer => false,
     }
 }
 
@@ -521,7 +503,8 @@ fn every_start_to_every_end_in_a_full_room() {
     let _restore = RestoreClock;
     let mut report = Vec::new();
     for start in [Lane::Direct, Lane::Member, Lane::Volunteer] {
-        for end in [Lane::Direct, Lane::Member, Lane::Volunteer] {
+        // Ruling 1408: no end through another volunteer.
+        for end in [Lane::Direct, Lane::Member] {
             let (mut room, at) = open_room();
             let (mut seat, ready) = join(&mut room, start, at);
             let id = seat.seat;
@@ -532,7 +515,7 @@ fn every_start_to_every_end_in_a_full_room() {
             if start != Lane::Direct {
                 assert!(creator_to_seat(&mut room, &mut seat, last, b"room before"), "{start:?} → {end:?}: room before");
             }
-            // The loss: the old path delivers nothing more. A volunteer start loses V1, so the end is V2.
+            // The loss: the old path delivers nothing more. A volunteer start loses V1.
             let lost = last + STEP;
             if let Path::Volunteer(volunteer) = seat.path {
                 room.fabric.lock().unwrap().silent.insert(volunteer);
@@ -565,5 +548,108 @@ fn every_start_to_every_end_in_a_full_room() {
             report.push(format!("{start:?} → {end:?}: {} ms", now - last));
         }
     }
-    assert_eq!(report.len(), 9, "{report:?}");
+    assert_eq!(report.len(), 6, "{report:?}");
+}
+
+/// One renewal from `side` (the seat, or the creator for `seat`) through V1, its acks delivered to both ends.
+fn renew_through_v1(room: &mut Room, seat: &mut Seat, creator_side: bool, now: u64, opportunity: bool) {
+    let mut wire = [0; ADMISSION_WIRE_MAX];
+    let sealed = if creator_side {
+        room.host.seal_outside_renewal(seat.seat, now, opportunity, &mut wire)
+    } else {
+        seat.endpoint.as_mut().expect("the seat's lane end").seal_volunteer_renewal(now, opportunity, &mut wire)
+    };
+    let Some((to, len)) = sealed else { return };
+    assert_eq!(to, actor(VOLUNTEER));
+    let from = if creator_side { actor(HOST) } else { actor(GUEST) };
+    let (mut egress, mut acks) = ([0; ADMISSION_WIRE_MAX], Vec::new());
+    room.volunteers[0].volunteer_forward(&mut room.relay, now, (from, &wire[..len]), &mut egress, |target, bytes| {
+        acks.push((target, bytes.to_vec()));
+        true
+    });
+    for (target, ack) in acks {
+        if target == actor(HOST) {
+            room.host.open_outside_renewal(actor(VOLUNTEER), now, &ack);
+        } else if target == actor(GUEST) {
+            seat.endpoint.as_mut().unwrap().open_volunteer_renewal(now, actor(VOLUNTEER), &ack);
+        }
+    }
+}
+
+/// Coordinator check on 21c80dc (every SSC match runs with its creator paused): a seat carried by a volunteer
+/// keeps its lane for four lease periods while the creator is paused. Game data passes both ways through V1,
+/// both ends renew through it, and the seat stays live.
+#[test]
+fn a_volunteer_lane_carries_its_seat_over_four_leases_while_the_creator_is_paused() {
+    // admission_tunnel.rs LEASE_OPPORTUNITY_MS: one renewal per end per period.
+    const LEASE_PERIOD_MS: u64 = 28_000;
+    const PASS: u64 = 100;
+    let _restore = RestoreClock;
+    let (mut room, at) = open_room();
+    let (mut seat, ready) = join(&mut room, Lane::Volunteer, at);
+    let id = seat.seat;
+    room.tick(ready);
+    assert_eq!(seat_to_creator(&mut room, &mut seat, ready, b"before the pause"), Some(id));
+    assert!(room.host.pause_admission(ready).is_some(), "the creator pauses for the match");
+    let end = ready + 4 * LEASE_PERIOD_MS + 30_000;
+    for now in (ready + PASS..=end).step_by(PASS as usize) {
+        room.tick(now);
+        turn(&mut seat.worker, now, &mut seat.rng);
+        // The product's refresh opportunity, once a second; retries on every other pass.
+        let opportunity = (now - ready) % 1_000 == 0;
+        renew_through_v1(&mut room, &mut seat, false, now, opportunity);
+        renew_through_v1(&mut room, &mut seat, true, now, opportunity);
+        if (now - ready) % 1_000 == 0 {
+            let at = now - ready;
+            assert_eq!(seat_to_creator(&mut room, &mut seat, now, b"game up"), Some(id), "seat → creator {at} ms into the pause");
+            assert!(creator_to_seat(&mut room, &mut seat, now, b"game down"), "creator → seat {at} ms into the pause");
+            assert!(room.host.seat_live(id, now), "the seat is live {at} ms into the pause");
+        }
+    }
+    assert_eq!(room.host.occupancy(end).unwrap().members, 4, "the room is still full");
+}
+
+/// Ruling 1408 (0.3.2): a volunteer that drops = the player drops. The seat is held for its hold, then
+/// the creator frees it; the members keep their seats; a new join by code fills the room again.
+#[test]
+fn a_seat_whose_volunteer_is_gone_ends_after_its_hold_and_the_room_takes_a_new_join() {
+    use crate::secure::driver::session_paths::SEAT_HOLD_MS;
+    let _restore = RestoreClock;
+    let (mut room, at) = open_room();
+    let (mut seat, ready) = join(&mut room, Lane::Volunteer, at);
+    let id = seat.seat;
+    room.tick(ready);
+    assert_eq!(seat_to_creator(&mut room, &mut seat, ready, b"before the loss"), Some(id));
+    // V1 is gone: nothing reaches it and it sends nothing more.
+    let lost = ready + STEP;
+    room.fabric.lock().unwrap().silent.insert(VOLUNTEER);
+    room.volunteers.remove(0);
+    seat.session.transport_unacked(Some(lost));
+    let (mut held_from, mut ended) = (None, None);
+    for now in (lost..lost + 3 * SEAT_HOLD_MS).step_by(STEP as usize) {
+        room.tick(now);
+        turn(&mut seat.worker, now, &mut seat.rng);
+        assert!(room.host.seat_live(id, now), "held {} ms after the loss", now - lost);
+        // The creator sees the path silent and holds the seat; its game transport ends the seat only after
+        // that (a transport ends on silence), and the product asks on each pass from then on.
+        if held_from.is_none() && room.host.host.as_mut().unwrap().seat_held(id, now) {
+            held_from = Some(now);
+        }
+        if held_from.is_some() && room.host.seat_transport_ended(id, now) {
+            ended = Some(now);
+            break;
+        }
+    }
+    let held_from = held_from.expect("the creator holds the seat once its path is silent");
+    let now = ended.expect("the creator frees the seat after its hold");
+    assert!(now - held_from >= SEAT_HOLD_MS - STEP, "not before the hold: {} ms after it began", now - held_from);
+    assert!(!room.host.seat_live(id, now));
+    assert_eq!(room.host.occupancy(now).unwrap().members, 3, "the seat is free");
+    for carrier in &room.carriers {
+        assert!(room.host.seat_live(carrier.seat, now), "the members play on");
+    }
+    drop(seat);
+    // `join` asserts the room is full again (4 of 4) with the new seat.
+    let (fresh, seated) = join(&mut room, Lane::Direct, now + STEP);
+    assert!(room.host.seat_live(fresh.seat, seated));
 }

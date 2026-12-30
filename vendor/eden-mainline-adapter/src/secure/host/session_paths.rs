@@ -589,16 +589,6 @@ impl super::Host {
         !carrier_left && self.seat_paths.iter().any(|path| path.seat == seat && path.last_heard.is_none())
     }
 
-    /// Ruling 1407: the want id of the seat whose member id a volunteer lane carries (for that seat's spare).
-    pub(in crate::secure) fn member_want(&self, member: [u8; 16]) -> Option<[u8; 20]> {
-        self.seat_keys.iter().find(|(seat, _)| self.seat_member(*seat) == Some(member)).map(|(_, keys)| keys.want())
-    }
-
-    /// Ruling 1407: the want ids of the seats on hold, whose own volunteer pick the creator looks for.
-    pub(in crate::secure) fn held_wants(&self) -> Vec<[u8; 20]> {
-        self.seat_holds.iter().filter_map(|(seat, _)| self.seat_keys(*seat).map(|keys| keys.want())).collect()
-    }
-
     /// DESIGN §4: whether `seat` is held at `now` (seated, no path, hold not over). A hold that is
     /// over ends the seat here, exactly once.
     pub(in crate::secure) fn seat_held(&mut self, seat: super::SeatId, now: u64) -> bool {

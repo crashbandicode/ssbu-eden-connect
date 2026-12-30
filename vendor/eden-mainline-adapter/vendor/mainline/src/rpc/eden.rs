@@ -499,6 +499,11 @@ impl EdenRpc {
         self.dispatch_visits(Some(target), &[], &[], true, None);
     }
 
+    /// Ruling 1407: let outside replies report this worker's address (a volunteer has no room traffic).
+    pub fn set_outside_votes(&mut self, enabled: bool) {
+        self.rpc.socket.set_outside_votes(enabled);
+    }
+
     /// Mark the origin of requests so optional work neither consumes ordinary
     /// reserved turns nor contributes an observation to public mapping.
     pub fn set_outside(&mut self, target: Id, enabled: bool) {

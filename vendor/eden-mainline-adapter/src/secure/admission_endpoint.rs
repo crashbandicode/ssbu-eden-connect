@@ -39,11 +39,6 @@ impl AdmissionEndpoint {
         self.inner.attached(now)
     }
 
-    /// Ruling 1407: the volunteer carrying this seat, if a volunteer lane carries it.
-    pub(in crate::secure) fn volunteer_carrier(&self) -> Option<SocketAddrV4> {
-        self.inner.volunteer_carrier()
-    }
-
     pub fn seal(
         &mut self,
         now: u64,

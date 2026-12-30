@@ -87,3 +87,54 @@ fn two_blocked_players_each_pick_the_volunteer_they_reach_and_both_join() {
         guests[1].0.outside_view(),
     );
 }
+
+/// Ruling 1407: a lane exists only while a player needs it. A lane whose visit is over (the player went away before
+/// it attached, or its seat ended) is given up: it must not stay registered with that volunteer for ever and count
+/// against the room's lanes, or a room that has seen a few such players takes no new volunteer any more.
+#[test]
+fn a_lane_whose_visit_is_over_is_given_up() {
+    let began = Instant::now();
+    let _restore = RestoreClock;
+    let fabric = new_fabric(false, false);
+    let (mut host_rng, mut volunteer_rng, mut guest_rng) = (entropy(11), entropy(151), entropy(81));
+    advance(&fabric, began, 0);
+    let activity = VolunteerActivity { opted_in: true, allow_new: true, ..VolunteerActivity::default() };
+    let mut volunteer = worker(&fabric, VOLUNTEER, 0, &mut volunteer_rng);
+    let host_start = (0..6_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            advance(&fabric, began, now);
+            volunteer.volunteer_service(now, activity, &mut volunteer_rng).unwrap();
+            turn(&mut volunteer, now, &mut volunteer_rng);
+            let wire = fabric.lock().unwrap();
+            (0..CANDIDATES as u8)
+                .any(|ordinal| wire.record_exists(super::super::volunteer_discovery::directory(ordinal), VOLUNTEER))
+        })
+        .expect("the volunteer publishes its directory entry");
+    let mut host = worker(&fabric, HOST, host_start, &mut host_rng);
+    let start = host_start + 2 * STEP;
+    advance(&fabric, began, start);
+    let mut guest = worker(&fabric, GUEST, start, &mut guest_rng);
+    let joined = (start..start + VOLUNTEER_STAGE_MS + JOIN_WINDOW_MS)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            advance(&fabric, began, now);
+            turn(&mut host, now, &mut host_rng);
+            volunteer.volunteer_service(now, activity, &mut volunteer_rng).unwrap();
+            turn(&mut volunteer, now, &mut volunteer_rng);
+            turn(&mut guest, now, &mut guest_rng);
+            guest.take_handoff().is_some()
+        })
+        .unwrap_or_else(|| panic!("the player never got in through the volunteer: {}", guest.outside_view()));
+    assert_eq!(host.outside_lanes(), 1, "the lane the player came through");
+    // The player goes away before it attaches: its visit ends, and the lane must go with it.
+    drop(guest);
+    let gone = (joined..joined + 90_000).step_by(STEP as usize).find(|&now| {
+        advance(&fabric, began, now);
+        turn(&mut host, now, &mut host_rng);
+        volunteer.volunteer_service(now, activity, &mut volunteer_rng).unwrap();
+        turn(&mut volunteer, now, &mut volunteer_rng);
+        host.outside_lanes() == 0
+    });
+    assert!(gone.is_some(), "the lane stays registered with its volunteer after its visit is over");
+}

@@ -50,6 +50,8 @@ pub struct KrpcSocket {
     eden_visit_order: u64,
     #[cfg(feature = "eden")]
     eden_outside: Vec<crate::Id>,
+    /// Ruling 1407: a worker with no room (a volunteer) learns its address from its outside replies too.
+    eden_outside_votes: bool,
 }
 
 // Keep DHT referrals on public unicast even when LAN discovery is enabled.
@@ -171,6 +173,7 @@ impl KrpcSocket {
             eden_visit_order: 0,
             #[cfg(feature = "eden")]
             eden_outside: Vec::new(),
+            eden_outside_votes: false,
         }
     }
 
@@ -325,6 +328,10 @@ impl KrpcSocket {
     }
 
     #[cfg(feature = "eden")]
+    pub(super) fn set_outside_votes(&mut self, enabled: bool) {
+        self.eden_outside_votes = enabled;
+    }
+
     pub(super) fn set_outside(&mut self, target: crate::Id, enabled: bool) {
         if enabled {
             if !self.eden_outside.contains(&target) {
@@ -555,7 +562,7 @@ impl KrpcSocket {
         if let Some(_request) = self.inflight_requests.remove(message.transaction_id, from) {
             #[cfg(feature = "eden")]
             if self.eden && _request.to == *from {
-                if _request.outside.is_some() {
+                if _request.outside.is_some() && !self.eden_outside_votes {
                     // Exclude outside-target observations from both the raw
                     // room event and the iterative query's mapping vote.
                     message.requester_ip = None;

@@ -398,11 +398,6 @@ struct RenewalFlight {
 }
 
 impl Endpoint {
-    /// Ruling 1407: the volunteer carrying this end, if a volunteer lane carries it.
-    pub(super) fn volunteer_carrier(&self) -> Option<SocketAddrV4> {
-        self.scope.readiness.map(|_| self.member)
-    }
-
     pub(super) fn new(
         scope: Scope,
         role: EndpointRole,
