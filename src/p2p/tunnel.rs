@@ -301,8 +301,9 @@ impl GuestTunnel {
         if let Some(member) = member { (self.carrier, self.resume) = (member, None); }
         // Only a member's grant is the creator's word; a volunteer's switch is not proven yet.
         self.unproven = member.is_none();
+        // Ruling 1407 (core-032-slots): the volunteer resume is not ended here; the core drops the
+        // flight it used and keeps a new spare once the resume is no longer due.
         (self.direct, self.switched, self.plain) = (None, true, false);
-        self.end_volunteer();
     }
 
     /// §4a: the volunteer lane's state on the join's rendezvous goes (path back, switched, or
@@ -328,9 +329,19 @@ impl GuestTunnel {
             let waiting = since.is_some() && self.resume.as_ref().is_some_and(|lane| !lane.given_up(now));
             if !waiting { self.resume = None; }
             self.lanes = 0;
-            self.end_volunteer();
+            // Ruling 1407: the volunteer resume stays (its spare); it ends only with the seat.
         }
         due
+    }
+
+    /// Ruling 1407 (core-032-slots), on every full pass while the resume is NOT due: the core keeps
+    /// one spare volunteer warm for this seat and never moves it (`volunteer_resume` answers
+    /// `Waiting`), so a resume that becomes due uses it at once. `context`: what the seat knew.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn spare_pass(&mut self, now: u64, context: Option<SeatContext>, entropy: &mut dyn FnMut(&mut [u8]) -> bool) {
+        if self.session.is_none() { return; }
+        if context.is_some() { self.context = context; }
+        if self.worker.is_some() && self.context.is_some() { self.volunteer_pass(now, entropy); }
     }
 
     /// §12, once per full pass while the resume is due (`detect`): the member lane (each other
@@ -344,7 +355,9 @@ impl GuestTunnel {
         // §12 (coordinator's order, the creator's first valid proof wins since core 0f27d39): the
         // member lane and the volunteer lane on every pass, together; the first switch ends the
         // other (`switched_to`).
-        let volunteers = self.worker.is_some() && self.context.is_some_and(|(.., offered)| offered.iter().next().is_some());
+        // Ruling 1407: the seat picks its volunteer itself; the creator's lane list is always empty
+        // and is no condition any more. The join's kept worker and what the seat knew are enough.
+        let volunteers = self.worker.is_some() && self.context.is_some();
         // Direct → direct first (no helper's bytes), beside the lanes.
         self.direct_pass(now, write);
         self.member_pass(now, members, entropy, write);
@@ -818,8 +831,10 @@ mod tests {
     /// pass the seat asks the other member's lane AND the volunteer lane on the JOIN's own
     /// rendezvous (kept after the handoff): it ticks, and its Selector goes to the creator's lane
     /// from the room socket's own tuple. While that flight is out, the volunteer's resume
-    /// datagrams go to the rendezvous, never to ENet; once the path is back the volunteer resume
-    /// ends, and the volunteer's datagrams are no longer taken.
+    /// datagrams go to the rendezvous, never to ENet. Ruling 1407: once the path is back the
+    /// volunteer resume stays (the core's spare); on every pass that is not due the seat keeps
+    /// asking the core (`spare_pass`, the rendezvous ticks), and the volunteer's datagrams still
+    /// go to the rendezvous. Only the seat's end ends it.
     #[test]
     fn a_stalled_seat_asks_the_member_and_the_volunteer_lane_on_the_same_pass() {
         use eden_mainline_adapter::secure::member_control::ResumeLane;
@@ -852,11 +867,17 @@ mod tests {
         let mut enet = [0; 1_400];
         assert_eq!(guest.receive(now + 600, at_volunteer, &cookie, &mut enet, &mut |_, _| panic!("nothing answers it here")), TunnelRead::Skip);
         assert_eq!(seen.borrow().1.iter().map(|(from, _)| *from).collect::<Vec<_>>(), [at_volunteer]);
-        // The path is back: the volunteer resume ends, and its datagrams are not taken any more.
+        // The path is back: the volunteer resume stays, the next pass keeps the spare warm, and
+        // the volunteer's datagrams still go to the rendezvous.
         assert!(!guest.detect(None, now + 700));
+        assert!(guest.volunteering(), "the spare stays");
+        guest.spare_pass(now + 750, context, &mut |bytes| { bytes.fill(0x77); true });
+        assert_eq!(seen.borrow().0, 2, "the join's rendezvous ticked on the pass that was not due");
+        assert_eq!(guest.receive(now + 800, at_volunteer, &cookie, &mut enet, &mut |_, _| panic!("nothing answers it")), TunnelRead::Skip);
+        assert_eq!(seen.borrow().1.len(), 2);
+        // The seat ends: only now the volunteer resume goes.
+        guest.before_closing_window();
         assert!(!guest.volunteering());
-        assert_eq!(guest.receive(now + 800, at_volunteer, &cookie, &mut enet, &mut |_, _| panic!("nothing answers it")), TunnelRead::NotMine);
-        assert_eq!(seen.borrow().1.len(), 1);
     }
 
     /// §4a fault (reader's check): the lane the room connection rides is also in the creator's

@@ -1098,10 +1098,9 @@ fn seat_path_turn(client: &mut Client<Udp>) {
     let unacked = client.unacked_since(now);
     let cutover = client.links.as_mut().and_then(|links| links.take_creator_direct());
     let due = client.socket_mut().6.as_deref_mut().is_some_and(|tunnel| tunnel.detect(unacked, now));
-    let (members, context) = match client.links.as_deref().filter(|_| due) {
-        Some(links) => (links.resume_members(), links.seat_context()),
-        None => (Vec::new(), None),
-    };
+    let members = client.links.as_deref().filter(|_| due).map_or_else(Vec::new, |links| links.resume_members());
+    // Ruling 1407: what the seat knew, on every pass, for the core's spare volunteer too.
+    let context = client.links.as_deref().and_then(|links| links.seat_context());
     let switched = {
         let Udp(udp, visit, _, _, _, _, tunnel) = client.socket_mut();
         let Some(tunnel) = tunnel.as_deref_mut() else { return };
@@ -1110,6 +1109,7 @@ fn seat_path_turn(client: &mut Client<Udp>) {
         if let Some(to) = cutover { tunnel.cut_over(to, now, &mut write); }
         tunnel.proof_pass(now, &mut write);
         if due { tunnel.resume_pass(now, (members.as_slice(), context), &mut |bytes| crate::entropy::fill(bytes).is_ok(), &mut write); }
+        else { tunnel.spare_pass(now, context, &mut |bytes| crate::entropy::fill(bytes).is_ok()); }
         (tunnel.take_switched(), tunnel.take_unproven())
     };
     let (switched, unproven) = switched;

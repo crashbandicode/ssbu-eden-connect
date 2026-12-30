@@ -110,9 +110,6 @@ const _: () = assert!(crate::model::ADMISSION_MTU as usize == eden_mainline_adap
 const _: () = assert!(ADMISSION_FRAME_MAX == eden_mainline_adapter::secure::ADMISSION_CONTROL_MAX);
 /// The largest control the creator seals for one member: a roster, or an admission flight.
 const CONTROL_FRAME: usize = if ADMISSION_FRAME_MAX > ROSTER_FRAME { ADMISSION_FRAME_MAX } else { ROSTER_FRAME };
-/// R7: the roster frame bound a lane-list refresh is sealed into (largest roster and full lane
-/// list: 367 bytes).
-const LANES_FRAME: usize = 512;
 /// R7: a roster frame's header (control magic, version 1, roster kind 2). A frame of this kind
 /// the core opens to no new roster is a lane-list refresh it already took.
 const ROSTER_HEADER: &[u8; 6] = b"EDMI\x01\x02";
@@ -1762,24 +1759,6 @@ impl Hub {
             done.grants = u8::try_from(Self::relay_grants(&mut self.seats, party, budget, routes, entropy, send)).unwrap_or(u8::MAX);
         }
         done
-    }
-
-    /// R7 (Ruling b'): once per pass, after that pass's own roster sends. Each seated member's
-    /// control reseals its current roster when only the creator's volunteer lane list changed
-    /// (`reseal`: the core's `MemberControl::reseal_lanes`, None when nothing changed, at no
-    /// cost); the frame goes on the same control channel and kind as a roster. No timer and no
-    /// new frame. How many members were told.
-    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-    pub(crate) fn reseal_lanes(&mut self, reseal: &mut dyn FnMut(&mut MemberControl, &mut [u8]) -> Option<usize>, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> usize {
-        // The cohort of a hand-over is the room's last roster under this creator.
-        if self.transfer.is_some() { return 0; }
-        let (mut message, mut told) = ([0; 1 + LANES_FRAME], 0);
-        message[0] = CONTROL_MESSAGE;
-        for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away) {
-            let Some(n) = reseal(&mut seat.control, &mut message[1..]) else { continue };
-            if send(&seat.member, Some(&message[..1 + n])) { told += 1; } else { seat.retired = true; }
-        }
-        told
     }
 
     /// The coordinator's reachability collection (step S6c, Ruling 814): the core's collection
@@ -7130,10 +7109,6 @@ mod tests {
 
     /// 0.3.2 volunteering: the pass's outside places, nominations after a full room, reclaim.
     mod volunteer;
-
-    /// R7: the creator's lane-list refresh on the roster frame reaches every member, and a
-    /// list-only refresh is no refusal.
-    mod reseal_lanes;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

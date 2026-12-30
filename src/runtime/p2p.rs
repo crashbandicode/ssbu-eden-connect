@@ -1433,9 +1433,6 @@ impl Attempt {
         };
         // Ruling 1250 Goal A: after the guests' introductions, the creator's own.
         self.hub.own_introductions(now, self.own, &mut |bytes| entropy(bytes).is_ok(), send);
-        // R7: after this pass's own roster sends, each seated member's roster again where only
-        // the creator's volunteer lane list changed.
-        self.hub.reseal_lanes(&mut |control, out| control.reseal_lanes(out), send);
         if done != Announced::default() {
             event(&format!("p2p roster members={} introduced={} unsent={}", done.rosters, done.introductions, done.failed));
         }
