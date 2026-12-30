@@ -34,8 +34,8 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 
 | I want to | What to press | Watch |
 | --- | --- | --- |
-| **Make a room for friends** | **Connect by: Room Code** → **Create Room**. Read out the code. [More](docs/ROOMS.md) | *Clip follows* |
-| **Join a friend's room** | **Connect by: Room Code** → **Join Room**, then type the code. [More](docs/ROOMS.md) | *Clip follows* |
+| **Make a room for friends** | **Connect by: Room Code** → **Create Room**. Read out the code. [More](docs/ROOMS.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/139288154ed0d1db2c36b17585e8efbbadf96658" autoplay muted loop playsinline controls></video><br>[Create](docs/media/ssc-032-create-code.mp4) |
+| **Join a friend's room** | **Connect by: Room Code** → **Join Room**, then type the code. [More](docs/ROOMS.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/8364c970bcf0261abe06e7a1bc1cffec0d00ed8c" autoplay muted loop playsinline controls></video><br>[Join](docs/media/ssc-032-join-code.mp4) |
 | **Wait for late friends** | Stay in the waiting room. The new code is shown there. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/83d3d4d6d838316e3f93683ee2718bbb48635190" autoplay muted loop playsinline controls></video><br>[New code](docs/media/ssc-031-new-code.mp4)<br>Watch: the timer ends and a new code appears. |
 | **Change online service** | Highlight **Online**, press **L3** (GameCube controller: hold **X + Y**) and pick from the list. [More](docs/ONLINE-SERVICES.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/47fa0c9bba7411472313662d1d6cbbc6f29c00c7" autoplay muted loop playsinline controls></video><br>[The list](docs/media/ssc-032-service.mp4) |
 | **Find a random opponent** | Pick a service, then play **Quickplay** as usual. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/de042d786757c56cedd09fbcfd6f1332bb5dca4c" autoplay muted loop playsinline controls></video><br>[Quickplay](docs/media/v021-quickplay.mp4)<br>Watch: search, match, results. |
