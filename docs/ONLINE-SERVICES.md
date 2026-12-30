@@ -10,7 +10,7 @@ The game's **Online** button normally goes to Nintendo. This plugin can point it
 
 At the main menu highlight **Online** and press **L3** (click the left stick). On a GameCube controller, hold **X and Y**, nothing else, for half a second. A list opens: **A** picks, **B** cancels.
 
-*Clip follows: the service list.*
+<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/47fa0c9bba7411472313662d1d6cbbc6f29c00c7" autoplay muted loop playsinline controls></video><br>[The service list](media/ssc-032-service.mp4)
 
 | Good to know | Detail |
 | --- | --- |
