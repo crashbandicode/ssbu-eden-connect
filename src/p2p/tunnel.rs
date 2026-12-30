@@ -292,8 +292,11 @@ impl GuestTunnel {
             ResumeStep::Waiting | ResumeStep::Sent => return,
         }
         // A volunteer's tuple is not handed back: the endpoint's next seal names it (`send`).
-        if let Some(member) = member { self.carrier = member; }
-        (self.direct, self.resume, self.switched, self.plain) = (None, None, true, false);
+        // The volunteer lane switches when its proof goes OUT (it has no grant), and the creator
+        // may take the member lane's proof first: that lane stays under way, and its grant moves
+        // the seat again (`detect` ends it). A member's grant is the creator's word: it ends both.
+        if let Some(member) = member { (self.carrier, self.resume) = (member, None); }
+        (self.direct, self.switched, self.plain) = (None, true, false);
         self.end_volunteer();
     }
 
@@ -314,7 +317,12 @@ impl GuestTunnel {
         // The path is back (or the transport never stalled): no lane is asked any more, and the
         // next stall starts with the members again.
         if !due {
-            (self.resume, self.lanes, self.direct_tried) = (None, 0, false);
+            // A switch makes the transport resend, which restarts its clock: not due, yet nothing
+            // is acknowledged. A member lane under way is kept over that (its grant may be on its
+            // way) until everything is acknowledged or its own give-up time.
+            let waiting = since.is_some() && self.resume.as_ref().is_some_and(|lane| !lane.given_up(now));
+            if !waiting { self.resume = None; }
+            (self.lanes, self.direct_tried) = (0, false);
             self.end_volunteer();
         }
         due
