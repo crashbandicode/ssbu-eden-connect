@@ -560,7 +560,7 @@ fn every_start_to_every_end_in_a_full_room() {
             if let Path::Volunteer(volunteer) = seat.path {
                 room.fabric.lock().unwrap().silent.insert(volunteer);
             }
-            room.fabric.lock().unwrap().direct = end == Lane::Direct || start == Lane::Direct && false;
+            room.fabric.lock().unwrap().direct = end == Lane::Direct;
             seat.session.transport_unacked(Some(lost));
             let mut member = None;
             let mut moved_at = None;

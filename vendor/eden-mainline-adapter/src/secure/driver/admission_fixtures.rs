@@ -453,6 +453,14 @@ fn carried_visit(case: CarriedCase) {
     evidence.stranded[chair_index] = 1 << guest_index;
     evidence.stranded[guest_index] = 1 << chair_index;
     assert!(creator.seat_live(attach.seat, now));
+    // c22521e: the carrier is a direct seat never heard on a sealed path, so it counts as held (it may resume).
+    // That is never "stranded": with every pair healthy and direct, the creator's route step offers nothing.
+    assert!(creator.seat_held(carrier.seat, now), "a never-heard direct seat may resume");
+    let mut healthy = evidence;
+    healthy.stranded = [0; MAX_ROOM_MEMBERS];
+    healthy.proved[chair_index] |= 1 << guest_index;
+    healthy.proved[guest_index] |= 1 << chair_index;
+    assert_eq!(creator.admission_route_step(&mut pool, &healthy, now, pool_now), None, "no route for a healthy direct seat");
     let decision = creator.admission_route_step(&mut pool, &evidence, now, pool_now)
         .expect("the worker seat is live and the pool's first report is fresh");
     let slot = creator.admission_allocate_route(&mut pool, &evidence, decision, now, pool_now, &mut entropy)

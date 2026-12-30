@@ -532,10 +532,15 @@ impl super::Host {
 
     /// §12 detection (coordinator: "held" = the creator's own detection fired): nothing from `seat`
     /// on its current path for the existing ack timing (2 × 250 ms) since it was last heard.
+    ///
+    /// A seat never heard on a path the creator can see (a direct seat on its plain first path: its
+    /// ENet datagrams are clear, never opened here) counts as silent: the creator cannot tell, and
+    /// only the seat's own valid proof (its keys, a fresh counter, the lane) ever moves it. Otherwise
+    /// such a seat could never resume.
     fn seat_silent(&self, seat: super::SeatId, now: u64) -> bool {
         self.seat_paths.iter().any(|path| {
             path.seat == seat
-                && path.last_heard.is_some_and(|at| now.saturating_sub(at) >= RESTORE_SILENCE_MS)
+                && path.last_heard.is_none_or(|at| now.saturating_sub(at) >= RESTORE_SILENCE_MS)
         })
     }
 
@@ -575,6 +580,15 @@ impl super::Host {
         }))
     }
 
+    /// Whether the creator has no observation of `seat` at all: never heard on a path it can see, and
+    /// no carrier of it gone.
+    fn seat_unseen(&self, seat: super::SeatId) -> bool {
+        let carrier_left = !self.seat_moved(seat) && self.seats.as_ref().is_some_and(|seats| {
+            seats.carrier_of(seat).is_some_and(|carrier| !seats.active(carrier))
+        });
+        !carrier_left && self.seat_paths.iter().any(|path| path.seat == seat && path.last_heard.is_none())
+    }
+
     /// DESIGN §4: whether `seat` is held at `now` (seated, no path, hold not over). A hold that is
     /// over ends the seat here, exactly once.
     pub(in crate::secure) fn seat_held(&mut self, seat: super::SeatId, now: u64) -> bool {
@@ -582,6 +596,13 @@ impl super::Host {
         if !self.path_lost(seat, now) {
             self.seat_holds.retain(|(held, _)| *held != seat);
             return false;
+        }
+        // A seat the creator cannot see (never heard, its carrier still seated) shows no loss to time. It
+        // is resumable by its own valid proof, but asking about it starts no hold: its hold runs only from
+        // its transport's end (`seat_transport_ended`). Otherwise the first question would start a hold
+        // nothing clears, and the same question 30 s later would end a healthy seat.
+        if self.seat_unseen(seat) && !self.seat_holds.iter().any(|(held, _)| *held == seat) {
+            return true;
         }
         let index = match self.seat_holds.iter().position(|(held, _)| *held == seat) {
             Some(index) => index,
@@ -602,11 +623,22 @@ impl super::Host {
     /// The application's transport ended `seat`. A seat with a path ends at once (today's
     /// disconnect path); a held seat ends only once its hold allows it. True when the seat ended.
     pub(in crate::secure) fn seat_transport_ended(&mut self, seat: super::SeatId, now: u64) -> bool {
+        let seated = self.seats.as_ref().is_some_and(|seats| seats.contains(seat));
         if !self.seat_held(seat, now) {
-            return self.release_seat(seat);
+            // Not held: it ends here, or `seat_held` just ended it because its hold is over. Both are "the
+            // seat ended"; a second release of the same seat alone would say false.
+            let ended_by_hold = seated && !self.seats.as_ref().is_some_and(|seats| seats.contains(seat));
+            return self.release_seat(seat) || ended_by_hold;
         }
-        let Some(index) = self.seat_holds.iter().position(|(held, _)| *held == seat) else {
-            return false;
+        let index = match self.seat_holds.iter().position(|(held, _)| *held == seat) {
+            Some(index) => index,
+            None => {
+                // An unseen seat's hold starts here, at its transport's end (`seat_held` starts none for it).
+                let mut hold = crate::secure::session_state::SeatHold::default();
+                hold.path_lost(now);
+                self.seat_holds.push((seat, hold));
+                self.seat_holds.len() - 1
+            }
         };
         self.seat_holds[index].1.transport_ended();
         if self.seat_holds[index].1.ends(now) {

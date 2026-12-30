@@ -141,7 +141,7 @@ fn a_one_way_failure_is_noticed_at_the_seat() {
 
 /// The guest's gameplay through its member's tunnel, as the product sends it: true when the carrier
 /// forwarded it and the creator delivered it to `seat`.
-fn through_the_tunnel(room: &mut CarriedJoin, now: u64) -> bool {
+pub(super) fn through_the_tunnel(room: &mut CarriedJoin, now: u64) -> bool {
     let (mut wire, mut forwarded) = ([0; crate::secure::ADMISSION_WIRE_MAX], [0; crate::secure::ADMISSION_WIRE_MAX]);
     let (mut out, mut scratch) = ([0; 1_500], [0; INNER_MAX]);
     let Some((to, len)) = room.endpoint.seal(now, b"tunnel", &mut wire) else { return false };
@@ -324,6 +324,46 @@ fn a_silent_path_makes_its_seat_held() {
     assert!(room.creator.seat_held(room.seat, at + 500), "the creator's own detection fired");
     send(&mut room, at + 600);
     assert!(!room.creator.seat_held(room.seat, at + 601), "heard again");
+}
+
+/// A direct seat on its plain first path is never heard by the creator (its ENet datagrams are
+/// clear), so its path loss can only show at the seat. Its valid resume proof is taken all the same:
+/// otherwise a direct seat could never resume (products F3).
+#[test]
+fn a_direct_seat_never_heard_on_a_sealed_path_may_resume() {
+    let mut direct = direct_join();
+    let mut session = direct.authenticated.take_seat_session().unwrap();
+    let now = direct.joined_at + 2_000;
+    let generation = direct.creator.roster_generation().unwrap();
+    let mut proof = [0; crate::secure::seat_path::RESUME_LEN];
+    session.resume_proof(5, [5; 16], generation, &mut proof).unwrap();
+    let host = direct.creator.host.as_mut().unwrap();
+    assert!(host.seat_held(direct.seat, now), "held: the creator cannot see its plain path");
+    assert_eq!(host.open_resume(&proof, (5, [5; 16]), now), Some(direct.seat), "its own valid proof is taken");
+}
+
+/// A direct player gone without a leave: its transport ended, so its seat is held (it may still
+/// resume), and the product asks again on each pass. Once the hold time is over the seat ends and
+/// its place is free, as for a carried seat.
+#[test]
+fn a_direct_player_gone_without_leave_frees_its_place_after_the_hold() {
+    let mut direct = direct_join();
+    let ended = direct.joined_at + 2_000;
+    let members = direct.creator.occupancy(ended).unwrap().members;
+    assert!(!direct.creator.seat_transport_ended(direct.seat, ended), "held, not ended at once");
+    assert!(direct.creator.seat_live(direct.seat, ended + 1));
+    let hold = crate::secure::session_state::SEAT_HOLD_MS;
+    let mut freed = None;
+    for at in (ended + 1_000..=ended + crate::secure::session_state::SEAT_HOLD_CEILING_MS).step_by(1_000) {
+        if direct.creator.seat_transport_ended(direct.seat, at) {
+            freed = Some(at);
+            break;
+        }
+    }
+    let freed = freed.expect("asked again on each pass, the seat ends");
+    assert!(freed >= ended + hold, "not before the hold time");
+    assert!(!direct.creator.seat_live(direct.seat, freed));
+    assert_eq!(direct.creator.occupancy(freed).unwrap().members, members - 1, "its place is free");
 }
 
 /// A second direct member M of the carried room (the room is then full: creator, R, J, M).
@@ -803,4 +843,31 @@ fn a_strangers_proof_for_no_seat_holds_no_place_at_the_member() {
     }
     assert_eq!(m.forwarder.committed(4), held, "the creator closed the stranger's visit: no place, no bytes held");
     assert!(!room.creator.seat_held(room.seat, at), "the resumed seat is untouched");
+}
+/// Reading c22521e: a direct seat never heard counts as silent for good, so the first question
+/// "is it held" started a hold that nothing ever cleared, and the same question 30 s later ended the
+/// seat. A proof with a wrong tag asks that question (the held check comes before the tag), so
+/// whoever once carried a proof of this seat could end a healthy player with two forged ones. A seat
+/// the creator cannot see is resumable, but its hold runs only from its transport's end.
+#[test]
+fn a_forged_proof_never_ends_a_healthy_direct_seat() {
+    use crate::secure::session_state::{SEAT_HOLD_CEILING_MS, SEAT_HOLD_MS};
+    let mut direct = direct_join();
+    let mut session = direct.authenticated.take_seat_session().unwrap();
+    let now = direct.joined_at + 2_000;
+    let generation = direct.creator.roster_generation().unwrap();
+    let mut forged = [0; crate::secure::seat_path::RESUME_LEN];
+    session.resume_proof(5, [5; 16], generation, &mut forged).unwrap();
+    forged[20..28].copy_from_slice(&9u64.to_be_bytes()); // a counter never used: the tag no longer fits
+    let host = direct.creator.host.as_mut().unwrap();
+    assert_eq!(host.open_resume(&forged, (5, [5; 16]), now), None, "a wrong tag moves nothing");
+    let later = now + SEAT_HOLD_CEILING_MS;
+    assert_eq!(host.open_resume(&forged, (5, [5; 16]), later), None);
+    assert!(host.seat_live(direct.seat, later), "the healthy seat is still seated");
+    // Its transport's end still ends it through the hold: not at once, and after the minimum.
+    let ended = later + 5_000;
+    assert!(!host.seat_transport_ended(direct.seat, ended), "held from its transport's end");
+    assert!(host.seat_live(direct.seat, ended + SEAT_HOLD_MS - 1));
+    host.seat_transport_ended(direct.seat, ended + SEAT_HOLD_MS);
+    assert!(!host.seat_live(direct.seat, ended + SEAT_HOLD_MS), "ended once the hold allows it");
 }

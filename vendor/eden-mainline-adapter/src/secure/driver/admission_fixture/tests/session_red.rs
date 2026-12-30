@@ -73,14 +73,18 @@ fn both_ends_hold_the_same_seat_keys_until_the_seat_ends() {
     assert!(direct.creator.host.as_ref().unwrap().seat_keys(direct.seat).is_none(), "dropped with the seat");
 }
 
-/// Red case f, transport part: after the hold a seat ends only once its transport ended it, and the
-/// creator learns that through one call. Fails today: no such report exists (signature only).
+/// Red case f, transport part: a seat ends only once its transport ended it and its hold is over; the
+/// creator learns that through one call, asked again on each pass. A direct seat the creator never
+/// heard on a sealed path is held from its transport's end (1a89997), so the report after the hold ends it.
 #[test]
 fn after_the_hold_a_seat_ends_only_when_its_transport_ended_it() {
     let mut direct = direct_join();
     let at = direct.joined_at + SEAT_HOLD_MS + 1;
-    assert!(direct.creator.seat_transport_ended(direct.seat, at), "the transport's end is reported to the core");
-    assert!(!direct.creator.seat_live(direct.seat, at));
+    assert!(!direct.creator.seat_transport_ended(direct.seat, at), "the transport's end starts its hold");
+    assert!(direct.creator.seat_live(direct.seat, at));
+    let over = at + SEAT_HOLD_MS;
+    assert!(direct.creator.seat_transport_ended(direct.seat, over), "the transport's end is reported to the core");
+    assert!(!direct.creator.seat_live(direct.seat, over));
 }
 
 /// Case h: the batch 2 capability bit is set before the first tick, as member admission is, and a
@@ -203,6 +207,8 @@ fn a_resume_proof_resumes_a_held_seat_and_a_forged_one_does_not() {
     let now = room.joined_at + 1;
     let generation = room.creator.roster_generation().unwrap();
     let mut proof = [0; 128];
+    // The creator heard the seat on its path just now (a seat it never heard may resume, 1a89997).
+    assert!(super::resume_e2e::through_the_tunnel(&mut room, now));
     let len = session.resume_proof(ticket, route, generation, &mut proof).unwrap();
     assert_eq!(room.creator.open_resume(&proof[..len], ticket, route, now), None, "a seat that still has its path");
 
