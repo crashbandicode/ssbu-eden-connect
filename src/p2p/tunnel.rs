@@ -874,6 +874,42 @@ mod tests {
         assert_eq!(seen.borrow().1.len(), 1);
     }
 
+    /// §12/§4a (reader's check): the volunteer lane moves the seat's end when its proof goes OUT
+    /// (that lane has no grant), yet the creator takes the first valid proof, which may be the
+    /// member lane's. So the member lane under way outlives the volunteer lane's switch, and the
+    /// passes after it on which the transport still has unacknowledged data: its grant can still
+    /// move the seat to where the creator sends. It ends with its own give-up time (or when
+    /// everything is acknowledged, as before). The core's step is handed in as `volunteer_pass`
+    /// hands it on: no volunteer answers in this test.
+    #[test]
+    fn the_member_lane_outlives_the_volunteer_lanes_switch_until_its_own_give_up_time() {
+        use eden_mainline_adapter::secure::member_control::ResumeLane;
+        let mut join = carried_join();
+        join.roster();
+        let session = join.guest_session.take();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new((0, Writes::new())));
+        let mut guest = tunnel(&mut join).with_session(session).with_worker(Some(Box::new(Kept { room: carried_join().guest, seen })));
+        let volunteer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(at_volunteer) = volunteer.local_addr().unwrap() else { panic!("an IPv4 socket") };
+        let context = seat_context(&join, ResumeLanes::new([ResumeLane { volunteer: at_volunteer, id: [7; 20] }]));
+        let member = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 21), 4_021);
+        let members = [join.member_addr, member];
+        let now = join.joined_at + 10_000;
+        assert!(guest.detect(Some(now), now + 500));
+        resume_turn(&mut guest, now + 500, &members, context);
+        assert!(guest.volunteering() && guest.resuming() == Some(member), "both lanes on the same pass");
+        // The volunteer lane's proof went out: the seat's end is on that lane.
+        guest.switched_to(None, ResumeStep::Switched(None));
+        assert!(guest.take_switched(), "the transport resends at once");
+        assert_eq!(guest.resuming(), Some(member), "the member lane's grant may still come");
+        // The resend restarts the transport's clock: not due again yet, and nothing acknowledged.
+        assert!(!guest.detect(Some(now + 510), now + 520));
+        assert_eq!(guest.resuming(), Some(member), "still that lane");
+        // The lane's own give-up time (1 s after its ask).
+        assert!(!guest.detect(Some(now + 1_400), now + 1_500));
+        assert_eq!(guest.resuming(), None);
+    }
+
     /// §12 direct → direct (the core's "→ direct" cell): a direct seat's stall first proves the
     /// creator's room tuple (the address ENet joined by), ONCE per stall, with no helper's bytes.
     /// The creator answers on its own (cookie, challenge); the echo moves the creator's end, and
