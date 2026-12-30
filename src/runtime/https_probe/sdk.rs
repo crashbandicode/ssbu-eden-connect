@@ -175,19 +175,32 @@ pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> 
     // getaddrinfo is synchronous, on one helper thread kept for good. An expired lookup may
     // only free its own result: its answer stays with the helper until the next call drops it.
     static DNS: Mutex<Runner<io::Result<Ipv4Addr>>> = Mutex::new(Runner::new());
+    // Whether the lookup that is out belongs to an ending. An ending (`super::end`) runs beside
+    // other account work: it waits for the helper, and others wait for it, each within its own
+    // limit, so signing out of one service never fails the other's sign-in.
+    static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
     begin(fail::Step::Lookup);
-    a.check()?;
-    let mut dns = DNS.lock().unwrap_or_else(PoisonError::into_inner);
-    if dns.is_some() {
-        if !dns.is_finished() { return Err(io::ErrorKind::WouldBlock.into()); }
-        let _ = dns.join();
-    }
+    let ending = a.sent;
+    let mut dns = loop {
+        a.check()?;
+        let mut dns = DNS.lock().unwrap_or_else(PoisonError::into_inner);
+        if dns.is_none() { break dns; }
+        if dns.is_finished() { let _ = dns.join(); break dns; }
+        if !ending && !ENDING.load(Relaxed) { return Err(io::ErrorKind::WouldBlock.into()); }
+        drop(dns);
+        thread::sleep(SLICE);
+    };
     let visit = a.visit;
     let deadline = a.deadline;
     let serial = a.trial_serial;
+    ENDING.store(ending, Relaxed);
     if !dns.start("ssc-https-dns", Some(32 * 1024), move || {
+            let live = if ending { Some(visit) } else {
+                super::live(visit).filter(|_|serial.is_none_or(super::trial::valid))
+            };
             visit
-                .check(super::live(visit).filter(|_|serial.is_none_or(super::trial::valid)), deadline)
+                .check(live, deadline)
                 .and_then(|_| {
                     let owner = park::account_owner(visit)?;
                     let _permit = owner.map(park::permit).transpose()?;

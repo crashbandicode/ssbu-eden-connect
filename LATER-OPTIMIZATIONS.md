@@ -26,3 +26,4 @@ Parked candidates:
 | E3 socket-first timer passes | An extra room tick before each timer pass | Drop: it made the guest worse |
 | E4 priority 43, cores 1-3 | Run the worker and waiter just above the main thread, off core 0 | Built, not measured |
 | E5 wait changes | Events checked before the deadline, early drain on any pass with a send | Built; three seat runs stopped at the room-code step, cause not found |
+| Sign Out of Pando: offline at once | Pando's Eden also reports offline before it revokes; SSC lets the online mark expire after 2 minutes | Keep for later |

@@ -49,9 +49,10 @@ struct Attempt {
     visit: Visit,
     trial_serial: Option<u64>,
     deadline: Instant,
-    // A renewal request has left. Its answer is read to the end of the
+    // A renewal or code exchange has left. Its answer is read to the end of the
     // request's own deadline even if the visit or serial is cancelled, so the
-    // answer is saved before the sign-in state is dropped.
+    // answer is saved, or its sign-in ended, before the sign-in state is dropped.
+    // An ending (`end`) belongs to no visit: it is set from its start.
     sent: bool,
     // Pando's public counts (Ruling 996 D): asked only at Main or in our menu, and a request
     // still out when the game leaves it ends there.
@@ -81,6 +82,31 @@ impl Attempt {
         if self.trial_serial.is_some_and(|s| !trial::valid(s)) { return Err(io::ErrorKind::Interrupted.into()); }
         self.visit.check(live(self.visit), self.deadline)
     }
+}
+
+/// Ends one sign-in at its service (`https::ending`), on the account's own helper. The player may
+/// be anywhere by now, so no visit is asked. One 12 s limit for all of it, no second try, and one
+/// events.log line with its class.
+#[inline(never)]
+fn end(ending: &crate::https::ending::Ending) {
+    use std::num::NonZeroU64;
+    let mut attempt = Attempt::new(Visit { scene: NonZeroU64::MIN, admission: NonZeroU64::MIN }, 12);
+    attempt.sent = true;
+    let host = ending.host();
+    let mut address = None;
+    let ended = ending.run(|request| {
+        let ip = match address {
+            Some(ip) => ip,
+            None => *address.insert(sdk::resolve(&attempt, host)?),
+        };
+        sdk::exchange(&mut attempt, std::net::SocketAddrV4::new(ip, 443), host, |stream| {
+            stream.send(request.bytes())?;
+            crate::https::response(stream)
+        })
+    });
+    // The note is a sign-in's; the next one starts without this one's.
+    sdk::take_note();
+    super::event(ending.line(ended));
 }
 
 pub(in crate::runtime) use trial::{cancel_and_is_busy, clear_handoff};

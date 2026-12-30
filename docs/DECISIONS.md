@@ -324,3 +324,13 @@ OpenSmash 0.6.4 raised its simulation number from 1 to 5 and its online level fr
 - A room by address therefore works between this SSC and OpenSmash 0.6.4 or newer, and no longer with SSC 0.3.2 or OpenSmash 0.6.3: both sides say that the version differs.
 - Reason 8 has its own text and the banner "Update required" (`UPDATE_NEEDED`, `Cause::UpdateNeeded`). This changes the 2026-12-19 entry "A refused admission says why", where every reason but 6 kept the old text. The wording is provisional.
 - `Cause::pack` was full at 31 causes. It now counts file rows in steps of 48 in the same byte.
+
+### 2026-12-30 · A sign-in SSC stops keeping is ended at its service
+
+Sign Out only erased the saved session on the console. The service kept it, so every sign-out and new sign-in left one more open sign-in on the account. Operator order of 2026-12-30.
+
+- What is ended: the session of Sign Out, a Pando session another sign-in takes the place of, a new sign-in the service turns down after the exchange (Pando: not allowed to play; OpenSmash: 400 or 401 on the profile or ticket), and one that arrives after Sign Out or B. The code exchange's answer is therefore read once the request has left, as a renewal's already was.
+- How: as each service's own program. Pando: `POST /api/oauth/revoke` with the bearer. OpenSmash: `POST /auth/v1/logout?scope=local`, after one renewal, because only the renewable credential is saved. `local` ends this sign-in only.
+- The local record goes first and whatever the service answers. The rest runs on the account's own helper: one try, 12 s for all of it, the service's own origin, one class line (`pando sign-in end=confirmed`, `already_over` or `unconfirmed`). A Sign In pressed meanwhile starts right after it.
+- A barred Pando sign-in was kept and shown as signed in. It now ends with the existing text "Pando sign-in ended". A saved session that is barred later stays, as before.
+- Not covered: Smash closed before the request left, no connection, a record this console can no longer open, a deleted `smash-switch-connect` folder, and the browser's own web sign-in, which SSC never holds.

@@ -56,7 +56,7 @@ enum Cleared {
     Unopened { step: protection::Unopened, fresh: bool },
     /// The player signed out.
     SignOut,
-    /// The provider answered 400 or 401.
+    /// The provider answered 400 or 401, or turned a new sign-in down.
     Rejected,
     /// A sign-in without a device key supersedes the saved record.
     RamOnly,

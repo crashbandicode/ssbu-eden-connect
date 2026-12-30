@@ -48,8 +48,22 @@ impl Ending {
 
     /// Tells the service once. `send` carries one request to `host` and reads its answer.
     pub(crate) fn run(&self, mut send: impl FnMut(&Scratch) -> io::Result<Response>) -> Ended {
-        let _ = &mut send; // 0.3.2: the service is never told.
-        Ended::Unconfirmed
+        let request = match self.service {
+            Service::Pando => pando::Session::parse(self.value.bytes()).and_then(|s| pando::revoke_request(&s)),
+            Service::OpenSmash => {
+                let key = official::PUBLIC_CLIENT_KEY;
+                official::Session::from_refresh(self.value.bytes()).and_then(|mut session| {
+                    session.refresh(key, 0, &mut send)?;
+                    session.logout_request(key, 0)
+                })
+            }
+        };
+        match request {
+            Ok(request) => Ended::of(&send(&request)),
+            // The renewal's 400 or 401.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ended::Gone,
+            Err(_) => Ended::Unconfirmed,
+        }
     }
 
     /// The one events.log line: service and class.
@@ -81,8 +95,11 @@ impl Queue {
 
 fn erase<K: Ends>(store: &mut Store<K>, root: &Path, queue: &Queue,
     erase: impl FnOnce(&mut Store<K>) -> io::Result<()>) -> io::Result<()> {
-    let _ = queue;
-    erase(store)
+    // A record that cannot be read cannot be ended either; it is erased all the same.
+    let held = store.load(root);
+    let erased = erase(store);
+    if let Ok(Some(value)) = held { queue.push(K::ending(value)); }
+    erased
 }
 
 /// The player signed out: the record is erased here, and its sign-in queued.
@@ -93,8 +110,8 @@ pub(crate) fn sign_out<K: Ends>(store: &mut Store<K>, root: &Path, queue: &Queue
 /// The service granted this sign-in and then turned it down. Nothing for a `generation` a
 /// sign-out or another sign-in has already taken over.
 pub(crate) fn turned_down<K: Ends>(store: &mut Store<K>, root: &Path, generation: u64, queue: &Queue) -> io::Result<()> {
-    let _ = (store, root, generation, queue); // 0.3.2: it stays saved.
-    Ok(())
+    if store.generation() != generation { return Ok(()); }
+    erase(store, root, queue, |store| store.refused(root, generation))
 }
 
 /// Saves the Pando sign-in just granted and gives the store's generation for it. `live` is
@@ -102,8 +119,13 @@ pub(crate) fn turned_down<K: Ends>(store: &mut Store<K>, root: &Path, generation
 /// one when it is not kept. A storage error keeps it in RAM (`Store::rotated`).
 pub(crate) fn keep(store: &mut Store<store::Pando>, root: &Path, generation: u64, value: &[u8], live: io::Result<()>,
     queue: &Queue) -> io::Result<u64> {
-    let _ = queue;
-    live.and_then(|()| store.rotated(root, generation, value)).map(|()| store.generation())
+    let before = store.load(root).ok().flatten().filter(|before| before.bytes() != value);
+    let saved = live.and_then(|()| store.rotated(root, generation, value));
+    let dropped = if saved.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) {
+        Some(Scratch::concat(&[value]))
+    } else { before };
+    if let Some(value) = dropped { queue.push(store::Pando::ending(value)); }
+    saved.map(|()| store.generation())
 }
 
 /// An OpenSmash credential the store does not hold (yet): the one the browser just handed over,
@@ -125,7 +147,8 @@ impl Unsaved {
     /// The sign-in ended with `error`: what the store does not hold is queued. After the
     /// issuer's own 400 or 401 there is nothing left to end.
     pub(crate) fn ended(self, error: &io::Error, queue: &Queue) {
-        let _ = (error, queue, self.0);
+        if error.kind() == io::ErrorKind::PermissionDenied { return; }
+        if let Some(value) = self.0 { queue.push(store::OpenSmash::ending(value)); }
     }
 }
 
