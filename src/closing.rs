@@ -229,10 +229,24 @@ pub fn drain<T,R>(mut socket: T, mut should_service: impl FnMut(&mut T)->bool,
     close(socket)
 }
 
+/// What a visit's last step did with the room socket (`close_exclusive`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SocketClose<T> {
+    /// The session held it alone: `close` ran on it.
+    Closed(T),
+    /// Another holder was left (all holders counted): nothing was closed here, and the last
+    /// holder's drop closes it.
+    Shared(usize),
+}
+
 /// A visit's last step (`end_visit`): the room socket is closed by `close` while this session
-/// holds it alone.
-pub fn close_exclusive<S, T>(socket: &mut std::sync::Arc<S>, close: impl FnOnce(&mut S) -> T) -> T {
-    close(std::sync::Arc::get_mut(socket).expect("exclusive ENet socket"))
+/// holds it alone. Closing never aborts the game: with another holder left it is not closed here.
+pub fn close_exclusive<S, T>(socket: &mut std::sync::Arc<S>, close: impl FnOnce(&mut S) -> T) -> SocketClose<T> {
+    let holders = std::sync::Arc::strong_count(socket);
+    match std::sync::Arc::get_mut(socket) {
+        Some(alone) => SocketClose::Closed(close(alone)),
+        None => SocketClose::Shared(holders),
+    }
 }
 
 #[cfg(test)]

@@ -468,7 +468,7 @@ impl Session {
         crate::closing::drain(self,
             |session| {
                 let socket=session.socket();
-                socket.2.as_ref().unwrap().counts().1 != 0 && local_scene::closing_window(socket.1)
+                socket.2.as_ref().is_some_and(|closing| closing.counts().1 != 0) && local_scene::closing_window(socket.1)
             },
             |session| {
                 match session {Self::OfficialEntry { .. }|Self::AccountVisit { .. }|Self::Private(_)=>unreachable!(),Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
@@ -476,14 +476,20 @@ impl Session {
             },
             |mut session| {
                 let socket=session.socket();
-                let rc=crate::closing::close_exclusive(&mut socket.0, |bound| {
+                // The descriptor is taken out (-1) before it is closed: `BoundUdp`'s drop closes
+                // only one still held, so it is closed once, here or by the last holder.
+                let closed=crate::closing::close_exclusive(&mut socket.0, |bound| {
                     let fd=std::mem::replace(&mut bound.0,-1);
                     crate::wake::horizon::before_close(fd);
                     unsafe {close_udp(fd)}
                 });
-                let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
+                let (acknowledged,unacknowledged)=socket.2.as_ref().map_or((0,0),crate::closing::Closing::counts);
                 drop(session);
-                event(&format!("room_socket_closed ok={} acknowledged={acknowledged} unacknowledged={unacknowledged}",rc==0));
+                match closed {
+                    crate::closing::SocketClose::Closed(rc)=>event(&format!("room_socket_closed ok={} acknowledged={acknowledged} unacknowledged={unacknowledged}",rc==0)),
+                    // Never an abort: the last holder's drop closes the socket.
+                    crate::closing::SocketClose::Shared(holders)=>event(&format!("room_socket_shared holders={holders} closed_by=last_holder acknowledged={acknowledged} unacknowledged={unacknowledged}")),
+                }
             });
     }
     fn send_room(&mut self, wire:&[u8])->bool {

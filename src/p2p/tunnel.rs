@@ -401,9 +401,13 @@ impl GuestTunnel {
         if let Some(step) = step { self.switched_to(None, step); }
     }
 
-    /// The seat's visit ends (`end_visit`), before its closing window: what of this room path
-    /// holds the room socket beside the session. Nothing goes today.
-    pub(crate) fn before_closing_window(&mut self) {}
+    /// The seat's visit ends (`end_visit`), before its closing window: the join's kept worker
+    /// goes (§4a), whose DHT node holds the room socket, so the session holds it alone when it is
+    /// closed. The tunnel itself stays: a carried guest's disconnect goes through its carrier.
+    pub(crate) fn before_closing_window(&mut self) {
+        self.end_volunteer();
+        self.worker = None;
+    }
 
     /// §4a: whether a volunteer resume is under way on the join's rendezvous.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1125,5 +1129,28 @@ mod tests {
             assert!(closed_here, "the closing window's last step closes the socket (carried={carried})");
             assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1, "closed exactly once (carried={carried})");
         }
+    }
+
+    /// Ruling 1390: should another holder of the room socket ever be left at the closing
+    /// window's last step (here a `KeptWorker` whose links did not go), closing does not abort:
+    /// nothing is closed there, and the last holder's drop closes the socket, once.
+    #[test]
+    fn a_room_socket_still_held_elsewhere_is_closed_once_by_its_last_holder() {
+        use crate::closing::SocketClose;
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let socket = Arc::new(RoomSocket { fd: 7, closes: closes.clone() });
+        let join = join_on(&socket);
+        let left = join.clone();
+        let mut route = GuestTunnel::plain(SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 1), 5_000)).with_worker(Some(Box::new(JoinRoom { room: join })));
+        route.before_closing_window();
+        let closed = crate::closing::drain((socket, route), |_| false, |_| (), |mut session| {
+            let closed = crate::closing::close_exclusive(&mut session.0, |bound| { bound.fd = -1; });
+            drop(session);
+            closed
+        });
+        assert_eq!(closed, SocketClose::Shared(2), "the session and the join's DHT node");
+        assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing closed at the last step");
+        drop(left);
+        assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1, "the last holder's drop closed it once");
     }
 }
