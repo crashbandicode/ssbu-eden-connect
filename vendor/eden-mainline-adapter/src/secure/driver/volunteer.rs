@@ -140,6 +140,15 @@ impl OutsideCreator {
         }
     }
 
+    /// DESIGN-paths §4a: `seat`'s end of the session leaves the volunteer lane that carries it for a
+    /// member's lane (its resume came over that member); the lane's visit then closes as usual.
+    pub(super) fn take_seat(
+        &mut self,
+        seat: super::super::SeatId,
+    ) -> Option<super::super::admission_creator::MovedEndpoint> {
+        self.lanes.iter_mut().find_map(|lane| lane.tunnel.take_seat(seat))
+    }
+
     /// The volunteers other lanes already hold: a new lane never registers with one of them.
     fn held(&self) -> Vec<SocketAddrV4> {
         self.lanes
@@ -264,6 +273,7 @@ impl SecureRendezvous {
         if self.outside_creator.is_none()
             && self.outside_guest.is_none()
             && self.volunteering.is_none()
+            && self.seat_resume.is_none()
         {
             return Ok(false);
         }
@@ -283,6 +293,10 @@ impl SecureRendezvous {
         }
         if !wire.starts_with(b"EDRA") {
             return Ok(false);
+        }
+        // DESIGN-paths §4a: a volunteer's cookie for this seat's resume flight.
+        if self.resume_cookie(source, wire) {
+            return Ok(true);
         }
         if self
             .outside_guest
@@ -383,8 +397,13 @@ impl SecureRendezvous {
                 outside.issued = false;
             }
         }
+        // The same evidence rule as for the member visit: a direct attempt unanswered for `UNANSWERED_AFTER_MS`
+        // holds no place (it stays, and a late answer still wins).
+        let live = self.candidates.iter()
+            .filter(|candidate| !candidate.guest.as_ref().is_some_and(|guest| guest.hello_unanswered(now)))
+            .count();
         if !outside.issued
-            && self.candidates.len() + usize::from(self.admission_visit.is_some()) < CANDIDATES
+            && live + usize::from(self.admission_visit.is_some()) < CANDIDATES
         {
             if let Some((peer, id, epoch)) = outside.hint {
                 let keys = if self.current.epoch() == epoch {
@@ -427,6 +446,21 @@ impl SecureRendezvous {
                     .as_ref()
                     .and_then(|edge| readiness(&edge.keys)),
             ];
+            // Rig co13: with no volunteer to visit (none named yet, or only ones it passed), a finished readiness
+            // lookup starts again, so a volunteer the creator registers later (its next lane) is found. One
+            // lookup at a time; it restarts only after the previous one has finished.
+            if outside.hint.is_none()
+                && outside.targets.iter().flatten().next().is_some()
+                && outside
+                    .targets
+                    .iter()
+                    .flatten()
+                    .all(|(target, _)| target.complete(&self.dht))
+            {
+                for (target, _) in outside.targets.iter_mut().filter_map(Option::take) {
+                    target.stop(&mut self.dht);
+                }
+            }
             outside.lookup(&mut self.dht, targets, self.generation);
         }
         if let Some(visit) = &mut outside.visit {
@@ -472,7 +506,7 @@ impl SecureRendezvous {
                 self.guest_full = true;
                 self.retire();
             }
-            Outcome::Admitted(authenticated) => {
+            Outcome::Admitted(mut authenticated) => {
                 if join
                     .schedule
                     .poll(self.started, now, [], Reply::OutsideConfirmed)
@@ -481,6 +515,7 @@ impl SecureRendezvous {
                     return;
                 }
                 self.observer.push(super::mark::CONFIRMED, now);
+                self.give_creator_room(&mut authenticated);
                 self.handoff = Some(super::Handoff {
                     authenticated: *authenticated,
                     final_reply: None,
@@ -544,7 +579,10 @@ impl SecureRendezvous {
             return Ok(());
         };
         let allowed = dispatch && !self.paused && self.waiting_eligible && self.advertised;
-        let room_open = host.tick(now) == super::Availability::Open;
+        let availability = host.tick(now);
+        let room_open = availability == super::Availability::Open;
+        // Ruling b': a full room keeps its lanes registered for its seated members' resumes only.
+        let full = availability == super::Availability::Full;
         // R1366 row 6: a newcomer may come through a volunteer while a member carries another one, and while another
         // lane carries or completes its own visit. Open one more lane when every lane is busy and the room is open,
         // within the room's other seats; keep at most one idle lane (the one holding a ticket first).
@@ -556,7 +594,7 @@ impl SecureRendezvous {
             .iter_mut()
             .map(|lane| lane.busy(host, now))
             .collect::<Vec<_>>();
-        if allowed && room_open && busy.iter().all(|&busy| busy) && state.lanes.len() < others {
+        if allowed && (room_open || full) && busy.iter().all(|&busy| busy) && state.lanes.len() < others {
             state.lanes.push(Lane::new(now));
         } else if busy.iter().filter(|&&busy| !busy).count() > 1 {
             let keep = (0..busy.len())
@@ -599,6 +637,7 @@ impl SecureRendezvous {
             // or its route attaches; nothing new is published meanwhile. A pause or close still withdraws at once.
             let hold = invitable && !open && lane.tunnel.control_deadline(host, now).is_some();
             let invite = invite.filter(|_| open);
+            let keep = invitable && full && !hold;
             let peer = lane.discovery.ticket.as_ref().map(|ticket| ticket.peer());
             lane.tunnel.service(
                 host,
@@ -618,12 +657,26 @@ impl SecureRendezvous {
             lane.discovery.service(
                 &mut self.dht,
                 now,
-                (invite, hold),
+                (invite, hold, keep),
                 active || keep_ticket,
                 opportunity,
                 entropy,
             )?;
         }
+        // Ruling b': the lanes a seated member may resume through. A lane that carries someone (its volunteer
+        // takes one route) is not one; a registration counts once its volunteer has acknowledged it.
+        let lanes = super::super::member_control::ResumeLanes::new(state.lanes.iter_mut().filter_map(|lane| {
+            if lane.tunnel.carried_member(host, now).is_some() {
+                return None;
+            }
+            let discovery = &lane.discovery;
+            let ticket = discovery.ticket.as_ref().filter(|ticket| ticket.live(now))?;
+            (discovery.kept || discovery.nomination.is_some()).then(|| super::super::member_control::ResumeLane {
+                volunteer: ticket.peer(),
+                id: ticket.resume_id(),
+            })
+        }));
+        host.set_resume_lanes(lanes);
         Ok(())
     }
 
@@ -651,13 +704,16 @@ impl SecureRendezvous {
         }
         // Each lane opens only its own ticket's datagrams (the ticket's peer and keys).
         let mut plaintext = Zeroizing::new([0; CONTROL_BODY_MAX]);
-        let Some((lane, opened)) = state.lanes.iter_mut().find_map(|lane| {
+        let Some((index, opened)) = state.lanes.iter_mut().enumerate().find_map(|(index, lane)| {
             let ticket = lane.discovery.ticket.as_mut()?;
             let opened = ticket.open(now, source, wire, &mut plaintext[..])?;
-            Some((lane, opened))
+            Some((index, opened))
         }) else {
             return Ok(false);
         };
+        // The other lanes stay reachable: a resumed seat's Endpoint may still be in one of them.
+        let (before, rest) = state.lanes.split_at_mut(index);
+        let (lane, after) = rest.split_first_mut().expect("the lane that opened the datagram");
         let Some(ticket) = lane.discovery.ticket.as_mut() else {
             return Ok(false);
         };
@@ -669,6 +725,26 @@ impl SecureRendezvous {
                 else {
                     return Ok(true);
                 };
+                // DESIGN-paths §4a: a held seat's resume proof is never an admission. Its Endpoint moves here
+                // from the lane or member row that carried it (a direct seat has none).
+                if super::super::admission_wire::is_resume_proof(flight.inner()) {
+                    let admission = &mut self.admission_creator;
+                    let _ = lane.tunnel.resume(
+                        host,
+                        ticket,
+                        &flight,
+                        |_, seat| {
+                            before
+                                .iter_mut()
+                                .chain(after.iter_mut())
+                                .find_map(|other| other.tunnel.take_seat(seat))
+                                .or_else(|| admission.as_mut().and_then(|members| members.take_seat(seat)))
+                        },
+                        (now, entropy),
+                        |packet| self.dht.send_raw(source, packet).is_ok(),
+                    );
+                    return Ok(true);
+                }
                 let rotation = self.rotation.as_deref();
                 let root = &self.current;
                 let clock = &self.clock;
@@ -792,7 +868,10 @@ impl SecureRendezvous {
             .lanes
             .iter_mut()
             .find_map(|lane| lane.tunnel.inbound_endpoint(host, source, wire, now))?;
-        Some((seat, endpoint.open(now, source, wire, scratch, out)?))
+        let len = endpoint.open(now, source, wire, scratch, out)?;
+        // §12 detection: the seat was heard end to end on its volunteer lane.
+        host.seat_heard(seat, now);
+        Some((seat, len))
     }
 
     pub fn seal_outside_renewal(

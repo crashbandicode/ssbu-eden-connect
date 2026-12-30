@@ -83,6 +83,7 @@ static int persistent_host_abi(void) {
     eden_room_m2_result pair_result = {0};
     uint8_t ack[EDEN_ROOM_M2_DELIVERY_ACK_LEN] = {0};
     REQUIRE(eden_room_m2_awaiting_delivery(NULL) == 0);
+    REQUIRE(eden_room_m2_direct_active_take(NULL) == 0);
     REQUIRE(eden_room_m2_delivery_ack(NULL, ack, &pair_result) == 1);
     REQUIRE(eden_room_m2_relay_peek(NULL, ack, sizeof(ack), &pair_result) == 1);
     REQUIRE(eden_room_m2_relay_queued(NULL, 1) == 1);

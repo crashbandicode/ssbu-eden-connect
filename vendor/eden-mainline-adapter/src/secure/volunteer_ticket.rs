@@ -104,6 +104,9 @@ pub(super) enum Kind {
     Route = 24,
     ReadyAck = 25,
     Busy = 26,
+    /// DESIGN-paths §4a (Ruling b'): keep this ticket for resumes only, for the given milliseconds; no DHT
+    /// publication and no joins.
+    Keep = 27,
 }
 
 impl Kind {
@@ -114,13 +117,14 @@ impl Kind {
             24 => Some(Self::Route),
             25 => Some(Self::ReadyAck),
             26 => Some(Self::Busy),
+            27 => Some(Self::Keep),
             _ => None,
         }
     }
 
     fn allows_sender(self, side: Side) -> bool {
         match self {
-            Self::Ready | Self::Route => side == Side::Creator,
+            Self::Ready | Self::Route | Self::Keep => side == Side::Creator,
             Self::ReadyAck | Self::Busy => side == Side::Volunteer,
             Self::Flight => true,
         }
@@ -131,12 +135,12 @@ impl Kind {
             Self::Ready => len == NOMINATION_BYTES,
             Self::Flight => (29..=FLIGHT_BODY_MAX).contains(&len),
             Self::Route => len == ROUTE_BYTES,
-            Self::ReadyAck | Self::Busy => len == 8,
+            Self::ReadyAck | Self::Busy | Self::Keep => len == 8,
         }
     }
 
     fn updates_readiness(self) -> bool {
-        matches!(self, Self::Ready | Self::ReadyAck | Self::Busy)
+        matches!(self, Self::Ready | Self::ReadyAck | Self::Busy | Self::Keep)
     }
 }
 
@@ -160,6 +164,9 @@ struct Keys {
     creator: Secret,
     volunteer: Secret,
     confirmation: Secret,
+    /// The id a room's seated members name this registration by in a resume (Ruling b'): new for each
+    /// registration, nothing of the room or its invite in it.
+    resume: [u8; 20],
 }
 
 fn keys(
@@ -191,6 +198,7 @@ fn keys(
         creator: derive(b"creator to volunteer")?,
         volunteer: derive(b"volunteer to creator")?,
         confirmation: derive(b"registration acceptance")?,
+        resume: derive(b"resume id")?[..20].try_into().ok()?,
     })
 }
 
@@ -218,7 +226,7 @@ pub(super) struct Registration {
 pub(super) enum RegistrationEvent {
     Ignored,
     Send(usize),
-    Registered(Ticket),
+    Registered(Box<Ticket>),
 }
 
 impl Registration {
@@ -319,13 +327,13 @@ impl Registration {
                 }
                 self.pending = None;
                 self.completed = true;
-                Ok(RegistrationEvent::Registered(Ticket::new(
+                Ok(RegistrationEvent::Registered(Box::new(Ticket::new(
                     Side::Creator,
                     self.peer,
                     serial,
                     now,
                     keys,
-                )))
+                ))))
             }
             _ => Ok(RegistrationEvent::Ignored),
         }
@@ -361,6 +369,9 @@ pub(super) struct Ticket {
     // A retired publication keeps the same exact ticket for an existing route.
     route_until: Option<u64>,
     visited: bool,
+    resume_id: [u8; 20],
+    /// Kept for resumes only (a full room), until then.
+    keep_until: Option<u64>,
 }
 
 impl Ticket {
@@ -383,6 +394,8 @@ impl Ticket {
             readiness_closed: false,
             route_until: None,
             visited: false,
+            resume_id: keys.resume,
+            keep_until: None,
         }
     }
 
@@ -400,7 +413,27 @@ impl Ticket {
         now >= self.created
             && (now - self.created < CONFIRM_MS
                 || self.readiness.is_some_and(|row| now < row.until)
-                || self.route_until.is_some_and(|until| now < until))
+                || self.route_until.is_some_and(|until| now < until)
+                || self.keep_until.is_some_and(|until| now < until))
+    }
+
+    pub(super) fn resume_id(&self) -> [u8; 20] {
+        self.resume_id
+    }
+
+    /// Keep this ticket for resumes only, `remaining_ms` ahead (at most a readiness period).
+    pub(super) fn keep_for_resume(&mut self, now: u64, remaining_ms: u64) -> bool {
+        if !self.live(now) || remaining_ms == 0 || remaining_ms > READINESS_MS {
+            return false;
+        }
+        self.keep_until = Some(now + remaining_ms);
+        true
+    }
+
+    /// Until when this registration takes a seat's resume: while it is published or kept.
+    fn resume_until(&self, now: u64) -> Option<u64> {
+        let published = self.readiness.map(|row| row.until);
+        published.max(self.keep_until).filter(|&until| now >= self.created && now < until)
     }
 
     pub(super) fn keep_route_until(&mut self, now: u64, until: Option<u64>) -> bool {
@@ -653,6 +686,21 @@ impl VolunteerTickets {
     ) -> Option<&mut Ticket> {
         let serial = self.readiness(now).find(|row| row.id == id)?.serial;
         self.ticket_mut(serial, now)
+    }
+
+    /// DESIGN-paths §4a (Ruling b'): the registration a seated member names by its resume id.
+    pub(super) fn ticket_for_resume(&mut self, id: ReadinessId, now: u64) -> Option<&mut Ticket> {
+        self.tickets
+            .iter_mut()
+            .flatten()
+            .find(|ticket| ticket.resume_id == id && ticket.resume_until(now).is_some())
+    }
+
+    /// The resume row of a ticket: its resume id, for as long as it is published or kept. A cookie bound to it
+    /// never opens a join (joins check the published row).
+    pub(super) fn resume_row(&self, serial: u64, now: u64) -> Option<Readiness> {
+        let ticket = self.tickets.iter().flatten().find(|ticket| ticket.serial == serial)?;
+        Some(Readiness { serial, id: ticket.resume_id, epoch: 0, until: ticket.resume_until(now)? })
     }
 
     pub(super) fn set_readiness(

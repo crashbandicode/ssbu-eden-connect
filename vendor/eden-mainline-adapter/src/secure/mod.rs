@@ -15,6 +15,9 @@ mod volunteer_renewal;
 mod volunteer_carrier;
 mod volunteer_creator;
 pub use admission_endpoint::{AdmissionEndpoint, ADMISSION_DATAGRAM_MAX, ADMISSION_WIRE_MAX};
+mod member_resume;
+pub use member_resume::{MemberResume, MemberResumeStep};
+pub use host::session_paths::{SeatInbound, SeatSession};
 /// Largest sealed EDMI authentication flight carried on a member control.
 pub const ADMISSION_CONTROL_MAX: usize =
     admission_wire::FLIGHT_BODY_MAX + member_control::CONTROL_OVERHEAD;
@@ -41,6 +44,10 @@ pub mod pair_session;
 pub mod pair_handover;
 pub mod pairs;
 mod seats;
+/// Batch 2: the state of a session kept across paths (DESIGN-paths.md).
+mod session_state;
+/// Batch 2: the sealed framing of a seat's room connection off its first tuple.
+mod seat_path;
 mod code;
 mod keys;
 mod wire;
@@ -51,7 +58,7 @@ pub(crate) mod routing;
 pub use admission::Availability;
 pub use control::{AttachProof, Grant, GRANT_BYTES, JOIN_FIELDS_MAX, TransferPolicy};
 pub use crypto::{Entropy, HandshakeError};
-pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostDerived, HostReopen, LanConfig, Progress, SecureRendezvous, VolunteerActivity};
+pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostDerived, HostReopen, LanConfig, Progress, ResumeStep, SecureRendezvous, VolunteerActivity};
 #[cfg(all(
     feature = "host-test-fixtures",
     debug_assertions,

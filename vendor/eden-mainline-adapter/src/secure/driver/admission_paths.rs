@@ -49,13 +49,16 @@ impl SecureRendezvous {
         let invites = |epoch| {
             Self::host_invites(self.rotation.as_deref(), &self.current, epoch, window, now)
         };
+        // A seat a volunteer's lane carries keeps its end of the session there: a resume through a
+        // member takes it from that lane (the member rows do not hold it).
+        let outside = &mut self.outside_creator;
         admission
             .receive(
                 host,
                 carrier,
                 wire,
                 (invites, now),
-                (entropy, || self.clock.now()),
+                (entropy, || self.clock.now(), |seat| outside.as_mut().and_then(|lanes| lanes.take_seat(seat))),
                 submit,
             )
             .map_err(super::entropy_error)
@@ -127,6 +130,10 @@ impl SecureRendezvous {
         if self.authority_retired {
             return None;
         }
+        // §12: a seat whose path moved to its own sealed path is sent there, whatever carried it in.
+        if self.host.as_ref().is_some_and(|host| host.seat_moved(seat)) {
+            return self.host.as_mut()?.seal_seat(seat, plain, out);
+        }
         self.admission_creator
             .as_mut()?
             .endpoint(self.host.as_mut()?, seat, now)?
@@ -144,11 +151,28 @@ impl SecureRendezvous {
         if self.authority_retired || scratch.len() < INNER_MAX {
             return None;
         }
-        let (seat, endpoint) =
-            self.admission_creator
-                .as_mut()?
-                .inbound_endpoint(self.host.as_mut()?, wire, now)?;
-        Some((seat, endpoint.open(now, source, wire, scratch, out)?))
+        let tunnel = self.admission_creator.as_mut().zip(self.host.as_mut())
+            .and_then(|(admission, host)| admission.inbound_endpoint(host, wire, now))
+            .and_then(|(seat, endpoint)| Some((seat, endpoint.open(now, source, wire, scratch, out)?)));
+        if let Some((seat, len)) = tunnel {
+            // §12 detection: the seat's current path delivered.
+            if let Some(host) = self.host.as_mut() {
+                host.seat_heard(seat, now);
+            }
+            return Some((seat, len));
+        }
+        // §12: any seat's own sealed path, through the same entry. A new tuple is answered by the
+        // core itself (cookie, then challenge, each no larger than what came in); only the sealed
+        // echo moves the path; payload is delivered only on the seat's proven tuple.
+        use super::session_paths::SeatDatagram;
+        match self.host.as_mut()?.open_seat(source, now, wire, out)? {
+            SeatDatagram::Opened { seat, len } => Some((seat, len)),
+            SeatDatagram::Cookie { to, len } | SeatDatagram::Candidate { to, len, .. } => {
+                let _ = self.dht.send_raw(to, &out[..len]);
+                None
+            }
+            SeatDatagram::Moved { .. } => None,
+        }
     }
 }
 
@@ -303,7 +327,10 @@ impl SecureRendezvous {
         &mut self, pool: &mut AllocationPool, evidence: &RelayRouteEvidence,
         worker_now: u64, pool_now: u64,
     ) -> Option<RelayRouteDecision> {
-        self.with_admission_routes(pool, worker_now, |pool| pool.relay_route_step(evidence, pool_now))
+        // §1 recovery rule (l): the creator's own tick decides a stranded pair first, at once.
+        self.with_admission_routes(pool, worker_now, |pool| {
+            pool.stranded_first(evidence, pool_now).or_else(|| pool.relay_route_step(evidence, pool_now))
+        })
     }
 
     /// Revalidate carried-seat eligibility at the actual grant allocation.

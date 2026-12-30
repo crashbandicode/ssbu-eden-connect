@@ -33,6 +33,9 @@ const CONFIRM_OBSERVED_LEN: usize = CONFIRM_PREFIX + 6;
 pub(super) enum NominationOp {
     Publish = 1,
     Revoke = 2,
+    /// §12 full room (as the volunteers' Keep): the member keeps carrying only held seats' resumes, never a
+    /// join. Not published anywhere (no discovery id); the same lifetime as a publication.
+    Keep = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +72,7 @@ impl Nomination {
             op: match body[0] {
                 1 => NominationOp::Publish,
                 2 => NominationOp::Revoke,
+                3 => NominationOp::Keep,
                 _ => return None,
             },
             term: u64::from_be_bytes(body[4..12].try_into().ok()?),
@@ -85,6 +89,8 @@ impl Nomination {
             NominationOp::Publish => (1..=DISPLAY_MS + GRACE_MS).contains(&u64::from(self.remaining_ms))
                 && self.discovery != [0; 20],
             NominationOp::Revoke => self.remaining_ms == 0 && self.discovery == [0; 20],
+            NominationOp::Keep => (1..=DISPLAY_MS + GRACE_MS).contains(&u64::from(self.remaining_ms))
+                && self.discovery == [0; 20],
         }
     }
 }
@@ -101,14 +107,31 @@ pub(super) fn decision_permitted(bytes: &[u8]) -> bool {
     bytes.len() == GRANT_BYTES && bytes.starts_with(b"EDMC\x06") && matches!(bytes[5], 1 | 2)
 }
 
+/// §12: the creator's sealed grant for a resumed seat (`seat_path::write_resume_grant`): its magic and
+/// the one payload it carries today, the lane's term.
+pub(super) fn is_resume_grant(bytes: &[u8]) -> bool {
+    use super::seat_path::{GRANT_HEADER, MAGIC_GRANT, TAG};
+    bytes.len() == GRANT_HEADER + RESUME_GRANT_PAYLOAD + TAG && bytes[..4] == MAGIC_GRANT
+}
+
+/// The grant's payload: the lane's coordinator term.
+pub(super) const RESUME_GRANT_PAYLOAD: usize = 8;
+
 pub(super) fn flight_permitted(bytes: &[u8], direction: FlightDirection) -> bool {
-    (direction == FlightDirection::CreatorToGuest && decision_permitted(bytes))
+    (direction == FlightDirection::CreatorToGuest && (decision_permitted(bytes) || is_resume_grant(bytes)))
+        || (direction == FlightDirection::GuestToCreator && is_resume_proof(bytes))
         || handshake_permitted(bytes, direction)
 }
 
 pub(super) fn volunteer_flight_permitted(bytes: &[u8], direction: FlightDirection) -> bool {
     (direction == FlightDirection::CreatorToGuest && volunteer_decision::is_wrapped(bytes))
+        || (direction == FlightDirection::GuestToCreator && is_resume_proof(bytes))
         || handshake_permitted(bytes, direction)
+}
+
+/// DESIGN-paths §4a: a held seat's resume proof (`seat_path::write_resume`), which the volunteer carries as is.
+pub(super) fn is_resume_proof(bytes: &[u8]) -> bool {
+    bytes.len() == super::seat_path::RESUME_LEN && bytes[..4] == super::seat_path::MAGIC_RESUME
 }
 
 fn handshake_permitted(bytes: &[u8], direction: FlightDirection) -> bool {
@@ -310,6 +333,8 @@ pub(super) enum Kind {
     Flight,
     Sealed,
     Selector,
+    /// DESIGN-paths §4a: a held seat returns a volunteer's cookie with its resume proof instead of a Hello.
+    ReturnedResume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +374,7 @@ impl Header {
                 4 => Kind::Flight,
                 5 => Kind::Sealed,
                 6 => Kind::Selector,
+                7 => Kind::ReturnedResume,
                 _ => return None,
             },
             route: header[8..24].try_into().ok()?,
@@ -360,9 +386,13 @@ impl Header {
     }
 
     fn valid(self) -> bool {
-        self.route != [0; 16] && (self.nomination == 0) == matches!(self.kind, Kind::Hello | Kind::Selector)
+        // §12 through a member: a held seat's first kind 7 asks for the member's cookie like a Hello
+        // (no nomination, no cookie, no body); the returned one carries both and the proof.
+        let resume_ask = self.kind == Kind::ReturnedResume && self.nomination == 0 && self.cookie == [0; 8];
+        self.route != [0; 16]
+            && (resume_ask || (self.nomination == 0) == matches!(self.kind, Kind::Hello | Kind::Selector))
             && (self.sequence != 0) == (self.kind == Kind::Sealed)
-            && (matches!(self.kind, Kind::Cookie | Kind::ReturnedHello) || self.cookie == [0; 8])
+            && (matches!(self.kind, Kind::Cookie | Kind::ReturnedHello | Kind::ReturnedResume) || self.cookie == [0; 8])
     }
 }
 
@@ -403,6 +433,10 @@ impl<'a> Datagram<'a> {
                     || permitted(body, FlightDirection::CreatorToGuest)),
             Kind::Sealed => !body.is_empty(),
             Kind::Selector => outside && body.len() == 20 && body != [0; 20] && *tail == [0; EDRA_TAIL_BYTES],
+            // A volunteer's comes after its Selector's cookie, always with the proof. A member's is first
+            // the empty ask (Hello-style, member carriers only), then the proof after the cookie.
+            Kind::ReturnedResume if header.nomination == 0 => !outside && body.is_empty() && *tail == [0; EDRA_TAIL_BYTES],
+            Kind::ReturnedResume => is_resume_proof(body),
         };
         valid.then_some(Self { header, body, tail })
     }
@@ -526,5 +560,47 @@ mod tests {
         assert!(Datagram::decode(&packet[..EDRA_BYTES_MAX]).is_some());
         assert!(Datagram::decode(&packet).is_none());
         assert!(Header { sequence: 0, ..transport }.encode().is_none());
+    }
+
+    /// DESIGN-paths §4a: kind 7 is a volunteer datagram only, carrying exactly a resume proof after a cookie; a
+    /// volunteer flight carries that proof only from the seat to the creator.
+    #[test]
+    fn a_returned_resume_carries_exactly_a_resume_proof_to_the_creator() {
+        let mut proof = [0x44; crate::secure::seat_path::RESUME_LEN];
+        proof[..4].copy_from_slice(&crate::secure::seat_path::MAGIC_RESUME);
+        let header = Header { kind: Kind::ReturnedResume, route: [7; 16], sequence: 0, nomination: 9, cookie: [3; 8] };
+        let mut wire = Vec::from(header.encode().expect("a returned resume header"));
+        wire.extend_from_slice(&proof);
+        wire.extend_from_slice(&[5; EDRA_TAIL_BYTES]);
+        let datagram = Datagram::decode_volunteer(&wire).expect("a volunteer's returned resume");
+        assert_eq!(datagram.header.kind, Kind::ReturnedResume);
+        assert_eq!(datagram.body, &proof[..]);
+        assert!(Datagram::decode(&wire).is_some(), "a member carrier's too (§12 through a member)");
+        let mut short = wire.clone();
+        short.remove(EDRA_HEADER_BYTES);
+        assert!(Datagram::decode_volunteer(&short).is_none(), "exactly the proof's length");
+        let mut other = wire.clone();
+        other[EDRA_HEADER_BYTES] ^= 1;
+        assert!(Datagram::decode_volunteer(&other).is_none(), "the proof's magic");
+        assert!(Header { nomination: 0, ..header }.encode().is_none(), "the proof only after a cookie");
+        // A member's ask: no nomination, no cookie, no body; never from outside.
+        let ask = Header { nomination: 0, cookie: [0; 8], ..header };
+        let mut asking = Vec::from(ask.encode().expect("a member's resume ask"));
+        asking.extend_from_slice(&[0; EDRA_TAIL_BYTES]);
+        assert!(Datagram::decode(&asking).is_some_and(|datagram| datagram.body.is_empty()));
+        assert!(Datagram::decode_volunteer(&asking).is_none(), "a volunteer's lane starts with its Selector");
+        let mut with_proof = Vec::from(ask.encode().unwrap());
+        with_proof.extend_from_slice(&proof);
+        with_proof.extend_from_slice(&[0; EDRA_TAIL_BYTES]);
+        assert!(Datagram::decode(&with_proof).is_none(), "the ask carries no proof");
+
+        let mut body = [0; FLIGHT_BODY_MAX];
+        let len = Flight::encode_volunteer(9, [7; 16], FlightDirection::GuestToCreator, &proof, None, &mut body)
+            .expect("the volunteer carries the proof to the creator");
+        let flight = Flight::decode_volunteer(&body[..len], FlightDirection::GuestToCreator).unwrap();
+        assert_eq!(flight.inner(), &proof[..]);
+        assert!(Flight::encode_volunteer(9, [7; 16], FlightDirection::CreatorToGuest, &proof, None, &mut body).is_none());
+        assert!(Flight::encode(9, [7; 16], FlightDirection::GuestToCreator, &proof, None, &mut body).is_some(), "a member carrier's flight too");
+        assert!(Flight::encode(9, [7; 16], FlightDirection::CreatorToGuest, &proof, None, &mut body).is_none());
     }
 }

@@ -4,15 +4,17 @@ mod multi_authority_control;
 
 #[cfg(test)]
 pub(crate) use multi_authority::{check_collection_graph, check_direct_leave_qualifier, check_planned_survivors_roster};
-mod multi_pair;
+pub(crate) mod multi_pair;
 mod local_pair;
 mod multi_relay;
 mod private_transfer;
 mod wire_view;
 #[path = "secure_ffi_admission.rs"]
-mod admission;
+pub(crate) mod admission;
 #[path = "secure_ffi_volunteer.rs"]
 mod volunteer;
+#[path = "secure_ffi_session.rs"]
+pub(crate) mod session;
 mod timing;
 
 use std::{
@@ -329,6 +331,16 @@ pub struct MultiOccupancy {
 pub struct MultiGuest {
     pub binding: Endpoint,
     pub peer: Endpoint,
+    pub capacity: u32,
+}
+
+/// co11 (FFI-CHANGES-paths R6): `MultiGuest` plus, beside `peer`, the creator's room endpoints for
+/// a carried seat's pair with the creator (the record's order; all zero = none, today's behaviour).
+#[repr(C)]
+pub struct MultiGuestV2 {
+    pub binding: Endpoint,
+    pub peer: Endpoint,
+    pub creator_room: [Endpoint; crate::secure::member_control::PAIR_CANDIDATES_MAX],
     pub capacity: u32,
 }
 
@@ -1056,6 +1068,44 @@ pub unsafe extern "C" fn eden_room_v3_bound(handle: *mut c_void, out: *mut Endpo
         unsafe { out.write(room.bound().into()) };
         OK
     })
+}
+
+/// Tests only: a room handle around a fixture's rendezvous (and its taken guest), so a test drives the C calls on
+/// the same objects the fixture ticks.
+#[cfg(test)]
+pub(crate) mod test_handle {
+    use super::*;
+
+    unsafe extern "C" fn counter_entropy(_: *mut c_void, out: *mut u8, len: usize) -> u32 {
+        static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+        for index in 0..len {
+            unsafe { out.add(index).write(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) };
+        }
+        0
+    }
+
+    pub(crate) fn wrap(room: Box<SecureRendezvous>, guest: Option<Authenticated>) -> *mut c_void {
+        Box::into_raw(Box::new(Handle {
+            retired_observer: crate::secure::Observer::default(),
+            room: Some(room),
+            replay: None,
+            entropy: counter_entropy,
+            entropy_context: ptr::null_mut(),
+            poisoned: false,
+            ingress: None,
+            guest,
+        }))
+        .cast()
+    }
+
+    /// The handle's rendezvous, for the fixture's own ticking.
+    pub(crate) fn room<'a>(handle: *mut c_void) -> &'a mut Box<SecureRendezvous> {
+        unsafe { handle.cast::<Handle>().as_mut() }.and_then(|handle| handle.room.as_mut()).expect("a wrapped room")
+    }
+
+    pub(crate) fn free(handle: *mut c_void) {
+        drop(unsafe { Box::from_raw(handle.cast::<Handle>()) });
+    }
 }
 
 #[cfg(test)]

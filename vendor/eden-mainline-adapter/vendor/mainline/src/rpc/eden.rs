@@ -171,8 +171,13 @@ fn admission_relay_shape(bytes: &[u8]) -> bool {
         1 | 3 => body_len == EDEN_V3_PACKET_LEN,
         2 => body_len == 0,
         4 => matches!(body_len, 99 | EDEN_V3_PACKET_LEN)
-            || (body_len == 123 && bytes[48..].starts_with(b"EDVD\x01\0\0\0")),
+            || (body_len == 123 && bytes[48..].starts_with(b"EDVD\x01\0\0\0"))
+            // DESIGN-paths §12: a resumed seat's sealed grant (magic, counter, the lane's term, tag).
+            || (body_len == 36 && bytes[48..].starts_with(b"SEG1")),
         6 => body_len == 20,
+        // DESIGN-paths §4a: a held seat's ReturnedResume carries its 52-byte resume proof; through a
+        // member it first asks for the cookie with an empty body (§12).
+        7 => body_len == 52 || body_len == 0,
         5 => (1..=TRANSPORT_MAX).contains(&body_len),
         _ => false,
     }
@@ -187,7 +192,8 @@ fn volunteer_ticket_shape(bytes: &[u8]) -> bool {
         22 => bytes.len() == 92,
         23 => (69..=204).contains(&bytes.len()),
         24 => bytes.len() == 148,
-        25 | 26 => bytes.len() == 48,
+        // 27: a full room keeps a registration for its members' resumes (DESIGN-paths §4a, Ruling b').
+        25..=27 => bytes.len() == 48,
         _ => false,
     }
 }
@@ -200,6 +206,18 @@ pub(super) fn outbound_room_shape(bytes: &[u8]) -> bool {
             if bytes.len() == 99)
         || admission_relay_shape(bytes)
         || volunteer_ticket_shape(bytes)
+        || seat_path_shape(bytes)
+}
+
+/// A seat's own sealed path (the adapter's seat_path.rs, DESIGN-paths.md §2/§12): a sealed
+/// datagram (header 36 + kind 1 + payload 0..=1080 + tag 16), its cookie reply (28) or challenge (36).
+fn seat_path_shape(bytes: &[u8]) -> bool {
+    match bytes {
+        [b'S', b'E', b'A', b'1', ..] => (53..=36 + 1 + 1_080 + 16).contains(&bytes.len()),
+        [b'S', b'E', b'C', b'1', ..] => bytes.len() == 28,
+        [b'S', b'E', b'H', b'1', ..] => bytes.len() == 36,
+        _ => false,
+    }
 }
 
 // The previous guest sees this exact unicast-only marker as a version

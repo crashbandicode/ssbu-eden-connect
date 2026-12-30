@@ -195,8 +195,103 @@ impl VolunteerCarrier {
                 };
                 slot.is_some_and(|slot| self.guest_flight(slot, now, (source, &frame), tickets, send_udp))
             }
+            // DESIGN-paths §4a: a held seat returns the cookie with its resume proof. The same cookie, ticket,
+            // cookie floor, trial and one-route rules as a join's returned Hello; the proof goes on unread.
+            Kind::ReturnedResume => {
+                let slot = match self.visit_slot(frame.header.nomination) {
+                    Some(slot) => Some(slot),
+                    None if eligible && self.active.is_none() => self.begin_resume(now, source, &frame, tickets),
+                    None => None,
+                };
+                slot.is_some_and(|slot| self.resume_flight(slot, now, (source, &frame), tickets, send_udp))
+            }
             _ => false,
         }
+    }
+
+    fn begin_resume(
+        &mut self,
+        now: u64,
+        source: SocketAddrV4,
+        datagram: &Datagram<'_>,
+        tickets: &mut VolunteerTickets,
+    ) -> Option<usize> {
+        let slot = self.visits.iter().position(Option::is_none)?;
+        let header = datagram.header;
+        let row = tickets.resume_row(header.nomination, now)?;
+        let (creator, cookie_floor) = tickets.visit_cookie_floor(row.serial, now)?;
+        let cookie = self.cookie.as_ref()?;
+        let at = u64::from_be_bytes(header.cookie);
+        let until = row.until.min(at.saturating_add(JOIN_WINDOW_MS));
+        if creator == source
+            || now >= until
+            || cookie_floor.is_some_and(|spent| at <= spent)
+            || !cookie.valid(&row, header.route, source, at, now, datagram.tail)
+        {
+            return None;
+        }
+        self.allowance.reopen(now);
+        if !self.allowance.reserve_trial(*source.ip(), now) {
+            return None;
+        }
+        *cookie_floor = Some(now);
+        self.visits[slot] = Some(Box::new(OutsideVisit {
+            readiness: row.id,
+            creator,
+            visit: Visit::resumed(datagram, source, until),
+            tunnel: None,
+        }));
+        Some(slot)
+    }
+
+    /// The seat's resume proof to the creator, as a kind-23 flight over the ticket.
+    fn resume_flight(
+        &mut self,
+        slot: usize,
+        now: u64,
+        (source, frame): (SocketAddrV4, &Datagram<'_>),
+        tickets: &mut VolunteerTickets,
+        send_udp: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
+    ) -> bool {
+        let Some(row) = self.visits[slot].as_mut() else {
+            return false;
+        };
+        let visit = &mut row.visit;
+        let Some(cookie) = &self.cookie else {
+            return false;
+        };
+        let tag = cookie.tag(row.readiness, visit.nomination, visit.route, source, u64::from_be_bytes(frame.header.cookie));
+        if !visit.matches(frame.header, source)
+            || now >= visit.until
+            || row.tunnel.is_some()
+            || !bool::from(tag.ct_eq(frame.tail))
+            || !visit.take_resume_send()
+        {
+            return false;
+        }
+        let mut body = [0; FLIGHT_BODY_MAX];
+        let Some(len) = Flight::encode_volunteer(
+            visit.nomination,
+            visit.route,
+            FlightDirection::GuestToCreator,
+            frame.body,
+            None,
+            &mut body,
+        ) else {
+            return false;
+        };
+        let mut wire = Zeroizing::new([0; WIRE_MAX]);
+        let accepted = tickets
+            .ticket_mut(visit.nomination, now)
+            .filter(|ticket| ticket.peer() == row.creator)
+            .and_then(|ticket| ticket.seal(now, TicketKind::Flight, &body[..len], &mut wire[..]))
+            .is_some_and(|len| send_udp(row.creator, &wire[..len]));
+        if !accepted {
+            self.close(slot);
+            return false;
+        }
+        tickets.mark_visited(visit.nomination, now);
+        true
     }
 
     fn reply_cookie(
@@ -210,8 +305,14 @@ impl VolunteerCarrier {
         let Ok(id) = frame.body.try_into() else {
             return false;
         };
-        let Some(ticket) = tickets.ticket_for_readiness(id, now) else {
-            return false;
+        // A published readiness (a join), or a seated member's resume id (Ruling b'); the cookie binds the id it
+        // was asked under, so a resume id's cookie never opens a join and a join's never a resume.
+        let ticket = match tickets.ticket_for_readiness(id, now) {
+            Some(ticket) => ticket,
+            None => match tickets.ticket_for_resume(id, now) {
+                Some(ticket) => ticket,
+                None => return false,
+            },
         };
         if source == ticket.peer() || self.hello_credit < HELLO_INTERVAL_MS {
             return false;

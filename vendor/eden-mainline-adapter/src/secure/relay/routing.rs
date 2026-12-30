@@ -42,7 +42,7 @@ impl RelayRouteEvidence {
             && self.stranded.iter().zip(self.forwarding).all(|(hub, relayed)| hub & relayed == 0)
     }
 
-    fn includes(&self, member: usize) -> bool {
+    pub(super) fn includes(&self, member: usize) -> bool {
         self.capable & (1 << member) != 0
     }
 
@@ -50,7 +50,7 @@ impl RelayRouteEvidence {
         self.proved[left] & (1 << right) != 0
     }
 
-    fn hub_fallback(&self, left: usize, right: usize) -> bool {
+    pub(super) fn hub_fallback(&self, left: usize, right: usize) -> bool {
         self.stranded[left] & (1 << right) != 0
     }
 
@@ -226,11 +226,11 @@ impl Qualification {
 
 const PAIRS: usize = MAX_ROOM_MEMBERS * (MAX_ROOM_MEMBERS - 1) / 2;
 const ROUTES_PER_RELAY: usize = super::ROUTE_PLACES;
+/// A 0.3.1 helper's places (its forwarder holds two room routes).
+const OLDER_ROUTES_PER_RELAY: usize = 2;
 
 /// Ruling 1366 (A): among willing helpers (spare != 0, as before) one whose reported headroom holds one
-/// pair's measured peak is preferred. The helper itself refuses a needed route that does not fit when it
-/// installs it (RelayForwarder::fits), so an older member's own spare value (0, a fixed 16,384 or a
-/// queued-allowance figure) never blocks a route or join that works today.
+/// pair's peak is preferred. The hard limit is `open_grants_fit` and the helper's own check at install.
 /// Without the caller's pair peak there is no preference.
 fn spare_fits(spare: u16, pair_peak: usize) -> bool {
     pair_peak == 0 || usize::from(spare) * super::SPARE_UNIT >= pair_peak
@@ -361,22 +361,38 @@ impl AllocationPool {
         Some(slot)
     }
 
+    /// Route places a helper takes. A 0.3.2 helper fills its report's spare with measured headroom, at most
+    /// 374,850 / 32 = 11,714 units. A 0.3.1 helper sends its fixed willing value (the 16,384 cap): it keeps
+    /// its old meaning and its old two places, so a mixed room deals an older helper no more than before.
+    fn relay_places(&self, relay: usize, now: u64) -> usize {
+        let measured_max = super::STREAM_FORWARD_LIMIT as usize / super::SPARE_UNIT;
+        match self.sampled_route_row(relay, now) {
+            Some((_, row)) if usize::from(row.spare) > measured_max => OLDER_ROUTES_PER_RELAY,
+            _ => ROUTES_PER_RELAY,
+        }
+    }
+
     /// Ruling 1366: the helper's last reported headroom must hold one more pair beside the grants this
-    /// creator dealt it since that report (they are not in it yet), so a helper is never offered more
-    /// than it will accept. Without the caller's pair figure there is no such count.
+    /// creator dealt it since that report arrived (they are not in it yet; counted from its arrival, not its
+    /// report slot, and from the same millisecond). Without the caller's pair figure there is no such count. With it, this filters every choice, so an older member reporting a small spare value
+    /// is not chosen; one reporting the fixed 16,384 still is.
     fn open_grants_fit(&self, relay: usize, now: u64) -> bool {
         if self.pair_peak == 0 {
             return true;
         }
-        let Some((stamp, row)) = self.sampled_route_row(relay, now) else { return false };
+        let Some((_, row)) = self.sampled_route_row(relay, now) else { return false };
+        if usize::from(row.spare) > super::STREAM_FORWARD_LIMIT as usize / super::SPARE_UNIT {
+            return true; // an older helper's fixed value: its two places limit it (relay_places)
+        }
+        let stamp = self.route_row_arrival(relay, now).unwrap_or(0);
         let id = self.roster.members()[relay];
         let open = self.allocations.iter().flatten().filter(|allocation| {
-            allocation.scope.relay == id && allocation.drain.is_none() && allocation.issued_at > stamp
+            allocation.scope.relay == id && allocation.drain.is_none() && allocation.issued_at >= stamp
         }).count();
         usize::from(row.spare) * super::SPARE_UNIT >= (open + 1) * self.pair_peak
     }
 
-    fn pair_endpoints_eligible(&self, [left, right]: [usize; 2]) -> bool {
+    pub(super) fn pair_endpoints_eligible(&self, [left, right]: [usize; 2]) -> bool {
         let members = self.roster.members();
         let chair = self.roster.coordinator();
         if members[left] == chair {
@@ -388,7 +404,7 @@ impl AllocationPool {
         }
     }
 
-    fn evaluate_pair(
+    pub(super) fn evaluate_pair(
         &mut self, evidence: &RelayRouteEvidence, [left, right]: [usize; 2],
         endpoints: [MemberId; 2], now: u64,
     ) -> Option<RelayRouteDecision> {
@@ -670,6 +686,9 @@ impl AllocationPool {
             // Only an optional route: its own pair has a direct leg to return to.
             if evidence.hub_fallback(ends[0], ends[1]) || !evidence.direct(ends[0], ends[1])
                 || !self.detour_eligible_without(evidence, [left, right], relay, now, true, Some(slot))
+                // Only when the blocked pair then fits by bytes too (rig co3): a freed place alone does not
+                // make room, and the detour would be ended for nothing.
+                || !self.open_grants_fit(relay, now)
             {
                 return None;
             }
@@ -706,7 +725,7 @@ impl AllocationPool {
                 && evidence.direct(left, relay) && evidence.direct(right, relay)))
             && self.allocations.iter().enumerate().filter(|&(slot, _)| Some(slot) != freed)
                 .map(|(_, item)| item).chain(&self.standby).flatten()
-                .filter(|allocation| allocation.scope.relay == id).count() < ROUTES_PER_RELAY
+                .filter(|allocation| allocation.scope.relay == id).count() < self.relay_places(relay, now)
     }
 
     fn choose_detour(

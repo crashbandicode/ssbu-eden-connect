@@ -121,6 +121,12 @@ pub struct PairSession {
     stream: Stream,
     stream_holds: u64,
     stream_last_sent: Option<u64>,
+    /// After a completion on the peer's direct stream: reliable frames stay on
+    /// the ordered hub for the rest of this route (co8).
+    hub_first: bool,
+    /// That completion has not been told to the caller yet: the completing
+    /// open returned the stream frame (`take_direct_active`, or the late ACCEPT).
+    direct_active_due: bool,
     authority_sent: u64,
     authority_seen: u64,
     migration: Zeroizing<[u8; 32]>,
@@ -206,6 +212,8 @@ impl PairSession {
             stream: Stream::new(keys(b"multi/v5/pair/stream")),
             stream_holds: 0,
             stream_last_sent: None,
+            hub_first: false,
+            direct_active_due: false,
             authority_sent: 0,
             authority_seen: 0,
             migration: if side == 0 { migration.tx } else { migration.rx },
@@ -518,6 +526,14 @@ impl PairSession {
         self.peer.strong_count() != 0 && self.delivery.awaiting_ack()
     }
 
+    /// True exactly once after the peer's direct stream completed this end's
+    /// return to direct (`complete_on_peer_stream`). That open returns the
+    /// stream frame, so it cannot also return `DirectActive`: the caller asks
+    /// here after an opened stream frame and treats true as `DirectActive`.
+    pub fn take_direct_active(&mut self) -> bool {
+        std::mem::take(&mut self.direct_active_due)
+    }
+
     /// Hold application data at the caller without invalidating a proved route.
     pub fn handover_pending(&self) -> bool {
         self.peer.strong_count() != 0 && self.pending_term.is_some()
@@ -581,11 +597,14 @@ impl PairSession {
         {
             return None;
         }
+        let hub_first = self.hub_first;
         let mut retained = match self.transport.next_path()? {
             Transport::Hub => None,
+            Transport::Direct(_) if hub_first => None,
             Transport::Direct(_) => Some(self.delivery.reserve_direct(required).ok()?),
         };
         let (sequence, path) = self.transport.next_frame()?;
+        let path = if hub_first { Transport::Hub } else { path };
         let flags = if retained.is_some() { RETAINED } else { 0 };
         let size = self.seal(&self.data.tx, [DATA, flags], sequence, payload, output)?;
         if let Some(frame) = &mut retained {
@@ -997,7 +1016,8 @@ impl PairSession {
             return None;
         }
         let term = u64::from_be_bytes(frame[32..40].try_into().ok()?);
-        let stream = if term == self.traffic_term {
+        let current_term = term == self.traffic_term;
+        let stream = if current_term {
             &mut self.stream
         } else {
             let pending = self.pending_term.as_mut()?;
@@ -1018,7 +1038,40 @@ impl PairSession {
         if frame[7] == STREAM_PROBE {
             stream.state.direct.probe_received();
         }
+        if ackable && current_term {
+            self.complete_on_peer_stream();
+        }
         Some(PairPacket::Stream(len))
+    }
+
+    /// co8 (2026-12-29): the peer seals ackable stream only once both of its
+    /// directions are committed (`stream_route_live`), so its authenticated
+    /// direct stream proves that it committed an offer of ours. Our pending
+    /// offer starts at or after that one's first sequence (send order only
+    /// grows), so its direction is safe to commit although the peer's ACCEPT
+    /// is still on the hub or was "not taken" after a crossed re-offer. Without
+    /// this, one end stays in fallback while the other is direct, and its proof
+    /// window then tears the half-committed route down (recovery.rs
+    /// PROOF_WINDOW_MS). The stream switches at once; reliable data keeps the
+    /// ordered hub for the rest of this route (`hub_first`). No timer.
+    fn complete_on_peer_stream(&mut self) {
+        if !self.direct_ended || self.pending_term.is_some() {
+            return;
+        }
+        let Some(offer) = self.transport.pending_offer() else { return };
+        if self.transport.acknowledge(offer) {
+            self.complete_recovery();
+            if !self.direct_ended {
+                // Reliable frames already given to the hub keep their order.
+                // The peer acknowledges hub-delivered frames only to the hub,
+                // so this end cannot learn when the hub part is through: its
+                // reliable data stays on the ordered hub for the rest of this
+                // route (until the next fallback). Stream goes direct now.
+                self.hub_first = true;
+                // This open returns the stream frame, not DirectActive.
+                self.direct_active_due = true;
+            }
+        }
     }
 
     fn read_stream(
@@ -1245,6 +1298,13 @@ impl PairSession {
                 self.complete_recovery();
                 PairPacket::DirectActive
             }
+            // The peer's stream already completed this offer and the caller
+            // has not been told (`take_direct_active`): its late ACCEPT is the
+            // DirectActive the caller knows, once.
+            ACCEPT if self.direct_active_due && self.transport.outgoing_offer() == Some(offer) => {
+                self.direct_active_due = false;
+                PairPacket::DirectActive
+            }
             FALLBACK if plain == [0; SWITCH_BYTES] => {
                 self.end_direct();
                 PairPacket::Fallback
@@ -1277,6 +1337,8 @@ impl PairSession {
             recovery.fell_back();
         }
         self.direct_ended = true;
+        self.hub_first = false;
+        self.direct_active_due = false;
         self.direct_rtt_ms = 0;
         self.last_direct_evidence_ms = None;
         self.successor_route = None;
@@ -3124,8 +3186,18 @@ mod tests {
         assert_eq!(destination, address_a);
         assert_eq!(a.open_at(Transport::Direct(address_b), &early[..ack_len], &mut plain, 6_502),
             Some(PairPacket::Stream(0)));
-        assert!(b.seal_stream(b"not yet", &mut early, 6_502).is_none());
+        // c73c5f2 (R1002 G1 review, 2026-12-27) kept B's own stream DATA behind
+        // A's hub ACCEPT only because B's direction was committed by that ACCEPT
+        // alone. A's authenticated direct stream now proves that commit (co8,
+        // 2026-12-29): B completes on it. The ACCEPT that follows commits
+        // nothing more; it opens as DirectActive once, because the caller has
+        // not asked take_direct_active (co8 review), and is spent after that.
+        // Reliable order is kept by the hub-first rule in seal_data.
+        assert!(!b.direct_ended);
+        assert!(b.seal_stream(b"now", &mut early, 6_502).is_some());
         assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::DirectActive));
+        assert!(b.open(Transport::Hub, &wire[..length], &mut plain).is_none());
+        assert!(!b.take_direct_active());
         assert!(!a.direct_ended && !b.direct_ended);
         assert_eq!(a.last_direct_endpoint, Some(address_b));
         assert_eq!(b.last_direct_endpoint, Some(address_a));
@@ -3142,5 +3214,316 @@ mod tests {
         assert_eq!(path, Transport::Direct(address_b));
         assert_eq!(b.open(Transport::Direct(address_a), &wire[..length], &mut plain), Some(PairPacket::Data(6)));
         assert!(b.open(Transport::Hub, &wire[..length], &mut plain).is_none());
+    }
+
+    // co8 (core 207511a, 2026-12-29): after an outage A finished both cutovers
+    // and streams direct, but its ACCEPT of B's offer does not reach B over the
+    // hub. A only streams once it has committed B's direction, so A's direct
+    // stream proves that ACCEPT. B must complete on it and stop sending over
+    // the hub; otherwise A's direct lane gets no feedback and stalls again.
+    #[test]
+    fn a_direct_stream_from_a_peer_that_finished_completes_this_ends_cutover() {
+        exercise_lost_accept(false);
+    }
+
+    // The same, with one of B's reliable frames still on the hub: B keeps the
+    // hub's order first and completes only after that frame is acknowledged.
+    #[test]
+    fn a_reliable_frame_on_the_hub_is_delivered_before_this_end_completes() {
+        exercise_lost_accept(true);
+    }
+
+    fn exercise_lost_accept(reliable_on_hub: bool) {
+        let (mut a, mut b, _live) = pair();
+        let address_a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let old_address_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8);
+        let address_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+        let mut wire = [0; 96];
+        let mut plain = [0; 64];
+        let mut a_budget = RecoverySends::new();
+        let mut b_budget = RecoverySends::new();
+        let mut a_entropy = |bytes: &mut [u8]| { bytes.fill(10); Ok(()) };
+        let mut b_entropy = |bytes: &mut [u8]| { bytes.fill(11); Ok(()) };
+
+        let _setup = a.probe(1).unwrap();
+        a.stream.state.record_sent(1);
+        a.stream.state.direct.sent(1, true, false, 1);
+        let length = a.fallback(&mut wire).unwrap();
+        assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Fallback));
+        assert!(a.poll_direct_recovery(&mut a_budget, Some(old_address_b), 5_000, &mut a_entropy).is_none());
+        assert!(b.poll_direct_recovery(&mut b_budget, None, 5_000, &mut b_entropy).is_none());
+        let probe = a.poll_direct_recovery(&mut a_budget, Some(old_address_b), 6_000, &mut a_entropy).unwrap();
+        assert!(b.receive_direct_recovery(address_a, &probe.packet, 6_000, &mut b_entropy));
+        let answer = b.poll_direct_recovery(&mut b_budget, None, 6_000, &mut b_entropy).unwrap();
+        assert!(a.receive_direct_recovery(address_b, &answer.packet, 6_001, &mut a_entropy));
+        let confirm = a.poll_direct_recovery(&mut a_budget, None, 6_200, &mut a_entropy).unwrap();
+        assert!(b.receive_direct_recovery(address_a, &confirm.packet, 6_200, &mut b_entropy));
+        let confirmed = b.poll_direct_recovery(&mut b_budget, None, 6_200, &mut b_entropy).unwrap();
+        assert!(a.receive_direct_recovery(address_b, &confirmed.packet, 6_201, &mut a_entropy));
+
+        // A's direction: offered, accepted, acknowledged.
+        let length = a.offer_direct(&mut wire).unwrap();
+        let PairPacket::AcceptedOffer(offer) = b.open(Transport::Hub, &wire[..length], &mut plain).unwrap()
+        else { panic!("proved route rejected"); };
+        let length = b.acknowledge_direct(offer, &mut wire).unwrap();
+        assert_eq!(a.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::DirectActive));
+        // B's direction: offered and committed by A. A's ACCEPT is lost on the hub.
+        let length = b.offer_direct(&mut wire).unwrap();
+        let PairPacket::AcceptedOffer(offer) = a.open(Transport::Hub, &wire[..length], &mut plain).unwrap()
+        else { panic!("reverse proved route rejected"); };
+        let _lost_accept = a.acknowledge_direct(offer, &mut wire).unwrap();
+        assert!(!a.direct_ended && b.direct_ended);
+
+        if reliable_on_hub {
+            // B's reliable frame goes over the hub and is still in flight.
+            let mut held = [0; 96];
+            let (path, held_len) = b.seal_data(b"hub", &mut held).unwrap();
+            assert_eq!(path, Transport::Hub);
+            // A's stream completes B at once: the stream may switch now.
+            let (destination, length) = a.seal_stream(b"early", &mut wire, 6_502).unwrap();
+            assert_eq!(destination, address_b);
+            assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 6_502),
+                Some(PairPacket::Stream(5)));
+            assert!(!b.direct_ended);
+            // B's next reliable frame follows the in-flight one over the hub.
+            let mut next = [0; 96];
+            let (path, next_len) = b.seal_data(b"still hub", &mut next).unwrap();
+            assert_eq!(path, Transport::Hub, "reliable data overtook a frame still on the hub");
+            // The ordered hub delivers both, in order, once each.
+            assert_eq!(a.open(Transport::Hub, &held[..held_len], &mut plain), Some(PairPacket::Data(3)));
+            assert_eq!(a.open(Transport::Hub, &next[..next_len], &mut plain), Some(PairPacket::Data(9)));
+            assert!(a.open(Transport::Hub, &held[..held_len], &mut plain).is_none());
+            // B's stream stays direct both ways.
+            let (destination, length) = b.seal_stream(b"stream", &mut wire, 6_503).unwrap();
+            assert_eq!(destination, address_a);
+            assert_eq!(a.open_at(Transport::Direct(address_b), &wire[..length], &mut plain, 6_503),
+                Some(PairPacket::Stream(6)));
+            return;
+        }
+
+        // A streams direct; B admits it.
+        let (destination, length) = a.seal_stream(b"after", &mut wire, 6_503).unwrap();
+        assert_eq!(destination, address_b);
+        assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 6_503),
+            Some(PairPacket::Stream(5)));
+        // That stream proves A committed B's direction: B is direct too and
+        // its own stream goes direct, with no later hub ACCEPT and no timer.
+        assert!(!b.direct_ended, "one end direct, the other still on the hub");
+        assert!(b.transport.both_direct());
+        let (destination, length) = b.seal_stream(b"back", &mut wire, 6_503)
+            .expect("B still holds its stream for the hub");
+        assert_eq!(destination, address_a);
+        assert_eq!(a.open_at(Transport::Direct(address_b), &wire[..length], &mut plain, 6_503),
+            Some(PairPacket::Stream(4)));
+        // Reliable data keeps the ordered hub for the rest of this route.
+        let (path, length) = b.seal_data(b"data", &mut wire).unwrap();
+        assert_eq!(path, Transport::Hub);
+        assert_eq!(a.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Data(4)));
+    }
+
+    // co8 traced (topology-matrix-2, 2026-12-29 21:51Z), the crossing step by
+    // step. Side 0 (A) offers; its proof attempt expires before side 1 (B) is
+    // ready, so A proves again and offers a new incarnation. B then accepts the
+    // OLD offer: its ACCEPT is "NOT taken" at A. A accepts B's own offer, B is
+    // direct and streams direct, A stays in fallback with a committed ingress.
+    // Today A's next proof expiry (10 s) tears that ingress down and A refuses
+    // B's live stream (NO_RESULT); B stalls. B's direct stream must complete A.
+    #[test]
+    fn a_crossed_offer_after_a_proof_expiry_completes_on_the_peers_direct_stream() {
+        let (mut a, mut b, _live) = pair();
+        let address_a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let address_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+        let mut wire = [0; 96];
+        let mut plain = [0; 64];
+        let mut a_budget = RecoverySends::new();
+        let mut b_budget = RecoverySends::new();
+        let mut a_entropy = |bytes: &mut [u8]| { bytes.fill(10); Ok(()) };
+        let mut b_entropy = |bytes: &mut [u8]| { bytes.fill(11); Ok(()) };
+        a.stream.state.record_sent(1);
+        a.stream.state.direct.sent(1, true, false, 1);
+        let length = a.fallback(&mut wire).unwrap();
+        assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Fallback));
+        assert!(a.poll_direct_recovery(&mut a_budget, Some(address_b), 5_000, &mut a_entropy).is_none());
+        assert!(b.poll_direct_recovery(&mut b_budget, None, 5_000, &mut b_entropy).is_none());
+        let mut prove = |a: &mut PairSession, b: &mut PairSession, at: u64,
+                         a_budget: &mut RecoverySends, b_budget: &mut RecoverySends| {
+            let probe = a.poll_direct_recovery(a_budget, Some(address_b), at, &mut a_entropy).unwrap();
+            assert!(b.receive_direct_recovery(address_a, &probe.packet, at, &mut b_entropy));
+            let answer = b.poll_direct_recovery(b_budget, None, at, &mut b_entropy).unwrap();
+            assert!(a.receive_direct_recovery(address_b, &answer.packet, at + 1, &mut a_entropy));
+            let confirm = a.poll_direct_recovery(a_budget, None, at + 200, &mut a_entropy).unwrap();
+            assert!(b.receive_direct_recovery(address_a, &confirm.packet, at + 200, &mut b_entropy));
+            let confirmed = b.poll_direct_recovery(b_budget, None, at + 200, &mut b_entropy).unwrap();
+            assert!(a.receive_direct_recovery(address_b, &confirmed.packet, at + 201, &mut a_entropy));
+        };
+        prove(&mut a, &mut b, 6_000, &mut a_budget, &mut b_budget);
+
+        // A's first OFFER (incarnation N); it does not reach B yet.
+        let mut first_offer = [0; 96];
+        let first_len = a.offer_direct(&mut first_offer).unwrap();
+        // A's proof attempt expires: the route is failed at A only (pending
+        // dropped), and A proves again and offers N+1.
+        let scope = a.recovery_scope();
+        a.expire_recovery(scope, 16_300);
+        assert!(a.transport.endpoint().is_none());
+        prove(&mut a, &mut b, 16_400, &mut a_budget, &mut b_budget);
+        let mut second_offer = [0; 96];
+        let second_len = a.offer_direct(&mut second_offer).unwrap();
+
+        // B accepts the OLD offer; its ACCEPT for N is not taken at A.
+        let PairPacket::AcceptedOffer(old) = b.open(Transport::Hub, &first_offer[..first_len], &mut plain).unwrap()
+        else { panic!("B refused the first offer") };
+        let length = b.acknowledge_direct(old, &mut wire).unwrap();
+        assert!(a.open(Transport::Hub, &wire[..length], &mut plain).is_none(), "ACCEPT for N was taken");
+        // B offers its own direction, A accepts, B completes.
+        let length = b.offer_direct(&mut wire).unwrap();
+        let PairPacket::AcceptedOffer(reverse) = a.open(Transport::Hub, &wire[..length], &mut plain).unwrap()
+        else { panic!("A refused B's offer") };
+        let length = a.acknowledge_direct(reverse, &mut wire).unwrap();
+        assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::DirectActive));
+        // A's OFFER N+1 is refused at B: its ingress is committed to N.
+        assert!(b.open(Transport::Hub, &second_offer[..second_len], &mut plain).is_none());
+        assert!(!b.direct_ended && a.direct_ended);
+
+        // B streams direct. A admits it and completes on it.
+        let (destination, length) = b.seal_stream(b"live", &mut wire, 16_700).unwrap();
+        assert_eq!(destination, address_a);
+        assert_eq!(a.open_at(Transport::Direct(address_b), &wire[..length], &mut plain, 16_700),
+            Some(PairPacket::Stream(4)));
+        assert!(!a.direct_ended, "side 0 stays in fallback with a committed ingress");
+        // Past A's second proof window B's stream still opens at A.
+        assert!(a.poll_direct_recovery(&mut a_budget, None, 27_000, &mut a_entropy).is_none());
+        let (destination, length) = b.seal_stream(b"later", &mut wire, 27_000).unwrap();
+        assert_eq!(destination, address_a);
+        assert_eq!(a.open_at(Transport::Direct(address_b), &wire[..length], &mut plain, 27_000),
+            Some(PairPacket::Stream(5)), "NO_RESULT after the proof window");
+        // A's own stream and data go direct and B takes them.
+        let (destination, length) = a.seal_stream(b"back", &mut wire, 27_001).unwrap();
+        assert_eq!(destination, address_b);
+        assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 27_001),
+            Some(PairPacket::Stream(4)));
+        // Reliable data keeps the ordered hub for the rest of this route.
+        let (path, length) = a.seal_data(b"data", &mut wire).unwrap();
+        assert_eq!(path, Transport::Hub);
+        assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Data(4)));
+    }
+
+    /// The lost-ACCEPT state of co8: A finished both cutovers; B committed A's
+    /// direction and offered its own; A's ACCEPT of that offer is still on the
+    /// hub. Returns the pair, the two tuples and that ACCEPT.
+    fn one_end_finished() -> (PairSession, PairSession, Arc<()>, [SocketAddrV4; 2], Vec<u8>) {
+        let (mut a, mut b, live) = pair();
+        let address_a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let old_address_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8);
+        let address_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+        let mut wire = [0; 96];
+        let mut plain = [0; 64];
+        let mut a_budget = RecoverySends::new();
+        let mut b_budget = RecoverySends::new();
+        let mut a_entropy = |bytes: &mut [u8]| { bytes.fill(10); Ok(()) };
+        let mut b_entropy = |bytes: &mut [u8]| { bytes.fill(11); Ok(()) };
+
+        let _setup = a.probe(1).unwrap();
+        a.stream.state.record_sent(1);
+        a.stream.state.direct.sent(1, true, false, 1);
+        let length = a.fallback(&mut wire).unwrap();
+        assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Fallback));
+        assert!(a.poll_direct_recovery(&mut a_budget, Some(old_address_b), 5_000, &mut a_entropy).is_none());
+        assert!(b.poll_direct_recovery(&mut b_budget, None, 5_000, &mut b_entropy).is_none());
+        let probe = a.poll_direct_recovery(&mut a_budget, Some(old_address_b), 6_000, &mut a_entropy).unwrap();
+        assert!(b.receive_direct_recovery(address_a, &probe.packet, 6_000, &mut b_entropy));
+        let answer = b.poll_direct_recovery(&mut b_budget, None, 6_000, &mut b_entropy).unwrap();
+        assert!(a.receive_direct_recovery(address_b, &answer.packet, 6_001, &mut a_entropy));
+        let confirm = a.poll_direct_recovery(&mut a_budget, None, 6_200, &mut a_entropy).unwrap();
+        assert!(b.receive_direct_recovery(address_a, &confirm.packet, 6_200, &mut b_entropy));
+        let confirmed = b.poll_direct_recovery(&mut b_budget, None, 6_200, &mut b_entropy).unwrap();
+        assert!(a.receive_direct_recovery(address_b, &confirmed.packet, 6_201, &mut a_entropy));
+
+        let length = a.offer_direct(&mut wire).unwrap();
+        let PairPacket::AcceptedOffer(offer) = b.open(Transport::Hub, &wire[..length], &mut plain).unwrap()
+        else { panic!("proved route rejected"); };
+        let length = b.acknowledge_direct(offer, &mut wire).unwrap();
+        assert_eq!(a.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::DirectActive));
+        let length = b.offer_direct(&mut wire).unwrap();
+        let PairPacket::AcceptedOffer(offer) = a.open(Transport::Hub, &wire[..length], &mut plain).unwrap()
+        else { panic!("reverse proved route rejected"); };
+        let length = a.acknowledge_direct(offer, &mut wire).unwrap();
+        assert!(!a.direct_ended && b.direct_ended);
+        (a, b, live, [address_a, address_b], wire[..length].to_vec())
+    }
+
+    // co8 review (2026-12-29): the open that completes this end on the peer's
+    // direct stream returns the stream frame, so it cannot also return
+    // DirectActive, the only result a product marks the pair direct again on
+    // (Eden pair_engine.cpp recovery.activated, SSC pairs.rs `direct = true`).
+    // Without a signal that end's product keeps the pair "ended" and its own
+    // copies stay on the hub until the next fallback. The core tells it
+    // exactly once: by `take_direct_active` after the opened frame, which is
+    // still delivered, or by the late ACCEPT opening as DirectActive.
+    #[test]
+    fn a_completion_on_the_peers_stream_is_told_to_the_caller_exactly_once() {
+        let (mut a, mut b, _live, [address_a, _], _accept) = one_end_finished();
+        let mut wire = [0; 96];
+        let mut plain = [0; 64];
+        assert!(!a.take_direct_active(), "A was told by its ACCEPT (DirectActive) already");
+        assert!(!b.take_direct_active(), "nothing to tell before the completion");
+
+        let (_, length) = a.seal_stream(b"after", &mut wire, 6_503).unwrap();
+        assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 6_503),
+            Some(PairPacket::Stream(5)), "the completing frame itself is delivered");
+        assert_eq!(&plain[..5], b"after");
+        assert!(!b.direct_ended);
+        assert!(b.take_direct_active(), "the caller is not told that the pair is direct again");
+        assert!(!b.take_direct_active(), "told twice");
+
+        // A later frame of the same route tells nothing more.
+        let (_, length) = a.seal_stream(b"more", &mut wire, 6_520).unwrap();
+        assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 6_520),
+            Some(PairPacket::Stream(4)));
+        assert!(!b.take_direct_active());
+    }
+
+    // The same completion with a caller that does not ask: the peer's ACCEPT,
+    // late on the hub, opens as the DirectActive it always was, once. A caller
+    // that did ask gets nothing more from it.
+    #[test]
+    fn the_late_accept_after_a_completion_on_the_stream_opens_as_direct_active_once() {
+        for asked in [false, true] {
+            let (mut a, mut b, _live, [address_a, _], accept) = one_end_finished();
+            let mut wire = [0; 96];
+            let mut plain = [0; 64];
+            let (_, length) = a.seal_stream(b"after", &mut wire, 6_503).unwrap();
+            assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 6_503),
+                Some(PairPacket::Stream(5)));
+            if asked {
+                assert!(b.take_direct_active());
+                assert!(b.open(Transport::Hub, &accept, &mut plain).is_none(), "told twice");
+            } else {
+                assert_eq!(b.open(Transport::Hub, &accept, &mut plain), Some(PairPacket::DirectActive),
+                    "the late ACCEPT tells a caller that never asked");
+                assert!(!b.take_direct_active(), "told twice");
+            }
+            // A replay of that ACCEPT tells nothing.
+            assert!(b.open(Transport::Hub, &accept, &mut plain).is_none());
+            // Reliable data keeps the ordered hub either way.
+            let (path, length) = b.seal_data(b"data", &mut wire).unwrap();
+            assert_eq!(path, Transport::Hub);
+            assert_eq!(a.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Data(4)));
+        }
+    }
+
+    // A fallback after the completion: nothing is left to tell.
+    #[test]
+    fn a_fallback_drops_an_untold_completion() {
+        let (mut a, mut b, _live, [address_a, _], _accept) = one_end_finished();
+        let mut wire = [0; 96];
+        let mut plain = [0; 64];
+        let (_, length) = a.seal_stream(b"after", &mut wire, 6_503).unwrap();
+        assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 6_503),
+            Some(PairPacket::Stream(5)));
+        assert!(!b.direct_ended);
+        let _fallback = b.fallback(&mut wire).unwrap();
+        assert!(b.direct_ended);
+        assert!(!b.take_direct_active(), "a pair that fell back again was reported direct");
     }
 }

@@ -2,7 +2,7 @@ use std::io;
 use std::net::SocketAddrV4;
 use std::num::NonZeroU64;
 
-use super::host::VisitPeer;
+use super::host::{CarriedVisit, VisitPeer};
 use super::roster_limits::{MAX_ROOM_CAPACITY, MIN_ROOM_CAPACITY};
 use super::wire::{join_group, JoinGroup, Nonce, RoomTag};
 
@@ -165,6 +165,44 @@ impl Seats {
 
     pub(super) fn active(&self, id: SeatId) -> bool {
         self.guests.iter().any(|seat| seat.id == id && matches!(seat.phase, Phase::Active { .. }))
+    }
+
+    /// Batch 2 (§5): an active carried seat's observed tuple from its Confirm, the creator's direct
+    /// probe target. It is the carrier's report of a public address, never a synthetic one.
+    pub(super) fn carried_observed(&self, id: SeatId) -> Option<SocketAddrV4> {
+        self.guests.iter().find_map(|seat| match &seat.phase {
+            Phase::Active { carried_hint: Some(hint) } if seat.id == id => Some(hint.endpoint),
+            _ => None,
+        })
+    }
+
+    /// §12: an active seat that resumed over a member's lane rides that lane's visit from now on: the
+    /// same seat, never a second one.
+    pub(super) fn resumed_over(&mut self, id: SeatId, visit: CarriedVisit) -> bool {
+        let Some(seat) = self.guests.iter_mut().find(|seat| seat.id == id && matches!(seat.phase, Phase::Active { .. })) else {
+            return false;
+        };
+        seat.peer = Some(VisitPeer::Carried(visit));
+        true
+    }
+
+    /// §4a: an active seat that resumed over a volunteer's lane rides that lane's visit from now on (no carrier
+    /// member any more): the same seat, never a second one.
+    pub(super) fn resumed_outside(&mut self, id: SeatId, visit: super::host::OutsideVisit) -> bool {
+        let Some(seat) = self.guests.iter_mut().find(|seat| seat.id == id && matches!(seat.phase, Phase::Active { .. })) else {
+            return false;
+        };
+        seat.peer = Some(VisitPeer::Outside(visit));
+        true
+    }
+
+    /// Batch 2: the carrier seat of an active carried seat.
+    pub(super) fn carrier_of(&self, id: SeatId) -> Option<SeatId> {
+        let seat = self.guests.iter().find(|seat| seat.id == id && matches!(seat.phase, Phase::Active { .. }))?;
+        match seat.peer? {
+            VisitPeer::Carried(visit) => Some(visit.carrier),
+            VisitPeer::Direct(_) | VisitPeer::Outside(_) => None,
+        }
     }
 
     pub(super) fn direct_endpoint(&self, id: SeatId) -> Option<SocketAddrV4> {

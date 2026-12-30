@@ -1,0 +1,592 @@
+//! DESIGN-paths §12, the closing table (coordinator): every start × every end of a seat's room
+//! connection, driven by ONE loop over ONE fixture: a FULL room (creator, members R and M, player J;
+//! volunteers V1 and V2 outside it). From {direct, member, volunteer} to {direct, member, volunteer
+//! other than the lost one}. Each row: the same session (the seat's one SeatSession and the creator's
+//! seat id; no second seat), gameplay delivered both ways after the move, at most two seconds from the
+//! last delivery before the loss to the first after it, the room full throughout.
+//!
+//! The fabric gives each actor one address, so "→ direct" is the seat proving its session from a new
+//! address (actor `MOVED`), as a player whose old path died does. Lane bytes are passed between the real
+//! objects (carrier forwarder, creator driver, seat), as a product's socket gate does; the volunteers and
+//! the seat's volunteer lane run on the fabric's sockets. Before the loss a direct seat's creator → seat
+//! traffic is plain ENet (no core object), so a direct start checks seat → creator only before the loss.
+use super::*;
+use crate::secure::{admission_endpoint::AdmissionEndpoint, member_control::MemberControl, MemberResume, MemberResumeStep, SeatId};
+
+/// A second seated member (a creator route slot in other tests, no worker there).
+const MEMBER2: usize = SEATED_ACTORS;
+/// The seat's new address for the direct end.
+const MOVED: usize = SEATED_ACTORS + 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Direct,
+    Member,
+    Volunteer,
+}
+
+/// Where the seat's room connection rides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    Direct(usize),
+    Member(usize),
+    Volunteer(usize),
+}
+
+type Rng = Box<dyn FnMut(&mut [u8]) -> io::Result<()>>;
+
+fn rng(seed: u8) -> Rng {
+    let mut source = entropy(seed);
+    Box::new(move |out: &mut [u8]| source.fill(out))
+}
+
+/// A seated member that carries for the room.
+struct Carrier {
+    actor: usize,
+    seat: SeatId,
+    at_creator: Box<MemberControl>,
+    own: Box<MemberControl>,
+    forwarder: Box<RelayForwarder>,
+}
+
+struct Room {
+    fabric: Arc<Mutex<Fabric>>,
+    began: Instant,
+    host: Box<SecureRendezvous>,
+    volunteers: Vec<Box<SecureRendezvous>>,
+    carriers: Vec<Carrier>,
+    host_rng: Rng,
+    volunteer_rng: [Rng; 2],
+    control_rng: Rng,
+    relay: Box<RelayForwarder>,
+}
+
+impl Room {
+    fn tick(&mut self, now: u64) {
+        advance(&self.fabric, self.began, now);
+        turn(&mut self.host, now, &mut self.host_rng);
+        for (volunteer, rng) in self.volunteers.iter_mut().zip(&mut self.volunteer_rng) {
+            turn(volunteer, now, rng);
+        }
+        // The creator's service toward each carrier (nominations, Keep, Close), as a product runs it.
+        for carrier in &mut self.carriers {
+            let mut sent = Vec::new();
+            self.host.admission_service((carrier.seat, &mut carrier.at_creator), now, |wire| {
+                sent.push(wire.to_vec());
+                true
+            });
+            for wire in sent {
+                carrier.forwarder.admission_control(&mut carrier.own, now, &wire, |_, _| false);
+            }
+        }
+    }
+
+    /// The roster of every active member (the creator, the carriers and, once seated, the player), sealed
+    /// by the creator to each.
+    fn roster(&mut self, player: Option<(&mut MemberControl, &mut MemberControl)>) {
+        let mut ids = [[0; 16]; MAX_ROOM_MEMBERS];
+        let mut count = 1;
+        ids[0] = [1; 16];
+        for carrier in &self.carriers {
+            ids[count] = carrier.at_creator.grant().member;
+            count += 1;
+        }
+        if let Some((at, _)) = &player {
+            ids[count] = at.grant().member;
+            count += 1;
+        }
+        ids[..count].sort_unstable();
+        let roster = Roster::new(self.host.roster_generation().unwrap(), [1; 16], ids).unwrap();
+        let mut frame = [0; 512];
+        for carrier in &mut self.carriers {
+            let len = carrier.at_creator.seal_roster(roster, &mut frame).expect("a member's roster");
+            assert_eq!(carrier.own.open_roster(&frame[..len]), Some(roster));
+        }
+        if let Some((at, own)) = player {
+            let len = at.seal_roster(roster, &mut frame).expect("the player's roster");
+            assert_eq!(own.open_roster(&frame[..len]), Some(roster));
+        }
+    }
+
+    /// A carrier takes a datagram from `source`, as its product's socket gate hands it over: a sealed
+    /// tunnel datagram is forwarded, anything else is admission (cookie back, flights to and from the
+    /// creator). What it sends on, with the destination.
+    fn through_carrier(&mut self, carrier_actor: usize, now: u64, (source, wire): (SocketAddrV4, &[u8])) -> Vec<(SocketAddrV4, Vec<u8>)> {
+        let mut out = Vec::new();
+        let index = self.carriers.iter().position(|carrier| carrier.actor == carrier_actor).expect("a carrier");
+        let creator = actor(HOST);
+        if Datagram::decode(wire).is_some_and(|datagram| datagram.header.kind == Kind::Sealed) {
+            let carrier = &mut self.carriers[index];
+            let mut forwarded = [0; ADMISSION_WIRE_MAX];
+            let mut to = None;
+            if let Some(len) = carrier.forwarder.admission_forward(&mut carrier.own, now, (source, wire), &mut forwarded, |next, _| {
+                to = Some(next);
+                true
+            }) {
+                out.push((to.unwrap_or(if source == creator { actor(GUEST) } else { creator }), forwarded[..len].to_vec()));
+            }
+            return out;
+        }
+        let mut sealed = Vec::new();
+        let carrier = &mut self.carriers[index];
+        carrier.forwarder.admission_receive(
+            &mut carrier.own,
+            now,
+            (source, wire),
+            |to, bytes| {
+                out.push((to, bytes.to_vec()));
+                true
+            },
+            |bytes| {
+                sealed.push(bytes.to_vec());
+                true
+            },
+        );
+        for control in sealed {
+            let mut answers = Vec::new();
+            let carrier = &mut self.carriers[index];
+            self.host
+                .admission_control((carrier.seat, &mut carrier.at_creator), &control, (UTC, now), &mut self.control_rng, |wire| {
+                    answers.push(wire.to_vec());
+                    true
+                })
+                .unwrap();
+            for answer in answers {
+                carrier.forwarder.admission_control(&mut carrier.own, now, &answer, |to, bytes| {
+                    out.push((to, bytes.to_vec()));
+                    true
+                });
+            }
+        }
+        out
+    }
+}
+
+/// The seat: its worker (joins, the volunteer lane), its session, its lane end, its controls.
+struct Seat {
+    worker: Box<SecureRendezvous>,
+    rng: Rng,
+    seat: SeatId,
+    session: Box<crate::secure::SeatSession>,
+    endpoint: Option<Box<AdmissionEndpoint>>,
+    control: Box<MemberControl>,
+    at_creator: Box<MemberControl>,
+    path: Path,
+    moved: Box<SecureRendezvous>,
+}
+
+/// A real direct join of a member, its forwarder, and (later) the creator's nomination.
+fn seat_member(room: &mut Room, actor: usize, start: u64) -> u64 {
+    let mut member_rng = entropy(actor as u8 * 17 + 3);
+    advance(&room.fabric, room.began, start);
+    let mut member = worker(&room.fabric, actor, start, &mut member_rng);
+    let (at, handoff) = (start..start + JOIN_WINDOW_MS)
+        .step_by(STEP as usize)
+        .find_map(|now| {
+            room.tick(now);
+            turn(&mut member, now, &mut member_rng);
+            member.take_handoff().map(|handoff| (now, handoff))
+        })
+        .expect("a member joins directly");
+    let mut authenticated = handoff.authenticated;
+    let proof = authenticated.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+    let attach = room.host.next_attachment().expect("the member's attachment");
+    assert!(room.host.verify_attach(attach.seat, attach.peer, at, &ATTACH_CHALLENGE, ATTACH_FIELDS, &proof));
+    assert!(room.host.attached(attach.seat, at));
+    let at_creator = room.host.take_seat_control(attach.seat, at).unwrap();
+    let own = authenticated.take_member_control().unwrap();
+    let forwarder = RelayForwarder::new(own.grant().member);
+    room.carriers.push(Carrier { actor, seat: attach.seat, at_creator, own, forwarder });
+    at
+}
+
+/// The shared fixture: two volunteers publishing, the creator, members R and M seated and nominated.
+fn open_room() -> (Room, u64) {
+    let began = Instant::now();
+    let fabric = new_fabric(false, false);
+    fabric.lock().unwrap().second_pair = true;
+    let mut volunteer_rng = [rng(151), rng(171)];
+    advance(&fabric, began, 0);
+    let activity = VolunteerActivity { opted_in: true, allow_new: true, ..VolunteerActivity::default() };
+    let mut volunteers = vec![
+        worker(&fabric, VOLUNTEER, 0, &mut volunteer_rng[0]),
+        worker(&fabric, VOLUNTEER2, 0, &mut volunteer_rng[1]),
+    ];
+    volunteers[0].volunteer_service(0, activity, &mut volunteer_rng[0]).unwrap();
+    volunteers[1].volunteer_service(0, activity, &mut volunteer_rng[1]).unwrap();
+    let host_start = (0..6_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            advance(&fabric, began, now);
+            turn(&mut volunteers[0], now, &mut volunteer_rng[0]);
+            turn(&mut volunteers[1], now, &mut volunteer_rng[1]);
+            let wire = fabric.lock().unwrap();
+            [VOLUNTEER, VOLUNTEER2].iter().all(|&seat| {
+                (0..CANDIDATES as u8).any(|ordinal| wire.record_exists(super::super::volunteer_discovery::directory(ordinal), seat))
+            })
+        })
+        .expect("both volunteers publish a directory entry");
+    fabric.lock().unwrap().room_capacity = 4;
+    let mut host_rng = rng(11);
+    let mut host = worker(&fabric, HOST, host_start, &mut host_rng);
+    assert!(host.enable_session_paths(true));
+    let readiness = readiness_id(host.current.volunteer_readiness_seed());
+    fabric.lock().unwrap().readiness = Some(readiness);
+    let mut room = Room {
+        fabric,
+        began,
+        host,
+        volunteers,
+        carriers: Vec::new(),
+        host_rng,
+        volunteer_rng,
+        control_rng: rng(0x93),
+        relay: RelayForwarder::new([3; 16]),
+    };
+    let seated = seat_member(&mut room, SEATED_MEMBER, host_start);
+    let seated = seat_member(&mut room, MEMBER2, seated + STEP);
+    // Both members begin carrying and are nominated (the room has a place: 3 of 4).
+    room.roster(None);
+    let now = seated + STEP;
+    room.tick(now);
+    for index in 0..room.carriers.len() {
+        let carrier = &mut room.carriers[index];
+        assert!(carrier.forwarder.admission_begin(&mut carrier.own, now, &mut room.control_rng).unwrap());
+        let mut frame = [0; crate::secure::ADMISSION_CONTROL_MAX];
+        let len = room.host.admission_nominate(carrier.seat, &mut carrier.at_creator, (UTC, now), &mut frame).expect("nominated");
+        assert!(carrier.forwarder.admission_control(&mut carrier.own, now, &frame[..len], |_, _| false));
+    }
+    // The creator registers a lane with a volunteer before the player comes.
+    let ready = (now..now + 15_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            room.tick(now);
+            let wire = room.fabric.lock().unwrap();
+            wire.record_exists(readiness, VOLUNTEER) || wire.record_exists(readiness, VOLUNTEER2)
+        })
+        .expect("the creator registers with a volunteer");
+    (room, ready + STEP)
+}
+
+/// J joins over `start`, filling the room (4 of 4). Its lane list names a volunteer lane it does not ride.
+fn join(room: &mut Room, start: Lane, at: u64) -> (Seat, u64) {
+    let mut seat_rng = rng(81);
+    let carrier = SEATED_MEMBER;
+    let first = {
+        let wire = room.fabric.lock().unwrap();
+        let readiness = wire.readiness.expect("the creator's readiness id");
+        if wire.record_exists(readiness, VOLUNTEER) { VOLUNTEER } else { VOLUNTEER2 }
+    };
+    let other = if first == VOLUNTEER { VOLUNTEER2 } else { VOLUNTEER };
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        wire.direct = start == Lane::Direct;
+        // A volunteer start goes through the volunteer the creator registered with (its readiness); no
+        // volunteer for the others.
+        for volunteer in [VOLUNTEER, VOLUNTEER2] {
+            if start != Lane::Volunteer || volunteer != first {
+                wire.pair_blocked.insert((GUEST, volunteer));
+            }
+        }
+        if start == Lane::Volunteer {
+            // The members do not answer (their products are not run here): the volunteer stage opens.
+            wire.guest_blocked.insert(SEATED_MEMBER);
+            wire.guest_blocked.insert(MEMBER2);
+        }
+    }
+    advance(&room.fabric, room.began, at);
+    let mut guest = worker(&room.fabric, GUEST, at, &mut seat_rng);
+    assert!(guest.enable_session_paths(true));
+    if start == Lane::Member {
+        guest.admission_hints = vec![(actor(carrier), EpochWindow::at(UTC).current)];
+    }
+    let mut joined = None;
+    for now in (at..at + JOIN_WINDOW_MS).step_by(STEP as usize) {
+        room.tick(now);
+        turn(&mut guest, now, &mut seat_rng);
+        if start == Lane::Member {
+            // R's product hands it what arrives on its socket.
+            let member_socket = {
+                let mut wire = room.fabric.lock().unwrap();
+                let queue = &mut wire.queue[carrier];
+                let due = queue.iter().take_while(|(due, ..)| *due <= now).count();
+                queue.drain(..due).collect::<Vec<_>>()
+            };
+            for (_, source, bytes) in member_socket {
+                for (to, bytes) in room.through_carrier(carrier, now, (source, &bytes)) {
+                    room.fabric.lock().unwrap().send(carrier, to, &bytes);
+                }
+            }
+        }
+        if let Some(handoff) = guest.take_handoff() {
+            joined = Some((now, handoff.authenticated));
+            break;
+        }
+    }
+    let (joined_at, mut admitted) = joined.unwrap_or_else(|| panic!("J joins over {start:?}"));
+    let proof = admitted.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+    let seat = match start {
+        Lane::Direct => {
+            let attach = room.host.next_attachment().expect("the direct attachment");
+            assert!(room.host.verify_attach(attach.seat, attach.peer, joined_at, &ATTACH_CHALLENGE, ATTACH_FIELDS, &proof));
+            assert!(room.host.attached(attach.seat, joined_at));
+            attach.seat
+        }
+        Lane::Member => {
+            let attach = room.host.next_carried_attachment(joined_at).expect("the carried attachment");
+            assert!(room.host.verify_carried_attach(attach.seat, joined_at, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+            assert!(room.host.commit_carried(attach.seat, joined_at));
+            attach.seat
+        }
+        Lane::Volunteer => {
+            let attach = room.host.next_outside_attachment(joined_at).expect("the outside attachment");
+            assert!(room.host.verify_outside_attach(attach.seat, joined_at, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+            assert!(room.host.commit_outside(attach.seat, joined_at));
+            attach.seat
+        }
+    };
+    assert_eq!(room.host.occupancy(joined_at).unwrap().members, 4, "the room is full");
+    let mut endpoint = admitted.take_admission_endpoint();
+    if let Some(endpoint) = endpoint.as_mut() {
+        assert!(endpoint.attached(joined_at));
+    }
+    let session = admitted.take_seat_session().expect("every seat takes its session");
+    let control = admitted.take_member_control().expect("the player's control");
+    let at_creator = room.host.take_seat_control(seat, joined_at).expect("the creator's control for the player");
+    let path = match start {
+        Lane::Direct => Path::Direct(GUEST),
+        Lane::Member => Path::Member(carrier),
+        Lane::Volunteer => Path::Volunteer(first),
+    };
+    let mut moved_rng = rng(0x71);
+    let moved = worker(&room.fabric, MOVED, joined_at, &mut moved_rng);
+    let mut seat = Seat { worker: guest, rng: seat_rng, seat, session, endpoint, control, at_creator, path, moved };
+    room.roster(Some((&mut seat.at_creator, &mut seat.control)));
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        wire.pair_blocked.remove(&(GUEST, VOLUNTEER2));
+        wire.pair_blocked.remove(&(GUEST, VOLUNTEER));
+        wire.guest_blocked.clear();
+    }
+    // The lane list reaches the player (resealed roster frames), naming a volunteer it does not ride.
+    let mut frame = [0; 512];
+    let ready = (joined_at + STEP..joined_at + 15_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            room.tick(now);
+            turn(&mut seat.worker, now, &mut seat.rng);
+            if let Some(len) = seat.at_creator.reseal_lanes(&mut frame) {
+                let _ = seat.control.open_roster(&frame[..len]);
+            }
+            seat.control.resume_lanes().iter().any(|lane| start != Lane::Volunteer || lane.volunteer == actor(other))
+        })
+        .expect("the player's lane list names the volunteer it does not ride");
+    (seat, ready + STEP)
+}
+
+/// One datagram of gameplay from the seat to the creator on the seat's path; the creator's seat id.
+fn seat_to_creator(room: &mut Room, seat: &mut Seat, now: u64, payload: &[u8]) -> Option<SeatId> {
+    let (mut wire, mut scratch, mut plain) = ([0; ADMISSION_WIRE_MAX], [0; INNER_MAX], [0; ADMISSION_DATAGRAM_MAX]);
+    let opened = match seat.path {
+        Path::Direct(from) => {
+            let len = seat.session.seal(now, payload, &mut wire)?;
+            room.host.open_carried(actor(from), now, &wire[..len], &mut scratch, &mut plain)?
+        }
+        Path::Member(member) => {
+            let (to, len) = seat.endpoint.as_mut()?.seal(now, payload, &mut wire)?;
+            assert_eq!(to, actor(member));
+            let (next, bytes) = room.through_carrier(member, now, (actor(GUEST), &wire[..len])).pop()?;
+            assert_eq!(next, actor(HOST));
+            room.host.open_carried(actor(member), now, &bytes, &mut scratch, &mut plain)?
+        }
+        Path::Volunteer(volunteer) => {
+            let (to, len) = seat.endpoint.as_mut()?.seal(now, payload, &mut wire)?;
+            assert_eq!(to, actor(volunteer));
+            let mut delivery = None;
+            let mut egress = [0; ADMISSION_WIRE_MAX];
+            let index = usize::from(volunteer == VOLUNTEER2);
+            room.volunteers[index].volunteer_forward(&mut room.relay, now, (actor(GUEST), &wire[..len]), &mut egress, |_, packet| {
+                delivery = Some(packet.to_vec());
+                true
+            })?;
+            room.host.open_outside(actor(volunteer), now, &delivery?, &mut scratch, &mut plain)?
+        }
+    };
+    (plain[..opened.1] == *payload).then_some(opened.0)
+}
+
+/// One datagram of room traffic from the creator to the seat, on whatever path the creator holds for it.
+fn creator_to_seat(room: &mut Room, seat: &mut Seat, now: u64, payload: &[u8]) -> bool {
+    let mut wire = [0; ADMISSION_WIRE_MAX];
+    let mut plain = [0; ADMISSION_DATAGRAM_MAX];
+    let Some((to, len)) = room
+        .host
+        .seal_carried(seat.seat, now, payload, &mut wire)
+        .or_else(|| room.host.seal_outside(seat.seat, now, payload, &mut wire))
+    else {
+        return false;
+    };
+    let opened = match seat.path {
+        Path::Direct(at) if to == actor(at) => match seat.session.open_from(actor(HOST), now, &wire[..len], &mut plain) {
+            crate::secure::SeatInbound::Data(len) | crate::secure::SeatInbound::Moved(len) => Some(len),
+            _ => None,
+        },
+        Path::Member(member) if to == actor(member) => {
+            let Some((next, bytes)) = room.through_carrier(member, now, (actor(HOST), &wire[..len])).pop() else { return false };
+            assert_eq!(next, actor(GUEST));
+            seat.endpoint.as_mut().and_then(|endpoint| endpoint.open(now, actor(member), &bytes, &mut plain))
+        }
+        Path::Volunteer(volunteer) if to == actor(volunteer) => {
+            let mut delivery = None;
+            let mut egress = [0; ADMISSION_WIRE_MAX];
+            let index = usize::from(volunteer == VOLUNTEER2);
+            room.volunteers[index].volunteer_forward(&mut room.relay, now, (actor(HOST), &wire[..len]), &mut egress, |_, packet| {
+                delivery = Some(packet.to_vec());
+                true
+            });
+            delivery.and_then(|bytes| seat.endpoint.as_mut().and_then(|endpoint| endpoint.open(now, actor(volunteer), &bytes, &mut plain)))
+        }
+        _ => None,
+    };
+    opened.is_some_and(|len| plain[..len] == *payload)
+}
+
+/// The move toward `end` at `now`, one step per call (the product's pass). True once the seat's end
+/// rides the new path.
+fn resume_step(room: &mut Room, seat: &mut Seat, end: Lane, member: &mut Option<MemberResume>, now: u64) -> bool {
+    let mut wire = [0; ADMISSION_WIRE_MAX];
+    let mut scratch = [0; INNER_MAX];
+    let mut plain = [0; ADMISSION_DATAGRAM_MAX];
+    match end {
+        Lane::Direct => {
+            // The seat proves its session from its new address; the creator answers on its own socket.
+            let mut out = Vec::new();
+            if let Some(len) = seat.session.start_direct_proof(actor(HOST), now, &mut wire) {
+                out.push(wire[..len].to_vec());
+            } else if let Some((_, len)) = seat.session.proof_resend(now, &mut wire) {
+                out.push(wire[..len].to_vec());
+            }
+            for bytes in out {
+                let _ = room.host.open_carried(actor(MOVED), now, &bytes, &mut scratch, &mut plain);
+            }
+            while let Some((source, answer)) = super::next_raw(&mut seat.moved) {
+                if let crate::secure::SeatInbound::Reply(len) = seat.session.open_from(source, now, &answer, &mut wire) {
+                    let _ = room.host.open_carried(actor(MOVED), now, &wire[..len], &mut scratch, &mut plain);
+                }
+            }
+            if room.host.host.as_ref().is_some_and(|host| host.seat_moved(seat.seat)) {
+                // The creator's first room traffic there completes the seat's side.
+                seat.path = Path::Direct(MOVED);
+                return true;
+            }
+            false
+        }
+        Lane::Member => {
+            let target = MEMBER2;
+            let generation = room.host.roster_generation().unwrap();
+            let room_id = seat.control.grant().room;
+            let mut sends = Vec::new();
+            match member {
+                None => {
+                    let (resume, len) = MemberResume::start(actor(target), [0x77; 16], now, &mut wire).unwrap();
+                    *member = Some(resume);
+                    sends.push(wire[..len].to_vec());
+                }
+                Some(resume) => {
+                    if let Some((_, len)) = resume.resend(now, &mut wire) {
+                        sends.push(wire[..len].to_vec());
+                    }
+                }
+            }
+            while let Some(bytes) = sends.pop() {
+                for (to, answer) in room.through_carrier(target, now, (actor(GUEST), &bytes)) {
+                    assert_eq!(to, actor(GUEST));
+                    let resume = member.as_mut().unwrap();
+                    match resume.receive(&mut seat.session, seat.endpoint.as_deref_mut(), (actor(target), &answer), (room_id, generation), now, &mut wire) {
+                        MemberResumeStep::Reply(len) => sends.push(wire[..len].to_vec()),
+                        MemberResumeStep::Moved(ResumeStep::Switched(new)) => {
+                            if let Some(new) = new {
+                                seat.endpoint = Some(new);
+                            }
+                            seat.path = Path::Member(target);
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }
+        Lane::Volunteer => {
+            let (room_id, term) = (seat.control.grant().room, seat.control.grant().coordinator_generation);
+            let generation = room.host.roster_generation().unwrap();
+            let step = seat
+                .worker
+                .volunteer_resume(&mut seat.session, seat.endpoint.as_deref_mut(), seat.control.resume_lanes(), (room_id, term, generation), now, &mut seat.rng)
+                .unwrap();
+            if let ResumeStep::Switched(new) = step {
+                if let Some(new) = new {
+                    seat.endpoint = Some(new);
+                }
+                let mut probe = [0; ADMISSION_WIRE_MAX];
+                let (to, _) = seat.endpoint.as_mut().unwrap().seal(now, b"probe", &mut probe).unwrap();
+                seat.path = Path::Volunteer(if to == actor(VOLUNTEER2) { VOLUNTEER2 } else { VOLUNTEER });
+                return true;
+            }
+            false
+        }
+    }
+}
+
+/// The closing table: one loop, every start, every end.
+#[test]
+fn every_start_to_every_end_in_a_full_room() {
+    let _restore = RestoreClock;
+    let mut report = Vec::new();
+    for start in [Lane::Direct, Lane::Member, Lane::Volunteer] {
+        for end in [Lane::Direct, Lane::Member, Lane::Volunteer] {
+            let (mut room, at) = open_room();
+            let (mut seat, ready) = join(&mut room, start, at);
+            let id = seat.seat;
+            // Gameplay up to the loss: the creator hears the seat on its path.
+            let last = ready;
+            room.tick(last);
+            assert_eq!(seat_to_creator(&mut room, &mut seat, last, b"before the loss"), Some(id), "{start:?} → {end:?}: before");
+            if start != Lane::Direct {
+                assert!(creator_to_seat(&mut room, &mut seat, last, b"room before"), "{start:?} → {end:?}: room before");
+            }
+            // The loss: the old path delivers nothing more. A volunteer start loses V1, so the end is V2.
+            let lost = last + STEP;
+            if let Path::Volunteer(volunteer) = seat.path {
+                room.fabric.lock().unwrap().silent.insert(volunteer);
+            }
+            room.fabric.lock().unwrap().direct = end == Lane::Direct || start == Lane::Direct && false;
+            seat.session.transport_unacked(Some(lost));
+            let mut member = None;
+            let mut moved_at = None;
+            let mut delivered = None;
+            for now in (lost..lost + 4_000).step_by(STEP as usize) {
+                room.tick(now);
+                turn(&mut seat.worker, now, &mut seat.rng);
+                if moved_at.is_none() && seat.session.resume_due(now) && resume_step(&mut room, &mut seat, end, &mut member, now) {
+                    moved_at = Some(now);
+                }
+                if moved_at.is_some()
+                    && creator_to_seat(&mut room, &mut seat, now, b"room after")
+                    && seat_to_creator(&mut room, &mut seat, now, b"game after") == Some(id)
+                {
+                    delivered = Some(now);
+                    break;
+                }
+            }
+            let Some(now) = delivered else {
+                panic!("{start:?} → {end:?}: no gameplay both ways after the loss (moved at {moved_at:?}, path {:?})", seat.path);
+            };
+            assert!(now - last <= 2_000, "{start:?} → {end:?}: {} ms from the last delivery", now - last);
+            assert_eq!(room.host.occupancy(now).unwrap().members, 4, "{start:?} → {end:?}: the same seat, the room full");
+            assert!(room.host.seat_live(id, now));
+            report.push(format!("{start:?} → {end:?}: {} ms", now - last));
+        }
+    }
+    assert_eq!(report.len(), 9, "{report:?}");
+}

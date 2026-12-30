@@ -7,6 +7,9 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::roster_limits::MAX_ROOM_MEMBERS;
+
+/// Batch 2 signatures only (DESIGN-paths.md).
+pub mod session_paths;
 use super::admission::{Admission, Availability, CONFIRM_MS, PENDING_LIMIT};
 use super::control::{self, AttachProof, Grant, GRANT_BYTES};
 use super::crypto::{confirm, cookie, nonce, start_host, Entropy, HandshakeError};
@@ -100,6 +103,8 @@ struct Completion {
     proof_used: bool,
     member_control: Option<Box<MemberControl>>,
     observed: Option<ReadyHint>,
+    /// Batch 2: this seat's derived session keys (DESIGN-paths.md §8 row 2d), kept at commit.
+    seat_keys: Option<super::session_state::SeatKeys>,
 }
 
 /// A verified route allowed to complete an application Join.
@@ -133,11 +138,17 @@ pub struct Authenticated {
     pending_control: Option<Box<MemberControl>>,
     admission_endpoint: Option<Box<super::AdmissionEndpoint>>,
     admission_tunneled: bool,
+    /// Batch 2: the seat session was given out (exactly once).
+    seat_session_taken: bool,
+    /// co11: for a carried seat, the creator's room endpoints from the room record of the room it
+    /// joined (current generation, the record's own order); `peer` is the carrier's tuple then.
+    creator_room: [Option<SocketAddrV4>; super::member_control::PAIR_CANDIDATES_MAX],
 }
 
 impl Authenticated {
     pub(super) fn new(peer: SocketAddrV4, key: Zeroizing<[u8; 32]>, local_endpoint_report: bool) -> Self {
         Self {
+            creator_room: [None; super::member_control::PAIR_CANDIDATES_MAX],
             peer, key, grant: None, member_control_taken: false, local_endpoint_report,
             pending_control: None,
             admission_endpoint: None,
@@ -145,6 +156,7 @@ impl Authenticated {
             room_routing: false,
             creator_links: false,
             member_admission: false,
+            seat_session_taken: false,
         }
     }
 
@@ -166,6 +178,20 @@ impl Authenticated {
     pub(super) fn install_admission_endpoint(&mut self, endpoint: super::AdmissionEndpoint) {
         self.admission_tunneled = true;
         self.admission_endpoint = Some(Box::new(endpoint));
+    }
+
+    /// co11: a carried seat's direct candidates for its pair with the creator: the creator's room
+    /// endpoints from the record of the room it joined, in the record's order, up to a pair's
+    /// candidate count. Empty for a direct seat (its `peer` is the creator's tuple) and when the
+    /// search gave none: today's behaviour.
+    pub fn creator_room(&self) -> [Option<SocketAddrV4>; super::member_control::PAIR_CANDIDATES_MAX] {
+        self.creator_room
+    }
+
+    pub(super) fn set_creator_room(&mut self, endpoints: &[SocketAddrV4]) {
+        for (slot, endpoint) in self.creator_room.iter_mut().zip(endpoints) {
+            *slot = Some(*endpoint);
+        }
     }
 
     /// True when the authenticated peer tuple belongs to the selected carrier.
@@ -286,6 +312,17 @@ pub struct Host {
     hello_credit: u64,
     duplicate_join_groups: u32,
     room_full: Option<RoomFullCounts>,
+    /// Batch 2: seats held without a path (DESIGN-paths.md §4).
+    seat_holds: Vec<(SeatId, super::session_state::SeatHold)>,
+    /// Batch 2: each committed seat's derived session keys; wiped when the seat ends (§8 rows 1d, 3).
+    seat_keys: Vec<(SeatId, super::session_state::SeatKeys)>,
+    /// Batch 2: each direct seat's sealed path off its first tuple (§2).
+    seat_paths: Vec<session_paths::SeatPath>,
+    /// Batch 2: per-source credit for new-source AEAD work (§11.6).
+    source_credit: super::seat_path::SourceCredit,
+    /// Batch 2: each seat's resume id (its first path number), the last resume counter accepted, and the
+    /// roster generation just before its admission (the oldest one the seat can hold).
+    resume_ids: Vec<(SeatId, [u8; 16], u64, u64)>,
     local_endpoint_reports: bool,
     room_routing: bool,
     creator_links: bool,
@@ -343,6 +380,11 @@ impl Host {
             hello_credit: HELLO_BURST,
             duplicate_join_groups: 0,
             room_full: None,
+            seat_holds: Vec::new(),
+            seat_keys: Vec::new(),
+            seat_paths: Vec::new(),
+            source_credit: Default::default(),
+            resume_ids: Vec::new(),
             local_endpoint_reports: false,
             room_routing: false,
             creator_links: false,
@@ -848,9 +890,12 @@ impl Host {
             until_ms,
             remaining: 8,
         };
+        let seat_keys = member_control.as_ref()
+            .map(|control| super::session_state::SeatKeys::derive(&key, &self.room_id, &control.grant().member));
         self.completed.push(Completion {
             id,
             replay,
+            seat_keys,
             key: Some(key),
             seat,
             decision,
@@ -1079,6 +1124,23 @@ impl Host {
         Some(seat)
     }
 
+    /// DESIGN-paths §4a: the member id of a seat, for the lane that now carries it.
+    #[allow(dead_code)] // DESIGN-paths §4a: the member and volunteer resume rows call this next
+    pub(super) fn seat_member(&self, seat: super::SeatId) -> Option<[u8; 16]> {
+        self.active_members
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .member_of(seat)
+    }
+
+    /// DESIGN-paths §4a (Ruling b'): the creator's current volunteer lanes, for its members' roster frames.
+    pub(super) fn set_resume_lanes(&self, lanes: super::member_control::ResumeLanes) {
+        if let Some(members) = &self.active_members {
+            members.lock().unwrap_or_else(|error| error.into_inner()).set_resume_lanes(lanes);
+        }
+    }
+
     pub(super) fn certification_scope(&self) -> Option<(u64, [[u8; 16]; MAX_ROOM_MEMBERS])> {
         let live = match &self.active_members {
             Some(members) => members.try_lock().ok()?.certification_live(),
@@ -1249,6 +1311,20 @@ impl Host {
         let carried_hint = done.observed.filter(|_| matches!(done.id.peer, VisitPeer::Carried(_)));
         if self.seats.as_mut().is_some_and(|seats| seats.admit(seat, self.monotonic_ms, carried_hint)) {
             self.roster_generation = self.roster_generation.saturating_add(1);
+            if let Some(keys) = done.seat_keys.take() {
+                self.seat_keys.retain(|(held, _)| *held != seat);
+                self.seat_paths.retain(|path| path.seat() != seat);
+                self.resume_ids.retain(|(held, ..)| *held != seat);
+                if let Some(id) = super::seat_path::path_nonce(&keys, 0) {
+                    self.resume_ids.push((seat, id, 0, self.roster_generation.saturating_sub(1)));
+                }
+                // §12: every seat has its own path record, whatever carried it in.
+                let tuple = match done.id.peer { VisitPeer::Direct(endpoint) => Some(endpoint), _ => None };
+                if let Some(path) = session_paths::SeatPath::new(seat, &keys, tuple) {
+                    self.seat_paths.push(path);
+                }
+                self.seat_keys.push((seat, keys));
+            }
             if let Some(control) = &mut done.member_control {
                 let active = self.active_members.get_or_insert_with(Default::default);
                 active.lock().unwrap_or_else(|e| e.into_inner())
@@ -1306,6 +1382,14 @@ impl Host {
 
     pub fn release_seat(&mut self, seat: SeatId) -> bool {
         self.cancel_carried(|visit| visit.carrier == seat);
+        // Batch 2 (§8 rows 1d, 3): any end of a seat wipes its keys and its hold at once.
+        self.seat_keys.retain_mut(|(held, keys)| {
+            if *held == seat { keys.wipe(); }
+            *held != seat
+        });
+        self.seat_holds.retain(|(held, _)| *held != seat);
+        self.seat_paths.retain(|path| path.seat() != seat);
+        self.resume_ids.retain(|(held, ..)| *held != seat);
         let Some(seats) = &mut self.seats else { return false; };
         self.pending.retain(|attempt| attempt.seat != Some(seat));
         self.completed.retain(|done| done.seat != Some(seat));

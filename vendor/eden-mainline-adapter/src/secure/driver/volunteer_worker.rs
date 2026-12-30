@@ -193,6 +193,25 @@ impl Volunteering {
                     available,
                 );
             }
+            // Ruling b': a full room keeps this registration for its seated members' resumes only. Nothing is
+            // published; a volunteer that takes no new work answers Busy as for a Ready.
+            Kind::Keep => {
+                let remaining = body.try_into().map(u64::from_be_bytes).unwrap_or(0);
+                let eligible = self.eligible;
+                let mut output = [0; WIRE_MAX];
+                if let Some(len) = self.tickets.ticket_mut(serial, now).and_then(|ticket| {
+                    let kind = if eligible && ticket.keep_for_resume(now, remaining) {
+                        ticket.revoke_readiness();
+                        Kind::ReadyAck
+                    } else {
+                        Kind::Busy
+                    };
+                    ticket.seal(now, kind, &opened.sequence.to_be_bytes(), &mut output)
+                }) {
+                    let accepted = dht.send_raw(source, &output[..len]).is_ok();
+                    self.remember_reply(now, serial, (source, wire), &output[..len], accepted);
+                }
+            }
             Kind::Flight | Kind::Route => {
                 let eligible = self.eligible;
                 let accepted = self.carrier.control(
@@ -243,6 +262,8 @@ impl Volunteering {
                 Kind::ReadyAck
             }
             NominationOp::Revoke => Kind::ReadyAck,
+            // A member carrier's resume-only nomination; a volunteer's lanes have their own Keep.
+            NominationOp::Keep => return,
         };
         let mut output = [0; WIRE_MAX];
         if let Some(len) = self.tickets.ticket_mut(serial, now).and_then(|ticket| {
@@ -253,16 +274,26 @@ impl Volunteering {
             len
         }) {
             let accepted = dht.send_raw(source, &output[..len]).is_ok();
-            let index = self
-                .replies
-                .iter()
-                .position(|entry| entry.as_ref().is_some_and(|(id, _)| *id == serial))
-                .or_else(|| self.replies.iter().position(Option::is_none));
-            if let Some(slot) = index {
-                let (_, replies) =
-                    self.replies[slot].get_or_insert_with(|| (serial, Replies::default()));
-                let _ = replies.remember(now, source, request, &output[..len], accepted);
-            }
+            self.remember_reply(now, serial, (source, request), &output[..len], accepted);
+        }
+    }
+
+    fn remember_reply(
+        &mut self,
+        now: u64,
+        serial: u64,
+        (source, request): (SocketAddrV4, &[u8]),
+        reply: &[u8],
+        accepted: bool,
+    ) {
+        let index = self
+            .replies
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|(id, _)| *id == serial))
+            .or_else(|| self.replies.iter().position(Option::is_none));
+        if let Some(slot) = index {
+            let (_, replies) = self.replies[slot].get_or_insert_with(|| (serial, Replies::default()));
+            let _ = replies.remember(now, source, request, reply, accepted);
         }
     }
 

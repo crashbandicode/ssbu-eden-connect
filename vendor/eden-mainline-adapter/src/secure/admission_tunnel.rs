@@ -372,8 +372,14 @@ struct EndpointKeys {
 /// proved forwarding route constructed by the admission state machine.
 pub(super) struct Endpoint {
     scope: Scope,
+    /// This end's role, for its hop labels at a rebind (§12).
+    #[cfg_attr(not(test), allow(dead_code))]
+    role: EndpointRole,
     member: SocketAddrV4,
     life: Lifetime,
+    /// The lane lapsed (owner gone, deadline passed, or the clock went back): it stays unusable
+    /// whatever time is given next, as when a lapse wiped the keys. Only a rebind clears it.
+    lapsed: bool,
     keys: Option<EndpointKeys>,
     renewal: Option<EndpointRenewal>,
 }
@@ -407,13 +413,40 @@ impl Endpoint {
         let inner = Direction::new(scope, endpoint_root, b"inner", (role as u8, role.other()));
         Some(Self {
             scope,
+            role,
             member: observed_member,
             life: Lifetime::new(owner, clocks)?,
+            lapsed: false,
             keys: Some(EndpointKeys { hop, inner }),
             renewal: scope.readiness.map(|_| EndpointRenewal::default()),
         })
     }
 
+    /// §12: switch this end to a new scope (new carrier or volunteer tuple), keeping the inner keys,
+    /// replay window and inner sequence. `hop_root` is this end's hop root for the new scope, as for
+    /// `new`: the guest's from `scope.guest_hop_key(&seat_path::resume_hop_root(..))`, the creator's
+    /// the grant's random creator key. The old hop keys are wiped with their counters, so an
+    /// old-scope datagram no longer opens. The lifetime is the new lane's (`clocks`, `owner`): it
+    /// works when the old owner is already gone (the carrier left, the old lane was dropped), since
+    /// the keys are the session's and only the hop and the life change.
+    #[allow(dead_code)] // DESIGN-paths §4a: the member and volunteer resume rows call this next
+    pub(super) fn rebind(
+        &mut self, scope: Scope, hop_root: &[u8; 32], member: SocketAddrV4, clocks: (u64, u64), owner: Weak<()>,
+    ) -> bool {
+        if !valid_tuple(member) || scope.term == 0 {
+            return false;
+        }
+        let Some(life) = Lifetime::new(owner, clocks) else { return false };
+        let role = self.role;
+        let Some(keys) = self.keys.as_mut() else { return false };
+        keys.hop = Direction::hop(scope, hop_root, role.hop_label(), (0, 1));
+        self.scope = scope;
+        self.member = member;
+        self.life = life;
+        self.lapsed = false;
+        self.renewal = scope.readiness.map(|_| EndpointRenewal::default());
+        true
+    }
     pub(super) fn live(&mut self, now: u64) -> bool {
         self.keys_at(now).is_some()
     }
@@ -433,6 +466,9 @@ impl Endpoint {
             .is_some()
     }
 
+    /// Wipe the keys at once. Since a lapse keeps them for a rebind, product code ends an
+    /// endpoint by dropping it (which wipes the same keys); only tests call this.
+    #[cfg(test)]
     pub(super) fn revoke(&mut self) {
         self.keys = None;
         self.renewal = None;
@@ -445,8 +481,12 @@ impl Endpoint {
     }
 
     fn keys_at(&mut self, now: u64) -> Option<&mut EndpointKeys> {
-        if !self.life.live(now) {
-            self.revoke();
+        // §12: a lapsed lane makes the path unusable but keeps the session's keys (wiped on drop or
+        // by `revoke`), so a held seat can still move to another lane by `rebind`.
+        // The lapse is final for this lane: a later call with an earlier time must not bring it back.
+        if self.lapsed || !self.life.live(now) {
+            self.lapsed = true;
+            return None;
         }
         self.keys.as_mut()
     }
@@ -862,6 +902,9 @@ impl Carrier {
         Some(wire.len())
     }
 }
+
+#[cfg(test)]
+mod rebind_tests;
 
 #[cfg(test)]
 mod tests {

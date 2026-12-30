@@ -52,6 +52,81 @@ pub const LOCAL_ENDPOINT_REPORT_BYTES: usize = CONTROL_OVERHEAD + 6;
 pub const CONTROL_PAYLOAD_MAX: usize = 1_024;
 pub const PAIR_CANDIDATES_MAX: usize = 4;
 
+/// DESIGN-paths §4a (Ruling b'): at most this many volunteer lanes in a roster's resume list (the creator's lane
+/// bound: one per other seat).
+pub const RESUME_LANES_MAX: usize = MAX_ROOM_PEERS;
+const RESUME_LANE_BYTES: usize = 6 + 20;
+const RESUME_LANES_BYTES: usize = 1 + RESUME_LANES_MAX * RESUME_LANE_BYTES;
+// The largest roster (eight members) with the full list fits the products' 512-byte roster frame (FFI bound).
+const _: () = assert!(ROSTER_BYTES + RESUME_LANES_BYTES + CONTROL_OVERHEAD <= 512);
+
+/// One volunteer lane a seated member may resume through: the volunteer and the id it knows the creator's
+/// registration by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResumeLane {
+    pub volunteer: SocketAddrV4,
+    pub id: [u8; 20],
+}
+
+/// The creator's current volunteer lanes for its seated members; empty means none.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResumeLanes([Option<ResumeLane>; RESUME_LANES_MAX]);
+
+impl ResumeLanes {
+    pub fn new(lanes: impl IntoIterator<Item = ResumeLane>) -> Self {
+        let mut list = Self::default();
+        for (slot, lane) in list.0.iter_mut().zip(lanes) {
+            *slot = Some(lane);
+        }
+        list
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ResumeLane> + '_ {
+        self.0.iter().flatten().copied()
+    }
+
+    fn encode(&self, out: &mut [u8; RESUME_LANES_BYTES]) -> usize {
+        let mut count = 0;
+        for lane in self.iter() {
+            let at = 1 + count * RESUME_LANE_BYTES;
+            out[at..at + 4].copy_from_slice(&lane.volunteer.ip().octets());
+            out[at + 4..at + 6].copy_from_slice(&lane.volunteer.port().to_be_bytes());
+            out[at + 6..at + RESUME_LANE_BYTES].copy_from_slice(&lane.id);
+            count += 1;
+        }
+        // No lanes: no list at all, the roster frame as before (empty means none).
+        if count == 0 {
+            return 0;
+        }
+        out[0] = count as u8;
+        1 + count * RESUME_LANE_BYTES
+    }
+
+    /// Exactly `count` lanes, each a usable volunteer with a non-zero id, none twice.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&count, rest) = bytes.split_first()?;
+        let count = usize::from(count);
+        if count > RESUME_LANES_MAX || rest.len() != count * RESUME_LANE_BYTES {
+            return None;
+        }
+        let mut list = Self::default();
+        for (slot, lane) in list.0.iter_mut().zip(rest.as_chunks::<RESUME_LANE_BYTES>().0) {
+            let ip = Ipv4Addr::new(lane[0], lane[1], lane[2], lane[3]);
+            let port = u16::from_be_bytes([lane[4], lane[5]]);
+            let id: [u8; 20] = lane[6..].try_into().ok()?;
+            if ip.is_unspecified() || port == 0 || id == [0; 20] {
+                return None;
+            }
+            *slot = Some(ResumeLane { volunteer: SocketAddrV4::new(ip, port), id });
+        }
+        let lanes: Vec<_> = list.iter().collect();
+        if lanes.iter().enumerate().any(|(i, a)| lanes[..i].iter().any(|b| b.volunteer == a.volunteer || b.id == a.id)) {
+            return None;
+        }
+        Some(list)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemberSide {
     Coordinator,
@@ -79,9 +154,20 @@ pub(super) struct ActiveMembers {
     pub(super) coordinator_key: Option<[u8; 32]>,
     registrations: [Option<VoterIdentity>; MAX_ROOM_PEERS],
     guests: [Option<(SeatId, [u8; 16])>; MAX_ROOM_PEERS],
+    /// Ruling b': the creator's volunteer lanes for its seated members, and a count of their changes.
+    resume_lanes: ResumeLanes,
+    lanes_version: u64,
 }
 
 impl ActiveMembers {
+    /// The creator's current volunteer lanes; a change reaches each member with its next roster frame.
+    pub(super) fn set_resume_lanes(&mut self, lanes: ResumeLanes) {
+        if lanes != self.resume_lanes {
+            self.resume_lanes = lanes;
+            self.lanes_version = self.lanes_version.wrapping_add(1);
+        }
+    }
+
     pub(super) fn seed_coordinator(&mut self, member: [u8; 16]) {
         self.coordinator = Some(member);
     }
@@ -97,6 +183,12 @@ impl ActiveMembers {
             self.cohort = None;
             self.addresses = None;
         }
+    }
+
+    /// The member id of a seated guest.
+    #[allow(dead_code)] // DESIGN-paths §4a: the member and volunteer resume rows call this next
+    pub(super) fn member_of(&self, seat: SeatId) -> Option<[u8; 16]> {
+        self.guests.iter().flatten().find(|(held, _)| *held == seat).map(|(_, member)| *member)
     }
 
     pub(super) fn remove(&mut self, seat: SeatId, generation: u64) {
@@ -456,6 +548,10 @@ pub struct MemberControl {
     latest_snapshot: Option<Arc<()>>,
     adopted: Arc<std::sync::atomic::AtomicBool>,
     introduced: [[u8; 16]; MAX_ROOM_PEERS],
+    /// Ruling b': the creator's lanes version last sealed on this connection (coordinator side), and the lanes
+    /// last opened (member side).
+    lanes_sent: Option<u64>,
+    resume_lanes: ResumeLanes,
     generation: Option<Arc<()>>,
     // Ownership stays with the authenticated connection. A removed member
     // can never regain an old lease, including on re-entry with the same ID.
@@ -518,6 +614,8 @@ impl MemberControl {
             latest_snapshot: None,
             adopted: Arc::default(),
             introduced: [[0; 16]; MAX_ROOM_PEERS],
+            lanes_sent: None,
+            resume_lanes: ResumeLanes::default(),
             generation: None,
             peers: std::array::from_fn(|_| None),
         }
@@ -649,7 +747,17 @@ impl MemberControl {
         if !current.matches(roster, *seat, self.grant.member) {
             return None;
         }
-        let len = self.seal(ROSTER_KIND, &roster.encode(), output)?;
+        let mut payload = [0; ROSTER_BYTES + RESUME_LANES_BYTES];
+        payload[..ROSTER_BYTES].copy_from_slice(&roster.encode());
+        // Only a member that offered member admission reads a frame longer than the plain roster; an older
+        // one checks the exact length and would drop its roster whole. It gets the plain frame, as before.
+        let lanes = if self.member_admission {
+            current.resume_lanes.encode((&mut payload[ROSTER_BYTES..]).try_into().expect("fixed size"))
+        } else {
+            0
+        };
+        let len = self.seal(ROSTER_KIND, &payload[..ROSTER_BYTES + lanes], output)?;
+        self.lanes_sent = Some(current.lanes_version);
         current.coordinator = Some(roster.coordinator);
         self.roster = Some(roster);
         self.addresses = None;
@@ -662,16 +770,57 @@ impl MemberControl {
         Some(len)
     }
 
-    pub fn open_roster(&mut self, frame: &[u8]) -> Option<Roster> {
-        if self.side != MemberSide::Member || frame.len() != ROSTER_BYTES + CONTROL_OVERHEAD {
+    /// DESIGN-paths §4a (Ruling b'): reseal this connection's current roster when only the creator's volunteer
+    /// lanes changed. The products call it on each pass; 0 bytes when nothing changed.
+    pub fn reseal_lanes(&mut self, output: &mut [u8]) -> Option<usize> {
+        // Never for a member that did not offer member admission: it has no lane list to refresh (`seal_roster`).
+        let roster = self.roster.filter(|_| self.side == MemberSide::Coordinator && self.member_admission)?;
+        let (seat, active) = self.authority.as_ref()?;
+        let active = active.upgrade()?;
+        let current = active.try_lock().ok()?;
+        if self.lanes_sent == Some(current.lanes_version) || !current.matches(roster, *seat, self.grant.member) {
             return None;
         }
-        let mut payload = [0; ROSTER_BYTES];
-        let sequence = self.open(frame, ROSTER_KIND, &mut payload)?;
-        let roster = Roster::decode(&payload)?;
+        let mut payload = [0; ROSTER_BYTES + RESUME_LANES_BYTES];
+        payload[..ROSTER_BYTES].copy_from_slice(&roster.encode());
+        let lanes = current.resume_lanes.encode((&mut payload[ROSTER_BYTES..]).try_into().expect("fixed size"));
+        let version = current.lanes_version;
+        drop(current);
+        let len = self.seal(ROSTER_KIND, &payload[..ROSTER_BYTES + lanes], output)?;
+        self.lanes_sent = Some(version);
+        Some(len)
+    }
+
+    /// The creator's volunteer lanes from its last roster frame (empty: none).
+    pub fn resume_lanes(&self) -> ResumeLanes {
+        self.resume_lanes
+    }
+
+    pub fn open_roster(&mut self, frame: &[u8]) -> Option<Roster> {
+        let body = frame.len().checked_sub(CONTROL_OVERHEAD)?;
+        if self.side != MemberSide::Member || !(ROSTER_BYTES..=ROSTER_BYTES + RESUME_LANES_BYTES).contains(&body) {
+            return None;
+        }
+        let mut payload = [0; ROSTER_BYTES + RESUME_LANES_BYTES];
+        let sequence = self.open(frame, ROSTER_KIND, &mut payload[..body])?;
+        let roster = Roster::decode(payload[..ROSTER_BYTES].try_into().ok()?)?;
+        // A frame without a list (an older creator) carries none; a malformed list refuses the whole frame.
+        let lanes = if body == ROSTER_BYTES {
+            ResumeLanes::default()
+        } else {
+            ResumeLanes::decode(&payload[ROSTER_BYTES..body])?
+        };
+        // The same roster again carries only a new lane list: nothing else of the roster's state changes, and the
+        // product sees no new roster.
+        if self.roster == Some(roster) {
+            self.rx = sequence;
+            self.resume_lanes = lanes;
+            return None;
+        }
         if !self.next_roster(roster) {
             return None;
         }
+        self.resume_lanes = lanes;
         self.rx = sequence;
         self.generation = Some(Arc::new(()));
         self.reachability_ask = None;
@@ -1915,6 +2064,115 @@ mod tests {
         let active = Arc::new(Mutex::new(active));
         hub.bind(SeatId::from_raw(hub.grant.member[0].into()).unwrap(), &active);
         active
+    }
+
+    fn lane(last: u8, id: u8) -> ResumeLane {
+        ResumeLane { volunteer: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, last), 4000), id: [id; 20] }
+    }
+
+    /// A member that did not offer member admission (an older build) reads only the plain roster frame and
+    /// drops a longer one whole. It gets its roster as before, and never a lane list or a refresh of one.
+    #[test]
+    fn a_member_without_member_admission_gets_the_plain_roster_frame() {
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
+        let active = bind(&mut hub, &[3]);
+        let mut ids = [[0; 16]; 8];
+        ids[..2].copy_from_slice(&[[2; 16], [3; 16]]);
+        let roster = Roster::new(4, [2; 16], ids).unwrap();
+        active.lock().unwrap().set_resume_lanes(ResumeLanes::new([lane(1, 7)]));
+        let mut frame = [0; 512];
+        let n = hub.seal_roster(roster, &mut frame).unwrap();
+        assert_eq!(n, ROSTER_BYTES + CONTROL_OVERHEAD, "the frame an older member can read");
+        active.lock().unwrap().set_resume_lanes(ResumeLanes::new([lane(1, 7), lane(2, 8)]));
+        assert!(hub.reseal_lanes(&mut frame).is_none(), "and no refresh for it");
+    }
+
+    /// Ruling b': the creator's volunteer lanes ride the roster frame. A change without a roster change is resealed
+    /// on the same roster; the member takes the new list and reports no new roster to the product.
+    #[test]
+    fn resume_lanes_ride_the_roster_and_a_lane_change_reseals_it() {
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator).with_member_admission(true);
+        let active = bind(&mut hub, &[3]);
+        let mut guest = MemberControl::new(grant(3), &[6; 32], MemberSide::Member);
+        let mut ids = [[0; 16]; 8];
+        ids[..2].copy_from_slice(&[[2; 16], [3; 16]]);
+        let roster = Roster::new(4, [2; 16], ids).unwrap();
+        active.lock().unwrap().set_resume_lanes(ResumeLanes::new([lane(1, 7)]));
+        let mut frame = [0; 512];
+        let n = hub.seal_roster(roster, &mut frame).unwrap();
+        assert_eq!(n, ROSTER_BYTES + 1 + RESUME_LANE_BYTES + CONTROL_OVERHEAD);
+        assert_eq!(guest.open_roster(&frame[..n]), Some(roster));
+        assert_eq!(guest.resume_lanes(), ResumeLanes::new([lane(1, 7)]));
+        assert!(hub.reseal_lanes(&mut frame).is_none(), "nothing changed");
+
+        // The lane list changes, the roster does not.
+        active.lock().unwrap().set_resume_lanes(ResumeLanes::new([lane(1, 7), lane(2, 8)]));
+        let n = hub.reseal_lanes(&mut frame).unwrap();
+        assert!(hub.reseal_lanes(&mut frame[..]).is_none(), "once per change");
+        assert_eq!(guest.open_roster(&frame[..n]), None, "no new roster for the product");
+        assert_eq!(guest.resume_lanes(), ResumeLanes::new([lane(1, 7), lane(2, 8)]));
+        assert_eq!(guest.roster, Some(roster));
+        assert!(guest.open_roster(&frame[..n]).is_none());
+
+        // Empty means none: the frame is the plain roster frame and replaces the cached list.
+        active.lock().unwrap().set_resume_lanes(ResumeLanes::default());
+        let n = hub.reseal_lanes(&mut frame).unwrap();
+        assert_eq!(n, ROSTER_BYTES + CONTROL_OVERHEAD);
+        guest.open_roster(&frame[..n]);
+        assert_eq!(guest.resume_lanes().iter().count(), 0);
+
+    }
+
+    /// Ruling b': a list from anyone but the creator, or a malformed one, is ignored and keeps the cached list.
+    #[test]
+    fn a_resume_list_from_a_non_creator_or_malformed_is_ignored() {
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator).with_member_admission(true);
+        let active = bind(&mut hub, &[3]);
+        let mut guest = MemberControl::new(grant(3), &[6; 32], MemberSide::Member);
+        let mut ids = [[0; 16]; 8];
+        ids[..2].copy_from_slice(&[[2; 16], [3; 16]]);
+        let roster = Roster::new(4, [2; 16], ids).unwrap();
+        active.lock().unwrap().set_resume_lanes(ResumeLanes::new([lane(1, 7)]));
+        let mut frame = [0; 512];
+        let n = hub.seal_roster(roster, &mut frame).unwrap();
+        guest.open_roster(&frame[..n]).unwrap();
+
+        // Another member's control (its own keys and direction) cannot pass a list as the creator's.
+        let mut other = MemberControl::new(grant(4), &[6; 32], MemberSide::Member);
+        let mut payload = [0; ROSTER_BYTES + RESUME_LANES_BYTES];
+        payload[..ROSTER_BYTES].copy_from_slice(&roster.encode());
+        let lanes = ResumeLanes::new([lane(9, 9)]).encode((&mut payload[ROSTER_BYTES..]).try_into().unwrap());
+        let n = other.seal(ROSTER_KIND, &payload[..ROSTER_BYTES + lanes], &mut frame).unwrap();
+        assert!(guest.open_roster(&frame[..n]).is_none());
+        let n = guest.seal(ROSTER_KIND, &payload[..ROSTER_BYTES + lanes], &mut frame).unwrap();
+        assert!(guest.open_roster(&frame[..n]).is_none(), "its own direction");
+        assert_eq!(guest.resume_lanes(), ResumeLanes::new([lane(1, 7)]));
+
+        // Malformed from the creator: a count past the bound, a zero id, the same volunteer twice.
+        for bad in [
+            {
+                let mut body = payload;
+                body[ROSTER_BYTES] = (RESUME_LANES_MAX + 1) as u8;
+                (body, ROSTER_BYTES + lanes)
+            },
+            {
+                let mut body = payload;
+                body[ROSTER_BYTES + 1 + 6..ROSTER_BYTES + 1 + RESUME_LANE_BYTES].fill(0);
+                (body, ROSTER_BYTES + lanes)
+            },
+            {
+                let mut body = payload;
+                let n = ResumeLanes::encode(
+                    &ResumeLanes([Some(lane(9, 9)), Some(lane(9, 8)), None, None, None, None, None]),
+                    (&mut body[ROSTER_BYTES..]).try_into().unwrap(),
+                );
+                (body, ROSTER_BYTES + n)
+            },
+        ] {
+            let n = hub.seal(ROSTER_KIND, &bad.0[..bad.1], &mut frame).unwrap();
+            assert!(guest.open_roster(&frame[..n]).is_none());
+            assert_eq!(guest.resume_lanes(), ResumeLanes::new([lane(1, 7)]));
+        }
     }
 
     enum RelayExercise {

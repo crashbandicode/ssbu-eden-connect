@@ -36,7 +36,7 @@ impl Target {
     pub(super) fn matches(self, event: &RendezvousEvent) -> bool {
         event.generation == self.generation && event.target == Some(self.id.into())
     }
-    fn complete(self, dht: &Rendezvous) -> bool {
+    pub(super) fn complete(self, dht: &Rendezvous) -> bool {
         dht.0.outside_live(self.id.into(), self.generation)
             && dht.0.lookup_finished(self.id.into(), self.generation)
     }
@@ -147,6 +147,10 @@ pub(super) struct CreatorDiscovery {
     refresh: MappingRefresh,
     requested: Option<Request<WIRE_MAX>>,
     last_sample: Option<u64>,
+    /// Ruling b': the room is full; this lane's registration is kept for its seated members' resumes only.
+    keep: bool,
+    /// The volunteer acknowledged the keep (the lane is in the members' list).
+    pub kept: bool,
 }
 
 impl CreatorDiscovery {
@@ -161,6 +165,8 @@ impl CreatorDiscovery {
             refresh: MappingRefresh::new(now),
             requested: None,
             last_sample: None,
+            keep: false,
+            kept: false,
         }
     }
 
@@ -174,7 +180,7 @@ impl CreatorDiscovery {
         &mut self,
         dht: &mut Rendezvous,
         now: u64,
-        (invitation, hold): (Option<Invitation>, bool),
+        (invitation, hold, keep): (Option<Invitation>, bool, bool),
         has_route: bool,
         opportunity: bool,
         entropy: &mut impl Entropy,
@@ -183,7 +189,23 @@ impl CreatorDiscovery {
             self.ticket = None;
             self.nomination = None;
             self.requested = None;
+            self.kept = false;
         }
+        // A kept registration cannot publish again (its readiness is closed): an open room registers anew.
+        if invitation.is_some() && self.keep && !has_route {
+            self.ticket = None;
+            self.requested = None;
+            self.kept = false;
+        }
+        let to_keep = keep && invitation.is_none() && !has_route;
+        if to_keep && !self.keep {
+            if let Some(ticket) = self.ticket.as_mut() {
+                self.nomination = None;
+                self.invitation = None;
+                self.requested = send_keep(dht, ticket, now);
+            }
+        }
+        self.keep = to_keep;
         // `hold`: the invitation closed while a visit through this ticket is completing. Neither withdraw nor
         // publish; only an outstanding request keeps its retries.
         if hold && self.invitation.is_some() {
@@ -197,10 +219,13 @@ impl CreatorDiscovery {
             .filter(|old| !invitation.is_some_and(|new| old.same_scope(new)))
         {
             self.withdraw(dht, old, now, has_route);
-            if let Some(sample) = self.sample.take() {
-                sample.stop(dht);
+            // A lane going over to a full room's keep goes on with its search and registration.
+            if !self.keep {
+                if let Some(sample) = self.sample.take() {
+                    sample.stop(dht);
+                }
+                self.registration = None;
             }
-            self.registration = None;
         }
         if let Some(invite) = invitation {
             self.invitation = Some(invite);
@@ -209,7 +234,9 @@ impl CreatorDiscovery {
         }
         if let Some(ticket) = self.ticket.as_mut() {
             if self.refresh.take(now, true, opportunity) {
-                if let Some(invite) = invitation {
+                if self.keep {
+                    self.requested = send_keep(dht, ticket, now);
+                } else if let Some(invite) = invitation {
                     self.publish(dht, invite, now);
                 } else if let Some(old) = self.invitation {
                     self.requested = send_ready(dht, ticket, old.revoke(ticket.serial()), now);
@@ -219,7 +246,7 @@ impl CreatorDiscovery {
             }
             return Ok(());
         }
-        if invitation.is_none() {
+        if invitation.is_none() && !self.keep {
             return Ok(());
         }
         if self
@@ -298,7 +325,7 @@ impl CreatorDiscovery {
         wire: &[u8],
         entropy: &mut impl Entropy,
     ) -> io::Result<bool> {
-        let (Some((_, flight)), Some(invite)) = (&mut self.registration, self.invitation) else {
+        let Some((_, flight)) = &mut self.registration else {
             return Ok(false);
         };
         let mut output = [0; WIRE_MAX];
@@ -311,9 +338,14 @@ impl CreatorDiscovery {
             }
             RegistrationEvent::Registered(ticket) => {
                 self.registration = None;
-                self.ticket = Some(ticket);
+                self.ticket = Some(*ticket);
                 self.refresh = MappingRefresh::new(now);
-                self.publish(dht, invite, now);
+                if let Some(invite) = self.invitation.filter(|_| !self.keep) {
+                    self.publish(dht, invite, now);
+                } else if self.keep {
+                    let ticket = self.ticket.as_mut().expect("just registered");
+                    self.requested = send_keep(dht, ticket, now);
+                }
             }
         }
         Ok(true)
@@ -334,6 +366,9 @@ impl CreatorDiscovery {
         if kind == Kind::Busy {
             self.nomination = None;
             self.ticket = None;
+            self.kept = false;
+        } else if self.keep {
+            self.kept = true;
         }
     }
 
@@ -378,7 +413,19 @@ impl CreatorDiscovery {
         self.registration = None;
         self.invitation = None;
         self.requested = None;
+        self.keep = false;
+        self.kept = false;
     }
+}
+
+/// Ruling b': keep the ticket for resumes only, one readiness period ahead; the volunteer stops publishing it.
+fn send_keep(dht: &mut Rendezvous, ticket: &mut Ticket, now: u64) -> Option<Request<WIRE_MAX>> {
+    let mut wire = Zeroizing::new([0; WIRE_MAX]);
+    let len = ticket.seal(now, Kind::Keep, &READINESS_MS.to_be_bytes(), &mut wire[..])?;
+    dht.send_raw(ticket.peer(), &wire[..len]).ok()?;
+    let _ = ticket.keep_for_resume(now, READINESS_MS);
+    ticket.revoke_readiness();
+    Request::new(now, ticket.sent_sequence(), &wire[..len])
 }
 
 fn send_ready(

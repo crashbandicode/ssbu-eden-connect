@@ -8,7 +8,7 @@ use crate::secure::{
 };
 
 use super::{
-    call, random, Endpoint, MultiGuest, RandomFill, RoomSend, INVALID, IO_ERROR, NO_RESULT, OK,
+    call, random, Endpoint, MultiGuest, MultiGuestV2, RandomFill, RoomSend, INVALID, IO_ERROR, NO_RESULT, OK,
 };
 
 const OVERHEAD: usize = ADMISSION_WIRE_MAX - ADMISSION_DATAGRAM_MAX;
@@ -461,7 +461,36 @@ pub unsafe extern "C" fn eden_room_m3b_take_guest_with_admission(
     out: *mut MultiGuest,
     out_socket: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_socket.is_null() {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        take_guest_with_admission(handle, out_socket, |info| {
+            out.write(MultiGuest { binding: info.binding, peer: info.peer, capacity: info.capacity });
+        })
+    }
+}
+
+/// co11 (R6): as `eden_room_m3b_take_guest_with_admission`, with the carried seat's creator room
+/// endpoints beside `peer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_take_guest_with_admission_v2(
+    handle: *mut c_void,
+    out: *mut MultiGuestV2,
+    out_socket: *mut usize,
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { take_guest_with_admission(handle, out_socket, |info| out.write(info)) }
+}
+
+unsafe fn take_guest_with_admission(
+    handle: *mut c_void,
+    out_socket: *mut usize,
+    write: impl FnOnce(MultiGuestV2),
+) -> u32 {
+    if out_socket.is_null() {
         return INVALID;
     }
     call(handle, |handle| {
@@ -483,9 +512,10 @@ pub unsafe extern "C" fn eden_room_m3b_take_guest_with_admission(
         let Some(grant) = handoff.authenticated.grant() else {
             return IO_ERROR;
         };
-        let info = MultiGuest {
+        let info = MultiGuestV2 {
             binding: room.bound().into(),
             peer: handoff.authenticated.peer.into(),
+            creator_room: handoff.authenticated.creator_room().map(|endpoint| endpoint.map_or_else(Endpoint::default, Into::into)),
             capacity: grant.capacity.into(),
         };
         #[cfg(unix)]
@@ -494,8 +524,8 @@ pub unsafe extern "C" fn eden_room_m3b_take_guest_with_admission(
         let native = std::os::windows::io::IntoRawSocket::into_raw_socket(socket) as usize;
         handle.guest = Some(handoff.authenticated);
         handle.ingress = Some(ingress);
+        write(info);
         unsafe {
-            out.write(info);
             out_socket.write(native);
         }
         OK

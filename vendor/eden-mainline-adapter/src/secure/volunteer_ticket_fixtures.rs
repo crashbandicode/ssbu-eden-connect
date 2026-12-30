@@ -81,7 +81,7 @@ fn exchange(
     else {
         panic!("creator failed to authenticate the ticket");
     };
-    ticket
+    *ticket
 }
 
 fn ready(ticket: &Ticket, seed: u8) -> Nomination {
@@ -127,6 +127,43 @@ fn registration_seals_readiness_and_refuses_replay_or_the_other_tuple() {
     owner.tick(41 + READINESS_MS);
     assert_eq!(owner.readiness(41 + READINESS_MS).count(), 0);
     assert_eq!(owner.counts().unused_tickets, 1);
+}
+
+/// Ruling b': both ends know a registration's resume id; a kept (resume-only) registration names it without a
+/// published readiness, and a new registration's id is new: the old one finds nothing.
+#[test]
+fn a_kept_registration_takes_resumes_by_its_id_and_a_new_one_drops_the_old_id() {
+    let mut owner = VolunteerTickets::new(0, &mut repeat(70)).unwrap();
+    let (creator, volunteer) = (source(1, 3333), source(2, 4444));
+    let mut client = exchange(&mut owner, 40, creator, volunteer, 71);
+    let old = client.resume_id();
+    assert_ne!(old, [0; 20]);
+    assert_eq!(owner.ticket_mut(client.serial(), 41).unwrap().resume_id(), old, "both ends derive it");
+    assert!(owner.resume_row(client.serial(), 41).is_none(), "neither published nor kept yet");
+
+    // Keep: not published (no readiness row, nothing for a join), but the resume id names the ticket.
+    let (mut wire, mut out) = ([0; WIRE_MAX], [0; CONTROL_BODY_MAX]);
+    let written = client.seal(41, Kind::Keep, &READINESS_MS.to_be_bytes(), &mut wire).unwrap();
+    let relay = owner.ticket_mut(client.serial(), 41).unwrap();
+    let opened = relay.open(41, creator, &wire[..written], &mut out).unwrap();
+    assert_eq!(opened.kind, Kind::Keep);
+    assert!(relay.keep_for_resume(41, READINESS_MS));
+    assert!(!relay.keep_for_resume(41, READINESS_MS + 1), "at most a readiness period");
+    assert_eq!(owner.readiness(42).count(), 0);
+    assert!(owner.ticket_for_resume(old, 42).is_some());
+    let row = owner.resume_row(client.serial(), 42).unwrap();
+    assert_eq!((row.id, row.until), (old, 41 + READINESS_MS));
+    assert!(owner.ticket_for_readiness(old, 42).is_none(), "a resume id is no join's readiness");
+    assert!(owner.ticket_for_resume(old, 41 + READINESS_MS).is_none(), "the keep runs out");
+
+    // The creator registers again (a new lane registration): a new id; the old one names nothing.
+    owner.revoke(client.serial());
+    let again = exchange(&mut owner, 5_000, source(3, 3333), volunteer, 74);
+    assert_ne!(again.resume_id(), old);
+    let relay = owner.ticket_mut(again.serial(), 5_001).unwrap();
+    assert!(relay.keep_for_resume(5_001, READINESS_MS));
+    assert!(owner.ticket_for_resume(old, 5_002).is_none());
+    assert!(owner.ticket_for_resume(again.resume_id(), 5_002).is_some());
 }
 
 #[test]

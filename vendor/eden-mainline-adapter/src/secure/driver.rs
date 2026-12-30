@@ -24,13 +24,18 @@ use crate::{
 mod admission_guest;
 mod admission_paths;
 mod lan_words;
+mod resume_step;
+pub use resume_step::ResumeStep;
 mod volunteer;
 mod volunteer_discovery;
 #[cfg(test)]
 mod volunteer_fixtures;
 mod volunteer_guest;
+mod volunteer_resume;
 mod volunteer_join;
 mod volunteer_worker;
+/// Batch 2 signatures only (DESIGN-paths.md).
+pub mod session_paths;
 pub use volunteer::VolunteerActivity;
 use lan_words::LanWords;
 
@@ -427,15 +432,22 @@ pub struct SecureRendezvous {
     room_routing: bool,
     creator_links: bool,
     member_admission: bool,
+    /// Batch 2 capability bit (DESIGN-paths.md §6), set before the first tick like member admission.
+    session_paths: bool,
     /// Nominated members from the member lookup before the visit: every distinct filtered value, at most the room's
     /// other members (R1316 A, R1320, R37). The visit holds four at a time.
     admission_hints: Vec<(SocketAddrV4, u64)>,
+    /// co11: the creator's room endpoints the current generation's room record gave, in its order
+    /// (at most a pair's candidate count), for a carried seat's handoff. A new generation replaces them.
+    creator_room: Option<(u64, Vec<SocketAddrV4>)>,
     admission_visit: Option<Box<admission_guest::Visit>>,
     admission_creator: Option<Box<super::admission_creator::CreatorAdmission>>,
     admission_tried: bool,
     admission_publications: [Option<([u8; 20], u64)>; 2],
     outside_guest: Option<Box<volunteer::OutsideJoin>>,
     outside_creator: Option<Box<volunteer::OutsideCreator>>,
+    /// DESIGN-paths §4a: a held seat's resume through a volunteer (the seat's side).
+    seat_resume: Option<Box<volunteer_resume::SeatResume>>,
     volunteering: Option<Box<volunteer_worker::Volunteering>>,
     volunteer_only: bool,
     volunteer_refresh: bool,
@@ -841,13 +853,16 @@ impl SecureRendezvous {
             room_routing: false,
             creator_links: false,
             member_admission: false,
+            session_paths: false,
             admission_hints: Vec::new(),
+            creator_room: None,
             admission_visit: None,
             admission_creator: None,
             admission_tried: false,
             admission_publications: [None; 2],
             outside_guest: None,
             outside_creator: None,
+            seat_resume: None,
             volunteering: None,
             volunteer_only: false,
             volunteer_refresh: false,
@@ -2520,6 +2535,7 @@ impl SecureRendezvous {
         self.lan_solicit = None;
         self.admission_visit = None;
         self.admission_hints.clear();
+        self.creator_room = None;
         self.code = None;
         self.workspace = None;
         self.queued_derivation = None;
@@ -2795,6 +2811,9 @@ impl SecureRendezvous {
                     continue;
                 }
                 if public(value) || (loopback && value.ip().is_loopback()) {
+                    if event.generation == self.generation {
+                        self.remember_creator_room(event.generation, value);
+                    }
                     self.progress.peer_record_seen = true;
                     self.progress.symmetric_peer_seen |= symmetric;
                     self.offer_tagged(value, epoch, room_tag, now);
@@ -2810,6 +2829,28 @@ impl SecureRendezvous {
             {
                 self.progress.peer_record_seen = true;
                 self.offer_tagged(endpoint, epoch, room_tag, now);
+            }
+        }
+    }
+
+    /// co11: keep the creator's room endpoint from the current generation's record, in the record's
+    /// order, up to a pair's candidate count; a new generation replaces the list.
+    fn remember_creator_room(&mut self, generation: u64, value: SocketAddrV4) {
+        if self.creator_room.as_ref().is_none_or(|(held, _)| *held != generation) {
+            self.creator_room = Some((generation, Vec::new()));
+        }
+        if let Some((_, endpoints)) = &mut self.creator_room {
+            if endpoints.len() < super::member_control::PAIR_CANDIDATES_MAX && !endpoints.contains(&value) {
+                endpoints.push(value);
+            }
+        }
+    }
+
+    /// co11: hand a carried seat the creator's room endpoints of the room it joined (this generation's).
+    pub(super) fn give_creator_room(&self, authenticated: &mut super::Authenticated) {
+        if let Some((generation, endpoints)) = &self.creator_room {
+            if *generation == self.generation {
+                authenticated.set_creator_room(endpoints);
             }
         }
     }

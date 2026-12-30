@@ -903,6 +903,59 @@ fn a_newcomer_whose_cookie_member_was_taken_joins_through_a_free_member() {
     panic!("the free member never carried the join; the taken member gave {cookies} cookie and refused {refused}");
 }
 
+/// Rig rc-m8x2b on 1221f1a: the newcomer's direct routes to the creator are silent, and the members it can ask
+/// are named at once: a full one (no cookie) and a free one. Silent direct attempts are evidence after 450 ms
+/// (Ruling 1366 row 7's rule, now between members too): they no longer hold the member visit back, so the
+/// newcomer joins through the free member well before its direct attempts expire (about 5 s).
+#[test]
+fn silent_direct_routes_do_not_hold_back_the_member_visit() {
+    let mut fixture = CarriedFixture::new();
+    let sockets: Vec<std::net::UdpSocket> = (0..4)
+        .map(|_| std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    let addresses: Vec<SocketAddrV4> = sockets.iter().map(|socket| match socket.local_addr().unwrap() {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => unreachable!(),
+    }).collect();
+    let mut guest = worker_with_code(Side::Guest, NEXT_JOIN, 0x59, true, [b'1'; 8]);
+    turn(&mut guest, NEXT_JOIN, 0x59);
+    // Three creator endpoints that never answer.
+    guest.offer_values(
+        RendezvousEvent {
+            target: Some(guest.routes.peer.into()),
+            generation: guest.generation,
+            values: addresses[..3].to_vec(),
+            ..RendezvousEvent::default()
+        },
+        NEXT_JOIN,
+    );
+    turn(&mut guest, NEXT_JOIN + 10, 0x59);
+    assert!(guest.candidates.len() >= 3, "the silent direct routes are being tried");
+    // A full member (silent: no cookie when begin would refuse) and a free one.
+    guest.offer_values(
+        RendezvousEvent {
+            target: Some(guest.current.member_admission_id().into()),
+            generation: guest.generation,
+            values: vec![addresses[3], fixture.member.bound()],
+            ..RendezvousEvent::default()
+        },
+        NEXT_JOIN + 10,
+    );
+    for now in (NEXT_JOIN + 20..NEXT_JOIN + JOIN_WINDOW_MS).step_by(10) {
+        fixture.pump(&mut guest, now, 0x59);
+        if let Some(handoff) = guest.take_handoff() {
+            assert!(now < NEXT_JOIN + super::AUTH_RECOVERY_MS + 1_000,
+                "joined at +{} ms; silent direct attempts must not hold the member visit", now - NEXT_JOIN);
+            let attachment = fixture.creator.next_carried_attachment(now).unwrap();
+            let proof = handoff.authenticated.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+            assert!(fixture.creator.verify_carried_attach(attachment.seat, now, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+            assert!(fixture.creator.commit_carried(attachment.seat, now));
+            return;
+        }
+    }
+    panic!("the free member never carried the join");
+}
+
 #[test]
 fn carried_wrong_room_tag_closes_only_that_visit() {
     let mut fixture = CarriedFixture::new();

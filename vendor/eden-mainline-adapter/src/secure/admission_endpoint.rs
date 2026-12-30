@@ -21,6 +21,24 @@ impl AdmissionEndpoint {
         }
     }
 
+    /// DESIGN-paths §4a: the seat's end moves to a new lane (scope, hop root, carrier tuple and a lifetime of its
+    /// own); the session's inner keys and sequences stay.
+    #[allow(dead_code)] // DESIGN-paths §4a: the member and volunteer resume rows call this next
+    pub(super) fn rebind(
+        &mut self,
+        scope: super::admission_tunnel::Scope,
+        hop_root: &[u8; 32],
+        carrier: SocketAddrV4,
+        (now, deadline): (u64, u64),
+    ) -> bool {
+        let owner = Arc::new(());
+        if !self.inner.rebind(scope, hop_root, carrier, (now, deadline), Arc::downgrade(&owner)) {
+            return false;
+        }
+        self._guest_owner = Some(owner);
+        self.inner.attached(now)
+    }
+
     pub fn seal(
         &mut self,
         now: u64,

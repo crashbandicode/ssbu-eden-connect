@@ -247,6 +247,17 @@ uint32_t eden_room_m3b_member_admission_enable(eden_room_v3_handle*, uint32_t en
    direct and carried guests. The transferred native socket remains caller-owned. */
 uint32_t eden_room_m3b_take_guest_with_admission(eden_room_v3_handle*,
     eden_room_m1_guest*, uintptr_t* socket);
+/* co11 (FFI-CHANGES-paths R6): the same, plus creator_room beside peer: for a carried
+   guest (peer = its carrier's tuple) the creator's room endpoints from the record of the
+   room it joined, in the record's order; give them to the creator pair as its direct
+   candidates. All zero for a direct guest or when the search gave none: today's behaviour. */
+typedef struct {
+    eden_dht_endpoint binding, peer;
+    eden_dht_endpoint creator_room[4];
+    uint32_t capacity;
+} eden_room_m3b_guest_v2;
+uint32_t eden_room_m3b_take_guest_with_admission_v2(eden_room_v3_handle*,
+    eden_room_m3b_guest_v2*, uintptr_t* socket);
 /* Use after take_guest, on the same worker. OK transfers unique ownership.
    NO_RESULT leaves endpoint NULL. Keep the guest handle for the attach proof. */
 uint32_t eden_room_m3b_guest_admission_take(eden_room_v3_handle*,
@@ -327,6 +338,10 @@ uint32_t eden_room_m2_take_control(eden_room_v3_handle*, uint64_t seat, uint64_t
     eden_room_m2_control**, eden_room_m2_member_info*);
 void eden_room_m2_control_stop(eden_room_m2_control*);
 size_t eden_room_m2_seal_roster(eden_room_m2_control*, const eden_room_m2_roster_info*, uint8_t*, size_t);
+/* DESIGN-paths 4a (Ruling b'): the roster frame again with the creator's changed volunteer lane list; call for
+ * each member control on every pass and send what it writes (0: nothing changed). A member's open_roster takes
+ * it and reports no new roster (EDEN_ROOM_V3_NO_RESULT). */
+size_t eden_room_m2_reseal_lanes(eden_room_m2_control*, uint8_t*, size_t);
 uint32_t eden_room_m2_open_roster(eden_room_m2_control*, const uint8_t*, size_t, eden_room_m2_roster_info*);
 #define EDEN_ROOM_M2_ROSTER_ADDRESSES_LEN 72
 /* Use the committed room server addresses in the same sorted order as the roster. */
@@ -373,6 +388,12 @@ uint32_t eden_room_m2_seal_data(eden_room_m2_pair*, const uint8_t*, size_t,
 uint32_t eden_room_m2_delivery_ack(eden_room_m2_pair*, uint8_t out[EDEN_ROOM_M2_DELIVERY_ACK_LEN],
     eden_room_m2_result*);
 uint32_t eden_room_m2_awaiting_delivery(const eden_room_m2_pair*);
+/* After an open that returned a stream frame from the pair's direct route: 1
+   exactly once when that frame completed this end's return to direct (the
+   peer's ACCEPT was late or crossed; the open cannot also return kind 3).
+   Act as on open kind 3. A late ACCEPT for it still opens as kind 3 while
+   this was not taken. 0 otherwise, also for NULL. */
+uint32_t eden_room_m2_direct_active_take(eden_room_m2_pair*);
 uint32_t eden_room_m2_relay_peek(const eden_room_m2_pair*, uint8_t*, size_t,
     eden_room_m2_result*);
 uint32_t eden_room_m2_relay_queued(eden_room_m2_pair*, uint64_t sequence);
@@ -993,6 +1014,9 @@ uint32_t eden_room_m3b_relay_forwarder_dispatch_room(eden_room_m3b_relay_forward
 uint32_t eden_room_m3b_relay_report_v2_seal(eden_room_m2_control*, const eden_room_m3b_relay_consent*,
     const eden_room_m3b_relay_forwarder* forwarder, const eden_room_m3b_relay_leg_sample legs[8], uint16_t spare_bytes_per_second,
     uint16_t mean_ack_delay_ms, uint64_t sampled_at_ms, uint64_t now_ms, uint8_t out[EDEN_ROOM_M3B_ROUTE_REPORT_V2]);
+/* spare_bytes_per_second: 0 = the creator carries no routes; any other value = willing, and the pool
+   fills the creator's row with its measured headroom (its one helper allowance, its carried routes at
+   the pool's pair figure from relay_pool_set_peaks). */
 uint32_t eden_room_m3b_relay_observe_local(eden_room_m3b_relay_pool*,
     const eden_room_m3b_relay_leg_sample legs[8], uint16_t spare_bytes_per_second,
     uint16_t mean_ack_delay_ms, uint64_t sampled_at_ms, uint64_t now_ms);
@@ -1482,9 +1506,68 @@ typedef struct {
 uint32_t eden_room_timing_config(uint32_t probe_interval_ms, uint32_t introduction_lifetime_ms,
                                 eden_room_timing* out);
 
+/* The one path system (FFI-CHANGES-paths rows 1, 3, 8, R3, R5, R7, 4a/12). Every call checks its pointers and
+   sizes (INVALID, outputs cleared) and returns PANIC instead of unwinding. Times are the product's steady ms. */
+#define EDEN_ROOM_M3C_SEAT_OVERHEAD 53u   /* seal_seat output = plain + this */
+#define EDEN_ROOM_M3C_SEAT_REPLY_MAX 69u  /* the longest seat reply (an echo) */
+#define EDEN_ROOM_M3C_LANE_WIRE_MAX 116u  /* the longest member-lane datagram (proof) */
+/* Row 1: offer session paths (creator and guest), before the first tick. NO_RESULT after it. */
+uint32_t eden_room_m3c_session_paths_enable(eden_room_v3_handle*, uint32_t enabled);
+/* Row 3: the transport ended seat (not a Leave). OK: ended now; NO_RESULT: held, ends when its hold allows. */
+uint32_t eden_room_m3c_seat_transport_ended(eden_room_v3_handle*, uint64_t seat, uint64_t now);
+/* Row 8: drain each pass: a seat whose path came back (resend its pending reliable data at once). */
+uint32_t eden_room_m3c_take_path_restored(eden_room_v3_handle*, uint64_t* seat);
+
+/* R3/R5: the seat's session, once, after take_guest_with_admission*. */
+typedef struct eden_room_m3c_seat eden_room_m3c_seat;
+uint32_t eden_room_m3c_seat_take(eden_room_v3_handle*, eden_room_m3c_seat** out);
+void eden_room_m3c_seat_stop(eden_room_m3c_seat*);
+/* After a move: seal room traffic for the creator, send to the pass's direct. */
+uint32_t eden_room_m3c_seat_seal(eden_room_m3c_seat*, uint64_t now, const uint8_t* plain, size_t len,
+    uint8_t* out, size_t capacity, size_t* written);
+/* A datagram on the seat's own socket. kind: 1 send out back to source; 2 room traffic; 3 room traffic and the
+   room connection moved to source (seal there from now on, stop the tunnel endpoint). NO_RESULT: not ours. */
+uint32_t eden_room_m3c_seat_inbound(eden_room_m3c_seat*, eden_dht_endpoint source, uint64_t now,
+    const uint8_t* frame, size_t len, uint8_t* out, size_t capacity, uint32_t* kind, size_t* written);
+/* The creator pair's direct cutover completed on `to`: the proof's first datagram, to send there (once). */
+uint32_t eden_room_m3c_seat_start_direct_proof(eden_room_m3c_seat*, eden_dht_endpoint to, uint64_t now,
+    uint8_t* out, size_t capacity, size_t* written);
+typedef struct {
+    uint32_t version, size;      /* 1, sizeof */
+    eden_dht_endpoint send_to;   /* send send_len bytes of out there (the proof's step again) */
+    uint64_t send_len;
+    eden_dht_endpoint direct;    /* the creator's tuple after a completed proof (zero: none) */
+    uint32_t resume_due;         /* 1: run the volunteer and member resumes */
+    uint32_t reserved;
+} eden_room_m3c_seat_pass_result;
+/* Once per pass. unacked_since: the oldest unacknowledged data's time, or NULL when all is acknowledged. */
+uint32_t eden_room_m3c_seat_pass(eden_room_m3c_seat*, uint64_t now, const uint64_t* unacked_since,
+    uint8_t* out, size_t capacity, eden_room_m3c_seat_pass_result* result);
+
+/* 4a/12 steps: 0 waiting, 1 proof out, 2 the given endpoint was rebound onto the new lane, 3 a direct seat's new
+   endpoint in *new_endpoint (stop it with eden_room_m3b_admission_endpoint_stop), 4 send out to the member. */
+/* 4a: each pass while resume_due. Lanes, room and term from control; generation: the last roster's. */
+uint32_t eden_room_m3c_volunteer_resume(eden_room_v3_handle*, eden_room_m3c_seat*,
+    eden_room_m3b_admission_endpoint* endpoint, const eden_room_m2_control*, uint64_t generation, uint64_t now,
+    uint32_t* step, eden_room_m3b_admission_endpoint** new_endpoint);
+uint32_t eden_room_m3c_volunteer_resume_end(eden_room_v3_handle*);
+/* 12: a lane through the member at member (its room tuple): the ask, to send there. */
+typedef struct eden_room_m3c_member_resume eden_room_m3c_member_resume;
+uint32_t eden_room_m3c_member_resume_start(eden_room_v3_handle*, eden_dht_endpoint member, uint64_t now,
+    uint8_t* out, size_t capacity, size_t* written, eden_room_m3c_member_resume** lane);
+/* Each pass: the step again when due (send `written` bytes to `to`); given_up 1: stop the lane. */
+uint32_t eden_room_m3c_member_resume_pass(eden_room_m3c_member_resume*, uint64_t now, uint8_t* out,
+    size_t capacity, eden_dht_endpoint* to, size_t* written, uint32_t* given_up);
+/* A datagram from the member's tuple for this lane (step 4, 2 or 3); NO_RESULT: not for it. */
+uint32_t eden_room_m3c_member_resume_receive(eden_room_m3c_member_resume*, eden_room_m3c_seat*,
+    eden_room_m3b_admission_endpoint* endpoint, const eden_room_m2_control*, uint64_t generation,
+    eden_dht_endpoint source, uint64_t now, const uint8_t* frame, size_t len, uint8_t* out, size_t capacity,
+    size_t* written, uint32_t* step, eden_room_m3b_admission_endpoint** new_endpoint);
+void eden_room_m3c_member_resume_stop(eden_room_m3c_member_resume*);
 #ifdef __cplusplus
 }
 static_assert(sizeof(eden_room_v3_display_state) == 16);
+static_assert(sizeof(eden_room_m3c_seat_pass_result) == 40);
 static_assert(sizeof(eden_room_v3_poll) == 40);
 static_assert(sizeof(eden_room_v3_handoff) == 52);
 static_assert(sizeof(eden_room_m3b_admission_attachment) == 24);

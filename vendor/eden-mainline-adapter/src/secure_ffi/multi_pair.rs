@@ -178,6 +178,25 @@ pub unsafe extern "C" fn eden_room_m2_seal_roster(
         .unwrap_or(0)
 }
 
+/// DESIGN-paths §4a (Ruling b'): the creator's roster frame again, carrying its changed volunteer lane list. The
+/// products call it for each member control on every pass and send what it writes; 0 when nothing changed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_reseal_lanes(
+    pointer: *mut MemberControl,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    if out.is_null() || !(1..=512).contains(&capacity) {
+        return 0;
+    }
+    let Some(control) = (unsafe { pointer.as_mut() }) else {
+        return 0;
+    };
+    control
+        .reseal_lanes(unsafe { slice::from_raw_parts_mut(out, capacity) })
+        .unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m2_open_roster(
     pointer: *mut MemberControl,
@@ -555,6 +574,13 @@ pub unsafe extern "C" fn eden_room_m2_delivery_ack(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m2_awaiting_delivery(pointer: *const PairSession) -> u32 {
     u32::from(unsafe { pointer.as_ref() }.is_some_and(PairSession::awaiting_delivery))
+}
+
+/// 1 exactly once after an opened direct stream frame completed this pair's
+/// return to direct; the caller then acts as on open kind 3. 0 otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_direct_active_take(pointer: *mut PairSession) -> u32 {
+    u32::from(unsafe { pointer.as_mut() }.is_some_and(PairSession::take_direct_active))
 }
 
 #[unsafe(no_mangle)]

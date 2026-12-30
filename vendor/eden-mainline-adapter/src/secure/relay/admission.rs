@@ -7,11 +7,6 @@ use std::{io, net::SocketAddrV4};
 /// carry a join of its own room, when both fit in its allowance.
 const OUTSIDE_ROUTE_BESIDE_JOIN: bool = true;
 
-/// Ruling 1366: joins one helper carries at once. The carrier holds one visit; a second needs a visit
-/// table and the operator's yes.
-const JOINS_PER_HELPER: usize = 1;
-const _: () = assert!(JOINS_PER_HELPER == 1, "a second join per helper needs a visit table first");
-
 impl RelayForwarder {
     pub fn admission_begin(
         &mut self,
@@ -67,15 +62,16 @@ impl RelayForwarder {
         let outside = self.current.is_some() || self.standby.is_some();
         let place_free = fits && (OUTSIDE_ROUTE_BESIDE_JOIN || !outside);
         // Only a NEW join whose returned cookie proved itself asks `begin` for the place; a Hello, a junk
-        // datagram or a held join's own flight never does (admission_carrier.rs receive/begin).
-        let held = self.admission.as_deref().is_some_and(|carrier| carrier.joins_held() != 0);
+        // datagram or a held visit's own flight never does (admission_carrier.rs receive/begin: a datagram of a
+        // held visit is matched to it first and never reaches `begin`).
         let kind = Datagram::decode(input.1).map(|frame| frame.header.kind);
         // Own room first: the join would fit without the outside route this member carries. Then a Hello
         // still gets its (stateless) cookie, so the returned Hello can prove itself; `begin` turns it away
-        // once, the product gives the outside route back, and the guest's next copy is taken.
+        // once, the product gives the outside route back, and the guest's next copy is taken. A held join
+        // never stops a new, proven join from asking (Ruling 1366); the carrier's table (VISITS) is the ceiling.
         let without_outside = self.committed(members)
             .saturating_sub(usize::from(self.current.is_some()) * self.pair_peak) + peak;
-        let own_room_first = !held && self.current.is_some()
+        let own_room_first = self.current.is_some()
             && without_outside <= super::STREAM_FORWARD_LIMIT as usize;
         let answer_hello = place_free || (own_room_first && kind == Some(Kind::Hello));
         let mut refused = false;

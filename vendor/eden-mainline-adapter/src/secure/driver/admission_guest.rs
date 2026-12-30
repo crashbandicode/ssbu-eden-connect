@@ -333,9 +333,14 @@ impl super::SecureRendezvous {
             };
             self.admission_visit = next.map(Box::new);
         }
+        // R1366 row 7's evidence rule between members too: a direct attempt whose Hello went unanswered for
+        // `UNANSWERED_AFTER_MS` no longer holds the member visit back (it stays, and a late answer still wins).
+        let live = self.candidates.iter()
+            .filter(|candidate| !candidate.guest.as_ref().is_some_and(|guest| guest.hello_unanswered(now)))
+            .count();
         if !self.admission_tried
             && self.selected.is_none()
-            && self.candidates.len() + self.outside_slot() < super::CANDIDATES - usize::from(!self.provisional_used && self.outside_slot() == 0)
+            && live + self.outside_slot() < super::CANDIDATES - usize::from(!self.provisional_used && self.outside_slot() == 0)
             && (self.candidates.is_empty()
                 || now.saturating_sub(self.started) >= super::AUTH_RECOVERY_MS)
         {
@@ -402,8 +407,9 @@ impl super::SecureRendezvous {
                 self.guest_full = true;
                 self.retire();
             }
-            Outcome::Admitted(authenticated) => {
+            Outcome::Admitted(mut authenticated) => {
                 self.observer.push(super::mark::CONFIRMED, now);
+                self.give_creator_room(&mut authenticated);
                 self.handoff = Some(super::Handoff {
                     authenticated: *authenticated,
                     final_reply: None,

@@ -82,6 +82,12 @@ struct Fabric {
     room_capacity: u8,
     /// Actors the guest cannot reach (they reach everyone else).
     guest_blocked: BTreeSet<usize>,
+    /// Pairs of actors that cannot reach each other (either direction), e.g. one newcomer and one volunteer.
+    pair_blocked: BTreeSet<(usize, usize)>,
+    /// A readiness announcement becomes visible to lookups this long after it was written (a real DHT's
+    /// propagation); 0 = at once.
+    readiness_delay: u64,
+    deferred: Vec<(u64, Bucket, SocketAddrV4)>,
     last_direct_hello: Option<Vec<u8>>,
     hold_outside_confirm: bool,
     outside_confirm: Option<Vec<u8>>,
@@ -139,6 +145,8 @@ impl Fabric {
             let seats = (seat.min(destination), seat.max(destination));
             if self.silent.contains(&destination)
                 || (self.is_guest(seat) && self.guest_blocked.contains(&destination))
+                || self.pair_blocked.contains(&(seat, destination))
+                || self.pair_blocked.contains(&(destination, seat))
             {
                 return;
             }
@@ -212,7 +220,11 @@ impl Fabric {
             if write {
                 assert!(self.tokens.contains(&(bucket, seat)));
                 assert_eq!(field::<3>(bytes, b"5:token3:"), Some(token(seat, target)));
-                values.insert(actor(seat));
+                if self.readiness_delay != 0 && self.readiness == Some(target) && !values.contains(&actor(seat)) {
+                    self.deferred.push((self.now + self.readiness_delay, bucket, actor(seat)));
+                } else {
+                    values.insert(actor(seat));
+                }
             } else {
                 self.tokens.insert((bucket, seat));
                 if seat == GUEST && self.readiness == Some(target) {
@@ -286,7 +298,13 @@ impl Drop for RestoreClock {
 
 fn advance(fabric: &Arc<Mutex<Fabric>>, began: Instant, now: u64) {
     mainline::eden_set_test_time(Some(began + Duration::from_millis(now)));
-    fabric.lock().unwrap().now = now;
+    let mut wire = fabric.lock().unwrap();
+    wire.now = now;
+    let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut wire.deferred).into_iter().partition(|(at, ..)| *at <= now);
+    wire.deferred = later;
+    for (_, bucket, value) in due {
+        wire.values.entry(bucket).or_default().insert(value);
+    }
 }
 
 fn entropy(seed: u8) -> impl Entropy {
@@ -1174,6 +1192,407 @@ fn two_newcomers_come_in_through_two_volunteers() {
     assert!(host.seal_outside(attach2.seat, now, &payload, &mut sealed).is_some());
 }
 
+/// Rig co13 (R1366 row 6): two newcomers start at once and each reaches a different volunteer only: the first
+/// the volunteer the creator registered with before the joins, the second the other one. Both must be in, each
+/// through the volunteer it reaches.
+#[test]
+fn two_newcomers_at_once_each_reaching_a_different_volunteer_both_join() {
+    let began = Instant::now();
+    let _restore = RestoreClock;
+    let fabric = new_fabric(false, false);
+    fabric.lock().unwrap().second_pair = true;
+    let (mut host_rng, mut volunteer_rng, mut volunteer2_rng) = (entropy(11), entropy(151), entropy(171));
+    let (mut guest_rng, mut guest2_rng) = (entropy(81), entropy(91));
+    advance(&fabric, began, 0);
+    let activity = VolunteerActivity {
+        opted_in: true,
+        allow_new: true,
+        ..VolunteerActivity::default()
+    };
+    let mut volunteers = [
+        worker(&fabric, VOLUNTEER, 0, &mut volunteer_rng),
+        worker(&fabric, VOLUNTEER2, 0, &mut volunteer2_rng),
+    ];
+    volunteers[0].volunteer_service(0, activity, &mut volunteer_rng).unwrap();
+    volunteers[1].volunteer_service(0, activity, &mut volunteer2_rng).unwrap();
+    let host_start = (0..6_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            advance(&fabric, began, now);
+            turn(&mut volunteers[0], now, &mut volunteer_rng);
+            turn(&mut volunteers[1], now, &mut volunteer2_rng);
+            let wire = fabric.lock().unwrap();
+            [VOLUNTEER, VOLUNTEER2].iter().all(|&seat| {
+                (0..CANDIDATES as u8)
+                    .any(|ordinal| wire.record_exists(super::volunteer_discovery::directory(ordinal), seat))
+            })
+        })
+        .expect("both volunteers publish a directory entry");
+    let mut host = worker(&fabric, HOST, host_start, &mut host_rng);
+    let readiness = readiness_id(host.current.volunteer_readiness_seed());
+    fabric.lock().unwrap().readiness = Some(readiness);
+    let mut tick = |now: u64, host: &mut SecureRendezvous, volunteers: &mut [Box<SecureRendezvous>; 2]| {
+        advance(&fabric, began, now);
+        turn(host, now, &mut host_rng);
+        turn(&mut volunteers[0], now, &mut volunteer_rng);
+        turn(&mut volunteers[1], now, &mut volunteer2_rng);
+    };
+    let start = (host_start..host_start + 10_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            tick(now, &mut host, &mut volunteers);
+            let wire = fabric.lock().unwrap();
+            wire.record_exists(readiness, VOLUNTEER) || wire.record_exists(readiness, VOLUNTEER2)
+        })
+        .expect("the creator registers with one volunteer before the joins")
+        + STEP;
+    let first = if fabric.lock().unwrap().record_exists(readiness, VOLUNTEER) { VOLUNTEER } else { VOLUNTEER2 };
+    let other = if first == VOLUNTEER { VOLUNTEER2 } else { VOLUNTEER };
+    {
+        let mut wire = fabric.lock().unwrap();
+        wire.pair_blocked.insert((GUEST, other));
+        wire.pair_blocked.insert((GUEST2, first));
+        // As in the rig, a new readiness announcement takes time to reach lookups.
+        wire.readiness_delay = 2_000;
+    }
+
+    advance(&fabric, began, start);
+    let mut guests = [
+        (worker(&fabric, GUEST, start, &mut guest_rng), first, None),
+        (worker(&fabric, GUEST2, start, &mut guest2_rng), other, None),
+    ];
+    for now in (start..start + JOIN_WINDOW_MS).step_by(STEP as usize) {
+        tick(now, &mut host, &mut volunteers);
+        turn(&mut guests[0].0, now, &mut guest_rng);
+        turn(&mut guests[1].0, now, &mut guest2_rng);
+        for (guest, through, joined) in &mut guests {
+            if joined.is_some() {
+                continue;
+            }
+            let Some(handoff) = guest.take_handoff() else { continue };
+            let mut admitted = handoff.authenticated;
+            assert!(admitted.admission_tunneled(), "through a volunteer");
+            let attach = host.next_outside_attachment(now).expect("its outside attachment");
+            let proof = admitted.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+            assert!(host.verify_outside_attach(attach.seat, now, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+            assert!(host.commit_outside(attach.seat, now));
+            let mut endpoint = admitted.take_admission_endpoint().unwrap();
+            let (mut sealed, payload) = ([0; ADMISSION_WIRE_MAX], [0x31; 16]);
+            let (to, _) = endpoint.seal(now, &payload, &mut sealed).unwrap();
+            assert_eq!(to, actor(*through), "each through the volunteer it reaches");
+            *joined = Some(now - start);
+        }
+        if guests.iter().all(|(_, _, joined)| joined.is_some()) {
+            break;
+        }
+    }
+    let joined = guests.each_ref().map(|(_, _, joined)| *joined);
+    let ready = [VOLUNTEER, VOLUNTEER2].map(|seat| fabric.lock().unwrap().record_exists(readiness, seat));
+    assert!(
+        joined.iter().all(Option::is_some),
+        "both newcomers must be in: joined after {joined:?} ms (first reaches the pre-registered volunteer); \
+         readiness published by [V1, V2]: {ready:?}"
+    );
+}
+
+/// DESIGN-paths §4a, end to end: a player in through V1; V1 goes; the held seat resumes through V2 in the SAME
+/// session (its endpoint rebound, not a new admission), and its data reaches the creator again within 2 s of the
+/// loss.
+#[test]
+fn a_held_seat_resumes_through_a_second_volunteer_in_the_same_session() {
+    held_seat_resumes_through_v2(false);
+}
+
+/// The same, with the seat's resume driven only through the Eden C calls (FFI-CHANGES-paths R3, R7, §4a).
+#[test]
+fn a_held_seat_resumes_through_a_second_volunteer_through_the_c_calls() {
+    held_seat_resumes_through_v2(true);
+}
+
+fn held_seat_resumes_through_v2(through_c: bool) {
+    let began = Instant::now();
+    let _restore = RestoreClock;
+    let fabric = new_fabric(false, false);
+    fabric.lock().unwrap().second_pair = true;
+    let (mut host_rng, mut volunteer_rng, mut volunteer2_rng, mut guest_rng) =
+        (entropy(11), entropy(151), entropy(171), entropy(81));
+    advance(&fabric, began, 0);
+    let activity = VolunteerActivity { opted_in: true, allow_new: true, ..VolunteerActivity::default() };
+    let mut volunteers = [
+        worker(&fabric, VOLUNTEER, 0, &mut volunteer_rng),
+        worker(&fabric, VOLUNTEER2, 0, &mut volunteer2_rng),
+    ];
+    volunteers[0].volunteer_service(0, activity, &mut volunteer_rng).unwrap();
+    volunteers[1].volunteer_service(0, activity, &mut volunteer2_rng).unwrap();
+    let host_start = (0..6_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            advance(&fabric, began, now);
+            turn(&mut volunteers[0], now, &mut volunteer_rng);
+            turn(&mut volunteers[1], now, &mut volunteer2_rng);
+            let wire = fabric.lock().unwrap();
+            [VOLUNTEER, VOLUNTEER2].iter().all(|&seat| {
+                (0..CANDIDATES as u8)
+                    .any(|ordinal| wire.record_exists(super::volunteer_discovery::directory(ordinal), seat))
+            })
+        })
+        .expect("both volunteers publish a directory entry");
+    // A FULL room of three (Ruling b'): a seated member, then the player in through V1 takes the last seat.
+    fabric.lock().unwrap().room_capacity = 3;
+    let mut host = worker(&fabric, HOST, host_start, &mut host_rng);
+    assert!(host.enable_session_paths(true));
+    let readiness = readiness_id(host.current.volunteer_readiness_seed());
+    fabric.lock().unwrap().readiness = Some(readiness);
+    let mut member_rng = entropy(0x93);
+    let mut tick = |now: u64, host: &mut SecureRendezvous, volunteers: &mut [Box<SecureRendezvous>; 2]| {
+        advance(&fabric, began, now);
+        turn(host, now, &mut host_rng);
+        turn(&mut volunteers[0], now, &mut volunteer_rng);
+        turn(&mut volunteers[1], now, &mut volunteer2_rng);
+    };
+    advance(&fabric, began, host_start);
+    let mut member = worker(&fabric, SEATED_MEMBER, host_start, &mut member_rng);
+    let (seated_at, member_handoff) = (host_start..host_start + JOIN_WINDOW_MS)
+        .step_by(STEP as usize)
+        .find_map(|now| {
+            tick(now, &mut host, &mut volunteers);
+            turn(&mut member, now, &mut member_rng);
+            member.take_handoff().map(|handoff| (now, handoff))
+        })
+        .expect("a real direct join seats the member");
+    let proof = member_handoff.authenticated.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+    let member_attach = host.next_attachment().expect("the member's attachment");
+    assert!(host.verify_attach(
+        member_attach.seat, member_attach.peer, seated_at, &ATTACH_CHALLENGE, ATTACH_FIELDS, &proof
+    ));
+    assert!(host.attached(member_attach.seat, seated_at));
+    let member_at_creator = host.take_seat_control(member_attach.seat, seated_at).unwrap();
+    fabric.lock().unwrap().guest_blocked.insert(SEATED_MEMBER);
+    let start = (seated_at + STEP..seated_at + 15_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            tick(now, &mut host, &mut volunteers);
+            let wire = fabric.lock().unwrap();
+            wire.record_exists(readiness, VOLUNTEER) || wire.record_exists(readiness, VOLUNTEER2)
+        })
+        .expect("the creator registers with one volunteer before the join")
+        + STEP;
+    let first = if fabric.lock().unwrap().record_exists(readiness, VOLUNTEER) { VOLUNTEER } else { VOLUNTEER2 };
+    let other = if first == VOLUNTEER { VOLUNTEER2 } else { VOLUNTEER };
+    let other_index = usize::from(other == VOLUNTEER2);
+    fabric.lock().unwrap().pair_blocked.insert((GUEST, other));
+
+    // In through V1 (`first`); the room is full.
+    advance(&fabric, began, start);
+    let mut guest = worker(&fabric, GUEST, start, &mut guest_rng);
+    assert!(guest.enable_session_paths(true));
+    let (joined_at, mut admitted) = (start..start + JOIN_WINDOW_MS)
+        .step_by(STEP as usize)
+        .find_map(|now| {
+            tick(now, &mut host, &mut volunteers);
+            turn(&mut guest, now, &mut guest_rng);
+            guest.take_handoff().map(|handoff| (now, handoff.authenticated))
+        })
+        .expect("the player joins through V1");
+    let attach = host.next_outside_attachment(joined_at).expect("its outside attachment");
+    let proof = admitted.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+    assert!(host.verify_outside_attach(attach.seat, joined_at, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+    assert!(host.commit_outside(attach.seat, joined_at));
+    assert_eq!(host.occupancy(joined_at).unwrap().members, 3, "the room is full");
+    // The seat's endpoint, session and member control: through the C calls on a room handle around the guest,
+    // or straight from the join.
+    let (handle, mut endpoint, mut session, mut control) = if through_c {
+        use crate::secure_ffi::{admission::eden_room_m3b_guest_admission_take, multi_pair::eden_room_m2_take_control, session::eden_room_m3c_seat_take};
+        let handle = crate::secure_ffi::test_handle::wrap(guest, Some(admitted));
+        let (mut endpoint, mut session, mut control) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        let mut info = std::mem::MaybeUninit::uninit();
+        unsafe {
+            assert_eq!(eden_room_m3b_guest_admission_take(handle, &mut endpoint), 0);
+            assert_eq!(eden_room_m3c_seat_take(handle, &mut session), 0);
+            assert_eq!(eden_room_m3c_seat_take(handle, &mut std::ptr::null_mut()), 6, "the session is given out once");
+            assert_eq!(eden_room_m2_take_control(handle, 0, joined_at, &mut control, info.as_mut_ptr()), 0);
+            (handle, Box::from_raw(endpoint), Box::from_raw(session), Box::from_raw(control))
+        }
+    } else {
+        let endpoint = admitted.take_admission_endpoint().expect("the seat's lane endpoint");
+        let session = admitted.take_seat_session().expect("the seat's session");
+        let control = admitted.take_member_control().expect("the seat's member control");
+        (crate::secure_ffi::test_handle::wrap(guest, None), endpoint, session, control)
+    };
+    let guest = crate::secure_ffi::test_handle::room(handle);
+    let (room, term) = (control.grant().room, control.grant().coordinator_generation);
+
+    // The committed roster reaches the player, with the creator's lanes as they are (V1 carries it: none).
+    let mut at_creator = host.take_seat_control(attach.seat, joined_at).expect("the creator's control for the seat");
+    let mut ids = [[0; 16]; MAX_ROOM_MEMBERS];
+    ids[0] = [1; 16];
+    ids[1] = member_at_creator.grant().member;
+    ids[2] = at_creator.grant().member;
+    ids[..3].sort_unstable();
+    let roster = Roster::new(host.roster_generation().unwrap(), [1; 16], ids).unwrap();
+    let mut frame = [0; 512];
+    let len = at_creator.seal_roster(roster, &mut frame).expect("the roster for the player");
+    assert_eq!(control.open_roster(&frame[..len]), Some(roster));
+
+    // The creator's next lane registers with V2 in the full room: kept for resumes, not published. The lane list
+    // changes with no roster change and reaches the player in a resealed roster frame.
+    let ready = (joined_at + STEP..joined_at + 15_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            tick(now, &mut host, &mut volunteers);
+            turn(guest, now, &mut guest_rng);
+            if let Some(len) = at_creator.reseal_lanes(&mut frame) {
+                assert_eq!(control.open_roster(&frame[..len]), None, "the same roster: no new roster for the product");
+            }
+            control.resume_lanes().iter().any(|lane| lane.volunteer == actor(other))
+        })
+        .expect("the player's list names V2's lane");
+    assert!(!fabric.lock().unwrap().record_exists(readiness, other), "a full room publishes no readiness");
+    // Gameplay through V1 up to the loss: the creator hears the seat on its lane.
+    {
+        let (mut sealed, mut egress, mut scratch, mut plain) =
+            ([0; ADMISSION_WIRE_MAX], [0; ADMISSION_WIRE_MAX], [0; INNER_MAX], [0; ADMISSION_DATAGRAM_MAX]);
+        let mut relay = RelayForwarder::new([4; 16]);
+        let (to, len) = endpoint.seal(ready, &[0x5C; 32], &mut sealed).unwrap();
+        assert_eq!(to, actor(first));
+        let mut delivery = None;
+        volunteers[usize::from(first == VOLUNTEER2)]
+            .volunteer_forward(&mut relay, ready, (actor(GUEST), &sealed[..len]), &mut egress, |_, packet| {
+                delivery = Some(packet.to_vec());
+                true
+            })
+            .unwrap();
+        let (seat, _) = host.open_outside(actor(first), ready, &delivery.unwrap(), &mut scratch, &mut plain).unwrap();
+        assert_eq!(seat, attach.seat);
+    }
+    assert_eq!(control.resume_lanes().iter().count(), 1, "V1 carries the player: only V2's lane");
+    // V1 goes. The seat notices from its own transport (unacknowledged data) and resumes through V2.
+    let lost = ready + STEP;
+    {
+        let mut wire = fabric.lock().unwrap();
+        wire.silent.insert(first);
+        wire.pair_blocked.remove(&(GUEST, other));
+    }
+    if !through_c {
+        session.transport_unacked(Some(lost));
+    }
+    let generation = host.roster_generation().unwrap();
+    let mut relay = RelayForwarder::new([3; 16]);
+    let (mut sealed, mut egress, mut scratch) = ([0; ADMISSION_WIRE_MAX], [0; ADMISSION_WIRE_MAX], [0; INNER_MAX]);
+    let payload = [0x5D; 64];
+    let mut plain = [0; ADMISSION_DATAGRAM_MAX];
+    let mut switched = false;
+    let delivered = (lost..lost + 4_000).step_by(STEP as usize).find_map(|now| {
+        tick(now, &mut host, &mut volunteers);
+        turn(guest, now, &mut guest_rng);
+        if through_c {
+            switched |= c_resume_step(handle, (&mut session, &mut endpoint, &control), (lost, generation, now));
+        } else if session.resume_due(now) {
+            match guest
+                .volunteer_resume(
+                    &mut session,
+                    Some(&mut endpoint),
+                    control.resume_lanes(),
+                    (room, term, generation),
+                    now,
+                    &mut guest_rng,
+                )
+                .unwrap()
+            {
+                ResumeStep::Switched(None) => switched = true,
+                ResumeStep::Switched(Some(_)) => panic!("a carried seat keeps its own endpoint"),
+                _ => {}
+            }
+        }
+        if !switched {
+            return None;
+        }
+        let (to, len) = if through_c {
+            c_seal(&mut endpoint, now, &payload, &mut sealed)?
+        } else {
+            endpoint.seal(now, &payload, &mut sealed)?
+        };
+        assert_eq!(to, actor(other), "the seat's path points at V2");
+        let mut delivery = None;
+        volunteers[other_index].volunteer_forward(&mut relay, now, (actor(GUEST), &sealed[..len]), &mut egress, |to, packet| {
+            assert_eq!(to, actor(HOST));
+            delivery = Some(packet.to_vec());
+            true
+        })?;
+        let (seat, len) = host.open_outside(actor(other), now, &delivery?, &mut scratch, &mut plain)?;
+        Some((now, seat, len))
+    });
+    let Some((now, seat, len)) = delivered else {
+        panic!(
+            "the held seat never carried on through V2 (switched: {switched}; resume due {}; (passed, stage) {:?})",
+            session.resume_due(lost + 4_000),
+            guest.resume_view(),
+        );
+    };
+    assert_eq!(seat, attach.seat, "the same seat");
+    assert_eq!(&plain[..len], &payload[..], "the same session's data");
+    assert!(now - lost < 2_000, "from loss to data again in {} ms", now - lost);
+    if through_c {
+        // The remaining entries once through the C surface, on these real rooms.
+        use crate::secure_ffi::session::*;
+        let mut out = [0; 256];
+        let (mut written, mut lane) = (0, std::ptr::null_mut());
+        unsafe {
+            assert_eq!(eden_room_m3c_volunteer_resume_end(handle), 0);
+            let member = crate::ffi::Endpoint::from(actor(SEATED_MEMBER));
+            assert_eq!(eden_room_m3c_member_resume_start(handle, member, now, out.as_mut_ptr(), out.len(), &mut written, &mut lane), 0);
+            assert!(written > 0 && !lane.is_null());
+            eden_room_m3c_member_resume_stop(lane);
+        }
+        let host_handle = crate::secure_ffi::test_handle::wrap(host, None);
+        let mut restored = 0;
+        unsafe {
+            assert_eq!(eden_room_m3c_session_paths_enable(host_handle, 1), 6, "only before the first tick");
+            assert!(matches!(eden_room_m3c_take_path_restored(host_handle, &mut restored), 0 | 6));
+            assert_eq!(eden_room_m3c_seat_transport_ended(host_handle, attach.seat.get(), now + STEP), 0, "a seat with a path ends at once");
+        }
+        assert_eq!(crate::secure_ffi::test_handle::room(host_handle).occupancy(now + STEP).unwrap().members, 2);
+        crate::secure_ffi::test_handle::free(host_handle);
+    }
+    crate::secure_ffi::test_handle::free(handle);
+}
+
+/// One pass of the seat's resume through the C calls: the pass (unacknowledged since the loss), then the
+/// volunteer resume while it is due. True once the seat's endpoint was rebound onto the new lane.
+fn c_resume_step(
+    handle: *mut std::ffi::c_void,
+    (session, endpoint, control): (&mut crate::secure::SeatSession, &mut crate::secure::AdmissionEndpoint, &crate::secure::member_control::MemberControl),
+    (lost, generation, now): (u64, u64, u64),
+) -> bool {
+    use crate::secure_ffi::session::{SeatPass, eden_room_m3c_seat_pass, eden_room_m3c_volunteer_resume};
+    let mut out = [0; 256];
+    let mut pass = std::mem::MaybeUninit::<SeatPass>::uninit();
+    let rc = unsafe { eden_room_m3c_seat_pass(session, now, &lost, out.as_mut_ptr(), out.len(), pass.as_mut_ptr()) };
+    assert_eq!(rc, 0);
+    let pass = unsafe { pass.assume_init() };
+    assert_eq!((pass.version, pass.size as usize), (1, std::mem::size_of::<SeatPass>()));
+    if pass.resume_due == 0 {
+        return false;
+    }
+    let (mut step, mut fresh) = (u32::MAX, std::ptr::null_mut());
+    let rc = unsafe {
+        eden_room_m3c_volunteer_resume(handle, session, endpoint, control, generation, now, &mut step, &mut fresh)
+    };
+    assert_eq!(rc, 0);
+    assert!(fresh.is_null(), "a carried seat keeps its own endpoint");
+    step == 2
+}
+
+fn c_seal(endpoint: &mut crate::secure::AdmissionEndpoint, now: u64, payload: &[u8], out: &mut [u8]) -> Option<(SocketAddrV4, usize)> {
+    let (mut target, mut written) = (crate::ffi::Endpoint::default(), 0);
+    let rc = unsafe {
+        crate::secure_ffi::admission::eden_room_m3b_admission_endpoint_seal(
+            endpoint, now, payload.as_ptr(), payload.len(), out.as_mut_ptr(), out.len(), &mut target, &mut written,
+        )
+    };
+    (rc == 0).then(|| (target.into(), written))
+}
+
 /// Rig rc-v8 (Ruling 1363): the newcomer whose join takes the room's LAST free seat comes in through the
 /// volunteer. Taking that seat closes the creator's invitation while the join is still completing; the volunteer's
 /// ticket must carry the visit to its end all the same.
@@ -1388,3 +1807,6 @@ fn authenticated_full_from_the_creator_suppresses_outside_join() {
     assert_eq!(wire.readiness_queries, 0);
     assert_eq!(wire.volunteer_join_packets, 0);
 }
+
+/// DESIGN-paths §12: the closing table, every start to every end in one full room.
+mod resume_table;

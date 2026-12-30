@@ -132,9 +132,36 @@ pub(super) struct Visit {
     // Challenge, HostShare, HostConfirm, EDMC decision. The last two can arrive in either order.
     creator_sends: [u8; 4],
     tunnel: Option<([u8; 16], Tunnel)>,
+    /// §12 through a member: a held seat's resume, not a join. Its one guest step is the proof
+    /// (kept in `last_guest`), its one creator step the sealed grant; no handshake passes.
+    resume: bool,
 }
 
 impl Visit {
+    /// §12: the visit of a held seat's proven resume. Its scope's join group is the proof's path
+    /// number (`Context::fresh`), which the seat and the creator read from the same proof.
+    fn resume(datagram: &Datagram<'_>, guest: SocketAddrV4, until: u64, epoch: u64) -> Option<Self> {
+        let (path, ..) = super::seat_path::parse_resume(datagram.body)?;
+        let context = Context::fresh(epoch, path);
+        let mut last_guest = [0; PACKET_LEN];
+        last_guest.get_mut(..datagram.body.len())?.copy_from_slice(datagram.body);
+        Some(Self {
+            nomination: datagram.header.nomination,
+            route: datagram.header.route,
+            guest,
+            until,
+            hello: context,
+            context,
+            cookie: datagram.header.cookie,
+            step: Step::Confirm,
+            last_guest,
+            guest_sends: 0,
+            creator_sends: [0; 4],
+            tunnel: None,
+            resume: true,
+        })
+    }
+
     pub(super) fn new(
         datagram: &Datagram<'_>,
         guest: SocketAddrV4,
@@ -154,7 +181,40 @@ impl Visit {
             guest_sends: 0,
             creator_sends: [0; 4],
             tunnel: None,
+            resume: false,
         }
+    }
+
+    /// DESIGN-paths §4a: a held seat's resume through a volunteer. No handshake runs: the proof is the seat's
+    /// whole request and the creator answers it with the route grant, so the visit starts where a join's
+    /// Confirm ends. Its proof copies count against the same send limit as a handshake step.
+    pub(super) fn resumed(datagram: &Datagram<'_>, guest: SocketAddrV4, until: u64) -> Self {
+        let context = Context::fresh(0, [0; 16]);
+        Self {
+            nomination: datagram.header.nomination,
+            route: datagram.header.route,
+            guest,
+            until,
+            hello: context,
+            context,
+            cookie: datagram.header.cookie,
+            step: Step::Confirm,
+            last_guest: [0; PACKET_LEN],
+            guest_sends: 0,
+            creator_sends: [0; 4],
+            tunnel: None,
+            // The volunteer's own flow (its route grant installs the tunnel); the member's §12 steps do not apply.
+            resume: false,
+        }
+    }
+
+    /// One more copy of a resume proof, within the step's send limit.
+    pub(super) fn take_resume_send(&mut self) -> bool {
+        if self.guest_sends >= MAX_STEP_SENDS {
+            return false;
+        }
+        self.guest_sends += 1;
+        true
     }
 
     pub(super) fn matches(&self, header: Header, guest: SocketAddrV4) -> bool {
@@ -170,6 +230,14 @@ impl Visit {
 
     pub(super) fn guest_step(&self, datagram: &Datagram<'_>) -> Option<(Step, Context)> {
         let packet = datagram.body;
+        if self.resume {
+            // The same proof again (its grant was lost): carried again, within the step's sends.
+            return (datagram.header.kind == Kind::ReturnedResume
+                && self.cookie == datagram.header.cookie
+                && packet == &self.last_guest[..packet.len()]
+                && self.guest_sends < MAX_STEP_SENDS)
+                .then_some((Step::Confirm, self.context));
+        }
         let frame = Frame::parse(packet)?;
         let step = match frame.kind {
             Message::Hello
@@ -211,6 +279,13 @@ impl Visit {
         if !flight_permitted(packet, FlightDirection::CreatorToGuest) {
             return None;
         }
+        if self.resume || super::admission_wire::is_resume_grant(packet) {
+            // A resume visit's one creator step is its sealed grant, and only a resume visit takes one.
+            let index = 2;
+            return (self.resume && super::admission_wire::is_resume_grant(packet)
+                && self.creator_sends[index] < self.guest_sends)
+                .then_some(index);
+        }
         self.creator_step_index(packet, packet.starts_with(b"EDMC"))
     }
 
@@ -246,6 +321,10 @@ impl Visit {
     }
 
     pub(super) fn record_guest(&mut self, step: Step, context: Context, packet: &[u8]) {
+        if self.resume {
+            self.guest_sends += 1;
+            return;
+        }
         if step != self.step {
             self.context = context;
             self.last_guest.copy_from_slice(packet);
@@ -255,6 +334,11 @@ impl Visit {
         self.guest_sends += 1;
     }
 }
+
+/// Ruling 1366: the joins one helper carries at once, each only if it fits in the helper's
+/// budget (the caller's `claim`). Each visit keeps its own cookie, route, sequence and tunnel; one visit's
+/// datagrams never reach the other (matched by nomination, route and guest).
+pub(super) const VISITS: usize = 4;
 
 pub(super) struct Carrier {
     cookie: CookieScope,
@@ -266,7 +350,7 @@ pub(super) struct Carrier {
     publication: Option<Publication>,
     last_nomination: u64,
     spent_through: Option<u64>,
-    visit: Option<Box<Visit>>,
+    visits: [Option<Box<Visit>>; VISITS],
 }
 
 impl Carrier {
@@ -297,7 +381,7 @@ impl Carrier {
             publication: None,
             last_nomination: 0,
             spent_through: None,
-            visit: None,
+            visits: Default::default(),
         }))
     }
 
@@ -305,7 +389,14 @@ impl Carrier {
         self.owner = Weak::new();
         self.cookie.key.zeroize();
         self.publication = None;
-        self.visit = None;
+        self.visits = Default::default();
+    }
+
+    /// The visit this datagram belongs to: its own nomination, route and guest.
+    fn visit_for(&self, header: Header, guest: SocketAddrV4) -> Option<usize> {
+        self.visits
+            .iter()
+            .position(|visit| visit.as_ref().is_some_and(|visit| visit.matches(header, guest)))
     }
 
     fn live(&mut self, now: u64) -> bool {
@@ -319,12 +410,13 @@ impl Carrier {
         if self.publication.is_some_and(|entry| now >= entry.until) {
             self.publication = None;
         }
-        if self
-            .visit
-            .as_ref()
-            .is_some_and(|visit| visit.tunnel.is_none() && now >= visit.until)
-        {
-            self.visit = None;
+        for slot in &mut self.visits {
+            if slot
+                .as_ref()
+                .is_some_and(|visit| visit.tunnel.is_none() && now >= visit.until)
+            {
+                *slot = None;
+            }
         }
         true
     }
@@ -342,7 +434,8 @@ impl Carrier {
     pub(super) fn publications(&mut self, now: u64) -> [Option<Nomination>; 2] {
         self.live(now);
         [
-            self.publication.map(|entry| Nomination {
+            // A resume-only nomination (Keep) is published nowhere.
+            self.publication.filter(|entry| entry.nomination.op != NominationOp::Keep).map(|entry| Nomination {
                 remaining_ms: (entry.until - now) as u32,
                 ..entry.nomination
             }),
@@ -351,19 +444,24 @@ impl Carrier {
     }
 
     pub(super) fn occupied(&self) -> bool {
-        self.owner.strong_count() != 0 && self.visit.is_some()
+        self.joins_held() != 0
     }
 
     /// Joins this helper holds now, begun or tunneled (each is counted at its peak in `fits`).
     pub(super) fn joins_held(&self) -> usize {
-        usize::from(self.occupied())
+        if self.owner.strong_count() == 0 {
+            return 0;
+        }
+        self.visits.iter().flatten().count()
     }
 
+    /// The first held tunnel's route (nomination, route, attach id), if any visit has its tunnel.
     pub(super) fn active_route(&mut self, now: u64) -> Option<(u64, [u8; 16], [u8; 16])> {
         self.live(now);
-        let visit = self.visit.as_ref()?;
-        let (attach, _) = visit.tunnel.as_ref()?;
-        Some((visit.nomination, visit.route, *attach))
+        self.visits.iter().flatten().find_map(|visit| {
+            let (attach, _) = visit.tunnel.as_ref()?;
+            Some((visit.nomination, visit.route, *attach))
+        })
     }
 
     fn update_nomination(&mut self, now: u64, nomination: Nomination) -> bool {
@@ -389,16 +487,18 @@ impl Carrier {
     }
 
     fn update_route(&mut self, now: u64, notice: RouteNotice) -> bool {
-        let Some(visit) = &mut self.visit else {
+        // Only the visit with this exact nomination and route; no other visit is touched.
+        let Some(slot) = self.visits.iter_mut().find(|slot| {
+            slot.as_ref()
+                .is_some_and(|visit| visit.nomination == notice.nomination && visit.route == notice.route)
+        }) else {
             return false;
         };
-        if visit.nomination != notice.nomination || visit.route != notice.route {
-            return false;
-        }
         let Some(grant) = notice.grant else {
-            self.visit = None;
+            *slot = None;
             return true;
         };
+        let visit = slot.as_mut().expect("matched visit");
         if visit.tunnel.is_some() || visit.step != Step::Confirm {
             return false;
         }
@@ -450,12 +550,13 @@ impl Carrier {
                 let Some(flight) = control.open_admission_flight(wire) else {
                     return false;
                 };
-                let Some(visit) = self.visit.as_mut() else {
+                // The creator's flight goes to the one visit with its nomination and route.
+                let Some(visit) = self.visits.iter_mut().flatten().find(|visit| {
+                    (flight.nomination, flight.route) == (visit.nomination, visit.route)
+                }) else {
                     return false;
                 };
-                if (flight.nomination, flight.route) != (visit.nomination, visit.route)
-                    || now >= visit.until
-                {
+                if now >= visit.until {
                     return false;
                 }
                 let Some(index) = visit.creator_step(flight.inner()) else {
@@ -503,16 +604,104 @@ impl Carrier {
             // No cookie that `begin` would refuse: the place is checked here as well.
             Kind::Hello => claim() && self.reply_cookie(now, source, datagram, send_udp),
             Kind::ReturnedHello | Kind::Flight => {
-                if self.visit.is_none()
-                    && (datagram.header.kind != Kind::ReturnedHello
-                        || !self.begin(now, source, &datagram, claim))
-                {
-                    return false;
-                }
-                self.guest_flight(now, source, datagram, control, send_control)
+                // A held visit's own datagram never asks for a place; only a new, proven join does (`begin`).
+                let index = match self.visit_for(datagram.header, source) {
+                    Some(index) => index,
+                    None if datagram.header.kind == Kind::ReturnedHello => {
+                        match self.begin(now, source, &datagram, claim) {
+                            Some(index) => index,
+                            None => return false,
+                        }
+                    }
+                    None => return false,
+                };
+                self.guest_flight(index, now, source, datagram, control, send_control)
+            }
+            // §12 through a member: the ask gets the same stateless cookie as a Hello; the proof
+            // after it is checked like a ReturnedHello and carried as a flight.
+            Kind::ReturnedResume if datagram.header.nomination == 0 => {
+                claim() && self.reply_resume_cookie(now, source, datagram, send_udp)
+            }
+            Kind::ReturnedResume => {
+                let index = match self.visit_for(datagram.header, source) {
+                    Some(index) => index,
+                    None => match self.begin_resume(now, source, &datagram, claim) {
+                        Some(index) => index,
+                        None => return false,
+                    },
+                };
+                self.guest_flight(index, now, source, datagram, control, send_control)
             }
             _ => false,
         }
+    }
+
+    /// §12: the cookie for a held seat's ask, as `reply_cookie` gives a Hello's: no state, a free
+    /// place, not a tuple or route this helper holds, and the Hello pacing.
+    fn reply_resume_cookie(
+        &mut self,
+        now: u64,
+        source: SocketAddrV4,
+        datagram: Datagram<'_>,
+        send_udp: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
+    ) -> bool {
+        let Some(publication) = self.publication.filter(|publication| now < publication.until) else {
+            return false;
+        };
+        if self.visits.iter().all(Option::is_some)
+            || self.visits.iter().flatten().any(|visit| visit.guest == source || visit.route == datagram.header.route)
+            || self.hello_credit < HELLO_INTERVAL_MS
+        {
+            return false;
+        }
+        self.hello_credit -= HELLO_INTERVAL_MS;
+        let header = Header {
+            kind: Kind::Cookie,
+            nomination: publication.nomination.serial,
+            cookie: now.to_be_bytes(),
+            ..datagram.header
+        };
+        let tail = self.cookie.tag(source, header, &[]);
+        let mut response = [0; EDRA_HEADER_BYTES + EDRA_TAIL_BYTES];
+        let Some(len) = encode_datagram(header, &[], &tail, &mut response) else {
+            return false;
+        };
+        send_udp(source, &response[..len])
+    }
+
+    /// §12: a new visit for a held seat's proof whose returned cookie is this helper's (bound to the
+    /// tuple, route and nomination, not to the proof), if the caller's `claim` says it fits. The same
+    /// trial allowance and cookie spending as a join's `begin`.
+    fn begin_resume(
+        &mut self,
+        now: u64,
+        source: SocketAddrV4,
+        datagram: &Datagram<'_>,
+        claim: impl FnOnce() -> bool,
+    ) -> Option<usize> {
+        let header = datagram.header;
+        let publication = self.publication.filter(|publication| publication.nomination.serial == header.nomination)?;
+        let slot = self.visits.iter().position(Option::is_none)?;
+        if self.visits.iter().flatten().any(|visit| visit.guest == source || visit.route == header.route) {
+            return None;
+        }
+        let since = u64::from_be_bytes(header.cookie);
+        if now.checked_sub(since)? >= CONFIRM_MS
+            || !bool::from(self.cookie.tag(source, header, &[]).ct_eq(datagram.tail))
+        {
+            return None;
+        }
+        let until = since.saturating_add(JOIN_WINDOW_MS).min(publication.until);
+        if now >= until || self.spent_through.is_some_and(|spent| since <= spent) || !claim() {
+            return None;
+        }
+        self.allowance.reopen(now);
+        if !self.allowance.reserve_trial(*source.ip(), now) {
+            return None;
+        }
+        self.spent_through = Some(now);
+        self.visits[slot] = Some(Box::new(Visit::resume(datagram, source, until, publication.nomination.epoch)?));
+        Some(slot)
     }
 
     fn reply_cookie(
@@ -527,11 +716,17 @@ impl Carrier {
         };
         let Some(publication) = self
             .publication
+            // A resume-only nomination (Keep) gives a Hello no cookie: no join through it.
+            .filter(|publication| publication.nomination.op == NominationOp::Publish)
             .filter(|publication| publication.nomination.epoch == frame.context.epoch)
         else {
             return false;
         };
-        if self.visit.is_some() || frame.context.guest_offer & super::wire::MEMBER_ADMISSION == 0 {
+        // No cookie without a free place, and none for a join this helper already holds.
+        if self.visits.iter().all(Option::is_some)
+            || self.visits.iter().flatten().any(|visit| visit.guest == source || visit.route == datagram.header.route)
+            || frame.context.guest_offer & super::wire::MEMBER_ADMISSION == 0
+        {
             return false;
         }
         if self.hello_credit < HELLO_INTERVAL_MS {
@@ -552,50 +747,57 @@ impl Carrier {
         send_udp(source, &response[..len])
     }
 
+    /// A new visit for a proven returned cookie, in a free slot, if the caller's `claim` says it fits.
     fn begin(
         &mut self,
         now: u64,
         source: SocketAddrV4,
         datagram: &Datagram<'_>,
         claim: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> Option<usize> {
         let header = datagram.header;
-        let Some(frame) = Frame::parse(datagram.body) else {
-            return false;
-        };
-        let Some(publication) = self.publication.filter(|publication| {
-            publication.nomination.serial == header.nomination
+        let frame = Frame::parse(datagram.body)?;
+        let publication = self.publication.filter(|publication| {
+            publication.nomination.op == NominationOp::Publish
+                && publication.nomination.serial == header.nomination
                 && publication.nomination.epoch == frame.context.epoch
-        }) else {
-            return false;
-        };
-        let Some(since) = self.cookie.returned(now, source, datagram) else {
-            return false;
-        };
+        })?;
+        let slot = self.visits.iter().position(Option::is_none)?;
+        // One visit per guest and per route: a new visit never shares a held visit's tuple or route.
+        if self
+            .visits
+            .iter()
+            .flatten()
+            .any(|visit| visit.guest == source || visit.route == header.route)
+        {
+            return None;
+        }
+        let since = self.cookie.returned(now, source, datagram)?;
         let until = since.saturating_add(JOIN_WINDOW_MS).min(publication.until);
         if now >= until || self.spent_through.is_some_and(|spent| since <= spent) || !claim() {
-            return false;
+            return None;
         }
         self.allowance.reopen(now);
         if !self.allowance.reserve_trial(*source.ip(), now) {
-            return false;
+            return None;
         }
-        // While a visit owns the place no cookies are issued. Retire all
-        // previously issued tokens, including later cookies for this same route.
+        // Retire every token issued before this visit began, including later cookies for this same route;
+        // a further join needs a cookie issued after it.
         self.spent_through = Some(now);
-        self.visit = Some(Box::new(Visit::new(datagram, source, until, frame.context)));
-        true
+        self.visits[slot] = Some(Box::new(Visit::new(datagram, source, until, frame.context)));
+        Some(slot)
     }
 
     fn guest_flight(
         &mut self,
+        index: usize,
         now: u64,
         source: SocketAddrV4,
         datagram: Datagram<'_>,
         control: &mut MemberControl,
         send_control: impl FnOnce(&[u8]) -> bool,
     ) -> bool {
-        let Some(visit) = self.visit.as_mut() else {
+        let Some(visit) = self.visits[index].as_mut() else {
             return false;
         };
         if !visit.matches(datagram.header, source) || now >= visit.until {
@@ -610,11 +812,17 @@ impl Carrier {
         {
             return false;
         }
+        if datagram.header.kind == Kind::ReturnedResume
+            && !bool::from(self.cookie.tag(source, datagram.header, &[]).ct_eq(datagram.tail))
+        {
+            return false;
+        }
         let Some((step, context)) = visit.guest_step(&datagram) else {
             return false;
         };
         let changed = step != visit.step;
-        let observed = (changed && step == Step::Confirm).then_some(source);
+        // A flight carries the observed tuple only with a join's confirm; a resume's proof goes without.
+        let observed = (changed && step == Step::Confirm && !visit.resume).then_some(source);
         let mut wire = [0; CONTROL_MAX];
         let accepted = control
             .seal_admission_flight(
@@ -628,7 +836,7 @@ impl Carrier {
             // EDMI accepts increasing sequences. This visit owns no queued retry.
             // A rejected retransmission must not discard an already granted route.
             if visit.tunnel.is_none() {
-                self.visit = None;
+                self.visits[index] = None;
             }
             return false;
         }
@@ -645,14 +853,29 @@ impl Carrier {
         send_udp: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> Option<usize> {
         self.live(now).then_some(())?;
-        let (_, tunnel) = self.visit.as_mut()?.tunnel.as_mut()?;
+        // The tunnel of the visit this datagram names (its nomination and route), from its guest or the creator.
+        let header = Datagram::decode(input)?.header;
+        let creator = self.creator;
+        let (_, tunnel) = self
+            .visits
+            .iter_mut()
+            .flatten()
+            .find(|visit| {
+                visit.nomination == header.nomination
+                    && visit.route == header.route
+                    && (source == visit.guest || source == creator)
+            })?
+            .tunnel
+            .as_mut()?;
         tunnel.forward_with(now, (source, input), output, allowances, send_udp)
     }
 
-    /// The held tunnel's own stream bytes in the current window (forwarded, asked for), if a tunnel is held.
-    pub(super) fn tunnel_demand(&self, now: u64) -> Option<(usize, usize)> {
-        let (_, tunnel) = self.visit.as_ref()?.tunnel.as_ref()?;
-        Some(tunnel.stream_demand(now))
+    /// Each held tunnel's own stream bytes in the current window (forwarded, asked for).
+    pub(super) fn tunnel_demands(&self, now: u64) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.visits
+            .iter()
+            .flatten()
+            .filter_map(move |visit| visit.tunnel.as_ref().map(|(_, tunnel)| tunnel.stream_demand(now)))
     }
 }
 
@@ -678,7 +901,7 @@ impl Carrier {
             return false;
         }
         let hello = Context::fresh(1, [9; 16]);
-        self.visit = Some(Box::new(Visit {
+        self.visits[0] = Some(Box::new(Visit {
             nomination: 1,
             route: [7; 16],
             guest,
@@ -691,6 +914,7 @@ impl Carrier {
             guest_sends: 1,
             creator_sends: [0; 4],
             tunnel: Some((attach, tunnel)),
+            resume: false,
         }));
         true
     }
@@ -776,6 +1000,7 @@ mod tests {
             guest_sends: 1,
             creator_sends: [0; 4],
             tunnel: None,
+            resume: false,
         };
         let mut share = [0; 65];
         share[0] = 4;

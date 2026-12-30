@@ -37,6 +37,10 @@ pub struct CarriedJoin {
     pub endpoint: Box<AdmissionEndpoint>,
     pub guest_at_creator: Box<MemberControl>,
     pub guest_control: Box<MemberControl>,
+    /// Batch 2: the carried guest's session kept for path changes and resume.
+    pub guest_session: Option<Box<crate::secure::host::session_paths::SeatSession>>,
+    /// co11: the creator's room endpoints the guest's handoff carried (none unless its search gave some).
+    pub creator_room: [Option<SocketAddrV4>; super::super::member_control::PAIR_CANDIDATES_MAX],
     /// Where each worker's socket is bound.
     pub creator_addr: SocketAddrV4,
     pub member_addr: SocketAddrV4,
@@ -148,6 +152,13 @@ pub fn carried_join() -> CarriedJoin {
 fn carried_join_with_before_commit(
     before_commit: impl FnOnce(&mut SecureRendezvous, &mut SecureRendezvous, u64),
 ) -> CarriedJoin {
+    carried_join_with(|_, _| {}, before_commit)
+}
+
+fn carried_join_with(
+    before_join: impl FnOnce(&mut SecureRendezvous, u64),
+    before_commit: impl FnOnce(&mut SecureRendezvous, &mut SecureRendezvous, u64),
+) -> CarriedJoin {
     let mut creator = worker(Side::Host, 0, 0x91, true);
     // The direct member.
     let mut member = worker(Side::Guest, 0, 0x31, true);
@@ -185,6 +196,7 @@ fn carried_join_with_before_commit(
     assert!(guest.enable_local_endpoint_reports());
     let guest_addr = guest.bound();
     guest.admission_hints = vec![(member_addr, EpochWindow::at(WALL).current)];
+    before_join(&mut guest, NEXT_JOIN);
     let mut joined = None;
     for now in (NEXT_JOIN..NEXT_JOIN + JOIN_WINDOW_MS).step_by(10) {
         turn(&mut guest, now, 0x53);
@@ -223,9 +235,11 @@ fn carried_join_with_before_commit(
     assert!(endpoint.attached(joined_at));
     let guest_at_creator = creator.take_seat_control(attach.seat, joined_at).unwrap();
     let guest_control = authenticated.take_member_control().unwrap();
+    let guest_session = authenticated.take_seat_session();
+    let creator_room = authenticated.creator_room();
     CarriedJoin {
         creator, member, guest, carrier_seat, carrier_at_creator, carrier_control, forwarder,
-        seat: attach.seat, observed: attach.observed, endpoint, guest_at_creator, guest_control,
+        seat: attach.seat, observed: attach.observed, endpoint, guest_at_creator, guest_control, guest_session, creator_room,
         creator_addr, member_addr, guest_addr, joined_at,
     }
 }
@@ -299,6 +313,126 @@ mod tests {
         }
     }
 
+    /// Ruling 1366, the visit table: after one carried join, another newcomer joins through the same member, so the
+    /// creator holds more than one carried visit on that carrier's seat. One carried player leaving ends
+    /// its own visit alone; the carrier leaving ends both.
+    #[test]
+    fn another_join_through_the_same_member_and_one_leaving_alone() {
+        let mut room = carried_join();
+        // As a product does after each join: the new roster to the carrier and the guest.
+        room.roster();
+        let mut entropy = |bytes: &mut [u8]| {
+            bytes.fill(0x94);
+            Ok(())
+        };
+        let start = room.joined_at + 20;
+        let open_at_start = room.creator.availability(start) == Availability::Open;
+        let occupancy = room.creator.occupancy(start).map(|counts| (counts.capacity, counts.reserved, counts.attaching, counts.members));
+        let mut newcomer = worker(Side::Guest, start, 0x57, true);
+        assert!(newcomer.enable_local_endpoint_reports());
+        let newcomer_addr = newcomer.bound();
+        newcomer.admission_hints = vec![(room.member_addr, EpochWindow::at(WALL).current)];
+        let mut joined = None;
+        let (mut raw, mut taken, mut sealed_count, mut answered) = (0, 0, 0, 0);
+        for now in (start..start + JOIN_WINDOW_MS).step_by(10) {
+            turn(&mut newcomer, now, 0x57);
+            // The creator's own pass, as a product runs it: it reopens admission after the first carried commit.
+            turn(&mut room.creator, now, 0x91);
+            if let Some((source, udp)) = next_raw(&mut room.member) {
+                raw += 1;
+                let mut sealed = None;
+                let member = &mut room.member;
+                taken += usize::from(room.forwarder.admission_receive(
+                    &mut room.carrier_control, now, (source, &udp),
+                    |to, wire| to == newcomer_addr && member.dht.send_raw(to, wire).is_ok(),
+                    |wire| { sealed = Some(wire.to_vec()); true },
+                ));
+                if let Some(sealed) = sealed {
+                    sealed_count += 1;
+                    let mut responses = Vec::new();
+                    room.creator.admission_control((room.carrier_seat, &mut room.carrier_at_creator), &sealed, (WALL, now), &mut entropy, |wire| {
+                        responses.push(wire.to_vec());
+                        true
+                    }).unwrap();
+                    answered += responses.len();
+                    for response in responses {
+                        room.forwarder.admission_control(&mut room.carrier_control, now, &response,
+                            |to, wire| to == newcomer_addr && member.dht.send_raw(to, wire).is_ok());
+                    }
+                }
+            }
+            if let Some(handoff) = newcomer.take_handoff() {
+                joined = Some((now, handoff.authenticated));
+                break;
+            }
+        }
+        let Some((now, authenticated)) = joined else {
+            panic!(
+                "the same member carries another join beside the first: raw {raw}, carrier took {taken}, sealed {sealed_count}, \
+                 creator answers {answered}; creator open at start {open_at_start}, seats {occupancy:?}"
+            );
+        };
+        let attach = room.creator.next_carried_attachment(now).expect("its carried attachment");
+        assert_ne!(attach.seat, room.seat);
+        let proof = authenticated.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+        assert!(room.creator.verify_carried_attach(attach.seat, now, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+        assert!(room.creator.commit_carried(attach.seat, now));
+        assert_eq!(room.creator.occupancy(now).unwrap().members, 4);
+
+        let payload = b"carried joins";
+        let mut wire = [0; super::super::super::ADMISSION_WIRE_MAX];
+        assert!(room.creator.seal_carried(room.seat, now, payload, &mut wire).is_some());
+        assert!(room.creator.seal_carried(attach.seat, now, payload, &mut wire).is_some());
+
+        // The first carried player leaves: its visit ends, the newcomer's is untouched.
+        assert!(room.creator.release(room.seat));
+        room.creator.admission_service((room.carrier_seat, &mut room.carrier_at_creator), now + 10, |_| true);
+        assert!(room.creator.seal_carried(room.seat, now + 10, payload, &mut wire).is_none());
+        assert!(room.creator.seal_carried(attach.seat, now + 10, payload, &mut wire).is_some(), "the newcomer's carried join goes on");
+
+        // The carrier leaves: both of its visits end.
+        assert!(room.creator.release(room.carrier_seat));
+        assert!(room.creator.seal_carried(attach.seat, now + 20, payload, &mut wire).is_none());
+    }
+
+    /// co11: the carried guest's handoff carries the creator's room endpoint its own search found (here
+    /// one that never answers, so the join went through the member); without one it is empty.
+    #[test]
+    fn a_carried_handoff_carries_the_creator_room_from_its_own_search() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(silent_addr) = silent.local_addr().unwrap() else { panic!("v4") };
+        let room = carried_join_with(
+            |guest, now| {
+                let event = RendezvousEvent {
+                    generation: guest.generation,
+                    target: Some(guest.routes.peer.into()),
+                    values: vec![silent_addr],
+                    ..Default::default()
+                };
+                guest.offer_values(event, now);
+            },
+            |_, _, _| {},
+        );
+        assert_eq!(room.creator_room[0], Some(silent_addr), "the record's creator endpoint, beside peer");
+        assert!(room.creator_room[1..].iter().all(Option::is_none));
+        assert_ne!(Some(room.member_addr), room.creator_room[0], "never the carrier's tuple");
+        assert!(carried_join().creator_room.iter().all(Option::is_none), "none found: today's behaviour");
+    }
+
+    /// co11: a new generation replaces the creator's room endpoints; the record's order is kept, no
+    /// duplicates, at most a pair's candidate count.
+    #[test]
+    fn a_new_generation_replaces_the_creator_room() {
+        let mut guest = worker(Side::Guest, 0, 0x61, true);
+        let at = |port| SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), port);
+        for port in [1, 2, 2, 3, 4, 5] {
+            guest.remember_creator_room(1, at(port));
+        }
+        assert_eq!(guest.creator_room, Some((1, vec![at(1), at(2), at(3), at(4)])));
+        guest.remember_creator_room(2, at(9));
+        assert_eq!(guest.creator_room, Some((2, vec![at(9)])));
+    }
+
     #[test]
     fn exported_carried_join_has_a_live_seat_and_three_worker_sockets() {
         let mut room = carried_join();
@@ -343,4 +477,10 @@ mod tests {
         );
         assert_eq!(&opened[..payload.len()], payload);
     }
+
+    /// Batch 2 red cases (DESIGN-paths.md).
+    mod session_red;
+
+    /// §12 end to end through the product entries.
+    mod resume_e2e;
 }

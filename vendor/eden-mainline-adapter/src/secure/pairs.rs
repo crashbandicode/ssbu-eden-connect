@@ -550,6 +550,16 @@ impl PairTransport {
         self.awaiting_ack
     }
 
+    /// This end's own offer that the peer has not acknowledged yet.
+    pub(super) fn pending_offer(&self) -> Option<Cutover> {
+        self.pending
+    }
+
+    /// This end's own offer that is committed as its outgoing direction.
+    pub(super) fn outgoing_offer(&self) -> Option<Cutover> {
+        self.outgoing
+    }
+
     /// Commit ingress only once the exact ACK is ready for reliable delivery.
     pub fn ack_sealed(&mut self, offer: Cutover) -> bool {
         if self.awaiting_ack != Some(offer) {

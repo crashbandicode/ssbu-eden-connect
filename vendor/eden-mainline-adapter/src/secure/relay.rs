@@ -69,6 +69,8 @@ mod assignment;
 pub(super) mod feedback;
 mod routing;
 pub(super) mod route_sample;
+/// Batch 2 signatures only (DESIGN-paths.md).
+mod session_paths;
 pub use route_sample::RelayStreamSample;
 use assignment::MAX_STANDBY_ALLOCATIONS;
 pub use assignment::{StandbyAssignment, StandbyLeg};
@@ -1830,10 +1832,11 @@ impl RelayForwarder {
     /// for it: no essential path starves another, and a latency detour (optional) spends only what the
     /// essential paths leave. An idle path keeps nothing. `user`: the route's nonce, or None for the tunnel.
     pub(super) fn stream_reserve(&self, now: u64, user: Option<[u8; 16]>) -> usize {
-        let tunnel = self.admission.as_deref().and_then(|carrier| carrier.tunnel_demand(now));
+        // Each held join tunnel is one essential path (Ruling 1366).
+        let tunnels = || self.admission.as_deref().into_iter().flat_map(|carrier| carrier.tunnel_demands(now));
         let essential = self.room_routes.iter().flatten()
             .filter(|route| route.drain.is_none() && route.scope.blocked_room_pair());
-        let count = usize::from(tunnel.is_some()) + essential.clone().count();
+        let count = tunnels().count() + essential.clone().count();
         if count == 0 {
             return 0;
         }
@@ -1841,7 +1844,7 @@ impl RelayForwarder {
         let owed = |(used, wanted): (usize, usize)| wanted.min(share).saturating_sub(used);
         let routes: usize = essential.filter(|route| Some(route.scope.nonce) != user)
             .map(|route| owed((route.used.held(now), route.wanted.held(now)))).sum();
-        routes + tunnel.filter(|_| user.is_some()).map_or(0, owed)
+        routes + if user.is_some() { tunnels().map(owed).sum() } else { 0 }
     }
 
     /// The busiest-window bytes this helper has accepted for essential paths: each join it holds (begun
