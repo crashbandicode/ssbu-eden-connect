@@ -274,7 +274,7 @@ impl Udp {
     fn local_endpoint(&self) -> SocketAddrV4 { self.0.local_endpoint() }
     fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { self.0.write(to, bytes) }
     fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4,usize)>> {
-        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1) || self.retiring()) { return Err(io::ErrorKind::NotConnected.into()); }
+        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::room_window(self.1) || self.retiring()) { return Err(io::ErrorKind::NotConnected.into()); }
         self.0.read(wire)
     }
     /// The socket of a creator's room that left Local Wireless while its hand-over runs,
@@ -366,7 +366,7 @@ impl Socket for Udp {
         }
         let mut terminal=[0;12];
         let bytes=if let Some(closing)=&mut self.2 {
-            if !local_scene::MODE.permits(Some(self.1)) && !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
+            if !local_scene::MODE.permits(Some(self.1)) && !local_scene::room_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
             let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
             &terminal[..n]
         } else if normal_io() && local_scene::MODE.permits(Some(self.1)) { bytes }
@@ -385,7 +385,7 @@ impl Socket for Udp {
         if self.2.is_some() {
             let mut wire = [0u8; MTU_MAX + 1];
             let Some((from, n)) = self.read(&mut wire)? else { return Ok(None) };
-            if n <= buf.len() && local_scene::closing_window(self.1) {
+            if n <= buf.len() && local_scene::room_window(self.1) {
                 if let Some(closing) = &mut self.2 { closing.observe_ack(from, &wire[..n]); }
             }
             return Ok(None);
@@ -462,18 +462,18 @@ impl Session {
                 c.links=None;
                 if let Some(route) = c.socket_mut().6.as_deref_mut() { route.before_closing_window(); }
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
-                if local_scene::closing_window(c.socket_mut().1) { c.start_disconnect(); }
+                if local_scene::room_window(c.socket_mut().1) { c.start_disconnect(); }
             }
             Self::Host(s,_) => {
                 let closing=Closing::new(Role::Host,s.member_addresses());
                 s.socket_mut().2=Some(closing);
-                if local_scene::closing_window(s.socket_mut().1) {s.close();}
+                if local_scene::room_window(s.socket_mut().1) {s.close();}
             }
         }
         crate::closing::drain(self,
             |session| {
                 let socket=session.socket();
-                socket.2.as_ref().is_some_and(|closing| closing.counts().1 != 0) && local_scene::closing_window(socket.1)
+                socket.2.as_ref().is_some_and(|closing| closing.counts().1 != 0) && local_scene::room_window(socket.1)
             },
             |session| {
                 match session {Self::OfficialEntry { .. }|Self::AccountVisit { .. }|Self::Private(_)=>unreachable!(),Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}

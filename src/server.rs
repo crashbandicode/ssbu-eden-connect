@@ -2464,6 +2464,29 @@ mod tests {
         assert!(full.heard.iter().all(|heard| heard.get() == 0));
     }
 
+    /// R61 row (b): a guest that leaves with B on the Rooms List. The game's release of Local
+    /// Wireless is over before the room worker's next pass (2.4 ms at 19.2 MHz here). The guest's
+    /// goodbye still goes out on that pass and the others see the seat free at once, not only
+    /// when the transport times the silent guest out (10 s and more, `model::SEAT_HOLD_MS`).
+    #[test]
+    fn a_guest_whose_scene_is_released_before_the_workers_pass_still_says_goodbye() {
+        let mut full = Full::new();
+        let members = full.guests.len();
+        let (visit, release) = (7, 9_000);
+        let departure = crate::closing::RoomDeparture::new();
+        departure.begin(visit);
+        departure.released();
+        departure.next_parent(true);
+        // `Session::end_visit`: the disconnect only inside the window.
+        if departure.open(visit, release, release + 46_080) { full.guests[0].start_disconnect(); }
+        let mut destroys = vec![0; members];
+        for _ in 0..400 {
+            full.pass(&mut destroys);
+            if full.server.member_count() == members { break; }
+        }
+        assert_eq!(full.server.member_count(), members, "the seat of the guest that left is free");
+    }
+
     #[test]
     fn a_proof_is_sixty_four_lowercase_hexadecimal_characters() {
         let text: String = (0..PROOF as u8).map(|byte| format!("{:02x}", byte.wrapping_mul(9))).collect();

@@ -12,12 +12,18 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicU64 = AtomicU64::new(0);
 pub(super) static OFFICIAL_DEPARTURE: crate::closing::OfficialDeparture = crate::closing::OfficialDeparture::new();
+static ROOM_DEPARTURE: crate::closing::RoomDeparture = crate::closing::RoomDeparture::new();
 static RELEASE_TICK: AtomicU64 = AtomicU64::new(0);
 // A successor cannot own this shutdown window. It ends even if the next
 // destination is offline, when the native parent release returns.
 pub(super) fn closing_window(visit: NonZeroU64) -> bool {
     let now=unsafe { skyline::nn::os::GetSystemTick() } as u64;
     crate::closing::window_open(EXITING.load(Acquire),visit.get(),RELEASE_TICK.load(Acquire),now)
+}
+/// The departing visit's Eden room only: its socket's terminal commands (`Closing::terminal`).
+pub(super) fn room_window(visit: NonZeroU64) -> bool {
+    let now=unsafe { skyline::nn::os::GetSystemTick() } as u64;
+    ROOM_DEPARTURE.open(visit.get(),RELEASE_TICK.load(Acquire),now)
 }
 pub(super) fn take_official_departure(epoch: u64) -> bool {
     let now = unsafe { skyline::nn::os::GetSystemTick() } as u64;
@@ -58,6 +64,7 @@ unsafe extern "C" fn enter(scene: usize, context: usize) {
     if INSTALLED.load(Acquire) && scene!=0 && scene.is_multiple_of(8)
         && unsafe{(scene as *const usize).read()}==base+TABLE {
         OFFICIAL_DEPARTURE.revoke();
+        ROOM_DEPARTURE.revoke();
         OWNER.store(scene,Release);
         super::dashboard::forget_scan();
         MODE.enter();
@@ -72,6 +79,7 @@ unsafe extern "C" fn exit(scene: usize) {
         let visit=MODE.visit();
         RELEASE_TICK.store(unsafe { skyline::nn::os::GetSystemTick() } as u64,Release);
         EXITING.store(visit.map_or(0,NonZeroU64::get),Release);
+        ROOM_DEPARTURE.begin(visit.map_or(0,NonZeroU64::get));
         if visit.is_some() { OFFICIAL_DEPARTURE.parent_exit(u64::from(super::ADMISSION.epoch())); }
         // Leaving Local Wireless ends the coordinator's permit to admit before the visit does.
         super::dashboard::forget_scan();
@@ -81,7 +89,7 @@ unsafe extern "C" fn exit(scene: usize) {
     }
     let original:unsafe extern "C" fn(usize)=unsafe{std::mem::transmute(base+RELEASE)};
     unsafe{original(scene)};
-    if owned { EXITING.store(0,Release); }
+    if owned { EXITING.store(0,Release); ROOM_DEPARTURE.released(); }
 }
 
 const MAIN_TABLE: usize = 0x50b8cf8;
@@ -94,11 +102,13 @@ pub(super) fn main_menu() -> bool { IN_MAIN.load(Acquire) }
 unsafe fn eden_connect_parent_entry(ctx:&skyline::hooks::InlineCtx) {
     let pending = super::editor::pending_transition();
     let departing = OFFICIAL_DEPARTURE.departing();
-    if !pending && !departing {return;}
+    let room = ROOM_DEPARTURE.pending();
+    if !pending && !departing && !room {return;}
     let scene=ctx.registers[20].x() as usize;
     let base=BASE.load(Acquire);
     let table=unsafe{(scene as *const usize).read()};
     if departing && table != base + MAIN_TABLE { OFFICIAL_DEPARTURE.revoke(); }
+    ROOM_DEPARTURE.next_parent(table == base + MAIN_TABLE);
     if pending && table!=base+MAIN_TABLE && table!=base+TABLE {
         super::editor::close();
     }
@@ -114,6 +124,7 @@ unsafe fn eden_connect_main_enter(_: &skyline::hooks::InlineCtx) {
 #[skyline::hook(offset=0x2363d50,inline)]
 unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
     OFFICIAL_DEPARTURE.revoke();
+    ROOM_DEPARTURE.revoke();
     let sequence = unsafe { ((BASE.load(Acquire) + 0x53050f0) as *const u32).read_volatile() };
     super::quickplay::main_transition(sequence);
     if super::editor::command_pending(){super::editor::close();}

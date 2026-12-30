@@ -10,6 +10,28 @@ pub fn window_open(owner: u64, visit: u64, release_tick: u64, now: u64) -> bool 
     owner == visit && visit != 0 && now.wrapping_sub(release_tick) < FINISH_TICKS
 }
 
+/// The visit whose room may still send its terminal (`Closing::terminal`) once Local Wireless is
+/// left: a guest's disconnect, a creator's room close. `window_open` bounds it in time. Set and
+/// ended by the game's scene hooks, read by the room worker: atomics only.
+#[derive(Default)]
+pub struct RoomDeparture(std::sync::atomic::AtomicU64);
+
+impl RoomDeparture {
+    pub const fn new() -> Self { Self(std::sync::atomic::AtomicU64::new(0)) }
+    /// The native parent's release begins for `visit` (0: none).
+    pub fn begin(&self, visit: u64) { self.0.store(visit, std::sync::atomic::Ordering::Release); }
+    /// The native parent's release returned.
+    pub fn released(&self) { self.revoke(); }
+    pub fn pending(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Acquire) != 0 }
+    /// Main is left, a new visit begins, or another scene than Main comes next.
+    pub fn revoke(&self) { self.0.store(0, std::sync::atomic::Ordering::Release); }
+    /// The next native parent is entered.
+    pub fn next_parent(&self, main: bool) { if !main { self.revoke(); } }
+    pub fn open(&self, visit: u64, release_tick: u64, now: u64) -> bool {
+        window_open(self.0.load(std::sync::atomic::Ordering::Acquire), visit, release_tick, now)
+    }
+}
+
 /// One official admission can transfer its single terminal send to its worker.
 #[derive(Default)]
 pub struct OfficialDeparture(std::sync::atomic::AtomicU64);
@@ -362,6 +384,27 @@ mod tests {
         let only_zero = [&head[..], &command(0, &control), &command(0, &[5])].concat();
         assert!(migration(&only_zero, &mut out).is_none());
     }
+    /// The room's terminal ends with its deadline, a new visit, the exit of Main or any other
+    /// scene than Main, and never passes to another visit.
+    #[test]
+    fn a_rooms_departure_ends_at_the_deadline_or_when_another_scene_than_main_comes_next() {
+        let release = 9_000;
+        let departed = || { let room = RoomDeparture::new(); room.begin(7); room.released(); room };
+        let room = RoomDeparture::new();
+        assert!(!room.pending() && !room.open(7, release, release) && !room.open(0, release, release));
+        room.begin(7);
+        assert!(room.pending() && room.open(7, release, release + 1), "while the release runs");
+        assert!(!room.open(9, release, release + 1), "another visit's room");
+        assert!(!departed().open(7, release, release + FINISH_TICKS), "the deadline");
+        let room = departed();
+        room.next_parent(false);
+        assert!(!room.open(7, release, release + 1), "another scene than Main");
+        let room = departed();
+        room.next_parent(true);
+        room.revoke();
+        assert!(!room.open(7, release, release + 1), "Main is left, or a new visit begins");
+    }
+
     #[test]
     fn release_window_ends_at_the_deadline_or_before_the_next_scene() {
         let release=9_000;
