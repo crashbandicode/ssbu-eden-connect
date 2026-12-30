@@ -1,5 +1,21 @@
 # Hardware and Eden validation
 
+## v0.3.2
+
+**The file to download** is `libsmash_switch_connect.nro`, 2,113,536 bytes, SHA-256 `7765228939d3caff7b33813b604f0b4ac37ffb62d75f343773138fa4e09f3ff7`, built from `76de342b`. Its automated tests: 1612 passed, 0 failed, 1 skipped.
+
+The Switch runs below are from December 30, 2026, all with this file. “Eden” is our build with rooms by code, 0.3.2 unless marked.
+
+| Row | Result |
+| --- | --- |
+| The Switch creates a room; a player in Eden joins | Passed. The Switch showed version 0.3.2. In a match of two, the Eden player's connection dropped for two seconds; the match went on to Results for both and nobody was disconnected. The Eden player then left the room and was back at the main menu after one message. |
+| A player still on 0.3.1 joins the Switch's room | Passed. Players with the published Eden 0.3.1 and SSC 0.3.1 joined, stayed, and left without an error; the Switch kept its room. |
+| The Switch joins a room made in Eden, with a second Eden player | Passed. In a match of three, the creator's connection dropped for two seconds; all three reached Results and nobody left the room. |
+| The Switch leaves a room | Passed. The Switch left with the ordinary menu and went back to the main menu; the game stayed open. |
+| Joining through another player or a volunteer | Tested on a simulated network in Eden, not yet on a Switch: see [Connections](docs/CONNECTIONS.md). |
+
+**Known:** when players' connections come back on a new port after a short loss, one round of messages to the room's creator can be lost while they move; nobody loses their seat.
+
 ## v0.3.1
 
 **The file to download** is `libsmash_switch_connect.nro`, 1,839,104 bytes, SHA-256 `ef24eb270433a90da3167605bc4ef3a3ce28a2729405866975072bed23e754c2`, built from `9ba3abef`. Its automated tests: 1396 passed, 0 failed, 1 skipped. It replaced the first 0.3.1 file on December 29. One thing changed: each online service now keeps its own record of disconnected battles.
