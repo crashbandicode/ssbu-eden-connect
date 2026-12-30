@@ -106,14 +106,25 @@ fn a_tuple_that_answers_after_ten_seconds_cuts_the_creator_pair_over() {
     let (opened, carried_before) = (room.now, room.direct);
     let mut held = 0;
     let mut proved_at = None;
+    // Each change of the two ends' (direct, inbound, ended) flags after the tuple opened: whether
+    // the cutover never starts, stops half-way, or flaps.
+    let flags = |room: &Room| {
+        let (own, guest) = (own_link(room, B), guest_link(room, B));
+        [own.direct, own.inbound, own.ended, guest.direct, guest.inbound, guest.ended]
+    };
+    let mut changes = vec![(0, flags(&room))];
     for _ in 0..240 {
         play(&mut room, n, &mut sent);
         n += 1;
         step(&mut room);
         if proved_at.is_none() && own_link(&room, B).route.is_some() && guest_link(&room, B).route.is_some() { proved_at = Some(room.now - opened); }
+        let now = flags(&room);
+        if changes.last().is_none_or(|(_, last)| *last != now) { changes.push((room.now - opened, now)); }
         held = if direct(&room) { held + 1 } else { 0 };
         if held >= 4 { break; }
     }
+    let shown = changes.len().saturating_sub(16);
+    let changes = format!("{} flag changes [own direct, inbound, ended, guest direct, inbound, ended], last ones: {:?}", changes.len(), &changes[shown..]);
     // Where it stopped, if it did: B's recovery sends and the direct datagrams carried since the
     // tuple opened, the proof (both routes), then the cutover.
     let (own, guest) = (own_link(&room, B), guest_link(&room, B));
@@ -122,7 +133,7 @@ fn a_tuple_that_answers_after_ten_seconds_cuts_the_creator_pair_over() {
         room.recoveries.iter().filter(|(when, who)| *who == B && *when >= opened).count(), room.direct - carried_before,
         own.direct, own.inbound, own.ended, own.route, own.candidates, guest.direct, guest.inbound, guest.ended, guest.route);
     assert!(proved_at.is_some(), "the pair proved on the creator's tuple: {state}");
-    assert!(held >= 4, "the proved pair cut over to direct at both ends: {state}");
+    assert!(held >= 4, "the proved pair cut over to direct at both ends: {state}; {changes}");
     let (own, guest) = (own_link(&room, B), guest_link(&room, B));
     assert_eq!(own.candidates[0], Some(b_socket), "the creator's end is B's proved tuple");
     assert_eq!(own.route, Some(b_socket));
