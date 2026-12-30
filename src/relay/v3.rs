@@ -272,7 +272,7 @@ mod tests {
         packet[8..12].copy_from_slice(&address(6).octets());
         packet[12..15].copy_from_slice(&[1, 2, 9]);
         packet[47..87].copy_from_slice(super::super::BUILD);
-        packet[90] = 1;
+        packet[90] = 5;
         packet
     }
 
@@ -285,7 +285,7 @@ mod tests {
             b"SN\x03\x11\x07\x07\x07\x07\x07\x07\x07\x07\0\0\0\x01"
         );
         let build = super::super::BUILD;
-        let sim = [0, 0, 0, 1, 0];
+        let sim = [0, 0, 0, 5, 0];
         let row = row(1);
         for n in 0..=512 {
             let mut r = row.clone();
@@ -411,7 +411,7 @@ mod tests {
             let mut c = Connection::new(join, ep, 20_000).unwrap().with_v3();
             c.tick(0, ep, |_, b| {
                 assert_eq!(&b[..4], b"SN\x03\x01");
-                assert_eq!(&b[116..], b"\0\0\0\x01\0TK\0\x09syntheticCV\0\x02");
+                assert_eq!(&b[116..], b"\0\0\0\x05\0TK\0\x09syntheticCV\0\x03");
                 Ok(())
             })
             .unwrap();

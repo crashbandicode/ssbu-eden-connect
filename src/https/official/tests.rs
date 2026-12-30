@@ -214,9 +214,9 @@ fn official_join_vectors() {
         .unwrap();
     let w = out.bytes.bytes();
     assert_eq!(&w[44..123], &normal[44..123]);
-    assert_eq!(&normal[123..], b"CV\0\x01");
+    assert_eq!(&normal[123..], b"CV\0\x03");
     for public in ["", "smash"] { assert!(Region::Europe.admission(nonce, nick, public, raw).is_err()); }
-    assert_eq!(&w[123..], b"TK\0\x06opaqueCV\0\x02");
+    assert_eq!(&w[123..], b"TK\0\x06opaqueCV\0\x03");
     assert_eq!(w.len(), 131 + raw.len());
     assert!(relay::admission(w).is_none());
     let code = "X".repeat(32);
@@ -463,9 +463,9 @@ fn captured_single_seat_admission_heartbeat_and_empty_scan() {
     assert_eq!(&w[12..44], code.as_bytes());
     assert_eq!(&w[44..76], &relay::name("DemoSeat"));
     assert_eq!(&w[76..116], b"21450C647B8C5940ED5B68218EA128FD3C5D597D");
-    assert_eq!(&w[116..127], b"WS\0\0\0\x01\0TK\0\x99");
+    assert_eq!(&w[116..127], b"WS\0\0\0\x05\0TK\0\x99");
     assert_eq!(&w[127..280], raw.as_bytes());
-    assert_eq!(&w[280..], b"CV\0\x02");
+    assert_eq!(&w[280..], b"CV\0\x03");
 
     let endpoint = std::net::SocketAddrV4::new([192, 0, 2, 1].into(), 39421);
     let foreign = std::net::SocketAddrV4::new([192, 0, 2, 2].into(), 39421);
@@ -575,7 +575,7 @@ fn v060_coded_session_heartbeat_timeout_and_leave() {
         };
         let join = tick(&mut session, 0).unwrap().unwrap();
         assert_eq!(join.len(), extent);
-        assert_eq!(&join[extent-4..], b"CV\0\x02");
+        assert_eq!(&join[extent-4..], b"CV\0\x03");
         assert_eq!(&join[12..44], code.as_bytes());
         assert_eq!(tick(&mut session, 499).unwrap(), None);
         assert_eq!(tick(&mut session, 500).unwrap().unwrap(), join);

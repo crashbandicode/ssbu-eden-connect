@@ -815,11 +815,15 @@ mod directory_tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     #[test]
-    fn only_mod_mismatch_changes_the_refusal_message() {
+    fn only_the_mods_and_an_update_change_the_refusal_message() {
         for fallback in ["join_declined", "Official lobby refused admission"] {
             for reason in 0..=u8::MAX {
                 assert_eq!(super::refusal_message(reason, fallback),
-                    if reason == 6 { "Mods don't match this server" } else { fallback });
+                    match reason {
+                        6 => "Mods don't match this server",
+                        8 => "OpenSmash was updated. Update Smash Switch Connect.",
+                        _ => fallback,
+                    });
             }
         }
     }
@@ -945,7 +949,7 @@ fn ticket_rotation_changes_only_the_credential_and_local_deadlines() {
     let mut second = Vec::new();
     connection.tick(10_000, endpoint, |_,p| {second.extend_from_slice(p);Ok(())}).unwrap();
     assert_eq!(&first[..125], &second[..125]);
-    assert_eq!(&second[125..], b"\x00\x0breplacementCV\x00\x02");
+    assert_eq!(&second[125..], b"\x00\x0breplacementCV\x00\x03");
     assert_eq!(connection.ticket_until, 160_000);
     assert_eq!(connection.renew_at, 85_000);
     assert!(!connection.renewal_due(100_000), "no renewal before WELCOME");
@@ -969,6 +973,6 @@ fn v3_ticket_rotation_preserves_the_active_declaration_across_fallback() {
         connection.set_version(version);
         let bytes = connection.join.bytes();
         assert_eq!(&bytes[at..at+rows.len()], rows);
-        assert_eq!(&bytes[at+rows.len()..], b"TK\x00\x07rotatedCV\x00\x02");
+        assert_eq!(&bytes[at+rows.len()..], b"TK\x00\x07rotatedCV\x00\x03");
     }
 }

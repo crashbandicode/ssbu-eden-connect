@@ -89,6 +89,8 @@ fn status_generation_counts_only_changes_and_refusals_are_classed() {
         ("banned", "host", "declined"), ("name_collision", "name", "declined"),
         ("unreachable", "unreachable", "failed"), ("admission_timeout", "timeout", "failed"),
         ("room_closed", "closed", "failed"), ("unavailable: guard", "scope", "failed"),
+        ("Mods don't match this server", "version", "declined"),
+        ("OpenSmash was updated. Update Smash Switch Connect.", "version", "declined"),
         ("anything else", "other", "failed"),
     ] {
         let c = Class::of(reason);
