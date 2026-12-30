@@ -7,6 +7,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - When a direct join is blocked, another player in the room or a volunteer passes your request on and carries your connection. The creator still decides who gets in. The new player, the creator and whoever is in between need 0.3.2.
 - New setting **Volunteering**, off by default. Volunteering lets you carry another room’s connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it.
 - New menu: **Connect by** Room Code or IP Address, and **Online Settings**. Rooms by address hold eight. The Email and Password fields are gone.
+- While SSC looks for the room of a code, the black screen says **Searching for room**.
 - **L3** on **Online** (GameCube: hold **X + Y**) opens a list of services instead of switching one step at a time.
 - Your chosen service is remembered after a restart and never changes to Nintendo by itself.
 - Sign-in moved to **Online Settings**; the QR code shows on the main menu.

@@ -361,6 +361,7 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
 }
 
 mod waiting;
+#[cfg(any(test, target_os = "switch"))]
 pub(crate) mod search;
 
 #[cfg(any(test, target_os = "switch"))]

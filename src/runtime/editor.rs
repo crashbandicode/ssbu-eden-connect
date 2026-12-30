@@ -18,6 +18,9 @@ static VISIT: AtomicU32 = AtomicU32::new(1);
 // the frame boundary. A stock dashboard decision never arms this handoff.
 static SUBMITTED: AtomicU32 = AtomicU32::new(0);
 static DEPARTING: AtomicU32 = AtomicU32::new(0);
+/// The generation whose handoff joins a room by code; zero when the last handoff was another
+/// entry. The frame shows "Searching for room" for it (`searching`).
+static CODE_JOIN: AtomicU32 = AtomicU32::new(0);
 static AWAIT_DECISION: AtomicU32 = AtomicU32::new(0);
 static ADMITTING: AtomicU64 = AtomicU64::new(0);
 static ENTERED: AtomicU64 = AtomicU64::new(0);
@@ -48,6 +51,12 @@ pub(super) fn deliberate_stock_entry() {
 
 pub(super) fn awaiting_admission(visit: std::num::NonZeroU64) -> bool {
     ADMITTING.load(Ordering::Acquire) == visit.get()
+}
+
+/// Frame: a join by code is on its way from the main menu, or its parent waits for the search.
+pub(super) fn searching(visit: Option<std::num::NonZeroU64>) -> bool {
+    crate::dashboard_layout::search::searching(CODE_JOIN.load(Ordering::Acquire), VISIT.load(Ordering::Acquire),
+        DEPARTING.load(Ordering::Acquire), visit.is_some_and(awaiting_admission))
 }
 
 pub(super) fn release_native() {
@@ -567,6 +576,12 @@ impl Editor {
         } else if !self.hosting && self.ip.is_none() { self.publish("Enter an IPv4 address"); return; }
         room_status::publish(room_status::Status::Pending);
         self.submitted = true;
+        self.hand_over(visit);
+    }
+
+    /// The panel may leave for the stock Local Wireless entry with this form.
+    fn hand_over(&self, visit: u32) {
+        CODE_JOIN.store(if self.code == Some(false) { visit } else { 0 }, Ordering::Release);
         SUBMITTED.store(visit, Ordering::Release);
     }
 
@@ -812,7 +827,7 @@ impl Editor {
                 self.open_code(true);
                 room_status::publish(room_status::Status::Pending);
                 self.submitted = true;
-                SUBMITTED.store(visit, Ordering::Release);
+                self.hand_over(visit);
             }
             n if n == Action::CodeJoin as u8 => {
                 self.open_code(false);

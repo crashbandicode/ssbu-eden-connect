@@ -78,7 +78,7 @@ fn check(stock: &[u8]) {
         let cell = |v: f32| { assert_eq!(v % CELL, 0.0); (v / CELL) as usize };
         let (column, row) = (cell(left - LEFT), cell(TOP - top));
         if let Some(i) = DOT_NAMES.iter().position(|n| *n == name(bar)) { dots.push((i, column, row, cell(w), cell(h))); continue; }
-        for y in row..row + cell(h) { for x in column..column + cell(w) { grid[y][x] += 1; } }
+        for line in &mut grid[row..row + cell(h)] { for c in &mut line[column..column + cell(w)] { *c += 1; } }
     }
     assert_eq!(dots, [(0, 97, 6, 1, 1), (1, 99, 6, 1, 1), (2, 101, 6, 1, 1)]);
     for (row, art) in grid.iter().zip(ART) { assert_eq!(*row, art.iter().map(|c| u8::from(*c == b'#')).collect::<Vec<_>>()); }
@@ -101,6 +101,14 @@ fn the_games_own_archive_takes_the_words() {
     check(&a);
     assert_eq!(add_search(&mut a, ARCHIVE), Some(FADE_CAPACITY));
     assert_eq!(add_search(&mut a, FADE_CAPACITY), None, "once");
+}
+
+/// The loader's name for the file: its path's length over the CRC-32 of the path.
+#[test]
+fn the_hash_names_the_games_black_screen_layout() {
+    let path = b"ui/layout/system/fade/fade/layout.arc";
+    let crc = !path.iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| c >> 1 ^ if c & 1 != 0 { 0xedb8_8320 } else { 0 }));
+    assert_eq!(FADE_HASH, (path.len() as u64) << 32 | u64::from(crc));
 }
 
 #[test]

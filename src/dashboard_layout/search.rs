@@ -6,7 +6,7 @@
 use super::{put32, putf, signature};
 
 /// ui/layout/system/fade/fade/layout.arc of 13.0.5.
-pub const FADE_HASH: u64 = 0x255d184b77;
+pub(crate) const FADE_HASH: u64 = 0x255d184b77;
 const ARCHIVE: usize = 17160;
 const DATA: usize = 4096;
 /// The SARC node of blyt/fade.bflyt, and that member.
@@ -80,7 +80,7 @@ const PICTURES: usize = BARS.1 + DOTS;
 const ADDED_MATERIAL: usize = 4 + MATERIAL;
 const ADDED: usize = ADDED_MATERIAL + PANE + 8 + PICTURES * PICTURE + 8;
 const REPLACEMENT: usize = ARCHIVE.next_multiple_of(16);
-pub const FADE_CAPACITY: usize = REPLACEMENT + LAYOUT_LEN + ADDED;
+pub(crate) const FADE_CAPACITY: usize = REPLACEMENT + LAYOUT_LEN + ADDED;
 
 fn picture(stock: &[u8; PICTURE], pane: &mut [u8], name: &[u8], bar: Bar) {
     pane.copy_from_slice(stock);
@@ -94,27 +94,71 @@ fn picture(stock: &[u8; PICTURE], pane: &mut [u8], name: &[u8], bar: Bar) {
 }
 
 /// Returns the new archive length. A different layout remains byte-for-byte intact.
-pub fn add_search(buffer: &mut [u8], actual: usize) -> Option<usize> {
+pub(crate) fn add_search(buffer: &mut [u8], actual: usize) -> Option<usize> {
     if actual != ARCHIVE || buffer.len() < FADE_CAPACITY
         || signature(&buffer[..DATA]) != 0xb30a7dba
         || signature(&buffer[LAYOUT..LAYOUT + LAYOUT_LEN]) != 0xbf96f32b { return None; }
     insert(buffer)
 }
 
-fn insert(_: &mut [u8]) -> Option<usize> { None }
+/// The checked archive's edit.
+fn insert(buffer: &mut [u8]) -> Option<usize> {
+    let stock: [u8; LAYOUT_LEN] = buffer[LAYOUT..LAYOUT + LAYOUT_LEN].try_into().ok()?;
+    let bar: &[u8; PICTURE] = stock[PICTURE_AT..PICTURE_AT + PICTURE].try_into().ok()?;
+    buffer[ARCHIVE..REPLACEMENT].fill(0);
+    let layout = &mut buffer[REPLACEMENT..FADE_CAPACITY];
+    let materials = MATERIALS + 16 + MATERIAL;
+    layout[..materials].copy_from_slice(&stock[..materials]);
+    // A second material, white where the game's own is black. Its own name, so that the
+    // layout's colour animations find only the game's.
+    layout.copy_within(MATERIALS + 16..materials, MATERIALS + 20);
+    put32(layout, MATERIALS + 4, 16 + MATERIAL + ADDED_MATERIAL);
+    layout[MATERIALS + 8..MATERIALS + 10].copy_from_slice(&2u16.to_le_bytes());
+    put32(layout, MATERIALS + 12, 20);
+    put32(layout, MATERIALS + 16, 20 + MATERIAL);
+    let white = MATERIALS + 20 + MATERIAL;
+    layout.copy_within(MATERIALS + 20..white, white);
+    layout[white..white + 28].fill(0);
+    layout[white..white + 10].copy_from_slice(b"ssc_search");
+    layout[white + 40..white + 44].fill(255);
+    layout[materials + ADDED_MATERIAL..INSERT + ADDED_MATERIAL].copy_from_slice(&stock[materials..INSERT]);
+    let mut at = INSERT + ADDED_MATERIAL;
+    // The hidden group.
+    let group = &mut layout[at..at + PANE];
+    group.copy_from_slice(&stock[PANE_AT..PANE_AT + PANE]);
+    group[8] &= !1;
+    group[12..36].fill(0);
+    group[12..22].copy_from_slice(b"ssc_search");
+    at += PANE;
+    layout[at..at + 8].copy_from_slice(b"pas1\x08\0\0\0");
+    at += 8;
+    let dots = DOT_NAMES.iter().enumerate().map(|(i, name)| (*name, Bar { column: DOT_COLUMN + 2 * i, row: DOT_ROW, width: 1, height: 1 }));
+    for (name, place) in BARS.0[..BARS.1].iter().map(|place| (&b"ssc_search_bar"[..], *place)).chain(dots) {
+        picture(bar, &mut layout[at..at + PICTURE], name, place);
+        at += PICTURE;
+    }
+    layout[at..at + 8].copy_from_slice(b"pae1\x08\0\0\0");
+    at += 8;
+    layout[at..].copy_from_slice(&stock[INSERT..]);
+    put32(layout, 12, LAYOUT_LEN + ADDED);
+    let sections = u16::from_le_bytes([stock[16], stock[17]]) + 3 + PICTURES as u16;
+    layout[16..18].copy_from_slice(&sections.to_le_bytes());
+    // All other SARC members stay in place with their original alignment.
+    put32(buffer, NODE + 8, REPLACEMENT - DATA);
+    put32(buffer, NODE + 12, FADE_CAPACITY - DATA);
+    put32(buffer, 8, FADE_CAPACITY);
+    Some(FADE_CAPACITY)
+}
 
 /// Whether the words are up. `join` is the form generation whose entry is a join by code (zero
 /// for every other entry), `departing` the generation on its way from the main menu, `held` the
 /// Local Wireless parent waiting for the search.
-#[cfg(any(test, target_os = "switch"))]
 pub(crate) fn searching(join: u32, generation: u32, departing: u32, held: bool) -> bool {
-    let _ = (join, generation, departing, held);
-    false
+    join != 0 && join == generation && (departing == join || held)
 }
 
 /// How many dots are up: one more every half second, then none.
-#[cfg(any(test, target_os = "switch"))]
-pub(crate) fn dots(now_ms: u64) -> usize { let _ = now_ms; 0 }
+pub(crate) fn dots(now_ms: u64) -> usize { (now_ms / 500) as usize % (DOTS + 1) }
 
 #[cfg(test)]
 mod tests;

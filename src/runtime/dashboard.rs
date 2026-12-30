@@ -896,8 +896,35 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     }
 }
 
+/// "Searching for room" was up on the last frame that drew the game's black screen.
+static SEARCH_SHOWN: AtomicBool = AtomicBool::new(false);
+const SEARCH_DOTS: [&CStr; crate::dashboard_layout::search::DOTS] = [c"ssc_search_dot0", c"ssc_search_dot1", c"ssc_search_dot2"];
+
+/// The words on the game's black screen, up only while a join by code searches. Atomics and pane
+/// flags only. Without SSC's panes in the layout nothing is drawn.
+unsafe fn draw_search(root: *mut Pane, search: bool) {
+    let Some(group) = find(root, c"ssc_search") else { return; };
+    show(group, search);
+    if search && !SEARCH_SHOWN.load(Ordering::Relaxed) { (*group).flags |= 1 << 4; }
+    SEARCH_SHOWN.store(search, Ordering::Relaxed);
+    if !search { return; }
+    let up = crate::dashboard_layout::search::dots(super::mode_provider::now_ms());
+    for (i, name) in SEARCH_DOTS.into_iter().enumerate() {
+        if let Some(dot) = find(group, name) { show(dot, i < up); }
+    }
+}
+
 #[skyline::hook(offset=0x375ef58,inline)]
 unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
+    // The black screen outlives the main menu and comes before the visit: asked first.
+    let search=super::editor::searching(super::local_scene::MODE.visit());
+    if search || SEARCH_SHOWN.load(Ordering::Relaxed) {
+        let layout=((ctx.registers[23].x() as usize+0x458) as *const *const Layout).read();
+        if !layout.is_null() && !(*layout).layout_name.is_null() && CStr::from_ptr((*layout).layout_name).to_bytes()==b"fade" {
+            draw_search((*layout).root_pane,search);
+            return;
+        }
+    }
     if !super::local_scene::main_menu() && super::local_scene::MODE.visit().is_none(){return;}
     // Same layout the stock pass loads from the holder before calculate.
     let layout=((ctx.registers[23].x() as usize+0x458) as *const *const Layout).read();
