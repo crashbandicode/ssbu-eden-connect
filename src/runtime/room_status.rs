@@ -17,6 +17,9 @@ pub(super) enum Status {
     Failed(&'static str),
     /// A guest looks for the room of its code.
     Finding,
+    /// Ruling 1407 (operator): the room was found, neither the creator nor a member could be
+    /// reached, and the core's own volunteer search runs (its own 30 s after the 12 s).
+    Volunteer,
     /// A room by code. A host's code is on screen while its room can still take a player,
     /// and only in this line: never in a log, a Bridge key or a file.
     /// With the code goes whether a DHT node has acknowledged the room's record yet: until
@@ -78,6 +81,8 @@ fn text(value: Status) -> String {
         Status::Account(message) => message.into(),
         Status::Left => "Left the room".into(),
         Status::Finding => "Finding the room…".into(),
+        // Word for word the operator's text; Eden shows the same.
+        Status::Volunteer => crate::p2p::state::LOOKING_FOR_VOLUNTEER.into(),
         Status::ByCode(Some(shown), n, _) => shown.line(n),
         Status::ByCode(None, n, _) => format!("Room by code · connected · {n}"),
         Status::Handover(Some(notice), ..) => notice.text().into(),
@@ -150,7 +155,7 @@ fn form_status(value: Status) {
         Status::Regional(..) => (State::Online, Class::None, None),
         Status::Account(_) => (State::Account, Class::None, None),
         Status::Left | Status::Handed(_) => (State::Left, Class::None, None),
-        Status::Finding => (State::Connecting, Class::None, None),
+        Status::Finding | Status::Volunteer => (State::Connecting, Class::None, None),
         Status::ByCode(_, n, host) | Status::Handover(_, n, host) => (if host { State::Hosting } else { State::Joined }, Class::None, room(n)),
         // The coordinator never relays: a relaying console is a joined member.
         Status::Relaying(_, n) => (State::Joined, Class::None, room(n)),
@@ -175,7 +180,7 @@ fn fixed_part(value: Status, text: &str) -> String {
         Status::Handed(notice) => notice.fixed().into(),
         // The count goes to events.log on its own line (`p2p via relaying=N`).
         Status::Relaying(..) => "Routing for".into(),
-        Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) | Status::Finding => text.to_owned(),
+        Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) | Status::Finding | Status::Volunteer => text.to_owned(),
     }
 }
 

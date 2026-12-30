@@ -18,6 +18,9 @@ pub const VERSION: u32 = 3;
 pub const MAX_PAYLOAD: usize = 448;
 /// Change-only, at most once every 250 ms.
 pub const INTERVAL_MS: u64 = 250;
+/// Ruling 1407 (operator, word for word, the same in Eden): the line while the core's volunteer
+/// search runs, after direct and members failed and the room was found.
+pub const LOOKING_FOR_VOLUNTEER: &str = "Looking for a volunteer…";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State { Idle, Deriving, Dht, Waiting, Punching, Connected, Failed }
@@ -435,6 +438,13 @@ impl Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1407: the operator's words, unchanged, and they fit the status line (96 units).
+    #[test]
+    fn the_volunteer_search_line_is_the_operators_text() {
+        assert_eq!(LOOKING_FOR_VOLUNTEER, "Looking for a volunteer\u{2026}");
+        assert!(LOOKING_FOR_VOLUNTEER.encode_utf16().count() <= 96);
+    }
 
     #[test]
     fn the_host_line_shows_the_code_its_seconds_left_and_the_refreshing_state_and_logs_no_digit() {
