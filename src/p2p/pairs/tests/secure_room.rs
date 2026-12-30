@@ -72,6 +72,11 @@ pub(super) struct Secure {
     pub(super) chair: Voter,
     /// Taken before the worker was made: real time since then bounds the worker's own clock.
     pub(super) started: std::time::Instant,
+    /// b4: each guest's seat, the tuple it joined from (the core's path tuple for a direct seat)
+    /// and its seat session (a routing guest's; none for an old one).
+    pub(super) sessions: Vec<(u64, SocketAddrV4, Option<Box<eden_mainline_adapter::secure::SeatSession>>)>,
+    /// What the creator's worker wrote on its socket (the core's own seat-path answers among it).
+    pub(super) sent: Sent,
 }
 
 /// A frozen, prepared hand-over of the room to B, the creator leaving.
@@ -209,6 +214,7 @@ impl Room {
         let socket = |at: usize| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1 + at as u8), 4001 + at as u16);
         room.apart.extend(apart.iter().flat_map(|&(a, b)| [(socket(a), socket(b)), (socket(b), socket(a))]));
         let route = worker.bound();
+        let mut sessions = Vec::new();
         let mut now = 0;
         for number in 1..=guests {
             // Each guest joins from its own source.
@@ -296,6 +302,7 @@ impl Room {
                 room.hub.seated(seat.get(), socket, address, control).unwrap()
             };
             room.seats.push(seat.get());
+            sessions.push((seat.get(), peer, admitted.take_seat_session()));
             let mut pairs = Pairs::new(admitted.take_member_control().unwrap());
             if carried { pairs.set_tunneled(); } else { pairs.set_host(room.host_socket); }
             // co11/R6: the creator's room endpoints from the room record this guest searched, in
@@ -341,7 +348,7 @@ impl Room {
             if worker.current_certification().is_some_and(|live| live.voters().count() == usize::from(guests) + 1) { break; }
         }
         assert_eq!(worker.current_certification().map(|live| live.voters().count()), Some(usize::from(guests) + 1));
-        room.secure = Some(Box::new(Secure { worker, chair, started }));
+        room.secure = Some(Box::new(Secure { worker, chair, started, sessions, sent }));
         room
     }
 }

@@ -7119,6 +7119,9 @@ mod tests {
     /// co11: a carried member's direct creator pair on the creator's room tuple.
     mod carried_creator_direct;
 
+    /// b4: a direct seat at an SSC creator: ENet's datagrams plain until the core seals them.
+    mod direct_seat_paths;
+
     /// R1332 5: a tunneled member's room connection with the tunnel's limits.
     mod tunnel_limits;
 
