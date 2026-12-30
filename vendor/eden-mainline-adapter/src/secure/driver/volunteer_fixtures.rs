@@ -1422,6 +1422,7 @@ fn held_seat_resumes_through_v2(through_c: bool) {
     let guest = crate::secure_ffi::test_handle::room(handle);
     let (room, term) = (control.grant().room, control.grant().coordinator_generation);
 
+    let published_before = fabric.lock().unwrap().record_exists(readiness, other);
     // The committed roster reaches the player, with the creator's lanes as they are (V1 carries it: none).
     let mut at_creator = host.take_seat_control(attach.seat, joined_at).expect("the creator's control for the seat");
     let mut ids = [[0; 16]; MAX_ROOM_MEMBERS];
@@ -1447,7 +1448,9 @@ fn held_seat_resumes_through_v2(through_c: bool) {
             control.resume_lanes().iter().any(|lane| lane.volunteer == actor(other))
         })
         .expect("the player's list names V2's lane");
-    assert!(!fabric.lock().unwrap().record_exists(readiness, other), "a full room publishes no readiness");
+    // Rig co14: V2 may already hold the room's second idle lane, published while the room was still open (the fabric
+    // keeps every record it was given); the full room publishes nothing new.
+    assert!(published_before || !fabric.lock().unwrap().record_exists(readiness, other), "a full room publishes no readiness");
     // Gameplay through V1 up to the loss: the creator hears the seat on its lane.
     {
         let (mut sealed, mut egress, mut scratch, mut plain) =
@@ -1810,3 +1813,81 @@ fn authenticated_full_from_the_creator_suppresses_outside_join() {
 
 /// DESIGN-paths §12: the closing table, every start to every end in one full room.
 mod resume_table;
+
+/// Rig co14 (coordinator, 12-30): two volunteers publish; the newcomer cannot reach the one the readiness lookup
+/// names first (its datagrams are dropped, no error) and can reach the other. It must pass on and come in through
+/// the reachable one inside its join window.
+#[test]
+fn a_newcomer_passes_an_unreachable_volunteer_and_joins_through_the_other() {
+    let began = Instant::now();
+    let _restore = RestoreClock;
+    let fabric = new_fabric(false, false);
+    fabric.lock().unwrap().second_pair = true;
+    let (mut host_rng, mut volunteer_rng, mut volunteer2_rng, mut guest_rng) =
+        (entropy(11), entropy(151), entropy(171), entropy(81));
+    advance(&fabric, began, 0);
+    let activity = VolunteerActivity { opted_in: true, allow_new: true, ..VolunteerActivity::default() };
+    let mut volunteers = [worker(&fabric, VOLUNTEER, 0, &mut volunteer_rng), worker(&fabric, VOLUNTEER2, 0, &mut volunteer2_rng)];
+    volunteers[0].volunteer_service(0, activity, &mut volunteer_rng).unwrap();
+    volunteers[1].volunteer_service(0, activity, &mut volunteer2_rng).unwrap();
+    let host_start = (0..6_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            advance(&fabric, began, now);
+            turn(&mut volunteers[0], now, &mut volunteer_rng);
+            turn(&mut volunteers[1], now, &mut volunteer2_rng);
+            let wire = fabric.lock().unwrap();
+            [VOLUNTEER, VOLUNTEER2].iter().all(|&seat| {
+                (0..CANDIDATES as u8).any(|ordinal| wire.record_exists(super::volunteer_discovery::directory(ordinal), seat))
+            })
+        })
+        .expect("both volunteers publish a directory entry");
+    let mut host = worker(&fabric, HOST, host_start, &mut host_rng);
+    let readiness = readiness_id(host.current.volunteer_readiness_seed());
+    fabric.lock().unwrap().readiness = Some(readiness);
+    let mut tick = |now: u64, host: &mut SecureRendezvous, volunteers: &mut [Box<SecureRendezvous>; 2]| {
+        advance(&fabric, began, now);
+        turn(host, now, &mut host_rng);
+        turn(&mut volunteers[0], now, &mut volunteer_rng);
+        turn(&mut volunteers[1], now, &mut volunteer2_rng);
+    };
+    // Give the creator time to register; note which volunteers publish this room's readiness.
+    let mut published = [false; 2];
+    let mut join_start = host_start;
+    for now in (host_start..host_start + 20_000).step_by(STEP as usize) {
+        tick(now, &mut host, &mut volunteers);
+        let wire = fabric.lock().unwrap();
+        published = [VOLUNTEER, VOLUNTEER2].map(|seat| wire.record_exists(readiness, seat));
+        join_start = now + STEP;
+        if published.iter().all(|&p| p) {
+            break;
+        }
+    }
+    assert_eq!(published, [true, true], "two idle lanes, each on its own volunteer, both publish the room");
+    // The lookup reply lists values in address order: the first published one is the one the newcomer is given.
+    let first = if published[0] { VOLUNTEER } else { VOLUNTEER2 };
+    fabric.lock().unwrap().pair_blocked.insert((GUEST, first));
+    advance(&fabric, began, join_start);
+    let mut guest = worker(&fabric, GUEST, join_start, &mut guest_rng);
+    let admitted = (join_start..join_start + JOIN_WINDOW_MS)
+        .step_by(STEP as usize)
+        .find_map(|now| {
+            tick(now, &mut host, &mut volunteers);
+            turn(&mut guest, now, &mut guest_rng);
+            guest.take_handoff().map(|handoff| (now, handoff.authenticated))
+        });
+    let end = join_start + JOIN_WINDOW_MS;
+    let wire = fabric.lock().unwrap();
+    let later = [VOLUNTEER, VOLUNTEER2].map(|seat| wire.record_exists(readiness, seat));
+    let Some((now, admitted)) = admitted else {
+        panic!(
+            "the newcomer never joined: readiness by [V1, V2] at its start {published:?}, at its end {later:?}; \
+             blocked {}; volunteer join packets {}; first volunteer Hello at {:?} (start {join_start}, end {end})",
+            if first == VOLUNTEER { "V1" } else { "V2" },
+            wire.volunteer_join_packets,
+            wire.first_volunteer_hello,
+        );
+    };
+    assert!(admitted.admission_tunneled(), "through the other volunteer");
+    assert!(now < end);
+}

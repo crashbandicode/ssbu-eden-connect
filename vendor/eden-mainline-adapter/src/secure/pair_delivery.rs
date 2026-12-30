@@ -98,6 +98,8 @@ impl Delivery {
 
     pub(super) fn sent_through(&self) -> u64 { self.sent }
 
+    pub(super) fn acknowledged_through(&self) -> u64 { self.acknowledged }
+
     pub(super) fn received_through(&self) -> u64 { self.received }
 
     pub(super) fn pending_ack(&self) -> Option<u64> {

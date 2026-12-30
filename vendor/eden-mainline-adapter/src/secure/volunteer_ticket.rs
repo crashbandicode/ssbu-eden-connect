@@ -230,6 +230,11 @@ pub(super) enum RegistrationEvent {
 }
 
 impl Registration {
+    /// The volunteer this registration goes to.
+    pub(super) fn peer(&self) -> SocketAddrV4 {
+        self.peer
+    }
+
     pub(super) fn start(
         now: u64,
         peer: SocketAddrV4,

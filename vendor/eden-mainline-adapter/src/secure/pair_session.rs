@@ -121,9 +121,11 @@ pub struct PairSession {
     stream: Stream,
     stream_holds: u64,
     stream_last_sent: Option<u64>,
-    /// After a completion on the peer's direct stream: reliable frames stay on
-    /// the ordered hub for the rest of this route (co8).
-    hub_first: bool,
+    /// After a completion on the peer's direct stream (co8): reliable frames
+    /// follow the ones already given to the hub over the hub until the peer has
+    /// acknowledged this one, the last sent via the hub (R797). The peer, direct
+    /// again itself, acknowledges hub-carried frames too.
+    hub_first_through: Option<u64>,
     /// That completion has not been told to the caller yet: the completing
     /// open returned the stream frame (`take_direct_active`, or the late ACCEPT).
     direct_active_due: bool,
@@ -212,7 +214,7 @@ impl PairSession {
             stream: Stream::new(keys(b"multi/v5/pair/stream")),
             stream_holds: 0,
             stream_last_sent: None,
-            hub_first: false,
+            hub_first_through: None,
             direct_active_due: false,
             authority_sent: 0,
             authority_seen: 0,
@@ -597,7 +599,10 @@ impl PairSession {
         {
             return None;
         }
-        let hub_first = self.hub_first;
+        if self.hub_first_through.is_some_and(|through| self.delivery.acknowledged_through() >= through) {
+            self.hub_first_through = None;
+        }
+        let hub_first = self.hub_first_through.is_some();
         let mut retained = match self.transport.next_path()? {
             Transport::Hub => None,
             Transport::Direct(_) if hub_first => None,
@@ -611,6 +616,10 @@ impl PairSession {
             frame.copy_from_slice(&output[..size]);
         }
         self.delivery.sent(sequence, retained);
+        if hub_first {
+            // A direct frame may go only once the peer has every hub frame before it.
+            self.hub_first_through = Some(sequence);
+        }
         Some((path, size))
     }
 
@@ -1053,7 +1062,8 @@ impl PairSession {
     /// this, one end stays in fallback while the other is direct, and its proof
     /// window then tears the half-committed route down (recovery.rs
     /// PROOF_WINDOW_MS). The stream switches at once; reliable data keeps the
-    /// ordered hub for the rest of this route (`hub_first`). No timer.
+    /// ordered hub until the peer acknowledged its last hub frame
+    /// (`hub_first_through`, R797). No timer.
     fn complete_on_peer_stream(&mut self) {
         if !self.direct_ended || self.pending_term.is_some() {
             return;
@@ -1062,12 +1072,11 @@ impl PairSession {
         if self.transport.acknowledge(offer) {
             self.complete_recovery();
             if !self.direct_ended {
-                // Reliable frames already given to the hub keep their order.
-                // The peer acknowledges hub-delivered frames only to the hub,
-                // so this end cannot learn when the hub part is through: its
-                // reliable data stays on the ordered hub for the rest of this
-                // route (until the next fallback). Stream goes direct now.
-                self.hub_first = true;
+                // Reliable frames already given to the hub keep their order:
+                // later reliable frames follow them over the hub until the
+                // peer (direct again, so it acknowledges hub-carried frames)
+                // has acknowledged them, then go direct. Stream goes direct now.
+                self.hub_first_through = Some(self.delivery.sent_through());
                 // This open returns the stream frame, not DirectActive.
                 self.direct_active_due = true;
             }
@@ -1239,7 +1248,9 @@ impl PairSession {
             }
             let plaintext = output.get_mut(..len)?;
             open(&self.data.rx, sequence, header, body, tag, plaintext)?;
-            if self.delivery.receive(sequence, retained) {
+            // R797: once this end is direct again, a hub-carried frame is
+            // acknowledged too (directly), so the peer's hub_first_through moves.
+            if self.delivery.receive(sequence, retained || !self.direct_ended) {
                 return Some(PairPacket::Data(len));
             }
             plaintext.zeroize();
@@ -1337,7 +1348,7 @@ impl PairSession {
             recovery.fell_back();
         }
         self.direct_ended = true;
-        self.hub_first = false;
+        self.hub_first_through = None;
         self.direct_active_due = false;
         self.direct_rtt_ms = 0;
         self.last_direct_evidence_ms = None;
@@ -3293,6 +3304,16 @@ mod tests {
             assert_eq!(a.open(Transport::Hub, &held[..held_len], &mut plain), Some(PairPacket::Data(3)));
             assert_eq!(a.open(Transport::Hub, &next[..next_len], &mut plain), Some(PairPacket::Data(9)));
             assert!(a.open(Transport::Hub, &held[..held_len], &mut plain).is_none());
+            // R797: A, direct again, acknowledges the hub-carried frames, directly.
+            let (path, length) = a.delivery_ack(&mut wire).unwrap();
+            assert_eq!(path, Transport::Direct(address_b));
+            assert_eq!(b.open(Transport::Direct(address_a), &wire[..length], &mut plain),
+                Some(PairPacket::DeliveryAcknowledged(2)));
+            // From now on B's reliable data goes direct, once and in order.
+            let (path, length) = b.seal_data(b"direct", &mut wire).unwrap();
+            assert_eq!(path, Transport::Direct(address_a));
+            assert_eq!(a.open(Transport::Direct(address_b), &wire[..length], &mut plain), Some(PairPacket::Data(6)));
+            assert!(a.open(Transport::Hub, &next[..next_len], &mut plain).is_none());
             // B's stream stays direct both ways.
             let (destination, length) = b.seal_stream(b"stream", &mut wire, 6_503).unwrap();
             assert_eq!(destination, address_a);
@@ -3315,10 +3336,10 @@ mod tests {
         assert_eq!(destination, address_a);
         assert_eq!(a.open_at(Transport::Direct(address_b), &wire[..length], &mut plain, 6_503),
             Some(PairPacket::Stream(4)));
-        // Reliable data keeps the ordered hub for the rest of this route.
+        // R797: nothing of B's is on the hub, so its reliable data goes direct at once.
         let (path, length) = b.seal_data(b"data", &mut wire).unwrap();
-        assert_eq!(path, Transport::Hub);
-        assert_eq!(a.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Data(4)));
+        assert_eq!(path, Transport::Direct(address_a));
+        assert_eq!(a.open(Transport::Direct(address_b), &wire[..length], &mut plain), Some(PairPacket::Data(4)));
     }
 
     // co8 traced (topology-matrix-2, 2026-12-29 21:51Z), the crossing step by
@@ -3402,10 +3423,10 @@ mod tests {
         assert_eq!(destination, address_b);
         assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 27_001),
             Some(PairPacket::Stream(4)));
-        // Reliable data keeps the ordered hub for the rest of this route.
+        // R797: nothing of A's is on the hub, so its reliable data goes direct at once.
         let (path, length) = a.seal_data(b"data", &mut wire).unwrap();
-        assert_eq!(path, Transport::Hub);
-        assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Data(4)));
+        assert_eq!(path, Transport::Direct(address_b));
+        assert_eq!(b.open(Transport::Direct(address_a), &wire[..length], &mut plain), Some(PairPacket::Data(4)));
     }
 
     /// The lost-ACCEPT state of co8: A finished both cutovers; B committed A's
@@ -3489,7 +3510,7 @@ mod tests {
     #[test]
     fn the_late_accept_after_a_completion_on_the_stream_opens_as_direct_active_once() {
         for asked in [false, true] {
-            let (mut a, mut b, _live, [address_a, _], accept) = one_end_finished();
+            let (mut a, mut b, _live, [address_a, address_b], accept) = one_end_finished();
             let mut wire = [0; 96];
             let mut plain = [0; 64];
             let (_, length) = a.seal_stream(b"after", &mut wire, 6_503).unwrap();
@@ -3505,10 +3526,10 @@ mod tests {
             }
             // A replay of that ACCEPT tells nothing.
             assert!(b.open(Transport::Hub, &accept, &mut plain).is_none());
-            // Reliable data keeps the ordered hub either way.
+            // R797: nothing of B's is on the hub, so its reliable data goes direct either way.
             let (path, length) = b.seal_data(b"data", &mut wire).unwrap();
-            assert_eq!(path, Transport::Hub);
-            assert_eq!(a.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Data(4)));
+            assert_eq!(path, Transport::Direct(address_a));
+            assert_eq!(a.open(Transport::Direct(address_b), &wire[..length], &mut plain), Some(PairPacket::Data(4)));
         }
     }
 

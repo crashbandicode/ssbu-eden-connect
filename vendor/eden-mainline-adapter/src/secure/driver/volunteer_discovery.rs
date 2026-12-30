@@ -170,6 +170,12 @@ impl CreatorDiscovery {
         }
     }
 
+    /// The volunteer this lane holds or is registering with.
+    pub(super) fn volunteer(&self) -> Option<SocketAddrV4> {
+        self.ticket.as_ref().map(|ticket| ticket.peer())
+            .or_else(|| self.registration.as_ref().map(|(_, registration)| registration.peer()))
+    }
+
     pub(super) fn record(&mut self, event: &RendezvousEvent, allow: impl Fn(SocketAddrV4) -> bool) {
         if let Some(sample) = &mut self.sample {
             sample.record(event, allow);
@@ -182,7 +188,7 @@ impl CreatorDiscovery {
         now: u64,
         (invitation, hold, keep): (Option<Invitation>, bool, bool),
         has_route: bool,
-        opportunity: bool,
+        (opportunity, others): (bool, &[SocketAddrV4]),
         entropy: &mut impl Entropy,
     ) -> io::Result<()> {
         if self.ticket.as_ref().is_some_and(|ticket| !ticket.live(now)) {
@@ -272,7 +278,9 @@ impl CreatorDiscovery {
             }
             let sample = self.sample.take().expect("live sample");
             sample.stop(dht);
-            let count = sample.seen.iter().flatten().count();
+            // Rig co14: never the volunteer another lane holds or is registering with, whenever it was sampled.
+            let free = || sample.seen.into_iter().flatten().filter(|peer| !others.contains(peer));
+            let count = free().count();
             if count == 0 {
                 return Ok(());
             }
@@ -281,12 +289,7 @@ impl CreatorDiscovery {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(error) => return Err(error),
             };
-            let peer = sample
-                .seen
-                .into_iter()
-                .flatten()
-                .nth(index)
-                .expect("bounded choice");
+            let peer = free().nth(index).expect("bounded choice");
             let mut output = [0; WIRE_MAX];
             if let Some((registration, len)) = Registration::start(now, peer, entropy, &mut output)?
             {

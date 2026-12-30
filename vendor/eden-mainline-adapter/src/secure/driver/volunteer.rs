@@ -96,9 +96,13 @@ impl OutsideJoin {
     }
 }
 
+/// Rig co14: idle lanes the creator keeps registered, each with a different volunteer.
+const IDLE_LANES: usize = 2;
+
 /// R1366 row 6: one outside visit per newcomer, not per room. Each lane has its own volunteer ticket and tunnel, so
 /// one volunteer still carries at most one route (row 9) and every proof stays bound to its own ticket. A new lane
-/// opens only while every lane is busy and the room is open (the room limit bounds them); at most one waits idle.
+/// opens while every lane is busy, or while fewer than `IDLE_LANES` wait idle and each lane holds its ticket (rig
+/// co14), and the room is open (the room limit bounds them).
 pub(super) struct OutsideCreator {
     lanes: Vec<Lane>,
 }
@@ -149,12 +153,9 @@ impl OutsideCreator {
         self.lanes.iter_mut().find_map(|lane| lane.tunnel.take_seat(seat))
     }
 
-    /// The volunteers other lanes already hold: a new lane never registers with one of them.
+    /// The volunteers the lanes hold or are registering with: a new lane never registers with one of them.
     fn held(&self) -> Vec<SocketAddrV4> {
-        self.lanes
-            .iter()
-            .filter_map(|lane| lane.discovery.ticket.as_ref().map(|ticket| ticket.peer()))
-            .collect()
+        self.lanes.iter().filter_map(|lane| lane.discovery.volunteer()).collect()
     }
 }
 
@@ -585,7 +586,7 @@ impl SecureRendezvous {
         let full = availability == super::Availability::Full;
         // R1366 row 6: a newcomer may come through a volunteer while a member carries another one, and while another
         // lane carries or completes its own visit. Open one more lane when every lane is busy and the room is open,
-        // within the room's other seats; keep at most one idle lane (the one holding a ticket first).
+        // within the room's other seats.
         let others = host
             .occupancy(now)
             .map_or(0, |counts| usize::from(counts.capacity).saturating_sub(1));
@@ -594,17 +595,22 @@ impl SecureRendezvous {
             .iter_mut()
             .map(|lane| lane.busy(host, now))
             .collect::<Vec<_>>();
-        if allowed && (room_open || full) && busy.iter().all(|&busy| busy) && state.lanes.len() < others {
+        // Rig co14: up to IDLE_LANES idle lanes, each on its own volunteer, so a newcomer that cannot reach one
+        // volunteer finds the room through another. A further idle lane opens only once every lane holds its ticket
+        // (`held` then keeps its volunteer apart).
+        let idle = busy.iter().filter(|&&busy| !busy).count();
+        let ticketed = state.lanes.iter().all(|lane| lane.discovery.ticket.is_some());
+        if allowed && (room_open || full) && (idle == 0 || idle < IDLE_LANES && ticketed) && state.lanes.len() < others {
             state.lanes.push(Lane::new(now));
-        } else if busy.iter().filter(|&&busy| !busy).count() > 1 {
-            let keep = (0..busy.len())
-                .filter(|&index| !busy[index])
-                .max_by_key(|&index| state.lanes[index].discovery.ticket.is_some())
-                .expect("two idle lanes");
+        } else if idle > IDLE_LANES {
+            let mut idle_lanes = (0..busy.len()).filter(|&index| !busy[index]).collect::<Vec<_>>();
+            // The ones holding a ticket first; stable, so the oldest of each kind stays.
+            idle_lanes.sort_by_key(|&index| state.lanes[index].discovery.ticket.is_none());
+            let keep = &idle_lanes[..IDLE_LANES];
             let mut index = busy.len();
             while index > 0 {
                 index -= 1;
-                if !busy[index] && index != keep {
+                if !busy[index] && !keep.contains(&index) {
                     let mut lane = state.lanes.remove(index);
                     lane.stop(Some(&mut *host), &mut self.dht, now);
                 }
@@ -628,7 +634,11 @@ impl SecureRendezvous {
         } else {
             None
         };
-        for lane in &mut state.lanes {
+        let mut holders = state.lanes.iter().map(|lane| lane.discovery.volunteer()).collect::<Vec<_>>();
+        for (index, lane) in state.lanes.iter_mut().enumerate() {
+            let others = holders.iter().enumerate()
+                .filter_map(|(other, holder)| holder.filter(|_| other != index))
+                .collect::<Vec<_>>();
             let active = lane.tunnel.carried_member(host, now).is_some();
             let invitable = !active && allowed;
             let open = invitable && room_open;
@@ -659,9 +669,11 @@ impl SecureRendezvous {
                 now,
                 (invite, hold, keep),
                 active || keep_ticket,
-                opportunity,
+                (opportunity, &others),
                 entropy,
             )?;
+            // A registration this lane started now holds its volunteer for the lanes after it in this pass.
+            holders[index] = lane.discovery.volunteer();
         }
         // Ruling b': the lanes a seated member may resume through. A lane that carries someone (its volunteer
         // takes one route) is not one; a registration counts once its volunteer has acknowledged it.
