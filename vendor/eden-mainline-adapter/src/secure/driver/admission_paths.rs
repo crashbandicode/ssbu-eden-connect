@@ -230,6 +230,8 @@ impl SecureRendezvous {
         for (target, generation) in self.admission_publications.iter_mut().filter_map(Option::take) {
             self.dht.0.stop_target(target.into(), generation);
         }
+        // Ruling 1405: no nomination, no lookups of the newcomer's announce.
+        self.member_knock_lookups();
     }
 
     /// Hand the sole socket read to the caller and keep DHT state and tokens.

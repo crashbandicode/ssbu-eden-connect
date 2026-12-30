@@ -2098,6 +2098,9 @@ impl Attempt {
             self.worked, progress.cache_bootstrap_active) {
             return Err(crate::p2p::lan_online::ending(End::DhtUnreachable, self.visit));
         }
+        // Ruling 1407 (operator): after direct and members failed and the room was found, the
+        // core's own volunteer search (its own 30 s) shows "Looking for a volunteer…".
+        super::room_status::publish(if progress.volunteer_search { super::room_status::Status::Volunteer } else { super::room_status::Status::Finding });
         let phase = State::of(false, &self.view);
         P2P.progress(phase);
         if self.phase != Some(phase) {

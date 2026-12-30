@@ -213,7 +213,7 @@ fn four_volunteer_tickets_can_visit_but_only_one_route_wins() {
         let route = [id; 16];
         let selector = Header { kind: DatagramKind::Selector, route, nomination: 0, sequence: 0, cookie: [0; 8] };
         let mut wire = [0; WIRE_MAX];
-        let len = encode_volunteer_datagram(selector, &readiness_id([id; 20]), &[0; EDRA_TAIL_BYTES], &mut wire).unwrap();
+        let len = encode_volunteer_datagram(selector, &crate::secure::driver::selector_body(readiness_id([id; 20]), None), &[0; EDRA_TAIL_BYTES], &mut wire).unwrap();
         let mut cookie = Vec::new();
         assert!(carrier.receive(42, (guest, &wire[..len]), &mut owner, true, |to, bytes| {
             assert_eq!(to, guest);

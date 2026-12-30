@@ -436,6 +436,11 @@ impl Ticket {
         self.resume_id
     }
 
+    /// Ruling 1407: the id a seat's own pick resumes under (both ends derive it from the seat's session).
+    pub(super) fn set_resume_id(&mut self, id: [u8; 20]) {
+        self.resume_id = id;
+    }
+
     /// Keep this ticket for resumes only, `remaining_ms` ahead (at most a readiness period).
     pub(super) fn keep_for_resume(&mut self, now: u64, remaining_ms: u64) -> bool {
         if !self.live(now) || remaining_ms == 0 || remaining_ms > READINESS_MS {

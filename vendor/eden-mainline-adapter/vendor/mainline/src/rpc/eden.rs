@@ -174,7 +174,8 @@ fn admission_relay_shape(bytes: &[u8]) -> bool {
             || (body_len == 123 && bytes[48..].starts_with(b"EDVD\x01\0\0\0"))
             // DESIGN-paths §12: a resumed seat's sealed grant (magic, counter, the lane's term, tag).
             || (body_len == 36 && bytes[48..].starts_with(b"SEG1")),
-        6 => body_len == 20,
+        // Ruling 1407: a Selector names the id asked for and the creator's endpoint.
+        6 => body_len == 26,
         // DESIGN-paths §4a: a held seat's ReturnedResume carries its 52-byte resume proof; through a
         // member it first asks for the cookie with an empty body (§12).
         7 => body_len == 52 || body_len == 0,
@@ -194,6 +195,8 @@ fn volunteer_ticket_shape(bytes: &[u8]) -> bool {
         24 => bytes.len() == 148,
         // 27: a full room keeps a registration for its members' resumes (DESIGN-paths §4a, Ruling b').
         25..=27 => bytes.len() == 48,
+        // 28: a helper's Knock (Ruling 1405): header only, opens its own router, every receiver drops it.
+        28 => bytes.len() == 64,
         _ => false,
     }
 }

@@ -762,7 +762,9 @@ pub unsafe extern "C" fn eden_room_v3_tick(
         ]
         .into_iter()
         .enumerate()
-        .fold(0, |flags, (bit, set)| flags | u32::from(set) << bit) | (u32::from(room.guest_full()) << 7);
+        .fold(0, |flags, (bit, set)| flags | u32::from(set) << bit) | (u32::from(room.guest_full()) << 7)
+            // Ruling 1407: bit 8, the volunteer search runs ("Looking for a volunteer…").
+            | (u32::from(progress.volunteer_search) << 8);
         let availability = match room.availability(now_ms) {
             Availability::Open => 0,
             Availability::Full => 1,

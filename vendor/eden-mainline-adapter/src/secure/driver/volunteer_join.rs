@@ -1,6 +1,6 @@
 //! One outside attempt, sharing the existing deadline with the preferred paths.
 
-use super::JOIN_WINDOW_MS;
+use super::{JOIN_WINDOW_MS, VOLUNTEER_STAGE_MS};
 
 const SILENT_FALLBACK_MS: u64 = 6_000;
 
@@ -39,11 +39,35 @@ enum Phase {
 #[derive(Default)]
 pub(super) struct Join {
     phase: Phase,
+    /// Ruling 1407: when the volunteer stage started; the search then has its own limit.
+    stage_start: u64,
+    /// The room's own record was seen. Without it nobody is asked, so the search's limit does not apply.
+    room_seen: bool,
 }
 
 impl Join {
     pub(super) fn active(&self) -> bool {
         self.phase == Phase::Outside
+    }
+
+    /// The room's record was seen (it stays seen).
+    pub(super) fn room_seen(&mut self) {
+        self.room_seen = true;
+    }
+
+    /// The volunteer search runs: the stage is open and there is a room to ask a volunteer for.
+    pub(super) fn searching(&self) -> bool {
+        self.active() && self.room_seen
+    }
+
+    /// The end of the join: JOIN_WINDOW_MS after its start, or VOLUNTEER_STAGE_MS after the volunteer stage started
+    /// once the room's record was seen.
+    pub(super) fn deadline(&self, start: u64) -> u64 {
+        if self.searching() {
+            self.stage_start.saturating_add(VOLUNTEER_STAGE_MS)
+        } else {
+            start.saturating_add(JOIN_WINDOW_MS)
+        }
     }
 
     pub(super) fn poll(
@@ -58,7 +82,7 @@ impl Join {
         }
         let elapsed = now.saturating_sub(start);
         if now < start
-            || elapsed >= JOIN_WINDOW_MS
+            || now >= self.deadline(start)
             || matches!(
                 reply,
                 Reply::Preferred(Path::Direct | Path::Member) | Reply::FinalRefusal
@@ -88,6 +112,7 @@ impl Join {
             || (hello.peek().is_some() && hello.all(|exhausted| exhausted))
         {
             self.phase = Phase::Outside;
+            self.stage_start = now;
             return Action::Start;
         }
         Action::None

@@ -28,6 +28,8 @@ pub(crate) struct SeatKeys {
     path: Key,
     /// Hop roots of rebound scopes (§12, reader: a key of its own, never the seal or path key).
     hop: Key,
+    /// Ruling 1407: where this seat's own volunteer pick announces itself (a label of its own, never a key).
+    want: [u8; 20],
     wiped: bool,
 }
 
@@ -48,8 +50,14 @@ impl SeatKeys {
             resume: derive(b"resume"),
             path: derive(b"path"),
             hop: derive(b"hop"),
+            want: derive(b"volunteer want")[..20].try_into().expect("20 of 32 bytes"),
             wiped: false,
         }
+    }
+
+    /// Ruling 1407: the id this seat's volunteer pick is announced under, the same at the seat and the creator.
+    pub(crate) fn want(&self) -> [u8; 20] {
+        self.want
     }
 
     /// The key sealing toward the seat (creator → seat), or None once wiped.

@@ -745,52 +745,6 @@ fn a_lost_echo_does_not_block_the_next_cutovers_proof() {
     assert!(session.start_direct_proof(creator_addr, now + 1_000, &mut wire).is_some(), "the next cutover starts a new proof");
 }
 
-/// The first lane gives its cookie, but the resume never completes there (its volunteer lost the
-/// creator, or the creator's lane is taken). Once the proof's copies are spent and the product
-/// still asks, the seat goes on to the next lane; it does not stay on the first one for good.
-#[test]
-fn a_lane_that_never_completes_is_passed_on_once_its_copies_are_spent() {
-    use crate::secure::admission_carrier::encode_volunteer_datagram;
-    use crate::secure::admission_wire::{Datagram, EDRA_TAIL_BYTES, Header, Kind};
-    use crate::secure::guest::{MAX_STEP_SENDS, UNANSWERED_AFTER_MS};
-    use crate::secure::member_control::{ResumeLane, ResumeLanes};
-    let mut room = carried_join();
-    let mut session = room.guest_session.take().expect("the seat's session");
-    // Two sockets of the fixture stand in for two volunteers.
-    let (first, second) = (room.creator_addr, room.member_addr);
-    let lanes = ResumeLanes::new([
-        ResumeLane { volunteer: first, id: [1; 20] },
-        ResumeLane { volunteer: second, id: [2; 20] },
-    ]);
-    let scope = (room.guest_control.grant().room, room.guest_control.grant().coordinator_generation, 1);
-    let mut seed = 7u8;
-    let mut entropy = move |out: &mut [u8]| -> std::io::Result<()> {
-        out.fill(seed);
-        seed = seed % 251 + 1;
-        Ok(())
-    };
-    let mut now = room.joined_at + 10_000;
-    while room.next_raw(Side3::Creator).is_some() {}
-    while room.next_raw(Side3::Member).is_some() {}
-    room.guest.volunteer_resume(&mut session, None, lanes, scope, now, &mut entropy).unwrap();
-    let (_, selector) = room.next_raw(Side3::Creator).expect("the cookie request to the first lane");
-    let route = Datagram::decode_volunteer(&selector).expect("a selector").header.route;
-    let mut cookie = [0; 128];
-    let header = Header { kind: Kind::Cookie, route, sequence: 0, nomination: 9, cookie: [3; 8] };
-    let len = encode_volunteer_datagram(header, &[], &[4; EDRA_TAIL_BYTES], &mut cookie).unwrap();
-    assert!(room.guest.resume_cookie(first, &cookie[..len]), "the first lane's cookie");
-    for _ in 0..MAX_STEP_SENDS {
-        room.guest.volunteer_resume(&mut session, None, lanes, scope, now, &mut entropy).unwrap();
-        assert!(room.next_raw(Side3::Creator).is_some(), "a copy of the proof to the first lane");
-        now += UNANSWERED_AFTER_MS;
-    }
-    assert!(room.next_raw(Side3::Member).is_none(), "nothing to the second lane while copies are left");
-    room.guest.volunteer_resume(&mut session, None, lanes, scope, now, &mut entropy).unwrap();
-    let (_, next) = room.next_raw(Side3::Member).expect("the next lane is asked once the copies are spent");
-    assert!(Datagram::decode_volunteer(&next).is_some_and(|frame| frame.header.kind == Kind::Selector));
-}
-
-
 /// Security read of fb5f2fb: a stranger that only knows M's tuple gets M's cookie (it needs no room
 /// secret) and returns it with bytes shaped like a resume proof. M cannot check a proof and takes a
 /// visit for it. The creator knows no seat with that path number, so it closes that visit at once, as

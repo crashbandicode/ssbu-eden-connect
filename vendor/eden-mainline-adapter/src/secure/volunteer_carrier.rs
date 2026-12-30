@@ -23,6 +23,16 @@ use super::wire::{Frame, MEMBER_ADMISSION, Message, PACKET_LEN};
 
 const PLAIN_MAX: usize = EDRA_HEADER_BYTES + PACKET_LEN + EDRA_TAIL_BYTES;
 
+/// Ruling 1407: the asked id and the creator endpoint, as one value for the cookie tag.
+fn bind_endpoint(id: [u8; 20], endpoint: [u8; 6]) -> [u8; 20] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"multi/v1/selector creator");
+    hash.update(id);
+    hash.update(endpoint);
+    hash.finalize()[..20].try_into().expect("fixed digest truncation")
+}
+
 pub(super) fn is_selector(wire: &[u8]) -> bool {
     Datagram::decode_volunteer(wire).is_some_and(|frame| frame.header.kind == Kind::Selector)
 }
@@ -81,8 +91,9 @@ pub(super) struct VolunteerCarrier {
     allowance: Admission,
     visits: [Option<Box<OutsideVisit>>; PENDING_LIMIT],
     active: Option<usize>,
-    /// Ruling 1385: a newcomer returned this volunteer's cookie for a room it holds no ticket for.
-    asked: Option<[u8; 20]>,
+    /// Ruling 1385: a newcomer returned this volunteer's cookie for a room it holds no ticket for, with the creator's
+    /// endpoint its Selector named (Ruling 1407).
+    asked: Option<([u8; 20], [u8; 6])>,
 }
 
 impl VolunteerCarrier {
@@ -305,7 +316,7 @@ impl VolunteerCarrier {
         tickets: &mut VolunteerTickets,
         send_udp: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> bool {
-        let Ok(id) = frame.body.try_into() else {
+        let (Ok(id), Ok(endpoint)) = (frame.body[..20].try_into(), frame.body[20..].try_into()) else {
             return false;
         };
         // A published readiness (a join), or a seated member's resume id (Ruling b'); the cookie binds the id it
@@ -314,7 +325,7 @@ impl VolunteerCarrier {
             Some(ticket) => ticket,
             None => match tickets.ticket_for_resume(id, now) {
                 Some(ticket) => ticket,
-                None => return self.asked_for(now, source, frame, id, send_udp),
+                None => return self.asked_for(now, source, frame, (id, endpoint), send_udp),
             },
         };
         if source == ticket.peer() || self.hello_credit < HELLO_INTERVAL_MS {
@@ -347,18 +358,20 @@ impl VolunteerCarrier {
         now: u64,
         source: SocketAddrV4,
         frame: &Datagram<'_>,
-        id: [u8; 20],
+        (id, endpoint): ([u8; 20], [u8; 6]),
         send_udp: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
     ) -> bool {
         let Some(cookie) = &self.cookie else {
             return false;
         };
+        // Ruling 1407: the cookie binds the creator endpoint too, so one cookie names one knock target.
+        let bound = bind_endpoint(id, endpoint);
         let at = u64::from_be_bytes(frame.header.cookie);
         if frame.header.nomination == 0
             && now.checked_sub(at).is_some_and(|age| age < CONFIRM_MS)
-            && bool::from(cookie.tag(id, 0, frame.header.route, source, at).ct_eq(frame.tail))
+            && bool::from(cookie.tag(bound, 0, frame.header.route, source, at).ct_eq(frame.tail))
         {
-            self.asked = Some(id);
+            self.asked = Some((id, endpoint));
             return true;
         }
         if self.hello_credit < HELLO_INTERVAL_MS {
@@ -370,7 +383,7 @@ impl VolunteerCarrier {
             cookie: now.to_be_bytes(),
             ..frame.header
         };
-        let tail = cookie.tag(id, 0, header.route, source, now);
+        let tail = cookie.tag(bound, 0, header.route, source, now);
         let mut output = [0; EDRA_HEADER_BYTES + EDRA_TAIL_BYTES];
         let Some(len) = encode_volunteer_datagram(header, &[], &tail, &mut output) else {
             return false;
@@ -379,9 +392,21 @@ impl VolunteerCarrier {
         send_udp(source, &output[..len])
     }
 
-    /// Ruling 1385: the room a newcomer asked this volunteer for, once.
-    pub(super) fn take_asked(&mut self) -> Option<[u8; 20]> {
-        self.asked.take()
+    /// Ruling 1385: the room a newcomer asked this volunteer for, once, with the creator endpoint it named.
+    pub(super) fn take_asked(&mut self) -> Option<([u8; 20], SocketAddrV4)> {
+        self.asked.take().map(|(id, endpoint)| {
+            let ip = std::net::Ipv4Addr::new(endpoint[0], endpoint[1], endpoint[2], endpoint[3]);
+            (id, SocketAddrV4::new(ip, u16::from_be_bytes([endpoint[4], endpoint[5]])))
+        })
+    }
+
+    /// Ruling 1407: a Knock to the creator spends the hello credit as a cookie reply does.
+    pub(super) fn take_knock_credit(&mut self) -> bool {
+        if self.hello_credit < HELLO_INTERVAL_MS {
+            return false;
+        }
+        self.hello_credit -= HELLO_INTERVAL_MS;
+        true
     }
 
     fn begin(
@@ -657,9 +682,9 @@ mod tests {
             sequence: 0,
             cookie: [0; 8],
         };
-        let mut wire = [0; EDRA_HEADER_BYTES + 20 + EDRA_TAIL_BYTES];
+        let mut wire = [0; EDRA_HEADER_BYTES + 26 + EDRA_TAIL_BYTES];
         assert_eq!(
-            encode_volunteer_datagram(header, &[4; 20], &[0; EDRA_TAIL_BYTES], &mut wire),
+            encode_volunteer_datagram(header, &[4; 26], &[0; EDRA_TAIL_BYTES], &mut wire),
             Some(wire.len()),
         );
         assert!(is_selector(&wire));

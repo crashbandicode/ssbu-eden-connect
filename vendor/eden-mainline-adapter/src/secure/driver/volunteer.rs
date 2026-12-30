@@ -14,7 +14,7 @@ use super::{
         volunteer_creator::VolunteerCreator,
         volunteer_ticket::{CONTROL_BODY_MAX, Kind, READINESS_MS, is_ticket_wire, readiness_id, wanted_id},
     },
-    CANDIDATES, Entropy, EpochWindow, JOIN_WINDOW_MS, RendezvousEvent, SecureRendezvous, Side,
+    CANDIDATES, Entropy, EpochWindow, RendezvousEvent, SecureRendezvous, Side,
     admission_guest::Outcome,
     volunteer_discovery::{CreatorDiscovery, Invitation, Target, choose, directory},
     volunteer_guest::Visit,
@@ -28,25 +28,34 @@ pub(super) struct OutsideJoin {
     schedule: Join,
     had_progress: bool,
     issued: bool,
-    targets: [Option<(Target, u64)>; 2],
     hint: Option<(SocketAddrV4, [u8; 20], u64)>,
     visit: Option<Box<Visit>>,
     /// R1366 row 6: volunteers this newcomer already visited without an answer; it does not ask them again.
     passed: Vec<SocketAddrV4>,
-    /// Ruling 1385: the public volunteer directory, looked up beside the room's readiness, and the volunteers it named.
+    /// Ruling 1385: the public volunteer directory, looked up beside the join, and the volunteers it named.
     directory: [Option<Target>; CANDIDATES],
     /// Rig co14n: directory ordinals already looked up (stopped once finished, so they free their lookup place).
     directory_done: [bool; CANDIDATES],
     /// Rig co14n: directory rounds that ended with no volunteer found.
     directory_rounds: u8,
     own: Vec<SocketAddrV4>,
-    /// Rig co14n: every volunteer the readiness lookup named, with its id and epoch, so passing one moves on to the
-    /// next (and then to an own pick) at once, without a fresh lookup; and whether a readiness lookup has finished.
-    named: Vec<(SocketAddrV4, [u8; 20], u64)>,
-    readiness_done: bool,
+    /// Ruling 1407: the room id and epoch the last visit asked for.
+    asked_for: Option<([u8; 20], u64)>,
+    /// A directory round started because every volunteer named was passed: once it finishes, ask them again.
+    ask_again: bool,
 }
 
 impl OutsideJoin {
+    /// Ruling 1407: when this join ends (the volunteer stage has its own limit).
+    pub(super) fn deadline(&self, start: u64) -> u64 {
+        self.schedule.deadline(start)
+    }
+
+    /// Ruling 1407: the volunteer stage runs.
+    pub(super) fn searching(&self) -> bool {
+        self.schedule.searching()
+    }
+
     /// A volunteer was found but not yet visited.
     #[cfg(test)]
     pub(super) fn hint_waiting(&self) -> bool {
@@ -60,9 +69,6 @@ impl OutsideJoin {
     }
 
     fn stop(&mut self, dht: &mut Rendezvous) {
-        for (target, _) in self.targets.iter_mut().filter_map(Option::take) {
-            target.stop(dht);
-        }
         for target in self.directory.iter_mut().filter_map(Option::take) {
             target.stop(dht);
         }
@@ -70,22 +76,22 @@ impl OutsideJoin {
         self.hint = None;
     }
 
-    fn lookup(
-        &mut self,
-        dht: &mut Rendezvous,
-        epochs: [Option<([u8; 20], u64)>; 2],
-        generation: u64,
-    ) {
-        let next = epochs.map(|item| item.map(|(id, epoch)| (Target::new(id, generation), epoch)));
-        for (target, epoch) in self.targets.into_iter().flatten() {
-            if !next.contains(&Some((target, epoch))) {
-                target.stop(dht);
-            }
+    /// Ruling 1405: the volunteer this newcomer asks knocked: its Selector once more. Ruling 1407: a volunteer it
+    /// already passed on from (its router answered only after its lookup found the newcomer) is asked again, at
+    /// once, as long as no other volunteer has answered.
+    pub(super) fn knocked(&mut self, dht: &mut Rendezvous, now: u64, source: SocketAddrV4) -> bool {
+        if self.visit.as_mut().is_some_and(|visit| visit.knocked(dht, now, source)) {
+            return true;
         }
-        self.targets = next;
-        for (target, _) in next.into_iter().flatten() {
-            target.start(dht, false);
+        let (Some((id, epoch)), true) = (self.asked_for, self.passed.contains(&source)) else { return false };
+        if self.visit.as_ref().is_some_and(|visit| visit.answered()) {
+            return false;
         }
+        self.passed.retain(|peer| *peer != source);
+        self.visit = None;
+        self.issued = false;
+        self.hint = Some((source, id, epoch));
+        true
     }
 
     fn record(&mut self, event: &RendezvousEvent, allow: impl Fn(SocketAddrV4) -> bool) {
@@ -95,53 +101,26 @@ impl OutsideJoin {
                     self.own.push(peer);
                 }
             }
-            return;
         }
-        if self.hint.is_some() || self.issued {
-            return;
-        }
-        let Some((target, epoch)) = self
-            .targets
-            .into_iter()
-            .flatten()
-            .find(|(target, _)| target.matches(event))
-        else {
-            return;
-        };
-        for peer in event.values.iter().copied().filter(|&peer| allow(peer)) {
-            if !self.named.iter().any(|(named, ..)| *named == peer) && self.named.len() < super::MAX_ROOM_PEERS {
-                self.named.push((peer, target.id, epoch));
-            }
-        }
-        let passed = &self.passed;
-        self.hint = event
-            .values
-            .iter()
-            .copied()
-            .find(|&peer| allow(peer) && !passed.contains(&peer))
-            .map(|peer| (peer, target.id, epoch));
     }
 }
 
-/// Rig co14: idle lanes the creator keeps registered, each with a different volunteer.
-const IDLE_LANES: usize = 2;
-
-/// R1366 row 6: one outside visit per newcomer, not per room. Each lane has its own volunteer ticket and tunnel, so
-/// one volunteer still carries at most one route (row 9) and every proof stays bound to its own ticket. A new lane
-/// opens while every lane is busy, or while fewer than `IDLE_LANES` wait idle and each lane holds its ticket (rig
-/// co14), and the room is open (the room limit bounds them).
+/// Ruling 1407: the creator keeps no volunteer of its own. A lane exists only for a volunteer a player asked, which
+/// announced itself under the room's wanted id: one ticket and tunnel per lane, one route per volunteer (row 9).
 pub(super) struct OutsideCreator {
     lanes: Vec<Lane>,
     /// Ruling 1385: the lookup of this room's wanted id, and the volunteers it found (at most CANDIDATES).
     wanted: Option<Target>,
     asked: Vec<SocketAddrV4>,
+    /// Ruling 1407: the lookups of the held seats' want ids, and the volunteers found there (at most CANDIDATES).
+    resumes: Vec<(Target, [u8; 20])>,
+    resume_asked: Vec<(SocketAddrV4, [u8; 20])>,
 }
 
 struct Lane {
     discovery: CreatorDiscovery,
     tunnel: VolunteerCreator,
-    /// Ruling 1385: a lane for a volunteer a newcomer asked, beside the idle ones: given up at this time unless a
-    /// visit has started through it.
+    /// Ruling 1385: given up at this time unless a visit has started through it.
     asked_until: Option<u64>,
 }
 
@@ -154,9 +133,10 @@ impl Lane {
         }
     }
 
-    fn asked(now: u64, peer: SocketAddrV4) -> Self {
+    fn asked(now: u64, peer: SocketAddrV4, resume: Option<[u8; 20]>) -> Self {
         let mut lane = Self::new(now);
         lane.discovery.asked = Some(peer);
+        lane.discovery.resume = resume;
         lane.asked_until = Some(now.saturating_add(READINESS_MS));
         lane
     }
@@ -179,11 +159,13 @@ impl Lane {
 }
 
 impl OutsideCreator {
-    fn new(now: u64) -> Self {
+    fn new() -> Self {
         Self {
-            lanes: vec![Lane::new(now)],
+            lanes: Vec::new(),
             wanted: None,
             asked: Vec::new(),
+            resumes: Vec::new(),
+            resume_asked: Vec::new(),
         }
     }
 
@@ -211,7 +193,7 @@ impl SecureRendezvous {
         }
         self.outside_guest = (enabled && matches!(self.side, Side::Guest)).then(Box::default);
         self.outside_creator =
-            (enabled && self.host.is_some()).then(|| Box::new(OutsideCreator::new(self.monotonic)));
+            (enabled && self.host.is_some()).then(|| Box::new(OutsideCreator::new()));
         true
     }
 
@@ -297,6 +279,13 @@ impl SecureRendezvous {
         };
         if let Some(state) = &mut self.outside_creator {
             let held = state.held();
+            if let Some(&(_, want)) = state.resumes.iter().find(|(target, _)| target.matches(event)) {
+                for peer in event.values.iter().copied().filter(|&peer| allow(peer) && !held.contains(&peer)) {
+                    if !state.resume_asked.contains(&(peer, want)) && state.resume_asked.len() < CANDIDATES {
+                        state.resume_asked.push((peer, want));
+                    }
+                }
+            }
             if state.wanted.is_some_and(|target| target.matches(event)) {
                 for peer in event.values.iter().copied().filter(|&peer| allow(peer) && !held.contains(&peer)) {
                     if !state.asked.contains(&peer) && state.asked.len() < CANDIDATES {
@@ -304,12 +293,13 @@ impl SecureRendezvous {
                     }
                 }
             }
-            for lane in &mut state.lanes {
-                lane.discovery.record(event, |peer| allow(peer) && !held.contains(&peer));
-            }
         }
         if let Some(guest) = &mut self.outside_guest {
             guest.record(event, allow);
+        }
+        // Ruling 1407: a held seat's own volunteer pick reads the same directory.
+        if let Some(resume) = &mut self.seat_resume {
+            resume.record(event, allow);
         }
     }
 
@@ -385,26 +375,27 @@ impl SecureRendezvous {
         let Some(outside) = &mut self.outside_guest else {
             return Ok(());
         };
-        // Ruling 1385, rig co14n: once the room's own record was seen (so a mistyped code asks no directory), the
-        // directory is looked up beside the join, in free lookup places only: the join's own lookups came first, and
-        // two places stay free for the room's readiness lookups (current and edge). An ordinal counts only when the DHT
-        // took it; a finished one is stopped to free its place; once all are done with no volunteer found, again.
-        // Only after the join's own lookups, which have the DHT's query credit first: the room's record seen and the room's
-        // readiness lookup finished (the volunteers it named are then visited without any lookup).
-        // Rig co14n: the room's readiness lookup counts as done once it named a volunteer or finished; a later refresh
-        // never takes that back. (It starts with the volunteer stage, R1366 row 7: no volunteer lookup before.)
-        if !outside.named.is_empty()
-            || outside.targets.iter().flatten().next().is_some()
-                && outside.targets.iter().flatten().all(|(target, _)| target.complete(&self.dht))
-        {
-            outside.readiness_done = true;
+        if room_seen {
+            outside.schedule.room_seen();
         }
-        let directory_now = room_seen && outside.readiness_done;
-        if directory_now && outside.own.is_empty() && outside.directory_done.iter().all(|&done| done) {
-            outside.directory_done = [false; CANDIDATES];
-            outside.directory_rounds = outside.directory_rounds.saturating_add(1);
+        // Ruling 1407: the player who has the problem picks the volunteer. Once the room's own record was seen (a
+        // mistyped code asks nobody), it reads the public directory beside the join, as lookups only, in free lookup
+        // places. A finished ordinal is stopped to free its place; once all are done with no volunteer found, again.
+        // Coordinator (12-30): a volunteer passed once may answer now (its knock opened its router for this player,
+        // whose own NAT took the knock nowhere). Once every volunteer named was passed, the directory is read again
+        // (finding volunteers that came or got free); when that round has finished, the passed ones are asked again.
+        // The lookup paces it; nothing new waits.
+        let all_passed = !outside.own.is_empty() && outside.own.iter().all(|peer| outside.passed.contains(peer));
+        if room_seen && outside.directory_done.iter().all(|&done| done) && (outside.own.is_empty() || all_passed) {
+            if std::mem::take(&mut outside.ask_again) && all_passed {
+                outside.passed.clear();
+            } else {
+                outside.directory_done = [false; CANDIDATES];
+                outside.directory_rounds = outside.directory_rounds.saturating_add(1);
+                outside.ask_again = all_passed;
+            }
         }
-        for ordinal in (0..CANDIDATES).filter(|_| directory_now) {
+        for ordinal in (0..CANDIDATES).filter(|_| room_seen) {
             match outside.directory[ordinal] {
                 Some(target) if target.complete(&self.dht) => {
                     target.stop(&mut self.dht);
@@ -419,8 +410,7 @@ impl SecureRendezvous {
                 }
                 _ => {}
             }
-        }
-        let progress = self
+        }        let progress = self
             .candidates
             .iter()
             .filter_map(|c| c.guest.as_ref())
@@ -470,7 +460,9 @@ impl SecureRendezvous {
             .as_ref()
             .is_some_and(|visit| visit.expired(now) || !window.accepts(visit.epoch))
         {
-            outside.stop(&mut self.dht);
+            // Ruling 1407: one visit keeps its own limits; the search goes on with a fresh one until the stage ends.
+            outside.visit = None;
+            outside.issued = false;
         }
         // R1366 row 6: a volunteer that leaves the Hello unanswered may already carry another newcomer (one route per
         // volunteer, row 9). Pass on to the next one the readiness lookup names, one visit at a time; never back.
@@ -491,20 +483,13 @@ impl SecureRendezvous {
         let live = self.candidates.iter()
             .filter(|candidate| !candidate.guest.as_ref().is_some_and(|guest| guest.hello_unanswered(now)))
             .count();
-        // Ruling 1385: the room's readiness lookup came back naming no volunteer this newcomer has not passed: it asks one
-        // of its own from the directory (chosen at random, never one it passed), which then announces itself for the room.
-        // Rig co14n: the next volunteer the readiness lookup already named, at once.
-        if outside.hint.is_none() && outside.visit.is_none() && !outside.issued {
-            outside.hint = outside.named.iter().copied().find(|(peer, ..)| !outside.passed.contains(peer));
-        }
-        let room = outside.named.first().map(|&(_, id, epoch)| (id, epoch))
-            .or_else(|| outside.targets.iter().flatten().next().map(|(target, epoch)| (target.id, *epoch)));
-        if room_seen
-            && outside.hint.is_none()
-            && outside.visit.is_none()
-            && !outside.issued
-            && outside.readiness_done
-        {
+        // Ruling 1407: its own pick, at random among the volunteers the directory named, never one it passed. The
+        // Selector names this room's readiness and the creator's endpoint from the room's record; the volunteer then
+        // announces itself for the room and knocks at the creator (Ruling 1405), so the creator can register it.
+        let room = window
+            .accepts(self.current.epoch())
+            .then(|| (readiness_id(self.current.volunteer_readiness_seed()), self.current.epoch()));
+        if room_seen && outside.hint.is_none() && outside.visit.is_none() && !outside.issued {
             let free = outside.own.iter().copied().filter(|peer| !outside.passed.contains(peer)).collect::<Vec<_>>();
             if let (false, Some((id, epoch))) = (free.is_empty(), room) {
                 match choose(entropy, free.len()) {
@@ -514,84 +499,28 @@ impl SecureRendezvous {
                 }
             }
         }
-        if !outside.issued
-            && live + usize::from(self.admission_visit.is_some()) < CANDIDATES
-        {
-            if let Some((peer, id, epoch)) = outside.hint {
-                let keys = if self.current.epoch() == epoch {
-                    Some(&self.current)
-                } else {
-                    self.guest_edge
-                        .as_ref()
-                        .map(|edge| &edge.keys)
-                        .filter(|keys| keys.epoch() == epoch)
-                };
-                if let Some(keys) = keys.filter(|keys| window.accepts(keys.epoch())) {
-                    outside.visit = Some(Box::new(Visit::new(
-                        peer,
-                        keys,
-                        id,
-                        self.join_group,
-                        now,
-                        entropy,
-                        offer,
-                    )?));
-                    outside.hint = None;
+        let creator = self
+            .creator_room
+            .as_ref()
+            .filter(|(generation, _)| *generation == self.generation)
+            .and_then(|(_, endpoints)| endpoints.first().copied());
+        if !outside.issued && live + usize::from(self.admission_visit.is_some()) < CANDIDATES {
+            if let Some((peer, id, epoch)) = outside.hint.take() {
+                if let Some(keys) = (self.current.epoch() == epoch).then_some(&self.current) {
+                    outside.visit =
+                        Some(Box::new(Visit::new(peer, keys, (id, creator), self.join_group, now, entropy, offer)?));
                     outside.issued = true;
-                    for (target, _) in outside.targets.iter_mut().filter_map(Option::take) {
-                        target.stop(&mut self.dht);
-                    }
-                } else {
-                    outside.hint = None;
+                    outside.asked_for = Some((id, epoch));
+                    // Ruling 1405: where that volunteer, behind a restricted router, looks for whoever asks it.
+                    let _ = self.dht.0.stage_beside_main(super::knock::volunteer_key(peer).into(), self.generation);
                 }
             }
         }
-        // Rig co14n: once the readiness lookup is done and every volunteer it named is passed, the own pick comes first: no
-        // fresh readiness lookup stands in front of it (its places stay free for the directory) while an own volunteer
-        // is left to ask or the directory round is still open.
-        let own_open = outside.readiness_done
-            && (outside.own.iter().any(|peer| !outside.passed.contains(peer))
-                || outside.directory_rounds == 0 && !outside.directory_done.iter().all(|&done| done));
-        if own_open && outside.hint.is_none() && outside.visit.is_none() {
-            for (target, _) in outside.targets.iter_mut().filter_map(Option::take) {
-                target.stop(&mut self.dht);
-            }
-        }
-        if !outside.issued && !own_open {
-            let readiness = |keys: &super::EpochSecret| {
-                window
-                    .accepts(keys.epoch())
-                    .then(|| (readiness_id(keys.volunteer_readiness_seed()), keys.epoch()))
-            };
-            let targets = [
-                readiness(&self.current),
-                self.guest_edge
-                    .as_ref()
-                    .and_then(|edge| readiness(&edge.keys)),
-            ];
-            // Rig co13: with no volunteer to visit (none named yet, or only ones it passed), a finished readiness
-            // lookup starts again, so a volunteer the creator registers later (its next lane) is found. One
-            // lookup at a time; it restarts only after the previous one has finished.
-            if outside.hint.is_none()
-                && outside.targets.iter().flatten().next().is_some()
-                && outside
-                    .targets
-                    .iter()
-                    .flatten()
-                    .all(|(target, _)| target.complete(&self.dht))
-            {
-                for (target, _) in outside.targets.iter_mut().filter_map(Option::take) {
-                    target.stop(&mut self.dht);
-                }
-            }
-            outside.lookup(&mut self.dht, targets, self.generation);
-        }
-        if let Some(visit) = &mut outside.visit {
+        if let Some(visit) = self.outside_guest.as_mut().and_then(|outside| outside.visit.as_mut()) {
             visit.send(&mut self.dht, now);
         }
         Ok(())
     }
-
     fn outside_guest_reply(
         &mut self,
         now: u64,
@@ -599,7 +528,7 @@ impl SecureRendezvous {
         wire: &[u8],
         entropy: &mut impl Entropy,
     ) {
-        if now.saturating_sub(self.started) >= JOIN_WINDOW_MS {
+        if now >= self.join_deadline() {
             return;
         }
         let Some(join) = &mut self.outside_guest else {
@@ -680,10 +609,9 @@ impl SecureRendezvous {
     pub(super) fn outside_view(&self) -> String {
         self.outside_guest.as_ref().map_or_else(String::new, |join| {
             format!(
-                "stage {} issued {} visit {:?} hint {:?} named {} passed {} own {} done {} room_seen {} targets {} dir {} dir_done {}",
+                "stage {} issued {} visit {:?} hint {:?} passed {} own {} room_seen {} dir {} dir_done {}",
                 join.schedule.active(), join.issued, join.visit.as_ref().map(|visit| visit.peer),
-                join.hint.map(|(peer, ..)| peer), join.named.len(), join.passed.len(), join.own.len(),
-                join.readiness_done, self.progress.peer_record_seen, join.targets.iter().flatten().count(),
+                join.hint.map(|(peer, ..)| peer), join.passed.len(), join.own.len(), self.progress.peer_record_seen,
                 join.directory.iter().flatten().count(), join.directory_done.iter().filter(|&&done| done).count(),
             )
         })
@@ -721,8 +649,6 @@ impl SecureRendezvous {
         let allowed = dispatch && !self.paused && self.waiting_eligible && self.advertised;
         let availability = host.tick(now);
         let room_open = availability == super::Availability::Open;
-        // Ruling b': a full room keeps its lanes registered for its seated members' resumes only.
-        let full = availability == super::Availability::Full;
         // R1366 row 6: a newcomer may come through a volunteer while a member carries another one, and while another
         // lane carries or completes its own visit. Open one more lane when every lane is busy and the room is open,
         // within the room's other seats.
@@ -734,38 +660,14 @@ impl SecureRendezvous {
         let mut index = state.lanes.len();
         while index > 0 {
             index -= 1;
-            if state.lanes[index].busy(host, now) {
+            let spare = state.lanes[index].discovery.resume.is_some();
+            if state.lanes[index].busy(host, now) || spare && state.lanes[index].discovery.kept {
+                // A seat's spare whose volunteer acknowledged the Keep stays for as long as that seat needs it.
                 state.lanes[index].asked_until = None;
-            } else if state.lanes[index].asked_until.is_some_and(|until| now >= until) {
+            } else if state.lanes[index].asked_until.map_or(spare, |until| now >= until) {
+                // Also a spare that lost its ticket or its Keep: the seat's next pick gets a fresh lane.
                 let mut lane = state.lanes.remove(index);
                 lane.stop(Some(&mut *host), &mut self.dht, now);
-            }
-        }
-        let busy = state
-            .lanes
-            .iter_mut()
-            .map(|lane| lane.busy(host, now))
-            .collect::<Vec<_>>();
-        // Rig co14: up to IDLE_LANES idle lanes, each on its own volunteer, so a newcomer that cannot reach one
-        // volunteer finds the room through another. A further idle lane opens only once every lane holds its ticket
-        // (`held` then keeps its volunteer apart). Lanes for asked volunteers stand beside these and are not counted.
-        let ordinary = |index: usize| state.lanes[index].asked_until.is_none();
-        let idle = (0..busy.len()).filter(|&index| !busy[index] && ordinary(index)).count();
-        let ticketed = (0..busy.len()).filter(|&index| ordinary(index)).all(|index| state.lanes[index].discovery.ticket.is_some());
-        if allowed && (room_open || full) && (idle == 0 || idle < IDLE_LANES && ticketed) && state.lanes.len() < others {
-            state.lanes.push(Lane::new(now));
-        } else if idle > IDLE_LANES {
-            let mut idle_lanes = (0..busy.len()).filter(|&index| !busy[index] && ordinary(index)).collect::<Vec<_>>();
-            // The ones holding a ticket first; stable, so the oldest of each kind stays.
-            idle_lanes.sort_by_key(|&index| state.lanes[index].discovery.ticket.is_none());
-            let keep = &idle_lanes[..IDLE_LANES];
-            let mut index = busy.len();
-            while index > 0 {
-                index -= 1;
-                if !busy[index] && !keep.contains(&index) {
-                    let mut lane = state.lanes.remove(index);
-                    lane.stop(Some(&mut *host), &mut self.dht, now);
-                }
             }
         }
         // Ruling 1385: look up this room's wanted id while the room is open (the same restart-after-finish rule as the
@@ -794,7 +696,7 @@ impl SecureRendezvous {
                 match super::volunteer_discovery::choose(entropy, state.asked.len()) {
                     Ok(index) => {
                         let peer = state.asked.swap_remove(index);
-                        state.lanes.push(Lane::asked(now, peer));
+                        state.lanes.push(Lane::asked(now, peer, None));
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(error) => return Err(error),
@@ -804,7 +706,67 @@ impl SecureRendezvous {
             old.stop(&mut self.dht);
             state.asked.clear();
         }
-        let invite = if allowed && room_open {
+        // Ruling 1407: a held seat picks its own volunteer under its want id (from its session keys); the creator
+        // looks that id up while the seat is held, in a full room too, and gives a volunteer found there a lane kept
+        // for that seat only. Nothing for anyone else.
+        // A seat a volunteer carries keeps one spare of its own picking: its want is looked up too, until a lane
+        // that carries nobody is kept for it.
+        let mut needed = host.held_wants();
+        let mut spares = Vec::new();
+        for lane in &mut state.lanes {
+            match (lane.tunnel.carried_member(host, now), lane.discovery.resume) {
+                (Some(member), _) => needed.extend(host.member_want(member)),
+                (None, Some(want)) => spares.push(want),
+                _ => {}
+            }
+        }
+        // A kept spare whose seat needs none any more (it left, or it is back on a path of its own) is given up.
+        let mut index = state.lanes.len();
+        while index > 0 {
+            index -= 1;
+            let lane = &mut state.lanes[index];
+            if lane.asked_until.is_none()
+                && lane.discovery.resume.is_some_and(|want| !needed.contains(&want))
+                && lane.tunnel.carried_member(host, now).is_none()
+            {
+                let mut lane = state.lanes.remove(index);
+                lane.stop(Some(&mut *host), &mut self.dht, now);
+            }
+        }
+        let mut wants = if allowed { needed } else { Vec::new() };
+        wants.sort_unstable();
+        wants.dedup();
+        wants.retain(|want| !spares.contains(want));
+        state.resumes.retain(|(target, want)| {
+            let keep = wants.contains(want);
+            if !keep {
+                target.stop(&mut self.dht);
+            }
+            keep
+        });
+        state.resume_asked.retain(|(_, want)| wants.contains(want));
+        for &want in wants.iter().take(CANDIDATES) {
+            match state.resumes.iter().find(|(_, held)| *held == want) {
+                Some(&(target, _)) if target.complete(&self.dht) => {
+                    target.stop(&mut self.dht);
+                    target.start(&mut self.dht, false);
+                }
+                Some(_) => {}
+                None => {
+                    let target = Target::new(wanted_id(want), self.generation);
+                    if target.start(&mut self.dht, false) {
+                        state.resumes.push((target, want));
+                    }
+                }
+            }
+        }
+        let held = state.held();
+        state.resume_asked.retain(|(peer, _)| !held.contains(peer));
+        while let Some((peer, want)) = state.resume_asked.pop() {
+            if wants.contains(&want) && !state.lanes.iter().any(|lane| lane.discovery.resume == Some(want) && lane.asked_until.is_some()) {
+                state.lanes.push(Lane::asked(now, peer, Some(want)));
+            }
+        }        let invite = if allowed && room_open {
             Self::host_invites(
                 self.rotation.as_deref(),
                 &self.current,
@@ -834,8 +796,9 @@ impl SecureRendezvous {
             // before its own visit has completed. Like the member way, that visit keeps its nomination until it ends
             // or its route attaches; nothing new is published meanwhile. A pause or close still withdraws at once.
             let hold = invitable && !open && lane.tunnel.control_deadline(host, now).is_some();
-            let invite = invite.filter(|_| open);
-            let keep = invitable && full && !hold;
+            let invite = invite.filter(|_| open && lane.discovery.resume.is_none());
+            // Ruling 1407: only a lane for a seat's own pick is kept, for that seat.
+            let keep = invitable && lane.discovery.resume.is_some();
             let peer = lane.discovery.ticket.as_ref().map(|ticket| ticket.peer());
             lane.tunnel.service(
                 host,
@@ -863,20 +826,6 @@ impl SecureRendezvous {
             // A registration this lane started now holds its volunteer for the lanes after it in this pass.
             holders[index] = lane.discovery.volunteer();
         }
-        // Ruling b': the lanes a seated member may resume through. A lane that carries someone (its volunteer
-        // takes one route) is not one; a registration counts once its volunteer has acknowledged it.
-        let lanes = super::super::member_control::ResumeLanes::new(state.lanes.iter_mut().filter_map(|lane| {
-            if lane.tunnel.carried_member(host, now).is_some() {
-                return None;
-            }
-            let discovery = &lane.discovery;
-            let ticket = discovery.ticket.as_ref().filter(|ticket| ticket.live(now))?;
-            (discovery.kept || discovery.nomination.is_some()).then(|| super::super::member_control::ResumeLane {
-                volunteer: ticket.peer(),
-                id: ticket.resume_id(),
-            })
-        }));
-        host.set_resume_lanes(lanes);
         Ok(())
     }
 
@@ -893,6 +842,14 @@ impl SecureRendezvous {
         };
         if self.authority_retired {
             return Ok(false);
+        }
+        if super::knock::is_knock(wire) {
+            for lane in &mut state.lanes {
+                if lane.discovery.knocked(&mut self.dht, now, source, entropy)? {
+                    break;
+                }
+            }
+            return Ok(true);
         }
         for lane in &mut state.lanes {
             if lane

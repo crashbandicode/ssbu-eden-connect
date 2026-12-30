@@ -13,7 +13,7 @@ use super::super::{
         Kind, READINESS_MS, Readiness, Registration, RegistrationEvent, Ticket, WIRE_MAX,
     },
 };
-use super::{CANDIDATES, volunteer_join::MappingRefresh};
+use super::volunteer_join::MappingRefresh;
 use crate::{Rendezvous, RendezvousEvent};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,74 +103,40 @@ impl Invitation {
     }
 }
 
-struct Sample {
-    targets: [Target; CANDIDATES],
-    seen: [Option<SocketAddrV4>; CANDIDATES],
-    started: u64,
-}
-
-impl Sample {
-    fn stop(&self, dht: &mut Rendezvous) {
-        for target in self.targets {
-            target.stop(dht);
-        }
-    }
-
-    fn record(&mut self, event: &RendezvousEvent, allow: impl Fn(SocketAddrV4) -> bool) {
-        if !self.targets.iter().any(|target| target.matches(event)) {
-            return;
-        }
-        for peer in event.values.iter().copied().filter(|&peer| allow(peer)) {
-            if self
-                .seen
-                .iter()
-                .flatten()
-                .any(|previous| previous.ip() == peer.ip())
-            {
-                continue;
-            }
-            let Some(slot) = self.seen.iter_mut().find(|slot| slot.is_none()) else {
-                break;
-            };
-            *slot = Some(peer);
-        }
-    }
-}
-
 pub(super) struct CreatorDiscovery {
-    sample: Option<Sample>,
     registration: Option<(u64, Registration)>,
     pub ticket: Option<Ticket>,
     pub nomination: Option<(Readiness, u64)>,
     invitation: Option<Invitation>,
-    generation: u64,
     refresh: MappingRefresh,
     requested: Option<Request<WIRE_MAX>>,
-    last_sample: Option<u64>,
     /// Ruling b': the room is full; this lane's registration is kept for its seated members' resumes only.
     keep: bool,
     /// The volunteer acknowledged the keep (the lane is in the members' list).
     pub kept: bool,
-    /// Ruling 1385: the volunteer a newcomer picked, which announced itself for this room; this lane registers with it
-    /// instead of sampling the directory.
+    /// Ruling 1385: the volunteer a newcomer picked, which announced itself for this room; this lane registers with it.
     pub asked: Option<SocketAddrV4>,
+    /// Ruling 1407: the want id of the seat whose own pick this lane serves (kept for that seat's resume only).
+    pub resume: Option<[u8; 20]>,
+    /// A knock already restarted the registration in flight. Knocks carry no proof of their sender, so one
+    /// registration answers one; the rest are dropped.
+    knock_answered: bool,
 }
 
 impl CreatorDiscovery {
     pub(super) fn new(now: u64) -> Self {
         Self {
-            sample: None,
             registration: None,
             ticket: None,
             nomination: None,
             invitation: None,
-            generation: 0,
             refresh: MappingRefresh::new(now),
             requested: None,
-            last_sample: None,
             keep: false,
             kept: false,
             asked: None,
+            resume: None,
+            knock_answered: false,
         }
     }
 
@@ -178,12 +144,6 @@ impl CreatorDiscovery {
     pub(super) fn volunteer(&self) -> Option<SocketAddrV4> {
         self.ticket.as_ref().map(|ticket| ticket.peer())
             .or_else(|| self.registration.as_ref().map(|(_, registration)| registration.peer()))
-    }
-
-    pub(super) fn record(&mut self, event: &RendezvousEvent, allow: impl Fn(SocketAddrV4) -> bool) {
-        if let Some(sample) = &mut self.sample {
-            sample.record(event, allow);
-        }
     }
 
     pub(super) fn service(
@@ -201,20 +161,8 @@ impl CreatorDiscovery {
             self.requested = None;
             self.kept = false;
         }
-        // A kept registration cannot publish again (its readiness is closed): an open room registers anew.
-        if invitation.is_some() && self.keep && !has_route {
-            self.ticket = None;
-            self.requested = None;
-            self.kept = false;
-        }
-        let to_keep = keep && invitation.is_none() && !has_route;
-        if to_keep && !self.keep {
-            if let Some(ticket) = self.ticket.as_mut() {
-                self.nomination = None;
-                self.invitation = None;
-                self.requested = send_keep(dht, ticket, now);
-            }
-        }
+        // Ruling 1407: a lane for a seat's own pick is kept for that seat only, from its registration on.
+        let to_keep = keep && self.resume.is_some() && invitation.is_none() && !has_route;
         self.keep = to_keep;
         // `hold`: the invitation closed while a visit through this ticket is completing. Neither withdraw nor
         // publish; only an outstanding request keeps its retries.
@@ -229,11 +177,7 @@ impl CreatorDiscovery {
             .filter(|old| !invitation.is_some_and(|new| old.same_scope(new)))
         {
             self.withdraw(dht, old, now, has_route);
-            // A lane going over to a full room's keep goes on with its search and registration.
             if !self.keep {
-                if let Some(sample) = self.sample.take() {
-                    sample.stop(dht);
-                }
                 self.registration = None;
             }
         }
@@ -244,8 +188,8 @@ impl CreatorDiscovery {
         }
         if let Some(ticket) = self.ticket.as_mut() {
             if self.refresh.take(now, true, opportunity) {
-                if self.keep {
-                    self.requested = send_keep(dht, ticket, now);
+                if let Some(want) = self.resume.filter(|_| self.keep) {
+                    self.requested = send_keep(dht, ticket, want, now);
                 } else if let Some(invite) = invitation {
                     self.publish(dht, invite, now);
                 } else if let Some(old) = self.invitation {
@@ -277,63 +221,37 @@ impl CreatorDiscovery {
             if let Some((registration, len)) = Registration::start(now, peer, entropy, &mut output)? {
                 if dht.send_raw(peer, &output[..len]).is_ok() {
                     self.registration = Some((now.saturating_add(CONFIRM_MS), registration));
+                    self.knock_answered = false;
                 }
             }
             return Ok(());
-        }
-        if let Some(sample) = &self.sample {
-            for target in sample.targets {
-                let _ = target.start(dht, false);
-            }
-            let elapsed = now.saturating_sub(sample.started);
-            if !sample.targets.iter().all(|target| target.complete(dht))
-                && u128::from(elapsed) < crate::room::PUBLICATION_REFRESH.as_millis()
-                && sample.seen.iter().any(Option::is_none)
-            {
-                return Ok(());
-            }
-            let sample = self.sample.take().expect("live sample");
-            sample.stop(dht);
-            // Rig co14: never the volunteer another lane holds or is registering with, whenever it was sampled.
-            let free = || sample.seen.into_iter().flatten().filter(|peer| !others.contains(peer));
-            let count = free().count();
-            if count == 0 {
-                return Ok(());
-            }
-            let index = match choose(entropy, count) {
-                Ok(index) => index,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            let peer = free().nth(index).expect("bounded choice");
-            let mut output = [0; WIRE_MAX];
-            if let Some((registration, len)) = Registration::start(now, peer, entropy, &mut output)?
-            {
-                if dht.send_raw(peer, &output[..len]).is_ok() {
-                    self.registration = Some((now.saturating_add(CONFIRM_MS), registration));
-                }
-            }
-            return Ok(());
-        }
-        if self.last_sample.is_none_or(|last| {
-            opportunity
-                && now.checked_sub(last).is_some_and(|age| {
-                    u128::from(age) >= crate::room::PUBLICATION_REFRESH.as_millis()
-                })
-        }) {
-            let Some(generation) = self.generation.checked_add(1) else {
-                return Ok(());
-            };
-            self.generation = generation;
-            let targets = std::array::from_fn(|i| Target::new(directory(i as u8), generation));
-            self.sample = Some(Sample {
-                targets,
-                seen: [None; CANDIDATES],
-                started: now,
-            });
-            self.last_sample = Some(now);
         }
         Ok(())
+    }
+
+    /// Ruling 1405: the volunteer this lane is registering with knocked, so its router now lets the creator in:
+    /// send the registration again, at once (the first one was dropped), once per registration.
+    pub(super) fn knocked(
+        &mut self,
+        dht: &mut Rendezvous,
+        now: u64,
+        source: SocketAddrV4,
+        entropy: &mut impl Entropy,
+    ) -> io::Result<bool> {
+        if self.ticket.is_some() || self.registration.as_ref().is_none_or(|(_, r)| r.peer() != source) {
+            return Ok(false);
+        }
+        if self.knock_answered {
+            return Ok(true);
+        }
+        let mut output = [0; WIRE_MAX];
+        if let Some((registration, len)) = Registration::start(now, source, entropy, &mut output)? {
+            if dht.send_raw(source, &output[..len]).is_ok() {
+                self.knock_answered = true;
+                self.registration = Some((now.saturating_add(CONFIRM_MS), registration));
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn registration_reply(
@@ -361,9 +279,9 @@ impl CreatorDiscovery {
                 self.refresh = MappingRefresh::new(now);
                 if let Some(invite) = self.invitation.filter(|_| !self.keep) {
                     self.publish(dht, invite, now);
-                } else if self.keep {
+                } else if let Some(want) = self.resume.filter(|_| self.keep) {
                     let ticket = self.ticket.as_mut().expect("just registered");
-                    self.requested = send_keep(dht, ticket, now);
+                    self.requested = send_keep(dht, ticket, want, now);
                 }
             }
         }
@@ -424,9 +342,6 @@ impl CreatorDiscovery {
         if let Some(invite) = self.invitation {
             self.withdraw(dht, invite, now, false);
         }
-        if let Some(sample) = self.sample.take() {
-            sample.stop(dht);
-        }
         self.ticket = None;
         self.nomination = None;
         self.registration = None;
@@ -437,14 +352,23 @@ impl CreatorDiscovery {
     }
 }
 
-/// Ruling b': keep the ticket for resumes only, one readiness period ahead; the volunteer stops publishing it.
-fn send_keep(dht: &mut Rendezvous, ticket: &mut Ticket, now: u64) -> Option<Request<WIRE_MAX>> {
-    let mut wire = Zeroizing::new([0; WIRE_MAX]);
-    let len = ticket.seal(now, Kind::Keep, &READINESS_MS.to_be_bytes(), &mut wire[..])?;
-    dht.send_raw(ticket.peer(), &wire[..len]).ok()?;
+/// Ruling 1407: keep the ticket for one seat's resume only, one readiness period ahead, under that seat's want id
+/// (the existing Keep nomination; nothing is published).
+fn send_keep(dht: &mut Rendezvous, ticket: &mut Ticket, want: [u8; 20], now: u64) -> Option<Request<WIRE_MAX>> {
+    let serial = ticket.serial();
+    let value = Nomination {
+        op: NominationOp::Keep,
+        serial,
+        term: serial,
+        epoch: 0,
+        remaining_ms: READINESS_MS as u32,
+        discovery: want,
+    };
+    let request = send_ready(dht, ticket, value, now)?;
     let _ = ticket.keep_for_resume(now, READINESS_MS);
+    ticket.set_resume_id(want);
     ticket.revoke_readiness();
-    Request::new(now, ticket.sent_sequence(), &wire[..len])
+    Some(request)
 }
 
 fn send_ready(
@@ -458,4 +382,63 @@ fn send_ready(
     let len = ticket.seal(now, Kind::Ready, &body, &mut wire[..])?;
     dht.send_raw(ticket.peer(), &wire[..len]).ok()?;
     Request::new(now, ticket.sent_sequence(), &wire[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::Ipv4Addr,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+
+    #[derive(Clone, Debug, Default)]
+    struct Sink(Arc<Mutex<Vec<SocketAddrV4>>>);
+    impl crate::DatagramSocket for Sink {
+        fn local_addr(&self) -> io::Result<SocketAddrV4> {
+            Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1))
+        }
+
+        fn send_to(&mut self, _: &[u8], endpoint: SocketAddrV4) -> io::Result<()> {
+            self.0.lock().unwrap().push(endpoint);
+            Ok(())
+        }
+
+        fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+            Ok(None)
+        }
+    }
+
+    /// A knock is 64 bytes that anyone can send with the volunteer's address as its source. The genuine volunteer
+    /// knocks an address once; every knock after the first must cost the creator nothing and leave the registration
+    /// in flight, and its window, alone.
+    #[test]
+    fn repeated_knocks_restart_one_registration_once() {
+        let sink = Sink::default();
+        let mut dht = Rendezvous::new(sink.clone(), &[]).unwrap();
+        let mut next = 7u8;
+        let mut random = move |out: &mut [u8]| {
+            out.fill(next);
+            next = next % 251 + 1;
+            Ok(())
+        };
+        // Loopback: the sink's own address is loopback, and the socket then sends nowhere else.
+        let volunteer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4_000);
+        let mut lane = CreatorDiscovery::new(0);
+        let mut first = [0; WIRE_MAX];
+        let (registration, _) = Registration::start(0, volunteer, &mut random, &mut first).unwrap().unwrap();
+        lane.registration = Some((CONFIRM_MS, registration));
+        let sent = |sink: &Sink| sink.0.lock().unwrap().iter().filter(|to| **to == volunteer).count();
+        let before = sent(&sink);
+        for now in 1..=5 {
+            assert!(lane.knocked(&mut dht, now, volunteer, &mut random).unwrap(), "a knock is never anything else");
+        }
+        assert_eq!(sent(&sink) - before, 1, "one registration sent again, whatever the number of knocks");
+        assert_eq!(
+            lane.registration.as_ref().map(|(until, _)| *until),
+            Some(1 + CONFIRM_MS),
+            "later knocks do not move the registration's window",
+        );
+    }
 }

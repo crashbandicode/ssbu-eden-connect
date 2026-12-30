@@ -829,8 +829,8 @@ mod tests {
 
     /// §12/§4a, lanes in parallel (the creator's first valid proof wins): on the stall's first
     /// pass the seat asks the other member's lane AND the volunteer lane on the JOIN's own
-    /// rendezvous (kept after the handoff): it ticks, and its Selector goes to the creator's lane
-    /// from the room socket's own tuple. While that flight is out, the volunteer's resume
+    /// rendezvous (kept after the handoff): it ticks, and (Ruling 1407) the core picks the volunteer
+    /// itself, never the creator's listed lane. While that resume is under way, the volunteer's resume
     /// datagrams go to the rendezvous, never to ENet. Ruling 1407: once the path is back the
     /// volunteer resume stays (the core's spare); on every pass that is not due the seat keeps
     /// asking the core (`spare_pass`, the rendezvous ticks), and the volunteer's datagrams still
@@ -845,23 +845,23 @@ mod tests {
         let room = std::mem::replace(&mut join.guest, carried_join().guest);
         let mut guest = tunnel(&mut join).with_session(session).with_worker(Some(Box::new(Kept { room, seen: seen.clone() })));
         let volunteer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        volunteer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         let std::net::SocketAddr::V4(at_volunteer) = volunteer.local_addr().unwrap() else { panic!("an IPv4 socket") };
         let context = seat_context(&join, ResumeLanes::new([ResumeLane { volunteer: at_volunteer, id: [7; 20] }]));
         let member = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 21), 4_021);
         let members = [join.member_addr, member];
         let now = join.joined_at + 10_000;
         assert!(guest.detect(Some(now), now + 500));
-        // One pass: the other member's lane (never the carrier it rides) and the volunteer lane.
+        // One pass: the other member's lane (never the carrier it rides) and the volunteer resume.
         let asked = resume_turn(&mut guest, now + 500, &members, context);
         assert_eq!(asked.iter().map(|(to, _)| *to).collect::<Vec<_>>(), [member], "the member's ask; the rendezvous sends its own");
         assert!(guest.volunteering() && guest.resuming() == Some(member), "both lanes on the same pass");
         assert_eq!(seen.borrow().0, 1, "the join's rendezvous ticked first");
+        // Ruling 1407: the creator's lane list is no longer read (the seat picks its volunteer from
+        // the directory itself), so nothing goes to the listed lane.
         let mut selector = [0; 2_048];
-        let (n, from) = volunteer.recv_from(&mut selector).expect("the Selector reached the creator's lane");
-        assert_eq!(from, std::net::SocketAddr::V4(join.guest_addr), "from the room socket's own tuple");
-        assert!(selector[..n].starts_with(b"EDRA"), "the volunteer lane's EDRA Selector");
-        // The volunteer's answer goes to the rendezvous while the resume is due.
+        volunteer.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        assert!(volunteer.recv_from(&mut selector).is_err(), "no Selector to the creator's listed lane");
+        // A volunteer's answer goes to the rendezvous while the resume is under way.
         let mut cookie = vec![0u8; 64];
         cookie[..8].copy_from_slice(b"EDRA\x01\x02\x00\x00");
         let mut enet = [0; 1_400];

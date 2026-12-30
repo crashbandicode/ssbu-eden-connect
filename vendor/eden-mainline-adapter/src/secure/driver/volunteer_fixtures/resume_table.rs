@@ -256,33 +256,20 @@ fn open_room() -> (Room, u64) {
         let len = room.host.admission_nominate(carrier.seat, &mut carrier.at_creator, (UTC, now), &mut frame).expect("nominated");
         assert!(carrier.forwarder.admission_control(&mut carrier.own, now, &frame[..len], |_, _| false));
     }
-    // The creator registers a lane with a volunteer before the player comes.
-    let ready = (now..now + 15_000)
-        .step_by(STEP as usize)
-        .find(|&now| {
-            room.tick(now);
-            let wire = room.fabric.lock().unwrap();
-            wire.record_exists(readiness, VOLUNTEER) || wire.record_exists(readiness, VOLUNTEER2)
-        })
-        .expect("the creator registers with a volunteer");
-    (room, ready + STEP)
+    // Ruling 1407: the creator keeps no volunteer; the player picks its own.
+    (room, now + STEP)
+
 }
 
-/// J joins over `start`, filling the room (4 of 4). Its lane list names a volunteer lane it does not ride.
+/// J joins over `start`, filling the room (4 of 4).
 fn join(room: &mut Room, start: Lane, at: u64) -> (Seat, u64) {
     let mut seat_rng = rng(81);
     let carrier = SEATED_MEMBER;
-    let first = {
-        let wire = room.fabric.lock().unwrap();
-        let readiness = wire.readiness.expect("the creator's readiness id");
-        if wire.record_exists(readiness, VOLUNTEER) { VOLUNTEER } else { VOLUNTEER2 }
-    };
-    let other = if first == VOLUNTEER { VOLUNTEER2 } else { VOLUNTEER };
+    let first = VOLUNTEER;
     {
         let mut wire = room.fabric.lock().unwrap();
         wire.direct = start == Lane::Direct;
-        // A volunteer start goes through the volunteer the creator registered with (its readiness); no
-        // volunteer for the others.
+        // A volunteer start goes through the volunteer the player reaches (V1); no volunteer for the others.
         for volunteer in [VOLUNTEER, VOLUNTEER2] {
             if start != Lane::Volunteer || volunteer != first {
                 wire.pair_blocked.insert((GUEST, volunteer));
@@ -301,7 +288,7 @@ fn join(room: &mut Room, start: Lane, at: u64) -> (Seat, u64) {
         guest.admission_hints = vec![(actor(carrier), EpochWindow::at(UTC).current)];
     }
     let mut joined = None;
-    for now in (at..at + JOIN_WINDOW_MS).step_by(STEP as usize) {
+    for now in (at..at + JOIN_WINDOW_MS + VOLUNTEER_STAGE_MS).step_by(STEP as usize) {
         room.tick(now);
         turn(&mut guest, now, &mut seat_rng);
         if start == Lane::Member {
@@ -368,19 +355,7 @@ fn join(room: &mut Room, start: Lane, at: u64) -> (Seat, u64) {
         wire.pair_blocked.remove(&(GUEST, VOLUNTEER));
         wire.guest_blocked.clear();
     }
-    // The lane list reaches the player (resealed roster frames), naming a volunteer it does not ride.
-    let mut frame = [0; 512];
-    let ready = (joined_at + STEP..joined_at + 15_000)
-        .step_by(STEP as usize)
-        .find(|&now| {
-            room.tick(now);
-            turn(&mut seat.worker, now, &mut seat.rng);
-            if let Some(len) = seat.at_creator.reseal_lanes(&mut frame) {
-                let _ = seat.control.open_roster(&frame[..len]);
-            }
-            seat.control.resume_lanes().iter().any(|lane| start != Lane::Volunteer || lane.volunteer == actor(other))
-        })
-        .expect("the player's lane list names the volunteer it does not ride");
+    let ready = joined_at;
     (seat, ready + STEP)
 }
 
@@ -518,6 +493,8 @@ fn resume_step(room: &mut Room, seat: &mut Seat, end: Lane, member: &mut Option<
             false
         }
         Lane::Volunteer => {
+            // Ruling 1407: the creator looks for the seat's own pick while it holds the seat.
+            let _ = room.host.seat_held(seat.seat, now);
             let (room_id, term) = (seat.control.grant().room, seat.control.grant().coordinator_generation);
             let generation = room.host.roster_generation().unwrap();
             let step = seat

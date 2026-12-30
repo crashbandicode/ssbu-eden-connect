@@ -23,6 +23,7 @@ use crate::{
 
 mod admission_guest;
 mod admission_paths;
+mod knock;
 mod lan_words;
 mod resume_step;
 pub use resume_step::ResumeStep;
@@ -31,6 +32,8 @@ mod volunteer_discovery;
 #[cfg(test)]
 mod volunteer_fixtures;
 mod volunteer_guest;
+#[cfg(test)]
+pub(in crate::secure) use volunteer_guest::selector_body;
 mod volunteer_resume;
 mod volunteer_join;
 mod volunteer_worker;
@@ -46,6 +49,9 @@ const READY_TTL_MS: u64 = 4_000;
 const HINT_TTL_MS: u64 = 8_000;
 const AUTH_RECOVERY_MS: u64 = 2_000;
 pub(super) const JOIN_WINDOW_MS: u64 = 12_000;
+/// Ruling 1407 (operator, 12-30: "30s is fine"): the volunteer search, counted from the start of the volunteer stage.
+/// Direct and members keep JOIN_WINDOW_MS from the start of the join.
+pub(super) const VOLUNTEER_STAGE_MS: u64 = 30_000;
 const READY_MS: u64 = 600;
 pub(super) const DISPLAY_MS: u64 = 300_000;
 const PREVIEW_MS: u64 = 8_000;
@@ -263,6 +269,8 @@ pub struct Progress {
     pub symmetric_peer_seen: bool,
     pub handoff_ready: bool,
     pub final_send_pending: bool,
+    /// Ruling 1407: the volunteer search runs ("Looking for a volunteer").
+    pub volunteer_search: bool,
 }
 
 /// Detached derivation work for a host that already has gameplay to service.
@@ -444,6 +452,9 @@ pub struct SecureRendezvous {
     admission_creator: Option<Box<super::admission_creator::CreatorAdmission>>,
     admission_tried: bool,
     admission_publications: [Option<([u8; 20], u64)>; 2],
+    /// Ruling 1405: a live member's lookup of the newcomers' announce (key, generation), and what it knocked.
+    member_knock: knock::Lookups,
+    knocks: knock::Knocks,
     outside_guest: Option<Box<volunteer::OutsideJoin>>,
     outside_creator: Option<Box<volunteer::OutsideCreator>>,
     /// DESIGN-paths §4a: a held seat's resume through a volunteer (the seat's side).
@@ -860,6 +871,8 @@ impl SecureRendezvous {
             admission_creator: None,
             admission_tried: false,
             admission_publications: [None; 2],
+            member_knock: knock::Lookups::default(),
+            knocks: knock::Knocks::default(),
             outside_guest: None,
             outside_creator: None,
             seat_resume: None,
@@ -981,6 +994,7 @@ impl SecureRendezvous {
             cache_bootstrap_active: self.dht.0.cache_bootstrap_active(),
             handoff_ready: self.handoff.is_some(),
             final_send_pending: self.host.as_ref().is_some_and(Host::final_send_pending),
+            volunteer_search: self.handoff.is_none() && self.outside_guest.as_ref().is_some_and(|outside| outside.searching()),
             ..self.progress
         }
     }
@@ -1859,6 +1873,7 @@ impl SecureRendezvous {
             } else {
                 self.dht.0.stop_target(target.into(), self.generation);
             }
+            self.announce_for_member_knock(target, self.generation, enabled);
         }
         self.member_admission = enabled;
         if let Some(host) = &mut self.host {
@@ -1984,6 +1999,11 @@ impl SecureRendezvous {
         let now = self.monotonic.max(self.clock.observe(now_ms));
         self.monotonic = now;
         if self.volunteer_only && self.volunteering.is_none() { return Ok(()); }
+        // Ruling 1407: a volunteer keeps looking where players announce for it, on every pass.
+        let own = self.observed.filter(|_| !self.symmetric);
+        if let Some(worker) = self.volunteering.as_mut() {
+            worker.knock_tick(&mut self.dht, now, own);
+        }
         let epoch = EpochWindow::at(utc_seconds);
         if !self.admission_dispatch_allowed(now) {
             self.outside_service(now, epoch, false, entropy)?;
@@ -2028,6 +2048,7 @@ impl SecureRendezvous {
         let dispatch = self.admission_dispatch_allowed(now);
         self.outside_service(now, epoch, dispatch, entropy)?;
         if !dispatch { return Ok(()); }
+        self.member_knock_lookups();
         self.dht.tick();
         let now = self.sample();
         if self.advertised {
@@ -2060,14 +2081,19 @@ impl SecureRendezvous {
             }
             let had_peer = self.progress.peer_record_seen;
             match event.kind {
-                OBSERVED if self.advertised => self.observe(&event, now)?,
+                // Ruling 1407: a volunteer learns its own mapping too; whoever asks it announces under that key.
+                OBSERVED if self.advertised || self.volunteering.is_some() => self.observe(&event, now)?,
                 PEERS => {
                     self.outside_targets(&event);
+                    self.member_knock_answer(&event);
+                    self.volunteer_knock_answer(&event);
                     if self.advertised { self.offer_values(event, now); }
                 }
                 RAW => {
                     if let Some(source) = event.address {
-                        if !self.outside_incoming(now, epoch, source, &event.bytes, entropy)? {
+                        if knock::is_knock(&event.bytes) && self.visit_knocked(source, now) {
+                            // Ruling 1405: a held member knocked; its Hello went out again.
+                        } else if !self.outside_incoming(now, epoch, source, &event.bytes, entropy)? {
                             self.incoming(source, &event.bytes, epoch, now, entropy)?;
                         }
                     }
@@ -2094,12 +2120,17 @@ impl SecureRendezvous {
         Ok(())
     }
 
+    /// Ruling 1407: a guest's join ends JOIN_WINDOW_MS after its start, unless the volunteer stage runs.
+    pub(super) fn join_deadline(&self) -> u64 {
+        self.outside_guest.as_ref().map_or(self.started.saturating_add(JOIN_WINDOW_MS), |outside| outside.deadline(self.started))
+    }
+
     fn update_admission(&mut self, now: u64) {
         let phase = self.availability(now);
         let full = phase == Availability::Full && self.host.as_ref().is_some_and(Host::persistent);
         self.dht.0.set_publication_enabled(!full);
         if (!full && phase != Availability::Open)
-            || (self.host.is_none() && now.saturating_sub(self.started) >= JOIN_WINDOW_MS)
+            || (self.host.is_none() && now >= self.join_deadline())
         {
             self.retire();
         } else {
@@ -2138,6 +2169,7 @@ impl SecureRendezvous {
         if self.host.is_none() && self.member_admission {
             // Optional discovery can share spare target slots only.
             self.dht.lookup(self.current.member_admission_id(), g);
+            self.announce_for_member_knock(self.current.member_admission_id(), g, true);
         }
         Ok(())
     }
@@ -2601,6 +2633,7 @@ impl SecureRendezvous {
         self.dht.0.prioritize_lookups([self.routes.peer], self.generation);
         if self.member_admission {
             self.dht.lookup(keys.member_admission_id(), generation);
+            self.announce_for_member_knock(keys.member_admission_id(), generation, true);
         }
         self.guest_edge = Some(RegisteredEpoch { keys, routes, generation });
         self.tried_adjacent = true;

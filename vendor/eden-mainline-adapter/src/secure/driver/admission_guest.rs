@@ -33,6 +33,8 @@ pub(super) struct Visit {
     cookie: Option<(u64, [u8; 8], [u8; EDRA_TAIL_BYTES])>,
     guest: Guest,
     selected: bool,
+    /// Ruling 1405: held members whose knock was answered with a Hello.
+    knocked: Vec<SocketAddrV4>,
 }
 
 impl Visit {
@@ -68,6 +70,7 @@ impl Visit {
             cookie: None,
             guest,
             selected: false,
+            knocked: Vec::new(),
         })
     }
 
@@ -146,6 +149,25 @@ impl Visit {
 
     pub(super) fn expired(&self, now: u64) -> bool {
         self.guest.expired(now)
+    }
+
+    /// Ruling 1405: a held member knocked (its router now lets this newcomer in): send it the Hello once more, even
+    /// when the schedule's sends are spent. Once per member and visit; nothing else changes.
+    pub(super) fn knocked(&mut self, dht: &mut Rendezvous, now: u64, source: SocketAddrV4) -> bool {
+        if self.cookie.is_some()
+            || self.knocked.contains(&source)
+            || !self.peers.iter().any(|&(held, _)| held == source)
+        {
+            return false;
+        }
+        let Some(hello) = self.guest.pending_hello(now) else { return false };
+        let header = Header { kind: Kind::Hello, route: self.route, sequence: 0, nomination: 0, cookie: [0; 8] };
+        let mut wire = [0; PACKET_LEN + 64];
+        if let Some(len) = encode_datagram(header, hello, &[0; EDRA_TAIL_BYTES], &mut wire) {
+            let _ = dht.send_raw(source, &wire[..len]);
+        }
+        self.knocked.push(source); // bounded: the members this visit holds
+        true
     }
 
     pub(super) fn send(&mut self, dht: &mut Rendezvous, now: u64, direct_selected: bool) {

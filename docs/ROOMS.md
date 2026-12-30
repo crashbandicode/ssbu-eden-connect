@@ -30,7 +30,7 @@ Watch: the timer ends and a new code appears.
 
 ## If you cannot reach the creator
 
-Another player in the room, or a volunteer, passes your request on and carries your connection. You do nothing extra: type the code as usual. The creator still decides who gets in. This works if their router lets you reach them.
+Another player in the room, or a volunteer, passes your request on and carries your connection. You do nothing extra: type the code as usual. The creator still decides who gets in. Looking for a volunteer can take up to 30 seconds.
 
 | Good to know | Detail |
 | --- | --- |

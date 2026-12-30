@@ -155,6 +155,8 @@ uint32_t eden_room_v3_stop(eden_room_v3_handle**);
 
 #define EDEN_ROOM_M1 UINT32_C(1)
 #define EDEN_ROOM_M1_GUEST_FULL (UINT32_C(1) << 7)
+/* Ruling 1407: the volunteer search runs ("Looking for a volunteer..."). */
+#define EDEN_ROOM_V3_VOLUNTEER_SEARCH (UINT32_C(1) << 8)
 #define EDEN_ROOM_M1_NOT_MINE UINT32_C(0)
 #define EDEN_ROOM_M1_QUEUED UINT32_C(1)
 #define EDEN_ROOM_M1_CONSUMED UINT32_C(2)

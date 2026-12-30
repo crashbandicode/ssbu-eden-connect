@@ -8,7 +8,7 @@ Watch: a Switch, two computers and a phone join one room by code, then fight.
 
 **[Download Smash Switch Connect 0.3.2](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.2)**
 
-New in 0.3.2: join a room through another player or a volunteer when a direct join is blocked, a simpler menu, and a list to pick your online service. Joining through another player works if their router lets you reach them.
+New in 0.3.2: join a room through another player or a volunteer when a direct join is blocked, a simpler menu, and a list to pick your online service.
 
 ## What you need
 

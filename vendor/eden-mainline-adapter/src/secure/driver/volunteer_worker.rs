@@ -35,13 +35,14 @@ pub(super) struct Volunteering {
     carrier: VolunteerCarrier,
     tickets: VolunteerTickets,
     directory: Target,
-    readiness: [Option<Target>; CANDIDATES],
     replies: [Option<(u64, RenewalReplies)>; CANDIDATES],
     eligible: bool,
     generation: u64,
     /// Ruling 1385: the one room a newcomer asked this volunteer for: its announcement under the room's wanted id,
     /// the readiness id, and when the existing readiness period ends.
     wanted: Option<(Target, [u8; 20], u64)>,
+    /// Ruling 1405: where those who want this volunteer announce themselves; it knocks them.
+    knock: super::knock::Lookups,
 }
 
 impl Volunteering {
@@ -51,12 +52,27 @@ impl Volunteering {
             carrier: VolunteerCarrier::new(now, entropy)?,
             tickets: VolunteerTickets::new(now, entropy)?,
             directory: Target::new(directory(ordinal), generation),
-            readiness: [None; CANDIDATES],
             replies: std::array::from_fn(|_| None),
             eligible: false,
             generation,
             wanted: None,
+            knock: super::knock::Lookups::default(),
         })
+    }
+
+    /// Ruling 1407, on every worker pass: while it can take work, whoever asks this volunteer announces itself under
+    /// the key of the volunteer's own endpoint (as the directory lists it); the lookup there restarts once finished
+    /// and what it finds is knocked. `own` is the mapping the worker observed (it does not lapse between replies).
+    pub(super) fn knock_tick(&mut self, dht: &mut Rendezvous, now: u64, own: Option<SocketAddrV4>) {
+        let capacity = self.eligible && self.carrier.live_route(now).is_none();
+        let bound = dht.local_addr();
+        let own = own.or_else(|| Some(bound).filter(|b| crate::room::public(*b) || b.ip().is_loopback()));
+        let wanted = own.filter(|_| capacity).map(|own| (super::knock::volunteer_key(own), self.generation));
+        self.knock.sync(dht, wanted);
+    }
+
+    pub(super) fn knock_lookups(&self) -> &super::knock::Lookups {
+        &self.knock
     }
 
     pub(super) fn counts(&self) -> Counts {
@@ -65,12 +81,10 @@ impl Volunteering {
 
     pub(super) fn stop(&mut self, dht: &mut Rendezvous) {
         self.directory.stop(dht);
-        for target in self.readiness.iter_mut().filter_map(Option::take) {
-            target.stop(dht);
-        }
         if let Some((target, _, _)) = self.wanted.take() {
             target.stop(dht);
         }
+        self.knock.sync(dht, None);
         self.carrier.revoke();
         self.tickets.clear();
         self.replies.fill_with(|| None);
@@ -112,24 +126,11 @@ impl Volunteering {
         } else {
             self.directory.stop(dht);
         }
-        let mut next = [None; CANDIDATES];
-        if capacity {
-            for (slot, ready) in next.iter_mut().zip(self.tickets.readiness(now)) {
-                *slot = Some(Target::new(ready.id, self.generation));
-            }
-        }
-        for target in self.readiness.into_iter().flatten() {
-            if !next.contains(&Some(target)) {
-                target.stop(dht);
-            }
-        }
-        self.readiness = next;
-        for target in next.into_iter().flatten() {
-            target.start(dht, true);
-        }
         // Ruling 1385: the announcement ends with the room's ticket, the readiness period, or this volunteer's capacity.
         if let Some((target, id, until)) = self.wanted {
-            if !capacity || now >= until || self.tickets.ticket_for_readiness(id, now).is_some() {
+            if !capacity || now >= until || self.tickets.ticket_for_readiness(id, now).is_some()
+                || self.tickets.ticket_for_resume(id, now).is_some()
+            {
                 target.stop(dht);
                 self.wanted = None;
             } else {
@@ -155,11 +156,20 @@ impl Volunteering {
         ) || selector;
         // Ruling 1385: a newcomer returned the cookie for a room this volunteer holds no ticket for. Announce this
         // volunteer (its own address only) for that room, one room at a time, while it can take a route.
-        if let Some(id) = self.carrier.take_asked() {
+        if let Some((id, creator)) = self.carrier.take_asked() {
             if self.wanted.is_none() && self.eligible && self.carrier.live_route(now).is_none() {
                 let target = Target::new(wanted_id(id), self.generation);
                 target.start(dht, true);
                 self.wanted = Some((target, id, now.saturating_add(READINESS_MS)));
+                // Ruling 1407: one Knock to the creator the Selector named (bound into its cookie), so the creator's
+                // registration passes this volunteer's router. Once per wanted period, on the hello credit.
+                let bound = dht.local_addr();
+                let usable = creator != bound
+                    && Some(creator) != dht.0.own_mapping()
+                    && (crate::room::public(creator) || bound.ip().is_loopback() && creator.ip().is_loopback());
+                if usable && self.carrier.take_knock_credit() {
+                    let _ = dht.send_raw(creator, &super::knock::wire());
+                }
             }
         }
         taken
@@ -288,8 +298,18 @@ impl Volunteering {
                 Kind::ReadyAck
             }
             NominationOp::Revoke => Kind::ReadyAck,
-            // A member carrier's resume-only nomination; a volunteer's lanes have their own Keep.
-            NominationOp::Keep => return,
+            // Ruling 1407: a seat's own pick. The creator keeps this ticket for that seat's resume only, under the
+            // seat's want id; nothing is published.
+            NominationOp::Keep if !available => Kind::Busy,
+            NominationOp::Keep => {
+                let Some(ticket) = self.tickets.ticket_mut(serial, now) else { return };
+                if !ticket.keep_for_resume(now, u64::from(value.remaining_ms)) {
+                    return;
+                }
+                ticket.set_resume_id(value.discovery);
+                ticket.revoke_readiness();
+                Kind::ReadyAck
+            }
         };
         let mut output = [0; WIRE_MAX];
         if let Some(len) = self.tickets.ticket_mut(serial, now).and_then(|ticket| {

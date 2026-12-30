@@ -1,16 +1,37 @@
 use super::{Action, Join, Path, Reply};
-use crate::secure::driver::JOIN_WINDOW_MS;
+use crate::secure::driver::{JOIN_WINDOW_MS, VOLUNTEER_STAGE_MS};
 
 #[test]
-fn silent_cold_join_opens_at_six_seconds_inside_the_same_deadline() {
+/// The search's own limit needs the room's record: a mistyped or dead code asks no volunteer, so its join ends at
+/// the join's window as before, not thirty seconds after the six-second point.
+fn a_join_that_never_saw_the_room_ends_at_the_join_window() {
     let mut join = Join::default();
+    assert_eq!(join.poll(0, 6_000, [], Reply::None), Action::Start);
+    assert_eq!(join.deadline(0), JOIN_WINDOW_MS, "no record of the room, no longer wait");
+    assert!(!join.searching());
+    assert_eq!(join.poll(0, JOIN_WINDOW_MS - 1, [], Reply::None), Action::None);
+    assert_eq!(join.poll(0, JOIN_WINDOW_MS, [], Reply::None), Action::Cancel);
+    // Seen late, inside the window: the search then has its own limit.
+    let mut join = Join::default();
+    assert_eq!(join.poll(0, 6_000, [], Reply::None), Action::Start);
+    join.room_seen();
+    assert!(join.searching());
+    assert_eq!(join.poll(0, JOIN_WINDOW_MS, [], Reply::None), Action::None);
+    assert_eq!(join.poll(0, 6_000 + VOLUNTEER_STAGE_MS, [], Reply::None), Action::Cancel);
+}
+
+#[test]
+/// Ruling 1407: the volunteer search then has its own limit, from the start of the stage.
+fn silent_cold_join_opens_at_six_seconds_and_the_search_has_its_own_limit() {
+    let mut join = Join::default();
+    join.room_seen();
     assert_eq!(join.poll(0, 0, [], Reply::None), Action::None);
     assert_eq!(join.poll(0, 5_999, [], Reply::None), Action::None);
     assert_eq!(join.poll(0, 6_000, [], Reply::None), Action::Start);
     assert_eq!(join.poll(0, 6_100, [], Reply::None), Action::None);
-    assert_eq!(join.poll(0, JOIN_WINDOW_MS, [], Reply::None), Action::Cancel);
-    assert_eq!(join.poll(0, JOIN_WINDOW_MS + 1, [], Reply::None), Action::None);
-    assert_eq!(join.poll(0, JOIN_WINDOW_MS + 1, [], Reply::OutsideConfirmed), Action::None);
+    assert_eq!(join.poll(0, 6_000 + VOLUNTEER_STAGE_MS - 1, [], Reply::None), Action::None);
+    assert_eq!(join.poll(0, 6_000 + VOLUNTEER_STAGE_MS, [], Reply::None), Action::Cancel);
+    assert_eq!(join.poll(0, 6_000 + VOLUNTEER_STAGE_MS + 1, [], Reply::OutsideConfirmed), Action::None);
 }
 
 #[test]

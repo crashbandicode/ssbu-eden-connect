@@ -355,6 +355,11 @@ impl Guest {
         self.sends += 1;
     }
 
+    /// Ruling 1405: the Hello already sent, while it still waits for a Challenge within its window.
+    pub(super) fn pending_hello(&self, now: u64) -> Option<&Packet> {
+        (self.sent_any && self.waiting_for_challenge() && now < self.until).then_some(&self.outbound)
+    }
+
     pub fn outbound(&mut self, now: u64) -> Option<&Packet> {
         if !self.send_due(now) {
             return None;

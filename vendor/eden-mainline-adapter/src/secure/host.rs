@@ -1134,12 +1134,6 @@ impl Host {
             .member_of(seat)
     }
 
-    /// DESIGN-paths §4a (Ruling b'): the creator's current volunteer lanes, for its members' roster frames.
-    pub(super) fn set_resume_lanes(&self, lanes: super::member_control::ResumeLanes) {
-        if let Some(members) = &self.active_members {
-            members.lock().unwrap_or_else(|error| error.into_inner()).set_resume_lanes(lanes);
-        }
-    }
 
     pub(super) fn certification_scope(&self) -> Option<(u64, [[u8; 16]; MAX_ROOM_MEMBERS])> {
         let live = match &self.active_members {

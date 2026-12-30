@@ -205,6 +205,8 @@ pub struct Room {
     preview_reserve: Duration,
     pending: HashMap<u32, Pending>,
     pub events: VecDeque<Event>,
+    /// Ruling 1405: knock announces (id, generation) whose first replica skips the early-credit wait.
+    beside: Vec<(Id, u64)>,
     pub deferred: u32,
     created: Instant,
     last_credit: Instant,
@@ -242,7 +244,7 @@ impl Room {
     fn from_rpc(rpc: EdenRpc, lan: bool) -> Self {
         let created = mainline::eden_now();
         Self {
-            rpc, targets: Vec::new(), main: None, pending: HashMap::new(), events: VecDeque::new(),
+            rpc, targets: Vec::new(), main: None, pending: HashMap::new(), events: VecDeque::new(), beside: Vec::new(),
             preview: None, preview_reserve: Duration::ZERO,
             deferred: 0, created, last_credit: created,
             fast_pending: HashMap::new(),
@@ -296,6 +298,11 @@ impl Room {
 
     pub(crate) fn routing_start(&mut self, target: Id, hints: Vec<crate::secure::routing::Contact>, had_blob: bool) {
         self.rpc.routing_start(target, hints.into_iter().map(|hint| (hint.id, hint.address, hint.seen, hint.misses)).collect(), had_blob);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_targets(&self) -> (usize, Vec<(Id, bool)>) {
+        (self.targets.len(), self.targets.iter().map(|target| (target.id, target.publish.is_some())).collect())
     }
 
     #[cfg(test)]
@@ -370,6 +377,17 @@ impl Room {
 
     pub(crate) fn stage_publication(&mut self, id: Id, generation: u64) -> bool {
         self.register(id, generation, Some(None), false, false)
+    }
+
+    /// Ruling 1405: a publication that shares the main's first round as a LAN word does (implied port).
+    pub(crate) fn stage_beside_main(&mut self, id: Id, generation: u64) -> bool {
+        let targets = &self.targets;
+        self.beside.retain(|&(id, generation)| targets.iter().any(|t| t.id == id && t.generation == generation));
+        let staged = self.register(id, generation, Some(None), false, true);
+        if staged && !self.beside.contains(&(id, generation)) {
+            self.beside.push((id, generation)); // bounded by the live targets
+        }
+        staged
     }
 
     pub(crate) fn register_lan_word(&mut self, id: Id, generation: u64, port: Option<u16>) -> bool {
@@ -1310,7 +1328,9 @@ impl Room {
                 }
                 let guest_target = self.prefer_peer_issuers
                     && self.main == Some((target.id, target.generation)) && target.shared_reader();
-                let early_limit = !publication.settled() && (publication.early_spent >= EARLY_PUBLISH_CREDITS
+                // Ruling 1405: a knock announce's first replica goes out as soon as a token allows it.
+                let beside = publication.spent == 0 && self.beside.contains(&(target.id, target.generation));
+                let early_limit = !beside && !publication.settled() && (publication.early_spent >= EARLY_PUBLISH_CREDITS
                     || self.credit < SETTLED_PUBLISH_RESERVE + CREDIT);
                 if !guest_target && (early_limit || ready_peer_writes_only) {
                     continue;

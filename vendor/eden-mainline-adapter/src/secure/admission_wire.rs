@@ -89,8 +89,8 @@ impl Nomination {
             NominationOp::Publish => (1..=DISPLAY_MS + GRACE_MS).contains(&u64::from(self.remaining_ms))
                 && self.discovery != [0; 20],
             NominationOp::Revoke => self.remaining_ms == 0 && self.discovery == [0; 20],
-            NominationOp::Keep => (1..=DISPLAY_MS + GRACE_MS).contains(&u64::from(self.remaining_ms))
-                && self.discovery == [0; 20],
+            // Ruling 1407: a volunteer's Keep names the seat's want id; a member carrier's carries none.
+            NominationOp::Keep => (1..=DISPLAY_MS + GRACE_MS).contains(&u64::from(self.remaining_ms)),
         }
     }
 }
@@ -437,7 +437,8 @@ impl<'a> Datagram<'a> {
                     || permitted(body, FlightDirection::CreatorToGuest)),
             Kind::Sealed => !body.is_empty(),
             Kind::Selector => {
-                outside && body.len() == 20 && body != [0; 20]
+                // Ruling 1407: the id asked for, then the creator's endpoint.
+                outside && body.len() == 26 && body[..20] != [0; 20]
                     && (*tail == [0; EDRA_TAIL_BYTES]) == (header.cookie == [0; 8])
             }
             // A volunteer's comes after its Selector's cookie, always with the proof. A member's is first

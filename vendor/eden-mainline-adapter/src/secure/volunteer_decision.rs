@@ -245,12 +245,13 @@ mod tests {
             nomination: 0,
             cookie: [0; 8],
         };
-        let mut packet = [0; EDRA_HEADER_BYTES + 20 + EDRA_TAIL_BYTES];
+        // Ruling 1407: the id asked for, then the creator's endpoint.
+        let mut packet = [0; EDRA_HEADER_BYTES + 26 + EDRA_TAIL_BYTES];
         packet[..EDRA_HEADER_BYTES].copy_from_slice(&header.encode().unwrap());
         packet[EDRA_HEADER_BYTES..EDRA_HEADER_BYTES + 20].copy_from_slice(&READINESS);
         let decoded = Datagram::decode_volunteer(&packet).unwrap();
         assert_eq!(decoded.header, header);
-        assert_eq!(decoded.body, &READINESS);
+        assert_eq!(&decoded.body[..20], &READINESS);
         assert!(Datagram::decode(&packet).is_none());
         assert!(Datagram::decode_volunteer(&packet[..packet.len() - 1]).is_none());
         let tail = packet.len() - 1;

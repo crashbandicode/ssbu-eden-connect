@@ -18,23 +18,40 @@ use super::{
     entropy_error,
 };
 
+/// Ruling 1407: a Selector carries the id it asks for and the creator's endpoint (IPv4, port).
+pub(in crate::secure) const SELECTOR_BODY: usize = 26;
+
+pub(in crate::secure) fn selector_body(id: [u8; 20], creator: Option<SocketAddrV4>) -> [u8; SELECTOR_BODY] {
+    let mut body = [0; SELECTOR_BODY];
+    body[..20].copy_from_slice(&id);
+    if let Some(creator) = creator {
+        body[20..24].copy_from_slice(&creator.ip().octets());
+        body[24..].copy_from_slice(&creator.port().to_be_bytes());
+    }
+    body
+}
+
 pub(super) struct Visit {
     pub peer: SocketAddrV4,
     pub epoch: u64,
     readiness: [u8; 20],
+    /// Ruling 1407: the Selector's body, the readiness then the creator's endpoint (zero when unknown).
+    selector: [u8; SELECTOR_BODY],
     route: [u8; 16],
     cookie: Option<(u64, [u8; 8], [u8; EDRA_TAIL_BYTES])>,
     guest: Guest,
     selected: bool,
     early_decision: Option<[u8; WRAPPED_BYTES]>,
     decision: Open,
+    /// Ruling 1405: the volunteer knocked and got its Selector again.
+    knocked: bool,
 }
 
 impl Visit {
     pub(super) fn new(
         peer: SocketAddrV4,
         keys: &EpochSecret,
-        readiness: [u8; 20],
+        (readiness, creator): ([u8; 20], Option<SocketAddrV4>),
         group: [u8; 8],
         now: u64,
         entropy: &mut impl Entropy,
@@ -54,13 +71,20 @@ impl Visit {
             peer,
             epoch: keys.epoch(),
             readiness,
+            selector: selector_body(readiness, creator),
             route: guest.nonce(),
             cookie: None,
             guest,
             selected: false,
             early_decision: None,
             decision: Open::default(),
+            knocked: false,
         })
+    }
+
+    /// A cookie came back: this volunteer answers.
+    pub(super) fn answered(&self) -> bool {
+        self.cookie.is_some()
     }
 
     pub(super) fn expired(&self, now: u64) -> bool {
@@ -81,6 +105,21 @@ impl Visit {
             })
     }
 
+    /// Ruling 1405: the volunteer knocked (its router now lets this newcomer in): the Selector once more, at once,
+    /// even when the schedule's sends are spent. Once per visit, before any cookie, inside the Hello's window.
+    pub(super) fn knocked(&mut self, dht: &mut Rendezvous, now: u64, source: SocketAddrV4) -> bool {
+        if source != self.peer || self.cookie.is_some() || self.knocked || self.guest.pending_hello(now).is_none() {
+            return false;
+        }
+        self.knocked = true;
+        let header = Header { kind: Kind::Selector, route: self.route, sequence: 0, nomination: 0, cookie: [0; 8] };
+        let mut out = [0; EDRA_HEADER_BYTES + PACKET_LEN + EDRA_TAIL_BYTES];
+        if let Some(len) = encode_volunteer_datagram(header, &self.selector, &[0; EDRA_TAIL_BYTES], &mut out) {
+            let _ = dht.send_raw(self.peer, &out[..len]);
+        }
+        true
+    }
+
     pub(super) fn send(&mut self, dht: &mut Rendezvous, now: u64) {
         if self.guest.awaiting_confirmation() && !std::mem::replace(&mut self.selected, true) {
             self.guest.select(now);
@@ -89,10 +128,10 @@ impl Visit {
             let hello = Frame::parse(packet).is_some_and(|frame| frame.kind == Message::Hello);
             let zero = [0; EDRA_TAIL_BYTES];
             let (kind, nomination, cookie, body, tail) = match (hello, self.cookie.as_ref()) {
-                (true, None) => (Kind::Selector, 0, [0; 8], &self.readiness[..], &zero),
+                (true, None) => (Kind::Selector, 0, [0; 8], &self.selector[..], &zero),
                 // Ruling 1385: a volunteer without this room's ticket gave a cookie (nomination 0). The Selector goes
                 // on with it, so the volunteer announces itself; once it holds the ticket it answers with its own.
-                (true, Some((0, cookie, tail))) => (Kind::Selector, 0, *cookie, &self.readiness[..], tail),
+                (true, Some((0, cookie, tail))) => (Kind::Selector, 0, *cookie, &self.selector[..], tail),
                 (true, Some((nomination, cookie, tail))) => {
                     (Kind::ReturnedHello, *nomination, *cookie, &packet[..], tail)
                 }
