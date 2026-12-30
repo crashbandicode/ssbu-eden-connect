@@ -2,9 +2,16 @@
 
 ## v0.3.2
 
-**The file to download** is `libsmash_switch_connect.nro`, 2,117,632 bytes, SHA-256 `c434cbe414bbc9a172dda3e9ea2294c1ebbcd3f06d841b0c7d169311fc520eb1`, built from `c9080bcd` with networking core `875226c5`. Its automated tests: 1635 passed, 0 failed, 1 skipped.
+**The file to download** is `libsmash_switch_connect.nro`, 2,117,632 bytes, SHA-256 `1a5cbb8855fc709ac80c4147f5fadf4424419679e3e0435caf9b4e0cb2bb988d`, built from `2de72f41` with networking core `875226c5`. Its automated tests: 1635 passed, 0 failed, 1 skipped. It replaced the first 0.3.2 file, which has the same size. One thing changed: it sends the version numbers of OpenSmash 0.6.5. If a later OpenSmash asks for an update, **Online** shows **Update required**.
 
 | Check with this file | Result |
+| --- | --- |
+| In Eden on a PC, Quickplay against OpenSmash 0.6.5 on another PC, on our own test server | Passed. Four matches of two went to Results. In each, both games showed the same positions, damage and stocks in every compared frame. The first pairing ended with error 2618-0006 before a match; it did not happen again in five more. One more match ended because our computer player stood still and the game disconnected both sides for inactivity. |
+| On a Nintendo Switch | Not run yet. <!-- OPEN: the run of this file on the old Switch: start, title screen, room by code, OpenSmash Online --> |
+
+**The first file** was 2,117,632 bytes, SHA-256 `c434cbe414bbc9a172dda3e9ea2294c1ebbcd3f06d841b0c7d169311fc520eb1`, built from `c9080bcd` with networking core `875226c5`. Its automated tests: 1635 passed, 0 failed, 1 skipped.
+
+| Check with the first file | Result |
 | --- | --- |
 | In Eden on a PC: join by code, stop a search | Passed. The first **Join Room** after a fresh start opened the keyboard. A search for a room that was gone showed **Searching for room** until it ended by itself after 36 seconds. In a second try **B** ended it in 0.4 seconds. |
 | On a Nintendo Switch: start, create, join and leave rooms by code | Passed. The title screen shows version 0.3.2, and a search shows **Searching for room**. A player in Eden left the Switch's room, and the seat was free after 0.5 seconds. The Switch left a room made in Eden, and its seat was free after 0.6 seconds. The console refused the first start after the file was copied with "Unable to start software"; the second start worked. |
@@ -26,9 +33,9 @@ The runs below are from December 30, 2026, with earlier 0.3.2 test builds. Since
 | Row | Result |
 | --- | --- |
 | The Switch joins a room made in Eden, build `f5e46a55` | Passed. One match of two to Results. The Switch then left and was back at the main menu; our test tool took longer for that walk than its limit. |
-| The Switch creates a room; a player in Eden joins by code and leaves, build `5bcb8d07` | Passed, no match played. The seat was free again only about 16 seconds after the player left. The file to download has a fix for that; see the first table. |
+| The Switch creates a room; a player in Eden joins by code and leaves, build `5bcb8d07` | Passed, no match played. The seat was free again only about 16 seconds after the player left. The first file and the file to download have a fix for that; see the table of the first file. |
 | In Eden, a search for a room that is gone, build `5bcb8d07` | It ended by itself after 36 seconds with **Could not connect. Check code, version and network.** In a second try **B** ended it in 0.4 seconds. |
-| In Eden, the words **Searching for room**, build `e4f860ee` | Shown docked and handheld. They went away after joining, after a failed search and after **B**. The file to download shows them on a Switch too. |
+| In Eden, the words **Searching for room**, build `e4f860ee` | Shown docked and handheld. They went away after joining, after a failed search and after **B**. The first file shows them on a Switch too. |
 
 **Simulated network.** Eden players only, no game running, networking core `875226c5`: four of four cases passed.
 

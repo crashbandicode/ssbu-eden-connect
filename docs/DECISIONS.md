@@ -321,6 +321,6 @@ No new hook. Not merged without the operator's word.
 OpenSmash 0.6.4 raised its simulation number from 1 to 5 and its online level from 2 to 3; 0.6.5 (`651a4cb6`) sends the same two. Its lobby pairs only equal simulation numbers and refuses a lower level with reason 8. SSC sent 1 and 2, and level 1 in rooms by address.
 
 - Every JOIN now carries 5 and 3 from two constants in `src/relay.rs`, on the official service, on a private server and in rooms by address. The rest of the JOIN is unchanged between 0.6.3 and 0.6.5: game build, mod list, ticket and lengths.
-- A room by address therefore works between this SSC and OpenSmash 0.6.4 or newer, and no longer with SSC 0.3.2 or OpenSmash 0.6.3: both sides say that the version differs.
-- Reason 8 has its own text and the banner "Update required" (`UPDATE_NEEDED`, `Cause::UpdateNeeded`). This changes the 2026-12-19 entry "A refused admission says why", where every reason but 6 kept the old text. The wording is provisional.
+- A room by address therefore works between this SSC and OpenSmash 0.6.4 or newer, and no longer with the first 0.3.2 file, an older SSC or OpenSmash 0.6.3: both sides say that the version differs.
+- Reason 8 has its own text and the banner "Update required" (`UPDATE_NEEDED`, `Cause::UpdateNeeded`). This changes the 2026-12-19 entry "A refused admission says why", where every reason but 6 kept the old text. The operator approved both texts on 2026-12-30.
 - `Cause::pack` was full at 31 causes. It now counts file rows in steps of 48 in the same byte.

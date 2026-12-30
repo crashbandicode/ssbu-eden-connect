@@ -4,6 +4,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 
 ## v0.3.2
 
+- Works with OpenSmash 0.6.4 and newer. The first 0.3.2 file, from December 30, can no longer enter OpenSmash Online; if you have it, download 0.3.2 again.
 - When a direct join is blocked, another player in the room or a volunteer passes your request on and carries your connection. The creator still decides who gets in. The new player, the creator and whoever is in between need 0.3.2.
 - New setting **Volunteering**, off by default. Volunteering lets you carry another room’s connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it.
 - New menu: **Connect by** Room Code or IP Address, and **Online Settings**. Rooms by address hold eight. The Email and Password fields are gone.

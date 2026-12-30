@@ -46,7 +46,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 
 **Stock upstream Eden.** v0.2.6 was tested on stock upstream Eden v0.2.1 for Linux on December 23, 2026, with Skyline, ARCropolis and this plugin only: upstream on a VPN exit with upstream on the home network, upstream with a Nintendo Switch, and upstream with a phone on mobile data. The maintainer confirmed all three connections by hand, without timing them. Upstream Eden's own room window has no room codes; the codes come from this plugin.
 
-**0.3.2** (December 30, 2026; the first row with the released files, the others on earlier test builds)
+**0.3.2** (December 30, 2026; the first row with the first released files, the others on earlier test builds)
 
 | What was run | Result |
 | --- | --- |

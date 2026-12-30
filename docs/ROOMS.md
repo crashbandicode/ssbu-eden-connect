@@ -123,7 +123,7 @@ Use these if a code does not work, or to play with a PC that runs OpenSmash. The
 | Room Type | For | Port | Password |
 | --- | --- | --- | --- |
 | **Eden** | Current Eden. [Step by step](EDEN-ROOMS.md) | 24872 | Yes |
-| **OpenSmash** | A PC running OpenSmash, as a private host | 39420 | No |
+| **OpenSmash** | A PC running OpenSmash 0.6.4 or newer, as a private host | 39420 | No |
 | **OpenSmash (Yuzu Room)** | The v0.5.9 Eden-compatible room client of OpenSmash | 24872 | Yes |
 
 | Step | What to do | Watch |
