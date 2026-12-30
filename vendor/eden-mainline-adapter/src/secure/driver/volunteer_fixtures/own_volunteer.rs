@@ -221,3 +221,39 @@ fn an_ordinary_direct_join_is_not_delayed_by_the_directory() {
     let took = now - start;
     assert!(took < JOIN_WINDOW_MS, "direct join took {took} ms");
 }
+/// Rig co14n, in its shape: a room of eight (the newcomer's lookups name four creator routes and six members, none of
+/// which it reaches), both creator-picked volunteers silent for it, a DHT that answers late (500 ms per reply). The
+/// newcomer still comes in through its own volunteer inside one join window.
+#[test]
+fn co14n_shape_room_of_eight_joins_through_its_own_volunteer() {
+    let _restore = RestoreClock;
+    let (mut room, free, start) = open_room();
+    let extra = (SEATED_ACTORS..SEATED_ACTORS + 3).collect::<Vec<_>>();
+    let members = (SEATED_ACTORS + SILENT_ROUTES..SEATED_ACTORS + SILENT_ROUTES + SILENT_MEMBERS).collect::<Vec<_>>();
+    advance(&room.fabric, room.began, start);
+    let mut probe_rng = rng(81);
+    let probe = worker(&room.fabric, GUEST, start, &mut probe_rng);
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        wire.silent = extra.iter().chain(&members).copied().collect();
+        let route = probe.current.main_id(Side::Host);
+        let nomination = probe.current.member_admission_id();
+        let issuers: Vec<_> = wire.seeds.keys().copied().collect();
+        for issuer in issuers {
+            for &seat in &extra {
+                wire.values.entry((issuer, route)).or_default().insert(actor(seat));
+            }
+            for &seat in &members {
+                wire.values.entry((issuer, nomination)).or_default().insert(actor(seat));
+            }
+        }
+        wire.dht_delay = 500;
+    }
+    drop(probe);
+    let took = join_through(&mut room, GUEST, free, start, 81);
+    assert!(
+        took.is_some_and(|took| took < JOIN_WINDOW_MS),
+        "in the co14n shape the newcomer never joined through its own volunteer (took {took:?}); outside join {:#?}",
+        room.views,
+    );
+}

@@ -37,6 +37,8 @@ pub(super) struct OutsideJoin {
     directory: [Option<Target>; CANDIDATES],
     /// Rig co14n: directory ordinals already looked up (stopped once finished, so they free their lookup place).
     directory_done: [bool; CANDIDATES],
+    /// Rig co14n: directory rounds that ended with no volunteer found.
+    directory_rounds: u8,
     own: Vec<SocketAddrV4>,
     /// Rig co14n: every volunteer the readiness lookup named, with its id and epoch, so passing one moves on to the
     /// next (and then to an own pick) at once, without a fresh lookup; and whether a readiness lookup has finished.
@@ -389,9 +391,18 @@ impl SecureRendezvous {
         // took it; a finished one is stopped to free its place; once all are done with no volunteer found, again.
         // Only after the join's own lookups, which have the DHT's query credit first: the room's record seen and the room's
         // readiness lookup finished (the volunteers it named are then visited without any lookup).
+        // Rig co14n: the room's readiness lookup counts as done once it named a volunteer or finished; a later refresh
+        // never takes that back. (It starts with the volunteer stage, R1366 row 7: no volunteer lookup before.)
+        if !outside.named.is_empty()
+            || outside.targets.iter().flatten().next().is_some()
+                && outside.targets.iter().flatten().all(|(target, _)| target.complete(&self.dht))
+        {
+            outside.readiness_done = true;
+        }
         let directory_now = room_seen && outside.readiness_done;
         if directory_now && outside.own.is_empty() && outside.directory_done.iter().all(|&done| done) {
             outside.directory_done = [false; CANDIDATES];
+            outside.directory_rounds = outside.directory_rounds.saturating_add(1);
         }
         for ordinal in (0..CANDIDATES).filter(|_| directory_now) {
             match outside.directory[ordinal] {
@@ -400,7 +411,7 @@ impl SecureRendezvous {
                     outside.directory[ordinal] = None;
                     outside.directory_done[ordinal] = true;
                 }
-                None if !outside.directory_done[ordinal] && self.dht.0.free_targets() > 2 => {
+                None if !outside.directory_done[ordinal] => {
                     let target = Target::new(directory(ordinal as u8), self.generation);
                     if target.start(&mut self.dht, false) {
                         outside.directory[ordinal] = Some(target);
@@ -482,11 +493,6 @@ impl SecureRendezvous {
             .count();
         // Ruling 1385: the room's readiness lookup came back naming no volunteer this newcomer has not passed: it asks one
         // of its own from the directory (chosen at random, never one it passed), which then announces itself for the room.
-        if outside.targets.iter().flatten().next().is_some()
-            && outside.targets.iter().flatten().all(|(target, _)| target.complete(&self.dht))
-        {
-            outside.readiness_done = true;
-        }
         // Rig co14n: the next volunteer the readiness lookup already named, at once.
         if outside.hint.is_none() && outside.visit.is_none() && !outside.issued {
             outside.hint = outside.named.iter().copied().find(|(peer, ..)| !outside.passed.contains(peer));
@@ -540,7 +546,18 @@ impl SecureRendezvous {
                 }
             }
         }
-        if !outside.issued {
+        // Rig co14n: once the readiness lookup is done and every volunteer it named is passed, the own pick comes first: no
+        // fresh readiness lookup stands in front of it (its places stay free for the directory) while an own volunteer
+        // is left to ask or the directory round is still open.
+        let own_open = outside.readiness_done
+            && (outside.own.iter().any(|peer| !outside.passed.contains(peer))
+                || outside.directory_rounds == 0 && !outside.directory_done.iter().all(|&done| done));
+        if own_open && outside.hint.is_none() && outside.visit.is_none() {
+            for (target, _) in outside.targets.iter_mut().filter_map(Option::take) {
+                target.stop(&mut self.dht);
+            }
+        }
+        if !outside.issued && !own_open {
             let readiness = |keys: &super::EpochSecret| {
                 window
                     .accepts(keys.epoch())
