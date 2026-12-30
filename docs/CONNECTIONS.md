@@ -25,6 +25,7 @@ You do not need to know your router type. Try a room code first.
 - Two players in the same house can connect directly, even when the room's creator is somewhere else.
 - When a direct path fails, gameplay can go through another member of the same room. The room creator can still carry traffic between guests who cannot connect directly.
 - A new player who cannot reach the creator can [join through a player](ROOMS.md#if-you-cannot-reach-the-creator) who is already in.
+- If the volunteer who carries you leaves, your connection ends. Join again with the room code.
 
 ## Topologies covered
 
@@ -53,7 +54,7 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | Players on 0.3.1 join a Switch room made with 0.3.2 | They joined and left; the room stayed |
 | The Switch joins a room made in Eden with a second Eden player; the creator loses its connection for two seconds during the match | All three reached Results |
 | A new player who cannot reach the creator joins through another player, or through a volunteer, in rooms of four and of eight (*library*, **simulated** network) | Joined each time, also when the room was busy |
-| The player or volunteer who carries someone leaves; another player, another volunteer, or a direct path takes over (*library*, **simulated**) | Same session each time; nobody lost their seat |
+| The player who carries someone leaves; another player in the room or a direct path takes over (*library*, **simulated**) | Same session each time; nobody lost their seat |
 | A player's direct path to the creator breaks during play (*library*, **simulated**) | Went on through another player in the same session |
 | Two players lose their connection for three seconds and come back on new ports (*library*, **simulated**) | Both kept their seats; one round of messages to the creator was lost |
 
