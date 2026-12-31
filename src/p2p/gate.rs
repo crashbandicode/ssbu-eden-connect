@@ -207,6 +207,22 @@ mod tests {
 
     fn peer(port: u16) -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), port) }
 
+    /// Eden on Windows, a hosted room: any address on the internet that refuses one datagram of
+    /// the DHT puts an error on the socket. The room ended with `socket_error`.
+    #[test]
+    fn a_datagram_somebody_refused_does_not_end_the_room() {
+        let refused = || io::Error::from_raw_os_error(104);
+        let mut queue = vec![Ok(None), Ok(Some(Read::Deliver(7))), Err(refused()), Err(refused())];
+        let mut budget = Budget::default();
+        assert_eq!(drain(&mut budget, || queue.pop().unwrap()).unwrap(), Some(7));
+        assert_eq!(drain(&mut budget, || queue.pop().unwrap()).unwrap(), None);
+        assert!(!budget.spent());
+        // It counts against the pass, and an error of the socket itself still ends the room.
+        let mut budget = Budget::default();
+        assert!(drain::<u8>(&mut budget, || Err(refused())).unwrap().is_none() && budget.spent());
+        assert_eq!(drain::<u8>(&mut Budget::default(), || Err(io::Error::from_raw_os_error(9))).unwrap_err().raw_os_error(), Some(9));
+    }
+
     #[test]
     fn only_addresses_that_proved_the_code_pass() {
         let mut admitted = Admitted::default();
