@@ -16,7 +16,7 @@ On a Switch, tested with firmware [23.6.0](https://en-americas-support.nintendo.
 | Step | What to do |
 | --- | --- |
 | 1 | Close Smash. |
-| 2 | Download `libsmash_switch_connect.nro` from the [0.3.3 release page](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.3). |
+| 2 | Download `libsmash_switch_connect.nro` from the [0.3.4 release page](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.4). |
 | 3 | Copy it to the folder below. |
 | 4 | Start Smash. The title screen shows `Smash Switch Connect Ver. <version>` under the game's and ARCropolis's versions. |
 

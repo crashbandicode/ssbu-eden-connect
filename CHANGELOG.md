@@ -2,6 +2,13 @@
 
 Earlier versions are described on their [release pages](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases).
 
+## v0.3.4
+
+- **Offline play always uses your own save.** While OpenSmash or Pando was connected at the main menu, or after you came back from it, the game used that service's save. What it saved in an offline mode then went there and was missing from your own save. SSC now lends the service's save only while you are in that service's **Online**.
+- Your own save was not damaged. What went to a service's save before this version stays there; it is not moved back.
+- The Online tile no longer stays on **Parking and switching...** after you leave **Online** and change a setting.
+- After a new sign-in the tile no longer says that there is no account.
+
 ## v0.3.3
 
 - **Sign Out** now also ends the sign-in at Pando or OpenSmash. Before, it stayed open there. A sign-in you cancel no longer stays open there either.

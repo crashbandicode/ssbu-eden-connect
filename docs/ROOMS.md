@@ -78,7 +78,7 @@ Watch: eight join a room made in Eden, then a match starts.
 
 | You have | The room is | You see |
 | --- | --- | --- |
-| SSC 0.3.3, 0.3.2, 0.3.1 or 0.3.0 | SSC or the Eden fork, 0.3.0 or newer | You can join directly and play together. |
+| SSC 0.3.4, 0.3.3, 0.3.2, 0.3.1 or 0.3.0 | SSC or the Eden fork, 0.3.0 or newer | You can join directly and play together. |
 | SSC 0.3.x | Older | Usually **Update required**. |
 | SSC 0.2.8 | 0.3.x | **Could not connect. Check code, version and network.** |
 | Eden 2026.12.26 | Newer | Eden says the other player's Eden uses an incompatible direct-connection version. |

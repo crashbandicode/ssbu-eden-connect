@@ -1,5 +1,18 @@
 # Hardware and Eden validation
 
+## v0.3.4
+
+**The file to download** is `libsmash_switch_connect.nro`, {BYTES} bytes, SHA-256 `{SHA256}`, built from `{COMMIT8}` with networking core `875226c5`. Its automated tests: {TESTS} passed, 0 failed, 1 skipped.
+
+| Check | Result |
+| --- | --- |
+| On a Nintendo Switch, with this file | Not run yet. <!-- OPEN: Switch run --> |
+| In Eden, with the same code as test build `24015787`: change an option while a service is connected at the main menu, without entering **Online** | Passed. The change was in the player's own save after a restart; the service's save did not change. v0.3.3 wrote it to the service's save. |
+| The same after **Online** and back | Passed, same result. The next press of **Online** opened with the service's own save. |
+| The same after choosing Nintendo with **L3** | Passed, as in v0.3.3. |
+
+These Eden runs used a test service without an account. Matches were not played again for this version.
+
 ## v0.3.3
 
 **The file to download** is `libsmash_switch_connect.nro`, 2,146,304 bytes, SHA-256 `080946c95f9757707d62dd56066823d740ae11eb325b437ee2b8583505f40b2e`, built from `ce62d878` with networking core `875226c5`. Its automated tests: 1,694 passed, 0 failed, 1 skipped.
