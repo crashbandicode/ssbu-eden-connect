@@ -225,10 +225,10 @@ fn a_leaving_creators_hand_over_goes_on_outside_local_wireless_and_holds_online_
 fn the_runtime_carries_a_leaving_creators_hand_over_to_its_end() {
     let parked = include_str!("../runtime/parked.rs");
     let arm = part(parked, "fn arm(", "\n}\n");
-    assert!(arm.contains("search.waiting() && crate::p2p::handover::retires(search.handing().0)"));
+    assert!(arm.contains("(crate::p2p::handover::retires(search.handing().0), search.waiting(), "));
     // The same exit rule as at the Rooms List, after the room's own turn.
     let served = part(parked, "fn service(", "\n    }\n");
-    assert!(served.find("room_turn(search, server);").unwrap() < served.find("search.exit(false, ").unwrap());
+    assert!(served.find("room_turn(search, server);").unwrap() < served.find("search.exit(true, ").unwrap());
     // The attempt is abandoned only where the room's socket may not be used.
     let transfer = part(include_str!("../runtime/p2p.rs"), "fn transfer(", "\n    }\n");
     assert!(transfer.contains("if !local_scene::MODE.permits(Some(self.visit)) {"));

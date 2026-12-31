@@ -111,9 +111,10 @@ impl Lobby {
 /// for its player. `Some(true)`: it lives on for its creator's hand-over alone. `lost`: out of a
 /// lost lobby. `running`: a hand-over runs, and `waiting`: this creator's leaving waits on it.
 /// `heirs`: its creator could begin one now, with a member in the room.
-pub fn keeps(lost: bool, running: bool, waiting: bool, _heirs: bool) -> Option<bool> {
+pub fn keeps(lost: bool, running: bool, waiting: bool, heirs: bool) -> Option<bool> {
     if running { return waiting.then_some(true); }
-    lost.then_some(false)
+    if lost { return Some(false); }
+    heirs.then_some(true)
 }
 
 /// Why a kept room ends now. `other_room`: this console has, looks for or asks for another room.

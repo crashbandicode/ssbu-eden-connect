@@ -4,7 +4,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 
 ## v0.3.4
 
-- **A new host takes over.** When the creator of a room by code leaves, another player becomes the host and the others keep the room. The creator does not have to wait: the hand-over finishes in the background, also at the main menu. A running match still ends when its host leaves.
+- **A new host takes over.** When the creator of a room by code leaves, another player becomes the host and the others keep the room. It does not matter whether the creator leaves a Smash lobby or goes from the Rooms List to the main menu. The creator does not have to wait: the hand-over finishes in the background. A running match still ends when its host leaves.
 - **Back at the main menu, a Switch keeps its place for 60 seconds.** Open **Local Wireless** again to return to the room.
 - The room closes for everyone if five or more players stay and only Switches could take it over. A room can be handed over once.
 - **A second volunteer steps in** when the one that carries your connection drops, also during a match.
