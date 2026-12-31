@@ -340,13 +340,13 @@ Sign Out only erased the saved session on the console. The service kept it, so e
 Smash opens nnSdk's socket library on the way into a network mode and closes it on every way out (`nn::socket::Finalize`, main+0x3704c04 after Local Wireless, +0x3714164 and +0x3703dc8 in the general teardown). There is one library for the whole process, and each of its calls aborts the game while it is closed. A room by code still uses its socket for up to a second after Local Wireless, and rooms, sign-in and the parked services use sockets at the main menu.
 
 - Skyline drops the game's call, so nothing ever closed there. Ozone lets it through. On Jadyx (Eden on Xbox, ozone) Smash aborted in `RecvFrom` under the room worker 5 seconds after a room by code was opened.
-- Smash's import of `Finalize` is now one of the imports SSC qualifies and replaces together; it answers success and calls nothing. If it does not qualify, rooms stay unavailable, as for every other import.
+- Smash's import of `Finalize` is now one of the imports SSC qualifies and replaces together; it answers success and calls nothing. If it does not qualify, rooms stay unavailable, as for every other import. The operator approved this additional import on 2026-12-30, about 21:10 EST.
 - A check before each socket call was not used: Smash can close the library between the check and the call, and on ozone the library would then stay closed at the main menu.
 - Ozone and Skyline answer Smash's next `Initialize` themselves while the library is open.
 
 ### 2026-12-30 · A sign-in page without a network says so
 
-When the sign-in page cannot open because the network is down (errno 100) or the console has no address, Pando and OpenSmash show "No network. Turn off Airplane or Offline mode." instead of "Pando sign-in ended" and "Sign-in ended". The wording is provisional. The event line stays. A network that goes away later in a sign-in keeps the text of before.
+When the sign-in page cannot open because the network is down (errno 100) or the console has no address, Pando and OpenSmash show "No network. Turn off Airplane or Offline mode." instead of "Pando sign-in ended" and "Sign-in ended". The operator approved the wording on 2026-12-30, about 21:10 EST. The event line stays. A network that goes away later in a sign-in keeps the text of before.
 
 ### 2026-12-30 · A service's own words when it does not let an account play
 
