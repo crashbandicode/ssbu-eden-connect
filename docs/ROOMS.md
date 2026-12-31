@@ -100,8 +100,8 @@ Watch: the ping above each side (simulated network).
 
 | What happens | What the others see |
 | --- | --- |
-| The creator leaves its Smash lobby (or an Eden creator leaves the room) | The room gets a [new host](#a-new-host). |
-| The creator chooses **Leave** in SSC's menu, the game is closed or the console crashes | The room closes for everyone. |
+| The creator leaves its Smash lobby or goes back to the main menu (or an Eden creator leaves the room) | The room gets a [new host](#a-new-host). |
+| The creator closes the game, or the console crashes | The room closes for everyone. |
 | The player who carries you leaves | Another player takes over if one can reach you. Otherwise **Connection lost**. Join again. |
 | The volunteer who carries you leaves | A second volunteer takes over if one was found. Otherwise **Connection lost**. Join again. |
 | The host leaves a local room | Communication error 2618-0006. **OK** returns to the main menu. |

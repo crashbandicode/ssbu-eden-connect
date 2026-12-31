@@ -469,6 +469,16 @@ A creator of a room by code that leaves its lobby and then Local Wireless, befor
 - Online waits for the end: a press on the tile does nothing until then, and no private service starts to open. Should Online be entered another way, the room is silenced first.
 - A private transfer (Ruling 754) still ends with the waiting scene: the adapter ties it to that. So does a hand-over that did not begin by leaving, which stays with `retire`; nothing starts one today.
 
+### 2026-12-31 · A creator that leaves without a lobby hands its room over too
+
+Until now only a lobby exit started the hand-over. A creator that went from the Rooms List to the main menu closed the room for everyone, although the others wanted to go on. This extends the two entries above by the operator's report.
+
+- When Local Wireless ends for a creator of a room by code with a member in it, the room is kept as `Phase::Leaving` and the hand-over begins on its first pass there (`kept_room::keeps`, `Kept::service`). The 20 seconds, who takes over and the clean-up are the same.
+- With nobody in the room, and for a room that was itself taken over, it closes at once, as before.
+- When the new host has reported, the creator goes without closing the room (`Server::handed_on`). It used to send its good-bye in that same pass, and a third player that had not yet moved to the new host read **Room closed** (seen live with three seats, build a0fd0285, at the Rooms List; the main menu used the same close). That player leaves the old connection when it moves. A hand-over that failed still tells everyone.
+- After a lost lobby the creator still keeps its place for 60 seconds instead: it did not choose to leave. A guest that backs out leaves the room, as before. Rooms by address are unchanged.
+- Live in Eden with three SSC seats, build c5aedeeb: from the Rooms List with two guests (new host after about one second, the old creator back in with the new code, match to Results); after a match by way of the lobby and the Rooms List (both survivors back within their 60 seconds, in a new lobby); alone in the room (closed at once, new room made).
+
 ### 2026-12-31 · What the first live run in Eden changed
 
 Three seats in Eden, two of them with SSC, build c835944e: the kept room ended by itself, and an SSC creator's hand-over was cancelled.

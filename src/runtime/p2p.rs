@@ -1512,18 +1512,21 @@ impl Attempt {
         began
     }
 
+    /// Whether leaving now begins a hand-over: this console created the room, `guests` are in
+    /// it, and none began yet.
+    pub(super) fn hands_over(&self, guests: bool) -> bool { guests && self.host && !self.stopped && self.leaving.is_none() && !self.hub.taken_over() }
+
     /// Once per pass of the creator's room, after the room server's turn. `left`: the
-    /// creator left its native room and is at the Rooms List, where its room by code
-    /// ended until now; `guests`: somebody else is in the room. With a guest inside the
-    /// room is handed over instead, as by the hold, and the creator's leaving waits for
-    /// the end of that: None. Some when the room ends on this console now, with what the
+    /// creator left its native room and is at the Rooms List, or Local Wireless altogether,
+    /// where its room by code ended until now; `guests`: somebody else is in the room. With
+    /// a guest inside the room is handed over instead, as by the hold, and the creator's
+    /// leaving waits for the end of that: None. Some when the room ends on this console now, with what the
     /// hand-over came to: empty when there was none to wait for, `not_ready` when none
     /// could begin. A second exit meanwhile is the same leaving.
     #[inline(never)]
     pub(super) fn exit(&mut self, left: bool, guests: bool, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> Option<&'static str> {
         use crate::p2p::handover::{exit, Exit};
-        let eligible = guests && self.host && !self.stopped && !self.hub.taken_over();
-        match exit(left, eligible, self.exit, self.leaving, self.began, now_ms()) {
+        match exit(left, self.hands_over(guests), self.exit, self.leaving, self.began, now_ms()) {
             Exit::Stay => None,
             Exit::Begin if self.leaving.is_some() => {
                 // The hold began it: one hand-over, and its time is not started again.

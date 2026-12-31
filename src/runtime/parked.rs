@@ -51,7 +51,9 @@ pub(super) struct Kept {
 
 /// Every full pass: whether the room is kept if the visit ends now. A room by code whose lobby
 /// was lost, or is lost with the visit. A creator whose leaving waits on its hand-over keeps the
-/// room for that alone; one that began otherwise leaves by `retire`.
+/// room for that alone, and so does one that leaves a member behind without a lobby: its
+/// hand-over begins on the first pass of `Kept::service`. One that began otherwise leaves by
+/// `retire`.
 #[inline(never)]
 pub(super) fn arm(lobby: &mut kept_room::Lobby, session: &mut Option<Session>, attempt: &Option<Box<p2p::Attempt>>) {
     #[cfg(feature = "diag")]
@@ -61,10 +63,12 @@ pub(super) fn arm(lobby: &mut kept_room::Lobby, session: &mut Option<Session>, a
     }
     if session.is_none() { *lobby = Default::default(); }
     lobby.observe(session.is_some() && in_network(), dashboard::tick(), dashboard::list_tick());
-    let leaves = attempt.as_deref().is_some_and(|search| crate::p2p::handover::retires(search.handing().0));
-    let leaving = attempt.as_deref().is_some_and(|search| search.waiting() && crate::p2p::handover::retires(search.handing().0));
-    let room = session.as_mut().filter(|_| (leaving || lobby.lost() && !leaves) && local_scene::active());
-    local_scene::MODE.kept.arm(room.and_then(|room| (stays(room) && room.by_code()).then(|| (room.socket().1.get(), leaving))));
+    let (running, waiting, heirs) = match (&*session, attempt.as_deref()) {
+        (Some(Session::Host(server, _)), Some(search)) => (crate::p2p::handover::retires(search.handing().0), search.waiting(), search.hands_over(server.member_count() > 1)),
+        _ => (false, false, false),
+    };
+    let leaving = kept_room::keeps(lobby.lost(), running, waiting, heirs).filter(|_| local_scene::active());
+    local_scene::MODE.kept.arm(session.as_mut().zip(leaving).and_then(|(room, leaving)| (stays(room) && room.by_code()).then(|| (room.socket().1.get(), leaving))));
 }
 
 /// In the room, or on the way back into it at a new host.
@@ -174,10 +178,10 @@ impl Kept {
                     room_turn(search, server);
                 }
                 if served.is_err() { return Some("socket_error"); }
-                // The wait that began at the Rooms List, with the time it has left.
+                // The wait that began at the Rooms List, with the time it has left, or one from now.
                 if let Some(search) = self.attempt.as_deref_mut().filter(|_| self.leaving) {
                     let guests = server.member_count() > 1;
-                    if let Some(why) = search.exit(false, guests, &mut |member, message| server.send_member(member, message)) { return Some(why); }
+                    if let Some(why) = search.exit(true, guests, &mut |member, message| server.send_member(member, message)) { return Some(why); }
                 }
             },
             _ => (),

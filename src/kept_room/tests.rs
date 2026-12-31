@@ -225,10 +225,10 @@ fn a_leaving_creators_hand_over_goes_on_outside_local_wireless_and_holds_online_
 fn the_runtime_carries_a_leaving_creators_hand_over_to_its_end() {
     let parked = include_str!("../runtime/parked.rs");
     let arm = part(parked, "fn arm(", "\n}\n");
-    assert!(arm.contains("search.waiting() && crate::p2p::handover::retires(search.handing().0)"));
+    assert!(arm.contains("(crate::p2p::handover::retires(search.handing().0), search.waiting(), "));
     // The same exit rule as at the Rooms List, after the room's own turn.
     let served = part(parked, "fn service(", "\n    }\n");
-    assert!(served.find("room_turn(search, server);").unwrap() < served.find("search.exit(false, ").unwrap());
+    assert!(served.find("room_turn(search, server);").unwrap() < served.find("search.exit(true, ").unwrap());
     // The attempt is abandoned only where the room's socket may not be used.
     let transfer = part(include_str!("../runtime/p2p.rs"), "fn transfer(", "\n    }\n");
     assert!(transfer.contains("if !local_scene::MODE.permits(Some(self.visit)) {"));
@@ -236,6 +236,38 @@ fn the_runtime_carries_a_leaving_creators_hand_over_to_its_end() {
     assert!(part(scene, "unsafe fn eden_connect_main_exit(", "\n}\n").contains("if sequence >> 24 == 7 { MODE.kept.silence(); }"));
     let input = part(include_str!("../runtime/dashboard.rs"), "unsafe fn eden_connect_selector_input(", "\n}\n");
     assert!(input.find("super::parked::handing()").unwrap() < input.find("allow_online_decision(").unwrap());
+}
+
+/// 0.3.4: the creator went from the Rooms List to the main menu without a Smash lobby. The room
+/// is handed over there as after a lobby exit.
+#[test]
+fn a_creator_that_leaves_with_a_member_in_the_room_hands_it_over_without_a_lobby() {
+    // (lobby lost, hand-over running, leaving waits on it, a member could take the room)
+    for (case, kept) in [
+        ((false, false, false, true), Some(true)),
+        // Nobody in the room, a guest that backs out, a room that was itself taken over.
+        ((false, false, false, false), None),
+        // Out of a lost lobby the room keeps its player's place, also its creator's.
+        ((true, false, false, true), Some(false)),
+        ((true, false, false, false), Some(false)),
+        // One hand-over: the leaving that waits goes on with it.
+        ((false, true, true, true), Some(true)),
+        ((true, true, true, true), Some(true)),
+        ((true, true, false, true), None),
+    ] {
+        let (lost, running, waiting, heirs) = case;
+        assert_eq!(keeps(lost, running, waiting, heirs), kept, "{case:?}");
+    }
+    // It begins on the kept room's first pass, by the exit rule of the Rooms List.
+    use crate::p2p::{handover::{exit, Exit}, pairs::Handover};
+    assert_eq!(exit(true, true, false, None, 0, 1_000), Exit::Begin);
+    // Everybody left in between: nothing to hand over, the room closes.
+    assert_eq!(exit(true, false, false, None, 0, 1_000), Exit::Leave(""));
+    assert_eq!(exit(true, true, true, Some(Handover::Running), 1_000, 2_000), Exit::Stay);
+    let parked = include_str!("../runtime/parked.rs");
+    let arm = part(parked, "fn arm(", "\n}\n");
+    assert!(arm.contains("search.hands_over(server.member_count() > 1)") && arm.contains("kept_room::keeps("));
+    assert!(part(parked, "fn service(", "\n    }\n").contains("search.exit(true, guests, "));
 }
 
 /// The runtime only builds for the Switch: its use of these rules, by source.

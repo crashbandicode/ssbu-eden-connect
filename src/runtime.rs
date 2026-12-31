@@ -816,7 +816,7 @@ fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>)
     if search.requested(server.member_count() > 1) {
         search.ask(&mut |member, message| server.send_member(member, message));
     }
-    search.transfer(server);
+    if search.transfer(server) == Some(crate::p2p::pairs::Handover::Done) { server.handed_on(); }
     // Ruling 1250 Goal A: the creator's own links, after the hand-over's step (a hand-over
     // takes them back to the room connection first).
     search.own_turn(server);
