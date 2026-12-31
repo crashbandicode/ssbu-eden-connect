@@ -280,7 +280,8 @@ pub(crate) fn revoke_request(session: &Session) -> io::Result<Scratch> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Answer<T> {
     Ok(T),
-    /// 400 or 401: the bearer is no longer usable; the saved session is cleared.
+    /// 401: the bearer is no longer usable; the saved session is cleared. A 400 is about the
+    /// request, not the sign-in.
     SignedOut,
     /// Anything else (transport, server, malformed): the session stays, the visit does not open.
     Failed,
@@ -288,7 +289,7 @@ pub(crate) enum Answer<T> {
 
 fn answer<T>(response: &io::Result<super::Response>, parse: impl FnOnce(&[u8]) -> io::Result<T>) -> Answer<T> {
     match response {
-        Ok(r) if matches!(r.status, 400 | 401) => Answer::SignedOut,
+        Ok(r) if r.status == 401 => Answer::SignedOut,
         Ok(r) if r.status == 200 && r.json_content => parse(r.body.bytes()).map_or(Answer::Failed, Answer::Ok),
         _ => Answer::Failed,
     }

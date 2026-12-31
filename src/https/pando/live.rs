@@ -18,7 +18,7 @@ use std::{
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Fresh(Fresh),
-    /// 400/401 on any job: the saved session is cleared.
+    /// 401 on any job: the saved session is cleared.
     SignedOut,
     /// The service does not let the account online now, and why. The session stays.
     Barred(Box<Refusal>),
@@ -312,8 +312,8 @@ mod tests {
     }
 
     #[test]
-    fn a_400_or_401_on_any_job_signs_out_and_a_bar_or_failure_publishes_nothing() {
-        for (index, status) in [(0, 401), (1, 400), (2, 401)] {
+    fn a_401_on_any_job_signs_out_and_a_bar_or_failure_publishes_nothing() {
+        for (index, status) in [(0, 401), (1, 401), (2, 401)] {
             let mut answers = ok_answers();
             answers[index] = reply(status, "{}");
             assert_eq!(refresh(&session(), 1, None, &RANDOM, || 0, fixture(answers).0), Outcome::SignedOut);

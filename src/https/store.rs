@@ -19,7 +19,7 @@ pub(crate) trait Kind {
     const NAME: &'static str;
     fn check(value: &[u8]) -> io::Result<()>;
     #[cfg(any(target_os = "switch", test))]
-    fn rejected(r: &super::Response) -> bool { matches!(r.status, 400 | 401) }
+    fn rejected(r: &super::Response) -> bool { r.status == 401 }
     /// Set once this kind's first device-key resolution of the boot has been reported.
     fn resolved() -> &'static AtomicBool;
 }
@@ -54,31 +54,44 @@ impl Kind for Pando {
 enum Cleared {
     /// An earlier erase stopped midway; `load` finishes it.
     ErasingRetry,
+    /// The first builds' record: the credential in the clear.
+    Plain,
+    /// The player signed out.
+    SignOut,
+    /// The provider no longer takes the credential, or turned a new sign-in down.
+    Rejected,
+}
+
+/// Why this start cannot use the record it found. The record stays: the right key may be back at
+/// the next start (the identity call failed once, the card was in another console, another build
+/// of SSC wrote it), and a new sign-in takes its place in any case. One class-only line a start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unusable {
     /// The record read back is not a sealed record (header and length class).
     Envelope { header: bool, len: protection::Len },
     /// The record did not open; `fresh`: the device key was resolved by this load.
     Unopened { step: protection::Unopened, fresh: bool },
-    /// The player signed out.
-    SignOut,
-    /// The provider answered 400 or 401, or turned a new sign-in down.
-    Rejected,
-    /// A sign-in without a device key supersedes the saved record.
-    RamOnly,
+}
+
+impl Unusable {
+    fn line(self, service: &str) -> String {
+        match self {
+            Self::Envelope { header, len } => format!(
+                "{service} store unopened reason=envelope header={} len={}",
+                if header { "ok" } else { "bad" }, len.word()),
+            Self::Unopened { step, fresh } => format!(
+                "{service} store unopened reason={} key={}", step.word(), if fresh { "fresh" } else { "cached" }),
+        }
+    }
 }
 
 impl Cleared {
     fn line(self, service: &str) -> String {
-        let key = |fresh: bool| if fresh { "fresh" } else { "cached" };
         match self {
             Self::ErasingRetry => format!("{service} store cleared reason=erasing_retry"),
-            Self::Envelope { header, len } => format!(
-                "{service} store cleared reason=envelope header={} len={}",
-                if header { "ok" } else { "bad" }, len.word()),
-            Self::Unopened { step, fresh } =>
-                format!("{service} store cleared reason={} key={}", step.word(), key(fresh)),
+            Self::Plain => format!("{service} store cleared reason=plain"),
             Self::SignOut => format!("{service} store cleared reason=sign_out"),
             Self::Rejected => format!("{service} store cleared reason=rejected"),
-            Self::RamOnly => format!("{service} store cleared reason=ram_only"),
         }
     }
 }
@@ -207,12 +220,14 @@ pub(crate) struct Store<K: Kind = OpenSmash> {
     binding: Binding,
     pending: Option<Scratch>,
     erasing: bool,
+    /// This start has said why it cannot use the record.
+    said: bool,
     kind: PhantomData<K>,
 }
 
 impl<K: Kind> Default for Store<K> {
     fn default() -> Self {
-        Self { generation: 0, binding: Binding::default(), pending: None, erasing: false, kind: PhantomData }
+        Self { generation: 0, binding: Binding::default(), pending: None, erasing: false, said: false, kind: PhantomData }
     }
 }
 
@@ -256,6 +271,15 @@ impl<K: Kind> Store<K> {
         Ok(())
     }
 
+    /// The record is of no use to this start: said once, and left where it is.
+    fn unusable(&mut self, why: Unusable) -> Option<Scratch> {
+        if !std::mem::replace(&mut self.said, true) { report(&why.line(K::NAME)); }
+        None
+    }
+
+    /// The session, or None. Loading never erases a sign-in: a record that does not open now stays
+    /// (`Unusable`). It only finishes an erase that was asked for, and removes the first builds'
+    /// record, which has the credential in the clear.
     pub(crate) fn load(&mut self, root: &Path) -> io::Result<Option<Scratch>> {
         if self.erasing {
             self.erase(root, Cleared::ErasingRetry)?;
@@ -274,10 +298,13 @@ impl<K: Kind> Store<K> {
         let bytes = Scratch::read_limited(&mut File::open(live)?, HEAD_LIMIT + OVERHEAD + 1)?;
         let record = match protection::envelope(bytes.bytes()) {
             Ok(record) => record,
+            Err(_) if bytes.bytes().starts_with(b"SSC1") => {
+                self.erase(root, Cleared::Plain)?;
+                return Ok(None);
+            }
             Err(_) => {
                 let (header, len) = protection::shape(bytes.bytes());
-                self.erase(root, Cleared::Envelope { header, len })?;
-                return Ok(None);
+                return Ok(self.unusable(Unusable::Envelope { header, len }));
             }
         };
         // A transient inability to obtain the identity is not an authentication
@@ -285,10 +312,7 @@ impl<K: Kind> Store<K> {
         let (Some(key), fresh) = Self::key(&mut self.binding, root) else { return Ok(None); };
         match protection::open(key, record, K::check) {
             Ok(value) => Ok(Some(value)),
-            Err(step) => {
-                self.erase(root, Cleared::Unopened { step, fresh })?;
-                Ok(None)
-            }
+            Err(step) => Ok(self.unusable(Unusable::Unopened { step, fresh })),
         }
     }
 
@@ -304,17 +328,20 @@ impl<K: Kind> Store<K> {
         if let Some(key) = Self::key(&mut self.binding, root).0 {
             save(root, key, value, K::check)?;
             self.pending = None;
-        } else if root.try_exists()? {
-            // Successful RAM-only sign-in supersedes any prior saved account.
-            report(&Cleared::RamOnly.line(K::NAME));
-            for name in ["session.prev", "session.tmp", "session.bin"] { remove(&root.join(name))?; }
-            sync_directory(root)?;
         }
+        // Without a key this sign-in is for this boot; the saved one is there at the next start.
         Ok(())
     }
 
     pub(crate) fn refused(&mut self, root: &Path, generation: u64) -> io::Result<()> {
         if generation == self.generation {
+            if self.pending.is_some() && Self::key(&mut self.binding, root).0.is_none() {
+                // A sign-in for this boot: the record on the card is another one.
+                report(&Cleared::Rejected.line(K::NAME));
+                self.generation = self.generation.wrapping_add(1);
+                self.pending = None;
+                return Ok(());
+            }
             self.erase(root, Cleared::Rejected)?;
         }
         Ok(())
@@ -363,6 +390,9 @@ mod tests {
     fn cleared(lines: &[String]) -> Vec<&str> {
         lines.iter().map(String::as_str).filter(|l| l.contains(" cleared ")).collect()
     }
+    fn unopened(lines: &[String]) -> Vec<&str> {
+        lines.iter().map(String::as_str).filter(|l| l.contains(" unopened ")).collect()
+    }
     fn root(name: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("ssc-reason-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -405,26 +435,27 @@ mod tests {
     }
 
     #[test]
-    fn reason_envelope_header_and_length_classes() {
+    fn unopened_envelope_header_and_length_classes() {
         let root = root("envelope");
         let live = root.join("session.bin");
         let long = [&b"SSC\x02"[..], &[7u8; OVERHEAD + crate::https::HEAD_LIMIT][..]].concat();
         for (bytes, line) in [
-            (&b""[..], "pando store cleared reason=envelope header=bad len=empty"),
-            (&b"SSC\x02short"[..], "pando store cleared reason=envelope header=ok len=short"),
-            (&[b'X'; OVERHEAD + 9][..], "pando store cleared reason=envelope header=bad len=ok"),
-            (&long[..], "pando store cleared reason=envelope header=ok len=long"),
+            (&b""[..], "pando store unopened reason=envelope header=bad len=empty"),
+            (&b"SSC\x02short"[..], "pando store unopened reason=envelope header=ok len=short"),
+            (&[b'X'; OVERHEAD + 9][..], "pando store unopened reason=envelope header=bad len=ok"),
+            (&long[..], "pando store unopened reason=envelope header=ok len=long"),
         ] {
             fs::create_dir_all(&root).unwrap();
             fs::write(&live, bytes).unwrap();
-            assert!(super::Store::<Pando>::default().load(&root).unwrap().is_none() && !live.exists());
-            assert_eq!(cleared(&lines()), [line]);
+            let mut s = super::Store::<Pando>::default();
+            for _ in 0..3 { assert!(s.load(&root).unwrap().is_none() && fs::read(&live).unwrap() == bytes); }
+            assert_eq!(lines(), [line], "once a start");
         }
-        fs::remove_dir(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn reason_decrypt_tag_with_cached_and_fresh_key() {
+    fn unopened_decrypt_tag_with_cached_and_fresh_key() {
         let root = root("tag");
         let live = root.join("session.bin");
         let mut s = Store::default();
@@ -434,45 +465,41 @@ mod tests {
         bad[last] ^= 0x80;
         // The key was resolved by the sign-in's save: cached at this load.
         fs::write(&live, &bad).unwrap();
-        assert!(s.load(&root).unwrap().is_none() && !live.exists());
+        assert!(s.load(&root).unwrap().is_none());
         // A store's first load after a reboot resolves it: fresh.
-        fs::write(&live, &bad).unwrap();
-        assert!(Store::default().load(&root).unwrap().is_none() && !live.exists());
-        assert_eq!(cleared(&lines()), ["opensmash store cleared reason=decrypt_tag key=cached",
-            "opensmash store cleared reason=decrypt_tag key=fresh"]);
-        fs::remove_dir(root).unwrap();
+        assert!(Store::default().load(&root).unwrap().is_none());
+        assert_eq!(fs::read(&live).unwrap(), bad);
+        assert_eq!(unopened(&lines()), ["opensmash store unopened reason=decrypt_tag key=cached",
+            "opensmash store unopened reason=decrypt_tag key=fresh"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn reason_decrypt_count() {
+    fn unopened_decrypt_count() {
         use protection::{decrypted, Unopened};
         // The CCM call's count is checked before its tag.
         assert_eq!(decrypted(false, true), Err(Unopened::Count));
         assert_eq!(decrypted(false, false), Err(Unopened::Count));
         assert_eq!(decrypted(true, false), Err(Unopened::Tag));
         assert_eq!(decrypted(true, true), Ok(()));
-        // The host oracle cannot shorten the count, so the line is reported through `erase`.
-        let root = root("count");
-        let mut s = super::Store::<Pando>::default();
-        s.erase(&root, Cleared::Unopened { step: Unopened::Count, fresh: false }).unwrap();
-        s.erase(&root, Cleared::Unopened { step: Unopened::Count, fresh: true }).unwrap();
-        assert_eq!(cleared(&lines()), ["pando store cleared reason=decrypt_count key=cached",
-            "pando store cleared reason=decrypt_count key=fresh"]);
+        // The host oracle cannot shorten the count.
+        assert_eq!(Unusable::Unopened { step: Unopened::Count, fresh: false }.line("pando"), "pando store unopened reason=decrypt_count key=cached");
+        assert_eq!(Unusable::Unopened { step: Unopened::Count, fresh: true }.line("pando"), "pando store unopened reason=decrypt_count key=fresh");
     }
 
     #[test]
-    fn reason_check() {
+    fn unopened_check() {
         let root = root("check");
         super::Store::<Loose>::default().rotated(&root, 0, b"synthetic-check-secret").unwrap();
         lines();
         assert!(super::Store::<Strict>::default().load(&root).unwrap().is_none());
-        assert!(!root.join("session.bin").exists());
-        assert_eq!(cleared(&lines()), ["test store cleared reason=check key=fresh"]);
-        fs::remove_dir(root).unwrap();
+        assert!(super::Store::<Loose>::default().load(&root).unwrap().is_some());
+        assert_eq!(unopened(&lines()), ["test store unopened reason=check key=fresh"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn reason_sign_out_rejected_and_ram_only() {
+    fn reason_sign_out_rejected_and_plain() {
         let root = root("authority");
         let mut s = Store::default();
         s.rotated(&root, 0, b"synthetic-authority-secret").unwrap();
@@ -482,11 +509,10 @@ mod tests {
         s.refused(&root, s.generation().wrapping_sub(1)).unwrap();
         s.refused(&root, s.generation()).unwrap();
         s.rotated(&root, s.generation(), b"synthetic-authority-secret").unwrap();
-        let mut ram = Store { binding: Binding::Unavailable, ..Store::default() };
-        ram.rotated(&root, 0, b"synthetic-ram-secret").unwrap();
-        assert!(!root.join("session.bin").exists());
+        fs::write(root.join("session.bin"), b"SSC1\0\x06legacy").unwrap();
+        assert!(Store::default().load(&root).unwrap().is_none() && !root.join("session.bin").exists());
         assert_eq!(cleared(&lines()), ["opensmash store cleared reason=sign_out",
-            "opensmash store cleared reason=rejected", "opensmash store cleared reason=ram_only"]);
+            "opensmash store cleared reason=rejected", "opensmash store cleared reason=plain"]);
         fs::remove_dir(root).unwrap();
     }
 
@@ -541,7 +567,7 @@ mod tests {
         fs::remove_dir(root).unwrap();
     }
     #[test]
-    fn foreign_tampered_and_unprotected_records_are_erased() {
+    fn foreign_and_tampered_records_do_not_open_and_a_plain_one_is_erased() {
         let root = std::env::temp_dir().join(format!("ssc-auth-{}", std::process::id()));
         let mut original = Store::default();
         original.rotated(&root, 0, b"synthetic-secret").unwrap();
@@ -549,10 +575,10 @@ mod tests {
         let data = fs::read(&file).unwrap();
         assert!(!data.windows(16).any(|w| w == b"synthetic-secret"));
         let mut foreign = Store { binding: Binding::from_id([2;16], OpenSmash::LABEL), ..Store::default() };
-        assert!(foreign.load(&root).unwrap().is_none() && !file.exists());
+        assert!(foreign.load(&root).unwrap().is_none() && fs::read(&file).unwrap() == data);
         for i in [0,3,4, 16, data.len()-1] {
-            let mut bad=data.clone(); bad[i]^=0x80; fs::write(&file,bad).unwrap();
-            assert!(original.load(&root).unwrap().is_none() && !file.exists());
+            let mut bad=data.clone(); bad[i]^=0x80; fs::write(&file,&bad).unwrap();
+            assert!(original.load(&root).unwrap().is_none() && fs::read(&file).unwrap() == bad);
         }
         fs::write(&file,b"SSC1\0\x06legacy").unwrap();
         assert!(original.load(&root).unwrap().is_none() && !file.exists());
@@ -690,12 +716,12 @@ mod tests {
             let after = fs::read(&own).unwrap();
             assert!(after.len() == 16 && after != [0; 16] && after != before, "{damage}");
             let made = if damage == "missing" { "store own id made" } else { "store own id replaced" };
-            assert_eq!(own_lines(), [made, "opensmash store cleared reason=decrypt_tag key=fresh"], "{damage}");
-            // And the boot after that is quiet: the new id is kept, nothing is erased again.
+            assert_eq!(own_lines(), [made, "opensmash store unopened reason=decrypt_tag key=fresh"], "{damage}");
+            // And the boot after that keeps the new id and erases nothing either.
             let mut third = Store::default();
             assert!(third.load(&root).unwrap().is_none() && third.persistent(&root));
             assert_eq!(fs::read(&own).unwrap(), after);
-            assert!(own_lines().is_empty(), "{damage}");
+            assert_eq!(own_lines(), ["opensmash store unopened reason=decrypt_tag key=fresh"], "{damage}");
             // Signing in again saves under the new id.
             third.rotated(&root, third.generation(), b"synthetic-again").unwrap();
             assert_eq!(Store::default().load(&root).unwrap().unwrap().bytes(), b"synthetic-again");

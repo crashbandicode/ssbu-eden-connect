@@ -167,6 +167,7 @@ pub(in crate::runtime) fn select(id: ServiceId) -> bool {
         PRIVATE_BOOT.store(true, Release);
     }
     let Some(previous) = SELECTION.choose(id) else { return false };
+    if id != ServiceId::Pando { crate::service_notice::POPUP.put_off(); }
     // Already in charge: nothing to switch (Nintendo opens at once when it is chosen again).
     // An earlier pick's latched refusal and its cause end here, as a new request would end them,
     // for every service: otherwise its text stays on the tile and Online stays closed (boot

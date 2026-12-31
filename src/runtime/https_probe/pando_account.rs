@@ -45,10 +45,18 @@ fn keep_name(username: Option<&Scratch>) {
     if let Some(name) = name { *NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name); }
 }
 
-/// Pando's words for a refusal, or none: whatever the account jobs found last.
+/// Pando's words for a refusal, or none: whatever the account jobs found last. A refusal comes up
+/// by itself the first time; a job that failed says nothing about it.
 fn hear(outcome: &pando::live::Outcome) {
-    let notice = match outcome { pando::live::Outcome::Barred(refusal) => refusal.notice, _ => Default::default() };
+    use crate::service_notice::POPUP;
+    use pando::live::Outcome;
+    let notice = match outcome { Outcome::Barred(refusal) => refusal.notice, _ => Default::default() };
     crate::service_notice::set(crate::menu_model::Service::Pando, notice);
+    match outcome {
+        Outcome::Barred(refusal) => POPUP.refused(refusal.class as u8),
+        Outcome::Fresh(_) | Outcome::SignedOut => POPUP.over(),
+        Outcome::Failed => (),
+    }
 }
 
 /// The Pando account. Editor/worker threads only.
@@ -143,6 +151,7 @@ impl PandoAccount {
         trial::cancel_and_is_busy();
         self.turns.cancel();
         crate::service_notice::clear(crate::menu_model::Service::Pando);
+        crate::service_notice::POPUP.over();
         // The seat's device id stays: only the session goes, here first and then at Pando.
         let erased = ending::sign_out(&mut self.saved.lock().unwrap(), Path::new(ROOT), self.turns.queue());
         let message = if erased.and(clear_files()).is_ok() { text::SIGNED_OUT } else { text::STATUS_STORAGE };
@@ -220,6 +229,7 @@ impl PandoAccount {
         if self.signing_in() { return; }
         let Some(visit) = self.turns.hold(visit) else { self.message = Some(trial::LAN_MESSAGE); return };
         crate::service_notice::clear(crate::menu_model::Service::Pando);
+        crate::service_notice::POPUP.over();
         if BUSY.swap(true, Ordering::AcqRel) {
             self.message = Some("Applet already active");
             return;
@@ -414,7 +424,7 @@ pub(in crate::runtime) fn visit_counts(visit: https::Visit, serial: u64, host: s
 }
 
 /// One presence report (Ruling 994 A) with the saved session, inside this visit. No saved
-/// session is Failed and sends nothing; 400 or 401 clears the session it ran with, as the
+/// session is Failed and sends nothing; 401 clears the session it ran with, as the
 /// account jobs do. `host` is the address the visit pinned for the origin: nothing is looked up.
 pub(in crate::runtime) fn visit_presence(visit: https::Visit, serial: u64, report: pando::presence::Report, host: std::net::Ipv4Addr) -> pando::Answer<()> {
     let saved = account().saved.clone();

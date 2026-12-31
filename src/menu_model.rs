@@ -429,6 +429,12 @@ pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &str {
     v.message
 }
 
+/// The service whose own words `message` gave for `v`, if it did.
+pub(crate) fn words_of(message: &str, v: &View) -> Option<Service> {
+    if v.notice.is_empty() || message != v.notice.as_str() { return None; }
+    Some(if v.message == crate::relay::quickplay::pando::text::NOT_ALLOWED { Service::Pando } else { v.service })
+}
+
 /// `text` has room under this page's rows: drawn whole or not at all.
 fn fits_under(page: Page, text: &str, v: &View) -> bool {
     let mut out = [0; 2 * MESSAGE_UNITS];

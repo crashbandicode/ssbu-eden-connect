@@ -84,14 +84,14 @@ fn the_pando_session_rotates_survives_a_restart_and_is_sealed() {
 }
 
 #[test]
-fn sign_out_and_a_400_or_401_clear_the_session_and_nothing_else_does() {
+fn sign_out_and_a_401_clear_the_session_and_nothing_else_does() {
     let root = root("clear");
     let mut s = Store::<store::Pando>::default();
     s.rotated(&root, 0, value(BEARER_A).bytes()).unwrap();
     let answer = |status| -> io::Result<Response> {
         Ok(Response { status, json_content: true, body: Scratch::concat(&[]) })
     };
-    for kept in [answer(200), answer(403), answer(429), answer(500), Err(io::ErrorKind::TimedOut.into())] {
+    for kept in [answer(200), answer(400), answer(403), answer(429), answer(500), Err(io::ErrorKind::TimedOut.into())] {
         s.answered(&root, s.generation(), &kept).unwrap();
         assert!(Store::<store::Pando>::default().load(&root).unwrap().is_some());
     }
@@ -101,12 +101,10 @@ fn sign_out_and_a_400_or_401_clear_the_session_and_nothing_else_does() {
     s.rotated(&root, s.generation(), value(BEARER_B).bytes()).unwrap();
     s.answered(&root, old, &answer(401)).unwrap();
     assert!(Store::<store::Pando>::default().load(&root).unwrap().is_some());
-    for status in [400, 401] {
-        s.rotated(&root, s.generation(), value(BEARER_A).bytes()).unwrap();
-        s.answered(&root, s.generation(), &answer(status)).unwrap();
-        assert!(Store::<store::Pando>::default().load(&root).unwrap().is_none(), "{status}");
-        assert!(!root.join("session.bin").exists());
-    }
+    s.rotated(&root, s.generation(), value(BEARER_A).bytes()).unwrap();
+    s.answered(&root, s.generation(), &answer(401)).unwrap();
+    assert!(Store::<store::Pando>::default().load(&root).unwrap().is_none());
+    assert!(!root.join("session.bin").exists());
     // Explicit sign-out.
     s.rotated(&root, s.generation(), value(BEARER_A).bytes()).unwrap();
     s.clear(&root).unwrap();
@@ -120,14 +118,14 @@ fn one_providers_record_never_opens_as_the_others() {
     let opensmash = root("cross-o");
     Store::<store::Pando>::default().rotated(&pando, 0, value(BEARER_A).bytes()).unwrap();
     Store::<store::OpenSmash>::default().rotated(&opensmash, 0, b"opensmash-refresh-token-value").unwrap();
-    // Swap the two files: each is erased by the other provider's store, not opened.
+    // Swap the two files: neither store opens the other's.
     let p = fs::read(pando.join("session.bin")).unwrap();
     let o = fs::read(opensmash.join("session.bin")).unwrap();
     fs::write(pando.join("session.bin"), &o).unwrap();
     fs::write(opensmash.join("session.bin"), &p).unwrap();
     assert!(Store::<store::Pando>::default().load(&pando).unwrap().is_none());
     assert!(Store::<store::OpenSmash>::default().load(&opensmash).unwrap().is_none());
-    assert!(!pando.join("session.bin").exists() && !opensmash.join("session.bin").exists());
+    assert!(fs::read(pando.join("session.bin")).unwrap() == o && fs::read(opensmash.join("session.bin")).unwrap() == p);
     fs::remove_dir_all(pando).unwrap();
     fs::remove_dir_all(opensmash).unwrap();
 }
@@ -504,7 +502,7 @@ fn account_requests_carry_only_the_bearer_to_the_sessions_origin() {
 }
 
 #[test]
-fn account_answers_sign_out_only_on_400_or_401() {
+fn account_answers_sign_out_only_on_401() {
     assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":77,"username":"fixture","verified":true}}"#)), Answer::Ok((77, None)));
     // The account number is inside `account`, never a top-level one.
     // The menu's Account row: the name only from a 200 answer that carries one.
@@ -516,9 +514,8 @@ fn account_answers_sign_out_only_on_400_or_401() {
     assert_eq!(me_answer(&reply(200, r#"{"account":{"id":5}}"#)), Answer::Failed);
     assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":0}}"#)), Answer::Failed);
     assert_eq!(me_answer(&reply(200, r#"{"account":{"username":"x"}}"#)), Answer::Failed);
-    assert_eq!(me_answer(&reply(400, "{}")), Answer::SignedOut);
     assert_eq!(me_answer(&reply(401, "{}")), Answer::SignedOut);
-    for status in [403, 429, 500, 503] { assert_eq!(me_answer(&reply(status, "{}")), Answer::Failed); }
+    for status in [400, 403, 429, 500, 503] { assert_eq!(me_answer(&reply(status, "{}")), Answer::Failed); }
     assert_eq!(me_answer(&Err(io::ErrorKind::TimedOut.into())), Answer::Failed);
     let mut not_json = reply(200, r#"{"account":{"pid":77}}"#).unwrap();
     not_json.json_content = false;

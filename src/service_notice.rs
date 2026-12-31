@@ -1,6 +1,7 @@
 //! A service's own words for why it does not let an account play online ("Your linked Discord
 //! account is too new to play online. ..."), shown whole: in the message box of Online Settings,
-//! and in a panel over the main menu when the player asked for Online and was turned away.
+//! and in a panel over the main menu: when the player asked for Online and was turned away, and
+//! for Pando by itself as soon as the refusal is known.
 //!
 //! The words come from outside and are treated so: bounded, plain printable ASCII only (the
 //! characters every font set of the game draws), on one line, never a format code, never logged
@@ -122,9 +123,15 @@ pub(crate) fn service_of(id: ServiceId) -> Option<Service> {
     match id { ServiceId::OpenSmash => Some(Service::OpenSmash), ServiceId::Pando => Some(Service::Pando), _ => None }
 }
 
-/// The panel over the main menu: only for a player who asked for Online (a press of the tile, or
-/// a pick), never for the take-up at a start. Atomics only; hooks may call it.
-pub(crate) struct Popup(AtomicU8);
+/// The panel over the main menu. For a player who asked for Online (a press of the tile, or a
+/// pick) it comes up every time; Pando's refusal also comes up by itself, once, as soon as an
+/// account job found it and the main menu is free. Atomics only; hooks may call it.
+pub(crate) struct Popup {
+    asked: AtomicU8,
+    /// Pando's refusal: its class above two bits, `NEW` until the player had the words before
+    /// them and `TOLD` after. 0: none stands.
+    refusal: AtomicU32,
+}
 #[cfg(target_os = "switch")]
 pub(crate) static POPUP: Popup = Popup::new();
 
@@ -139,46 +146,62 @@ impl Popup {
 
     // A single transition from asked to due, so leaving Main cannot race a second publication.
     const DUE: u8 = 0x80;
-    pub(crate) const fn new() -> Self { Self(AtomicU8::new(0)) }
+    const NEW: u32 = 1;
+    const TOLD: u32 = 2;
+    pub(crate) const fn new() -> Self { Self { asked: AtomicU8::new(0), refusal: AtomicU32::new(0) } }
 
     fn code(service: Option<Service>) -> u8 { service.map_or(0, |service| service as u8 + 1) }
 
     /// The player asked for `service`; None: nothing is asked any more (it opened).
-    pub(crate) fn ask(&self, service: Option<Service>) { self.0.store(Self::code(service), Release); }
+    pub(crate) fn ask(&self, service: Option<Service>) { self.asked.store(Self::code(service), Release); }
 
     /// The opening of `service` ended without it. `said`: the service gave its words for it.
     pub(crate) fn ended(&self, service: Service, said: bool) {
         let code = Self::code(Some(service));
         let next = if said { code | Self::DUE } else { 0 };
-        let _ = self.0.compare_exchange(code, next, AcqRel, Acquire);
+        let _ = self.asked.compare_exchange(code, next, AcqRel, Acquire);
     }
 
-    /// The main menu is gone: a panel not shown yet is not shown later.
+    /// The main menu is gone: the press is over. A refusal the player has not read yet stands.
     pub(crate) fn left_main(&self) { self.ask(None); }
 
-    /// The panel to show now, once.
+    /// The panel the player asked for, once.
     pub(crate) fn take(&self) -> Option<Service> {
-        let state = self.0.load(Acquire);
+        let state = self.asked.load(Acquire);
         if state & Self::DUE == 0 { return None; }
-        self.0.compare_exchange(state, 0, AcqRel, Acquire).ok()?;
-        match state & !Self::DUE { 1 => Some(Service::OpenSmash), 2 => Some(Service::Pando), _ => None }
+        self.asked.compare_exchange(state, 0, AcqRel, Acquire).ok()?;
+        let service = match state & !Self::DUE { 1 => Service::OpenSmash, 2 => Service::Pando, _ => return None };
+        self.read(service);
+        Some(service)
     }
 
     /// Pando does not let the account play, found by any of its account jobs. `reason`: the
     /// refusal's class. The first time it is known it comes up by itself.
-    pub(crate) fn refused(&self, _reason: u8) {}
+    pub(crate) fn refused(&self, reason: u8) {
+        let reason = u32::from(reason) << 2;
+        self.step(|old| (old == 0 || old & !3 != reason).then_some(reason | Self::NEW));
+    }
+
+    fn step(&self, change: impl Fn(u32) -> Option<u32>) -> bool { self.refusal.fetch_update(AcqRel, Acquire, change).is_ok() }
+    fn told(old: u32) -> Option<u32> { (old & 3 == Self::NEW).then_some(old & !3 | Self::TOLD) }
 
     /// That refusal is over: the account plays, or it was signed out or signs in again.
-    pub(crate) fn over(&self) {}
+    pub(crate) fn over(&self) { self.refusal.store(0, Release); }
 
     /// The player has the words before them under the rows of Online Settings.
-    pub(crate) fn read(&self, _service: Service) {}
+    pub(crate) fn read(&self, service: Service) { if service == Service::Pando { self.step(Self::told); } }
 
     /// The player chose another service: Pando's words do not follow them there.
-    pub(crate) fn put_off(&self) {}
+    pub(crate) fn put_off(&self) { self.step(|old| (old & 3 == Self::NEW).then_some(0)); }
 
-    /// The panel that comes up by itself, once a refusal. `words`: whether they can be read now.
-    pub(crate) fn take_new(&self, _words: impl FnOnce(Service) -> bool) -> Option<Service> { None }
+    /// The panel that comes up by itself, once for each refusal. `words`: whether they can be read now.
+    /// While a press for Pando is still being answered, that answer shows it.
+    pub(crate) fn take_new(&self, words: impl FnOnce(Service) -> bool) -> Option<Service> {
+        if self.refusal.load(Acquire) & 3 != Self::NEW
+            || self.asked.load(Acquire) & !Self::DUE == Self::code(Some(Service::Pando))
+            || !words(Service::Pando) { return None; }
+        self.step(Self::told).then_some(Service::Pando)
+    }
 }
 
 #[cfg(test)]

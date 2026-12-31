@@ -425,6 +425,8 @@ unsafe fn paint_status(root:*mut Pane, nav:&Navigation, view:&model::View) {
     let lines = model::message_lines(text);
     let count = lines.iter().take_while(|line| line.is_some()).count();
     let layout = crate::dashboard_layout::message_layout(rows.len(), count);
+    // The player has the service's words before them here: they need not come up once more.
+    if let Some(service) = model::words_of(message, view).filter(|_| layout.is_some()) { crate::service_notice::POPUP.read(service); }
     if let Some(bg) = find(root, MESSAGE_BG) {
         if let Some((y, h, _)) = layout {
             (*(bg as *mut Picture)).vertex_colors = [[3,3,3,255];4];
@@ -712,19 +714,26 @@ unsafe fn main_service_button(lua: usize) {
         // Ruling 1319: L3 (and the GameCube X+Y hold) opens the service picker; nothing cycles.
         PICK_HELD.store(buttons(), Ordering::Relaxed);
         open_picker(PICK_TILES);
-    } else if top_input().is_some_and(|top| top.accepts_switch(settled)) {
-        if let Some(service) = crate::service_notice::POPUP.take() {
-            if super::menu_view::selected().and_then(crate::service_notice::service_of) != Some(service)
-                || crate::service_notice::peek(service).is_some_and(|notice| notice.is_empty()) { return; }
-            // The player asked for Online and the service said why not.
+    } else if let Some(top) = top_input().filter(|top| top.settled_main(settled)) {
+        if let Some(service) = notice_due() {
+            // The service said why the player cannot go online: on any tile.
             PICK_HELD.store(connected_buttons().unwrap_or(A | B), Ordering::Relaxed);
             NOTICE_OF.store(service as u8, Ordering::Relaxed);
             PICK.store(PICK_NOTICE, Ordering::Release);
-        } else {
+        } else if top.tile == ONLINE_TILE {
             // A row passed through for want of a session moves on by itself after its notice.
             super::quickplay::switch::auto_request();
         }
     }
+}
+
+/// The service whose words come up over the free main menu now: the one the player asked for, or
+/// Pando's refusal that is news. Atomics and one try_lock.
+fn notice_due() -> Option<model::Service> {
+    use crate::service_notice::{peek, service_of, POPUP};
+    let service = POPUP.take().filter(|service| super::menu_view::selected().and_then(service_of) == Some(*service))
+        .or_else(|| POPUP.take_new(|service| peek(service).is_some_and(|notice| !notice.is_empty())))?;
+    (!peek(service).is_some_and(|notice| notice.is_empty())).then_some(service)
 }
 
 unsafe fn move_native_cursor(selector:usize,index:i32) {

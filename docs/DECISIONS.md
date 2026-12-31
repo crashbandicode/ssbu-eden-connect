@@ -352,8 +352,36 @@ When the sign-in page cannot open because the network is down (errno 100, or 107
 
 Operator order of 2026-12-30: when Pando does not let an account play online, SSC shows Pando's message in full. Before, the player read "Pando sign-in ended" or "Pando unreachable".
 
-- The message of a refusal (`allow` false on `online-status`, or a 403 with an `error` code on any account request) is kept for a sign-in and for a visit with a saved session. It stands under the rows of Online Settings. When the player pressed Online or picked Pando, it also comes up over the main menu in the picker's panes; A or B closes it. At a start that takes the choice up by itself only the tile's short text shows: "Pando: can't play".
+- The message of a refusal (`allow` false on `online-status`, or a 403 with an `error` code on any account request) is kept for a sign-in and for a visit with a saved session. It stands under the rows of Online Settings. When the player pressed Online or picked Pando, it also comes up over the main menu in the picker's panes; A or B closes it. Pando's also comes up without a press (next entry).
 - It is text from outside: at most 300 characters, printable ASCII only (typographic quotes, dashes and dots become plain; control and format characters and signs go), on one line, checked to fit both places whole. A text with letters the game's fonts may not have is not used. It is never logged and not published to the Bridge; the log has the class (`disabled`, `banned`, `suspended`, `email`, `discord_too_new`, `discord`, `maintenance`, `other`). Without usable words the player reads SSC's own text for the class.
 - A refusal never signs out a saved session. This changes one point of the entry before: a new sign-in is now kept when the refusal can pass (Discord, email, maintenance, an unknown reason, or anything with an end date), so the player need not sign in again. Only a ban, a disabled account and a suspension without an end date still end it. Either way the console holds one sign-in: a new one ends the one it replaces.
 - OpenSmash has no such status. SSC shows what it has for the player: a message raised by the accounts server's own function (code P0001), a banned account's message, and the lobby's 64-byte text for a reason SSC has no text of its own for. Technical answers keep SSC's texts.
 - The message box has eight lines (five before). No new hook, address or file.
+
+### 2026-12-30 · Pando's message comes up by itself
+
+Operator order of 2026-12-30: the message shows right away, not after a press of Online. This replaces the point of the entry before that a start shows only the tile's short text.
+
+- SSC already asks Pando at the first settled main menu of a start when Pando is the chosen service, with the saved sign-in, and at the end of every new sign-in. Only the message waited for a press. No check was added, and none runs while another service is chosen.
+- The first time a refusal is known the message comes up over the main menu, on any tile. It waits while a match, a room, the picker, the side panel or another dialog is up. A or B closes it.
+- Once for each refusal: a retry with the same reason class says nothing new. Another class, or the same one after the account could play, after a sign-out or after a new sign-in, is news. A job that failed changes nothing.
+- Read under the rows of Online Settings after a sign-in, it does not come up again. A pick of another service before it came up drops it.
+- A press of Online shows it every time, as before.
+
+### 2026-12-30 · Online Settings with a service admitted at the main menu
+
+A chosen private service is admitted at the main menu by itself, and its save view is attached then. SSC took the attached save for an open visit and dropped every request of the side panel but the service picker, for OpenSmash and Pando, without a word (Eden test of 2026-12-30: Sign Out did nothing).
+
+- A visit is one that entered Online and is not back whole, or one being taken down, or an interrupted start. Only that refuses, and the player reads one of the switch's own texts.
+- Sign Out of the service in charge parks its visit first, as a pick of another service does, and ends the sign-in after it. If the park fails the sign-in stays and the reason shows.
+- A change of its region, room or code, and every room, end the visit as B does; after a return from Online it is parked. During a switch the request waits for its end.
+- The side panel turns its page only when SSC's worker has opened it.
+- No room, Browse Rooms included, leaves for Local Wireless while the title still has the private save.
+
+### 2026-12-30 · Only the player or the service ends a saved sign-in
+
+A saved sign-in is erased by Sign Out, by a new sign-in that takes its place, or when the service no longer takes the credential. Four other ways are gone:
+
+- A record that does not open at one start, or is not one this build knows, stays. The console's identity call can fail once, the card can spend a start in another console, and another build may have written the record. The start says "not signed in" and logs one line (`store unopened reason=...`). A new sign-in replaces the record. The first builds' record, with the credential in the clear, is still erased.
+- A sign-in for this boot only (no device key) leaves the saved one on the card. The next start with the key has the saved one again.
+- A 400 from Pando is about the request and not the sign-in: it was enough that Pando no longer took a field of a presence report. Only a 401 ends the sign-in. OpenSmash's credential renewal keeps 400 and 401, except for its account policy answers.

@@ -63,6 +63,7 @@ It works the same way, with these differences.
 - For Pando, only the account's access token is kept, sealed like the OpenSmash session, in `smash-switch-connect/pando/session.bin`.
 - For OpenSmash, only the renewable credential is saved. **Sign Out** removes it.
 - The saved sign-in is locked to the console's identifier. An emulator that gives none, such as stock Eden, gets one that SSC makes once and keeps in its folder (`seal.id`). On a Switch without an identifier, sign-in lasts for this boot.
+- A restart, a crash or a lost connection does not sign you out. The saved sign-in goes when you choose **Sign Out**, sign in again, or the service no longer accepts it.
 - This protects against a copied SD file being loaded on another console and against tampering; it does not protect against someone who has both the SD and that console's identifier.
 
 </details>
