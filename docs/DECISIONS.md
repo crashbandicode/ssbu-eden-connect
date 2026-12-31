@@ -426,3 +426,15 @@ A saved sign-in is erased by Sign Out, by a new sign-in that takes its place, or
 - A record that does not open at one start, or is not one this build knows, stays. The console's identity call can fail once, the card can spend a start in another console, and another build may have written the record. The start says "not signed in" and logs one line (`store unopened reason=...`). A new sign-in replaces the record. The first builds' record, with the credential in the clear, is still erased.
 - A sign-in for this boot only (no device key) leaves the saved one on the card. The next start with the key has the saved one again.
 - A 400 from Pando is about the request and not the sign-in: it was enough that Pando no longer took a field of a presence report. Only a 401 ends the sign-in. OpenSmash's credential renewal keeps 400 and 401, except for its account policy answers.
+
+### 2026-12-31 · A room by code is kept while its player passes the main menu
+
+When a lobby is lost, Smash shows its error and goes to the main menu. SSC ended the room there, so a hand-over that had worked still lost every Switch (operator's order for 0.3.4, PLAN-034 package C).
+
+- **When.** Only out of a lobby that was lost: the worker saw the game in a lobby and no Rooms List frame since. A player who leaves by choice passes the Rooms List, and the room ends as before. Only rooms by code.
+- **What is kept.** The worker takes the same room object out of its session: same socket, connection, seat and address. It gets one turn per full pass with nothing of the game attached. A host at the main menu drops game packets and Local Wireless messages, admits nobody new and hands on control; members of a room it took over get their seats back meanwhile. The room may also be taken over meanwhile.
+- **Coming back.** The scene hook lets the Local Wireless parent wait, as for a new room, and the worker admits the room under a new epoch. The game therefore starts its LDN on the room, and the exit recorded for the lost lobby (`NativeExit`) cannot end it: it belongs to the old epoch and is dropped while no room is in the session.
+- **When it ends.** After 60 s, on sleep, on a request for another room, when the room itself ends, and on any tile, the service picker or another scene. A press lets the worker tell the members first; the opening of another scene silences the socket at once. No online service starts to open before the room is closed, and the highlighted Online tile alone does not end it.
+- **Sockets.** A room is known by the visit it began in, for good (`kept_room::Lease`). `LocalMode::permits` maps it to the visit it lives in, so no socket, link or DHT node is rebuilt. The scene hook itself keeps the room, before the visit ends: a socket error in between would have ended it.
+
+No new hook. The bodies of five existing ones changed: Local Wireless enter and exit, the parent entry, the main menu's selector input and its decision getter.

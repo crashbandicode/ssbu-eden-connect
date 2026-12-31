@@ -1,16 +1,26 @@
 use super::*;
 use crate::local_mode::{LocalMode, NativeExit};
 use crate::model::CONTROL_MESSAGE;
+use eden_mainline_adapter::secure::wire_view::PairKind;
 use std::num::NonZeroU64;
+
+/// The scene hook's order: the worker armed the room on its last pass, and the hook keeps it
+/// before the visit ends. The socket is usable at every step.
+fn leave(mode: &LocalMode, room: Option<NonZeroU64>) {
+    mode.kept.arm(room.map(NonZeroU64::get));
+    assert!(mode.permits(room));
+    mode.kept.exit();
+    assert!(mode.permits(room));
+    mode.exit();
+    assert!(mode.permits(room));
+}
 
 /// A room in Local Wireless whose visit just ended, kept.
 fn kept() -> (LocalMode, Option<NonZeroU64>) {
     let mode = LocalMode::new();
     mode.enter();
     let room = mode.visit();
-    mode.exit();
-    assert!(!mode.permits(room));
-    mode.kept.keep(room.unwrap().get());
+    leave(&mode, room);
     (mode, room)
 }
 
@@ -24,13 +34,17 @@ fn a_kept_room_uses_its_socket_at_the_main_menu_and_goes_on_in_the_next_visit() 
     assert!(mode.permits(room) && mode.permits(Some(next)) && !mode.kept.held());
     assert_eq!(mode.current(room.unwrap()), next);
     // That visit ends like any other. The room can then be kept once more.
-    mode.exit();
-    assert!(!mode.permits(room) && !mode.permits(Some(next)));
-    mode.kept.keep(room.unwrap().get());
-    assert!(mode.permits(room));
+    leave(&mode, room);
     mode.enter();
     let third = mode.visit().unwrap();
     assert!(mode.kept.enter(third.get()) && mode.permits(room) && !mode.permits(Some(next)));
+    // Not armed, it ends with the visit.
+    mode.kept.arm(None);
+    mode.kept.exit();
+    mode.exit();
+    assert!(!mode.permits(room) && !mode.permits(Some(third)) && !mode.kept.held());
+    // Its last visit is still known, for the good-bye that the end of a visit allows.
+    assert_eq!(mode.current(room.unwrap()), third);
 }
 
 #[test]
@@ -77,7 +91,7 @@ fn only_a_lost_lobby_keeps_the_room() {
     // In a lobby, then the game's error and the main menu: the last list is older.
     lobby.observe(true, 20, 9);
     lobby.observe(false, 30, 9);
-    assert!(lobby.lost() && !lobby.lost());
+    assert!(lobby.lost());
     // Left by choice: the Rooms List was drawn since.
     lobby.observe(true, 40, 9);
     lobby.observe(false, 50, 45);
@@ -106,6 +120,7 @@ fn a_kept_host_drops_the_games_messages_and_no_control() {
         (message[0], message[1 + MEMBER_ID + 5]) = (PAIR_MESSAGE, kind as u8);
         message
     };
+    assert_eq!(PairKind::Stream as u8, STREAM);
     assert!(game(&[5, 0]) && game(&[6, 1]) && game(&pair(PairKind::Stream)));
     // Hand-over votes, paths and acknowledgements between two members go on. `Data` is
     // numbered: a gap would end that pair for good.
@@ -144,8 +159,10 @@ fn the_runtime_keeps_the_room_by_these_rules() {
     let admit = part(include_str!("../runtime/p2p.rs"), "fn may_admit(", "\n    }\n");
     assert!(admit.contains("MODE.current(self.visit)") && !admit.contains("self.visit.get()"));
     let parked = include_str!("../runtime/parked.rs");
-    let keep = part(parked, "fn keep(", "\n}\n");
-    assert!(keep.find("kept.keep(").unwrap() < keep.find("room_pending()").unwrap());
+    let exit = part(scene, "unsafe extern \"C\" fn exit(", "\n}\n");
+    assert!(exit.find("MODE.kept.exit();").unwrap() < exit.find("MODE.exit();").unwrap());
+    // The worker sees the end of the visit although the room's socket stays usable.
+    assert!(scene.contains("fn active() -> bool { room_visit().is_some_and(|room| MODE.visit() == Some(room)) }"));
     let served = part(parked, "fn service(", "\n    }\n");
     assert!(served.contains("client.tick_room(normal_io, |_, _| None)") && !served.contains("forward_transit"));
     let worker = include_str!("../runtime.rs");

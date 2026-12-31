@@ -255,7 +255,9 @@ fn the_runtime_says_what_it_knows_and_waits_for_a_free_main_menu() {
     for start in ["fn sign_out(&mut self)", "fn start_in(&mut self"] { assert!(body(ACCOUNT, start, "\n    }\n").contains("POPUP.over();"), "{start}"); }
     // Any tile of a settled main menu: no dialog, no popup, no picker, no other scene.
     let main = body(PANEL, "unsafe fn main_service_button(", "\n}\n");
-    let free = main.find("top.settled_main(settled)) {\n        if let Some(service) = notice_due()").expect("free");
+    let free = main.find("top.settled_main(settled)) {\n        if super::parked::news()").expect("free");
+    // SSC's own words about a kept room first; its minute runs.
+    assert!(main[free..].contains("} else if let Some(service) = notice_due() {"));
     assert!(main.find("if !super::local_scene::main_menu() { return; }").unwrap() < free && main.find("PICK.load(Ordering::Acquire) != 0").unwrap() < free);
     assert!(main[free..].contains("top.tile == ONLINE_TILE") && main[free..].contains("switch::auto_request()"), "a take-up is as before");
     let due = body(PANEL, "fn notice_due()", "\n}\n");

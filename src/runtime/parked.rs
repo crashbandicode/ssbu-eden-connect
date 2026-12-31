@@ -22,19 +22,31 @@ pub(super) struct Kept {
     last: u64,
 }
 
-/// The visit of a room ended. True when its lobby was lost and the room is kept.
+/// Every full pass: whether the room is kept if the visit ends now. A room by code whose lobby
+/// was lost, or is lost with the visit; a creator whose own hand-over runs leaves by it (`retire`).
 #[inline(never)]
-pub(super) fn keep(kept: &mut Option<Box<Kept>>, lobby: &mut kept_room::Lobby, last: u64, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>) -> bool {
-    let lost = lobby.lost();
-    let now = mode_provider::now_ms();
-    let Some(room) = session.as_mut().filter(|_| lost && normal_io() && now.saturating_sub(last) <= kept_room::GAP_MS) else { return false };
-    let stays = matches!(room.state(), State::Joined(_)) || matches!(room, Session::Guest(client, _) if client.returning_address().is_some());
-    // A creator whose own hand-over runs leaves by it (`retire`).
+pub(super) fn arm(lobby: &mut kept_room::Lobby, session: &mut Option<Session>, attempt: &Option<Box<p2p::Attempt>>) {
+    if session.is_none() { *lobby = Default::default(); }
+    lobby.observe(session.is_some() && in_network(), dashboard::tick(), dashboard::list_tick());
     let leaves = attempt.as_deref().is_some_and(|search| crate::p2p::handover::retires(search.handing().0));
-    if !stays || leaves || !room.by_code() { return false; }
-    local_scene::MODE.kept.keep(room.socket().1.get());
-    if !local_scene::room_pending() {
-        if local_scene::MODE.kept.free() { editor::release_native(); }
+    let room = session.as_mut().filter(|_| lobby.lost() && !leaves && local_scene::active());
+    local_scene::MODE.kept.arm(room.and_then(|room| (stays(room) && room.by_code()).then(|| room.socket().1.get())));
+}
+
+/// In the room, or on the way back into it at a new host.
+fn stays(room: &Session) -> bool {
+    matches!(room.state(), State::Joined(_)) || matches!(room, Session::Guest(client, _) if client.returning_address().is_some())
+}
+
+/// The visit of a room ended. True when the room is kept.
+#[inline(never)]
+pub(super) fn keep(kept: &mut Option<Box<Kept>>, last: u64, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>) -> bool {
+    let now = mode_provider::now_ms();
+    let Some(room) = session.as_mut().and_then(|room| (stays(room) && room.by_code()).then_some(room)) else { free(); return false };
+    // The hook kept it, and no other scene opened since.
+    let lives = local_scene::MODE.permits(Some(room.socket().1));
+    if !lives || !normal_io() || now.saturating_sub(last) > kept_room::GAP_MS {
+        if lives || held() { free(); }
         return false;
     }
     if let Session::Host(server, _) = room { server.hold_game(true); }
@@ -48,12 +60,19 @@ pub(super) fn keep(kept: &mut Option<Box<Kept>>, lobby: &mut kept_room::Lobby, l
     true
 }
 
+/// No kept room any more: a service may open, and a visit that waited for the room goes on.
+fn free() { if local_scene::MODE.kept.free() { editor::release_native(); } }
+
 /// One pass of the kept room, or its end. True when it is the session again, in the Local
 /// Wireless visit that waits for it: the worker then admits it like a room just joined.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn turn(kept: &mut Option<Box<Kept>>, nick: &str, bootstrap: &mut p2p::Resolver, routing: &mut Routing, keys: &mut p2p::Keys, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>) -> bool {
-    let Some(room) = kept.as_deref_mut() else { return false };
+    let Some(room) = kept.as_deref_mut() else {
+        // The room ended by itself in the pass in which its visit ended.
+        if session.is_none() && attempt.is_none() && local_scene::MODE.kept.phase() != Phase::Free { free(); }
+        return false;
+    };
     let other_room = session.is_some() || attempt.is_some() || editor::command_pending();
     let now = mode_provider::now_ms();
     let phase = local_scene::MODE.kept.phase();
@@ -140,7 +159,6 @@ fn close(kept: &mut Option<Box<Kept>>, why: &str, routing: &mut Routing) {
     end_attempt(&mut attempt, &mut session, routing);
     finish_creator_before_release(&mut session);
     leave_room(&mut session);
-    // Only now may a service open; a visit that waited for the room goes on without it.
-    if local_scene::MODE.kept.free() { editor::release_native(); }
+    free();
     event(&format!("p2p room kept=0 cause={why} ms={}", mode_provider::now_ms().saturating_sub(since)));
 }

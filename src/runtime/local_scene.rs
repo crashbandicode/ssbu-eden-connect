@@ -25,8 +25,6 @@ pub(super) fn room_window(visit: NonZeroU64) -> bool {
     let now=unsafe { skyline::nn::os::GetSystemTick() } as u64;
     ROOM_DEPARTURE.open(MODE.current(visit).get(),RELEASE_TICK.load(Acquire),now)
 }
-/// The visit ended and the game still goes to, or is at, the main menu.
-pub(super) fn room_pending() -> bool { ROOM_DEPARTURE.pending() }
 pub(super) fn take_official_departure(epoch: u64) -> bool {
     let now = unsafe { skyline::nn::os::GetSystemTick() } as u64;
     OFFICIAL_DEPARTURE.take(epoch, RELEASE_TICK.load(Acquire), now)
@@ -58,7 +56,8 @@ pub(super) fn account_visit() -> Option<crate::https::Visit> {
 }
 pub(super) fn bind(visit: NonZeroU64) { NEXT_ADMISSION.store(0,Release); ROOM.store(visit.get(),Release); }
 pub(super) fn clear() { ROOM.store(0,Release); }
-pub(super) fn active() -> bool { MODE.permits(room_visit()) }
+/// The game is in the visit its room is bound to. Not `permits`: a kept room's socket outlives that.
+pub(super) fn active() -> bool { room_visit().is_some_and(|room| MODE.visit() == Some(room)) }
 
 unsafe extern "C" fn enter(scene: usize, context: usize) {
     let base=BASE.load(Acquire);
@@ -96,6 +95,7 @@ unsafe extern "C" fn exit(scene: usize) {
         // Leaving Local Wireless ends the coordinator's permit to admit before the visit does.
         super::dashboard::forget_scan();
         super::dashboard::WAITING.revoked();
+        MODE.kept.exit();
         MODE.exit();
         super::game::release_scene();
     }

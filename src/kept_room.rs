@@ -4,8 +4,7 @@
 //! stay for up to a minute, for room control and acknowledgements only, and go on in the next
 //! Local Wireless visit. The room worker keeps the room (runtime/parked.rs); here are the rules.
 use crate::model::{MEMBER_ID, PAIR_MESSAGE};
-use eden_mainline_adapter::secure::wire_view::PairKind;
-use std::sync::atomic::{fence, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 pub const TEXT: &str = "You are still in the room. Open Local Wireless.";
 /// How long a room is kept.
@@ -20,7 +19,7 @@ pub enum Phase { Free, Kept, Asked, Cut, Bound }
 /// good; once kept, it lives on in a later visit (`Bound`). Written by the room worker and the
 /// game's scene hooks; atomics only.
 #[derive(Default)]
-pub struct Lease { room: AtomicU64, word: AtomicU64 }
+pub struct Lease { room: AtomicU64, word: AtomicU64, armed: AtomicBool }
 
 const KEPT: u64 = 1;
 /// The player chose something else: the worker still tells the members, then closes the room.
@@ -30,19 +29,24 @@ const CUT: u64 = 3;
 const BOUND: u64 = 4;
 
 impl Lease {
-    pub const fn new() -> Self { Self { room: AtomicU64::new(0), word: AtomicU64::new(0) } }
+    pub const fn new() -> Self { Self { room: AtomicU64::new(0), word: AtomicU64::new(0), armed: AtomicBool::new(false) } }
     fn change(&self, from: &[u64], to: u64) -> bool {
-        fence(SeqCst);
         self.word.fetch_update(SeqCst, SeqCst, |word| from.contains(&word).then_some(to)).is_ok()
     }
-    /// Worker: the visit of `room` ended and the room is kept. The caller looks again whether the
-    /// game still goes to the main menu: a hook that takes that away looks here afterwards.
-    pub fn keep(&self, room: u64) {
-        self.word.store(0, SeqCst);
-        self.room.store(room, SeqCst);
-        self.word.store(KEPT, SeqCst);
-        fence(SeqCst);
+    /// Worker, on every full pass: the room to keep if the visit ends now. The end itself is the
+    /// scene hook's, so the room's socket never meets a moment without a visit.
+    pub fn arm(&self, room: Option<u64>) {
+        let Some(room) = room else { return self.armed.store(false, SeqCst) };
+        if self.room.load(SeqCst) != room {
+            // The last kept room is long gone.
+            self.armed.store(false, SeqCst);
+            self.word.store(0, SeqCst);
+            self.room.store(room, SeqCst);
+        }
+        self.armed.store(true, SeqCst);
     }
+    /// Scene hook, before the visit ends.
+    pub fn exit(&self) { if self.armed.swap(false, SeqCst) { self.word.store(KEPT, SeqCst); } }
     /// Scene hook: Local Wireless `visit` begins. Whether it takes the kept room.
     pub fn enter(&self, visit: u64) -> bool { self.change(&[KEPT], visit << 3 | BOUND) }
     pub fn ask(&self) { self.change(&[KEPT], ASKED); }
@@ -74,8 +78,8 @@ impl Lobby {
     pub fn observe(&mut self, in_lobby: bool, now: u64, list: u64) {
         if in_lobby { self.0 = now; } else if list > self.0 { self.0 = 0; }
     }
-    /// The visit ended. Whether it ended out of a lobby.
-    pub fn lost(&mut self) -> bool { std::mem::take(&mut self.0) != 0 }
+    /// Whether a visit that ends now ends out of a lobby.
+    pub fn lost(&self) -> bool { self.0 != 0 }
 }
 
 /// Why a kept room ends now. `other_room`: this console has, looks for or asks for another room.
@@ -91,12 +95,15 @@ pub fn ended(phase: Phase, since: u64, last: u64, now: u64, other_room: bool, io
     (now.saturating_sub(since) >= KEPT_MS).then_some("timeout")
 }
 
+/// The adapter's `PairKind::Stream`: a game packet between two members that may be lost.
+const STREAM: u8 = 9;
+
 /// Whether a room message is the game's: a game packet, a Local Wireless message, or a game
 /// packet between two members. A kept room's host drops these and hands on everything else.
 pub fn game(message: &[u8]) -> bool {
     match message.first() {
         Some(5 | 6) => true,
-        Some(&PAIR_MESSAGE) => message.get(1 + MEMBER_ID + 5) == Some(&(PairKind::Stream as u8)),
+        Some(&PAIR_MESSAGE) => message.get(1 + MEMBER_ID + 5) == Some(&STREAM),
         _ => false,
     }
 }

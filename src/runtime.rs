@@ -1517,7 +1517,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             crate::p2p::cancel::CANCEL.disarm();
             // A room whose lobby was lost waits for the next visit. A creator's room whose
             // hand-over runs is kept for it; every other room ends.
-            if !parked::keep(&mut kept, &mut lobby, last, &mut session, &mut attempt) {
+            if !parked::keep(&mut kept, last, &mut session, &mut attempt) {
             if !retire(&mut retired, last, &mut session, &mut attempt) {
                 end_attempt(&mut attempt, &mut session, &mut routing);
                 session.take().unwrap().end_visit();
@@ -1873,7 +1873,6 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
         }
         if full {
-        lobby.observe(session.is_some() && in_network(), dashboard::tick(), dashboard::list_tick());
         let official = matches!(&session, Some(Session::Private(p)) if p.room.is_official());
         // The epoch is the last admitted room's until the next room is admitted, so a room
         // that is not in yet must not be asked with it.
@@ -1883,6 +1882,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             // What the hand-over came to stays in the line of a creator whose leaving waited on it.
             if let Some(notice) = kept { room_status::publish(Status::Handed(notice)); }
         }
+        parked::arm(&mut lobby, &mut session, &attempt);
         MARKS.drain(&mut seen, |_, verb, value| {
             let observed = verb.observation(value);
             let (other, peak) = heap::reading();
