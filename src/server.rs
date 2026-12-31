@@ -1676,6 +1676,34 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_room_cannot_hold_a_new_parent_during_its_departure_vote() {
+        use crate::kept_room::{ended, KEPT_MS};
+        let mode = crate::local_mode::LocalMode::new();
+        mode.enter();
+        let room = mode.visit().unwrap();
+        mode.kept.arm(Some((room.get(), false)));
+        mode.kept.exit();
+        mode.exit();
+        let (mut server, mut client, mut held) = voting(Some(true), true);
+        assert_eq!(ended(mode.kept.phase(), 0, KEPT_MS - 1, KEPT_MS, false, true), Some("timeout"));
+        let mut taken = None;
+        let released = mode.kept.close(|| {
+            let result = client.linger(Duration::from_millis(300), &mut |_| {
+                server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+                if server.lingering() == 1 && taken.is_none() {
+                    // The old host has actually unseated us. A new parent comes in now.
+                    mode.enter();
+                    taken = Some(mode.kept.enter(mode.visit().unwrap().get()));
+                }
+                mode.permits(Some(room))
+            });
+            assert_eq!(result.frames, 1);
+        });
+        assert_eq!(taken, Some(false), "the new Local Wireless parent waited for a seat already surrendered");
+        assert!(!released && !mode.kept.held());
+    }
+
+    #[test]
     fn a_leaving_members_wait_ends_at_its_bound_on_scene_loss_and_when_the_host_lets_it_go() {
         // Nobody asks for the vote: the bound ends it, with the notice the only frame sent.
         let (mut server, mut client, mut held) = voting(Some(true), true);

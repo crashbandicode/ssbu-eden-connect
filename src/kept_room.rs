@@ -61,6 +61,11 @@ impl Lease {
     pub fn silence(&self) { self.change(&[KEPT, ASKED, LEAVING], CUT); }
     /// Worker: the kept room is gone. Whether a visit had taken it, and waits.
     pub fn free(&self) -> bool { self.word.swap(0, SeqCst) & 7 == BOUND }
+    /// Worker: close the old transport, then release any visit waiting for the room.
+    pub fn close(&self, drain: impl FnOnce()) -> bool {
+        drain();
+        self.free()
+    }
     pub fn phase(&self) -> Phase {
         match self.word.load(SeqCst) & 7 { KEPT => Phase::Kept, ASKED => Phase::Asked, CUT => Phase::Cut, BOUND => Phase::Bound, LEAVING => Phase::Leaving, _ => Phase::Free }
     }

@@ -170,9 +170,10 @@ impl Kept {
 fn close(kept: &mut Option<Box<Kept>>, why: &str, routing: &mut Routing) {
     let Some(room) = kept.take() else { return };
     let Kept { mut session, mut attempt, since, .. } = *room;
-    end_attempt(&mut attempt, &mut session, routing);
-    finish_creator_before_release(&mut session);
-    leave_room(&mut session);
-    free();
+    if local_scene::MODE.kept.close(|| {
+        end_attempt(&mut attempt, &mut session, routing);
+        finish_creator_before_release(&mut session);
+        leave_room(&mut session);
+    }) { editor::release_native(); }
     event(&format!("p2p room kept=0 cause={why} ms={}", mode_provider::now_ms().saturating_sub(since)));
 }
