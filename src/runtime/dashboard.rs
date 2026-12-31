@@ -120,11 +120,14 @@ pub(super) fn main_entry_selected() -> bool {
 pub(super) fn b_down()->bool { (unsafe { buttons() }) & B != 0 }
 
 pub(super) unsafe fn buttons()->u64 {
+    connected_buttons().unwrap_or(0)
+}
+unsafe fn connected_buttons() -> Option<u64> {
     for id in [0u32,0x20] {
         let style=hid::GetNpadStyleSet(&id).flags;
         if style==0 {continue;}
         if style & 32 != 0 {
-            let mut s=hid::NpadGcState::default();hid::GetNpadGcState(&mut s,&id);return s.Buttons;
+            let mut s=hid::NpadGcState::default();hid::GetNpadGcState(&mut s,&id);return Some(s.Buttons);
         }
         let mut s=hid::NpadHandheldState::default();
         if style&2!=0 {hid::GetNpadHandheldState(&mut s,&id);}
@@ -132,9 +135,9 @@ pub(super) unsafe fn buttons()->u64 {
         else if style&8!=0 {hid::GetNpadJoyLeftState(&mut s,&id);}
         else if style&16!=0 {hid::GetNpadJoyRightState(&mut s,&id);}
         else {hid::GetNpadFullKeyState(&mut s,&id);}
-        return s.Buttons;
+        return Some(s.Buttons);
     }
-    0
+    None
 }
 unsafe fn ptr(owner:usize,offset:usize)->Option<usize> {
     if owner<0x10000 || !owner.is_multiple_of(8) {return None;}
@@ -624,20 +627,21 @@ unsafe fn draw_notice(root:*mut Pane) {
 unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
     if super::local_scene::main_menu() {
         let base = getRegionAddress(Region::Text) as usize;
-        if main_owner::takeover(base) { SERVICE_BUTTON.consume(buttons()); }
+        let takeover = main_owner::takeover(base);
+        if takeover { SERVICE_BUTTON.consume(buttons()); }
         // Ruling 1319: the service picker L3 opened owns the main menu's input while it is
         // up. The tiles keep their focus and take no decision; pad state and atomics only.
         // A service's words over the tiles own it the same way until A or B.
         let pick = PICK.load(Ordering::Acquire);
         if matches!(pick, PICK_TILES | PICK_NOTICE) && main_owner::top_selector(base, selector) {
-            let held = buttons();
-            let edge = held & !PICK_HELD.swap(held, Ordering::Relaxed);
+            let pad = connected_buttons();
+            let held = pad.unwrap_or(0);
             SERVICE_BUTTON.consume(held);
             let closed = if pick == PICK_NOTICE {
-                let close = edge & (A | B) != 0;
+                let close = crate::service_notice::Popup::close_pressed(&PICK_HELD, pad, takeover);
                 if close { PICK.store(0, Ordering::Release); }
                 close
-            } else { picker_input(edge) };
+            } else { picker_input(held & !PICK_HELD.swap(held, Ordering::Relaxed)) };
             let focus = Some(PICK_CURSOR.load(Ordering::Relaxed)).filter(|c| !closed && pick == PICK_TILES && *c != UNSET).map(Row::Entry);
             crate::form_state::FORM.nav(if closed { Page::Native } else { Page::Picker }, focus, !closed);
             ((selector+0x280) as *mut u16).write(0);

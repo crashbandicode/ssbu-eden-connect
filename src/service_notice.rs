@@ -10,7 +10,7 @@ use crate::{
     relay::quickplay::service::ServiceId,
     signin_page::{width, wrap},
 };
-use std::sync::{atomic::{AtomicU32, AtomicU8, Ordering::{AcqRel, Acquire, Release}}, Mutex, PoisonError};
+use std::sync::{atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::{AcqRel, Acquire, Relaxed, Release}}, Mutex, PoisonError};
 
 /// The longest text kept whole. A longer one ends at a word, with "...".
 pub(crate) const LIMIT: usize = 300;
@@ -129,6 +129,12 @@ pub(crate) struct Popup { asked: AtomicU8, due: AtomicU8 }
 pub(crate) static POPUP: Popup = Popup::new();
 
 impl Popup {
+    pub(crate) fn close_pressed(last: &AtomicU64, pad: Option<u64>, _takeover: bool) -> bool {
+        let held = pad.unwrap_or(0);
+        let edge = held & !last.swap(held, Relaxed);
+        edge & 3 != 0
+    }
+
     pub(crate) const fn new() -> Self { Self { asked: AtomicU8::new(0), due: AtomicU8::new(0) } }
 
     fn code(service: Option<Service>) -> u8 { service.map_or(0, |service| service as u8 + 1) }

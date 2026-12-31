@@ -55,6 +55,17 @@ fn regional_installation_requires_a_live_grant_and_matching_ticket() {
 }
 
 #[test]
+fn review_notice_a_ticket_refusal_is_not_proof_the_login_ended() {
+    for text in ["Unavailable today.", "Réessayez demain.", ""] {
+        let mut s = signed();
+        let result = s.ticket(KEY, 10, 150, |_| reply(400, &format!(r#"{{"code":"P0001","message":"{text}"}}"#), 3));
+        let Err(error) = result else { panic!("no ticket should be issued") };
+        assert!(!crate::https::ending::service_said_no(&error), "account policy was treated as a rejected credential");
+        assert!(s.native_installation(10, 150, |_| Ok([1, 2])).is_err());
+    }
+}
+
+#[test]
 fn only_words_meant_for_the_player_are_taken_from_the_accounts_server() {
     let shown = |code: u16, body: &str| said(&reply(code, body, 64)).map(|notice| notice.as_str().to_owned());
     assert_eq!(shown(400, r#"{"code":"P0001","message":"You are banned until Friday.","details":null,"hint":null}"#).as_deref(),
