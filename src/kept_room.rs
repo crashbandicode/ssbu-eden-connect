@@ -1,0 +1,88 @@
+//! A room by code kept while its player passes the main menu (0.3.4, PLAN-034 package C).
+//!
+//! Smash leaves Local Wireless for the main menu when its lobby is lost. The room and its seat
+//! stay for up to a minute, for room control and acknowledgements only, and go on in the next
+//! Local Wireless visit. The room worker keeps the room (runtime/parked.rs); here are the rules.
+use crate::model::{MEMBER_ID, PAIR_MESSAGE};
+use eden_mainline_adapter::secure::wire_view::PairKind;
+use std::sync::atomic::{fence, AtomicU64, Ordering::SeqCst};
+
+pub const TEXT: &str = "You are still in the room. Open Local Wireless.";
+/// How long a room is kept.
+pub const KEPT_MS: u64 = 60_000;
+/// Two passes of a kept room further apart than this: the console slept between them.
+pub const GAP_MS: u64 = 2_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase { Free, Kept, Asked, Cut, Bound }
+
+/// Which visit the room's sockets may be used in. A room is known by the visit it began in, for
+/// good; once kept, it lives on in a later visit (`Bound`). Written by the room worker and the
+/// game's scene hooks; atomics only.
+#[derive(Default)]
+pub struct Lease { room: AtomicU64, word: AtomicU64 }
+
+const KEPT: u64 = 1;
+/// The player chose something else: the worker still tells the members, then closes the room.
+const ASKED: u64 = 2;
+/// Another scene opens: from this instant nothing is sent or read.
+const CUT: u64 = 3;
+const BOUND: u64 = 4;
+
+impl Lease {
+    pub const fn new() -> Self { Self { room: AtomicU64::new(0), word: AtomicU64::new(0) } }
+    fn change(&self, from: &[u64], to: u64) -> bool {
+        fence(SeqCst);
+        self.word.fetch_update(SeqCst, SeqCst, |word| from.contains(&word).then_some(to)).is_ok()
+    }
+    /// Worker: the visit of `room` ended and the room is kept. The caller looks again whether the
+    /// game still goes to the main menu: a hook that takes that away looks here afterwards.
+    pub fn keep(&self, room: u64) {
+        self.word.store(0, SeqCst);
+        self.room.store(room, SeqCst);
+        fence(SeqCst);
+    }
+    /// Scene hook: Local Wireless `visit` begins. Whether it takes the kept room.
+    pub fn enter(&self, visit: u64) -> bool { self.change(&[KEPT], visit << 3 | BOUND) }
+    pub fn ask(&self) { self.change(&[KEPT], ASKED); }
+    pub fn cut(&self) { self.change(&[KEPT, ASKED], CUT); }
+    /// Worker: the kept room is gone. Whether a visit had taken it, and waits.
+    pub fn free(&self) -> bool { self.word.swap(0, SeqCst) & 7 == BOUND }
+    pub fn phase(&self) -> Phase {
+        match self.word.load(SeqCst) & 7 { KEPT => Phase::Kept, ASKED => Phase::Asked, CUT => Phase::Cut, BOUND => Phase::Bound, _ => Phase::Free }
+    }
+    /// A kept room is not closed yet: no online service opens.
+    pub fn held(&self) -> bool { matches!(self.phase(), Phase::Kept | Phase::Asked | Phase::Cut) }
+    /// The visit that `room` lives in now.
+    pub fn current(&self, room: u64) -> u64 {
+        let word = self.word.load(SeqCst);
+        if word & 7 == BOUND && self.room.load(SeqCst) == room { word >> 3 } else { room }
+    }
+    /// Whether a room's socket may be used while the game is in `visit` (0: not in Local Wireless).
+    pub fn permits(&self, room: u64, visit: u64) -> bool {
+        room != 0 && (self.current(room) == visit
+            || matches!(self.phase(), Phase::Kept | Phase::Asked) && self.room.load(SeqCst) == room)
+    }
+}
+
+/// Tells a lobby that was lost from one the player left: leaving goes by the Rooms List.
+#[derive(Default)]
+pub struct Lobby(u64);
+impl Lobby {
+    /// Every full worker pass. `list`: the tick of the last Rooms List frame.
+    pub fn observe(&mut self, _in_lobby: bool, _now: u64, _list: u64) {}
+    /// The visit ended. Whether it ended out of a lobby.
+    pub fn lost(&mut self) -> bool { std::mem::take(&mut self.0) != 0 }
+}
+
+/// Why a kept room ends now. `other_room`: this console has, looks for or asks for another room.
+pub fn ended(_: Phase, _: u64, _: u64, _: u64, _: bool, _: bool) -> Option<&'static str> { None }
+
+/// Whether a room message is the game's: a game packet, a Local Wireless message, or a game
+/// packet between two members. A kept room's host drops these and hands on everything else.
+pub fn game(message: &[u8]) -> bool {
+    message.first() == Some(&PAIR_MESSAGE) && message.get(1 + MEMBER_ID + 5) == Some(&(PairKind::Stream as u8))
+}
+
+#[cfg(test)]
+mod tests;

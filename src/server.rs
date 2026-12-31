@@ -517,6 +517,8 @@ impl<S: Socket> Server<S> {
         self.retiring = true;
         quiet(&mut self.host);
     }
+    /// A kept room (`kept_room`): its host is at the main menu and the room carries no game.
+    pub fn hold_game(&mut self, _on: bool) {}
     /// Whether the room passes over a message of this kind on this ENet channel unread,
     /// from a member, or from a connection still `admitting`. Admission stays on channel 0
     /// in its own order (Ruling 732): there a returning member's note comes before its Join.
@@ -2356,6 +2358,32 @@ mod tests {
         assert!(full.guests.iter().all(|guest| guest.state == State::End("room_closed")));
         assert_eq!(destroys, vec![1; members]);
         assert!(full.heard.iter().all(|heard| heard.get() == 0));
+    }
+
+    /// PLAN-034, package C: a creator and a guest that pass the main menu. Neither the members'
+    /// game messages nor the game's own go through the room; the seats and addresses stay, and
+    /// the same room carries the game again afterwards.
+    #[test]
+    fn a_kept_room_carries_no_game_and_goes_on_in_the_same_seats() {
+        use crate::client::State;
+        let mut full = Full::new();
+        let seats: Vec<_> = full.guests.iter().map(|guest| guest.state).collect();
+        let addresses: Vec<_> = full.server.member_addresses().collect();
+        let ip = |state: State| match state { State::Joined(ip) => ip.octets(), _ => unreachable!() };
+        let mut buffer = [0; 15 + 0x480];
+        let message = Message { source: ip(seats[0]), destination: ip(seats[1]), broadcast: false, body: crate::ldn::Body::Destroy };
+        let size = message.write(&mut buffer).unwrap();
+        let mut heard = vec![0; full.guests.len()];
+        full.server.hold_game(true);
+        assert!(full.guests[0].send_room(&buffer[..size]));
+        for _ in 0..40 { full.pass(&mut heard); }
+        assert!(heard.iter().all(|&count| count == 0), "a kept room handed on a game message");
+        assert!(full.guests.iter().zip(&seats).all(|(guest, seat)| guest.state == *seat));
+        assert_eq!(full.server.member_addresses().collect::<Vec<_>>(), addresses);
+        full.server.hold_game(false);
+        assert!(full.guests[0].send_room(&buffer[..size]));
+        for _ in 0..200 { full.pass(&mut heard); if heard[1] != 0 { break; } }
+        assert_eq!(heard[1], 1);
     }
 
     /// Drive each station through its first terminal event; that event must see

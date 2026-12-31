@@ -1,0 +1,154 @@
+use super::*;
+use crate::local_mode::{LocalMode, NativeExit};
+use crate::model::CONTROL_MESSAGE;
+use std::num::NonZeroU64;
+
+/// A room in Local Wireless whose visit just ended, kept.
+fn kept() -> (LocalMode, Option<NonZeroU64>) {
+    let mode = LocalMode::new();
+    mode.enter();
+    let room = mode.visit();
+    mode.exit();
+    assert!(!mode.permits(room));
+    mode.kept.keep(room.unwrap().get());
+    (mode, room)
+}
+
+#[test]
+fn a_kept_room_uses_its_socket_at_the_main_menu_and_goes_on_in_the_next_visit() {
+    let (mode, room) = kept();
+    assert!(mode.permits(room) && mode.kept.held() && mode.visit().is_none());
+    mode.enter();
+    let next = mode.visit().unwrap();
+    assert!(mode.kept.enter(next.get()) && !mode.kept.enter(next.get()));
+    assert!(mode.permits(room) && mode.permits(Some(next)) && !mode.kept.held());
+    assert_eq!(mode.current(room.unwrap()), next);
+    // That visit ends like any other. The room can then be kept once more.
+    mode.exit();
+    assert!(!mode.permits(room) && !mode.permits(Some(next)));
+    mode.kept.keep(room.unwrap().get());
+    assert!(mode.permits(room));
+    mode.enter();
+    let third = mode.visit().unwrap();
+    assert!(mode.kept.enter(third.get()) && mode.permits(room) && !mode.permits(Some(next)));
+}
+
+#[test]
+fn another_choice_lets_the_room_say_good_bye_and_another_scene_silences_it_at_once() {
+    let (mode, room) = kept();
+    mode.kept.ask();
+    assert!(mode.permits(room) && mode.kept.held() && mode.kept.phase() == Phase::Asked);
+    mode.kept.cut();
+    assert!(!mode.permits(room) && mode.kept.held() && mode.kept.phase() == Phase::Cut);
+    // No visit takes a room that is ending, and only its closing ends the hold.
+    mode.enter();
+    assert!(!mode.kept.enter(mode.visit().unwrap().get()) && !mode.permits(room));
+    assert!(!mode.kept.free() && !mode.kept.held() && !mode.permits(room));
+    // One that ended while the next visit already waited for it says so.
+    let (mode, room) = kept();
+    mode.enter();
+    assert!(mode.kept.enter(mode.visit().unwrap().get()) && mode.kept.free() && !mode.permits(room));
+    // Without a kept room the hooks change nothing.
+    mode.kept.ask();
+    mode.kept.cut();
+    assert_eq!(mode.kept.phase(), Phase::Free);
+}
+
+#[test]
+fn every_rule_that_ends_a_kept_room() {
+    let end = |phase, last, now, other, io| ended(phase, 1_000, last, now, other, io);
+    assert_eq!(end(Phase::Kept, 60_900, 60_999, false, true), None);
+    assert_eq!(end(Phase::Kept, 60_900, 61_000, false, true), Some("timeout"));
+    assert_eq!(end(Phase::Bound, 60_900, 61_000, false, true), Some("timeout"));
+    assert_eq!(end(Phase::Kept, 5_000, 7_000, false, true), None);
+    assert_eq!(end(Phase::Kept, 5_000, 7_001, false, true), Some("sleep"));
+    assert_eq!(end(Phase::Kept, 5_000, 4_999, false, true), Some("sleep"));
+    assert_eq!(end(Phase::Kept, 5_000, 5_010, true, true), Some("new_room"));
+    assert_eq!(end(Phase::Kept, 5_000, 5_010, false, false), Some("io"));
+    for phase in [Phase::Asked, Phase::Cut] { assert_eq!(end(phase, 5_000, 5_010, false, true), Some("menu")); }
+}
+
+#[test]
+fn only_a_lost_lobby_keeps_the_room() {
+    // Joined, never in a lobby: the player went back to the main menu.
+    let mut lobby = Lobby::default();
+    lobby.observe(false, 10, 9);
+    assert!(!lobby.lost());
+    // In a lobby, then the game's error and the main menu: the last list is older.
+    lobby.observe(true, 20, 9);
+    lobby.observe(false, 30, 9);
+    assert!(lobby.lost() && !lobby.lost());
+    // Left by choice: the Rooms List was drawn since.
+    lobby.observe(true, 40, 9);
+    lobby.observe(false, 50, 45);
+    assert!(!lobby.lost());
+}
+
+/// The plan's open question: the exit of the lost lobby does not end the kept room at the first
+/// Rooms List frame. The room is out of the session meanwhile, and comes back as a new admission.
+#[test]
+fn the_lost_lobbys_exit_does_not_follow_the_room_into_the_next_visit() {
+    use crate::ldn::State::{Connected, Created};
+    for (import, state) in [(12, Connected), (1, Connected), (26, Created), (1, Created)] {
+        let mut exit = NativeExit::default();
+        exit.observe(5, import, state, 4);
+        // Even without a pass in between, the new epoch is not the old one's.
+        assert!(!exit.should_leave(true, 6, 9, false));
+        assert!(!exit.should_leave(false, 5, 9, false));
+        assert!(!exit.should_leave(true, 5, 10, false));
+    }
+}
+
+#[test]
+fn a_kept_host_drops_the_games_messages_and_no_control() {
+    let pair = |kind: PairKind| {
+        let mut message = vec![0; 1 + MEMBER_ID + 40];
+        (message[0], message[1 + MEMBER_ID + 5]) = (PAIR_MESSAGE, kind as u8);
+        message
+    };
+    assert!(game(&[5, 0]) && game(&[6, 1]) && game(&pair(PairKind::Stream)));
+    // Hand-over votes, paths and acknowledgements between two members go on. `Data` is
+    // numbered: a gap would end that pair for good.
+    for kind in [PairKind::Data, PairKind::Offer, PairKind::Accept, PairKind::DeliveryAck, PairKind::Authority, PairKind::DrainAck] {
+        assert!(!game(&pair(kind)), "{}", kind as u8);
+    }
+    assert!(!game(&[1]) && !game(&[CONTROL_MESSAGE, 1]) && !game(&[]));
+}
+
+#[test]
+fn the_text_fits_the_panel_over_the_main_menu() {
+    assert_eq!(crate::service_notice::Notice::own(TEXT).as_str(), TEXT);
+}
+
+fn part<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
+    let rest = &source[source.find(from).unwrap_or_else(|| panic!("{from}"))..];
+    &rest[..rest.find(to).unwrap_or_else(|| panic!("{to}"))]
+}
+
+/// The runtime only builds for the Switch: its use of these rules, by source.
+#[test]
+fn the_runtime_keeps_the_room_by_these_rules() {
+    let scene = include_str!("../runtime/local_scene.rs");
+    // The parent waits before the room is taken, so the worker's release cannot come first.
+    let enter = part(scene, "unsafe extern \"C\" fn enter(", "\n}\n");
+    assert!(enter.find("hold_native(visit)").unwrap() < enter.find("MODE.kept.enter(").unwrap());
+    let parent = part(scene, "unsafe fn eden_connect_parent_entry(", "\n}\n");
+    assert!(parent.contains("if table != base + MAIN_TABLE && table != base + TABLE { MODE.kept.cut(); }"));
+    let panel = include_str!("../runtime/dashboard.rs");
+    assert!(part(panel, "unsafe fn eden_connect_selector_input(", "\n}\n").contains("super::parked::ask();"));
+    assert!(part(panel, "fn open_picker(", "\n}\n").contains("super::parked::ask();"));
+    // No online service opens before the room is closed.
+    let switch = include_str!("../runtime/quickplay/switch.rs");
+    assert!(part(switch, "fn start() -> bool {", "\n}\n").contains("|| super::super::parked::held()"));
+    // A creator that is back admits again in its new visit.
+    let admit = part(include_str!("../runtime/p2p.rs"), "fn may_admit(", "\n    }\n");
+    assert!(admit.contains("MODE.current(self.visit)") && !admit.contains("self.visit.get()"));
+    let parked = include_str!("../runtime/parked.rs");
+    let keep = part(parked, "fn keep(", "\n}\n");
+    assert!(keep.find("kept.keep(").unwrap() < keep.find("room_pending()").unwrap());
+    let served = part(parked, "fn service(", "\n    }\n");
+    assert!(served.contains("client.tick_room(normal_io, |_, _| None)") && !served.contains("forward_transit"));
+    let worker = include_str!("../runtime.rs");
+    assert!(worker.find("parked::keep(").unwrap() < worker.find("parked::turn(").unwrap());
+    assert!(worker.contains("let p2p_failure = if full && kept.is_none() {"));
+}

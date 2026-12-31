@@ -333,12 +333,32 @@ impl Wired {
     }
 }
 
+/// PLAN-034, package C: a member that took the room over while it passes the main menu. The
+/// others get their seats back meanwhile; the game's packets wait until it is back.
+#[test]
+fn a_new_host_at_the_main_menu_takes_its_followers_and_carries_no_game_until_it_is_back() {
+    let (mut wired, host_room, joined, rooms) = wired_by(true);
+    assert_eq!(joined, rooms);
+    let wire = packet(joined[0], host_room, false, &[b'h', 0, 1]);
+    assert!(wired.clients[0].send_room(&wire));
+    wired.pump(20);
+    assert!(wired.host_got.is_empty(), "a kept room handed its host a game packet");
+    wired.server.hold_game(false);
+    assert!(wired.clients[0].send_room(&wire));
+    wired.pump(20);
+    assert_eq!(wired.host_got.len(), 1);
+}
+
 /// The followers of `followed()` join the new host's real server as its clients.
-fn wired() -> (Wired, Ipv4Addr, [Ipv4Addr; 2], [Ipv4Addr; 2]) {
+fn wired() -> (Wired, Ipv4Addr, [Ipv4Addr; 2], [Ipv4Addr; 2]) { wired_by(false) }
+
+/// `kept`: the new host is at the main menu (`kept_room`).
+fn wired_by(kept: bool) -> (Wired, Ipv4Addr, [Ipv4Addr; 2], [Ipv4Addr; 2]) {
     let Followed { mut room, host_room, .. } = followed();
     let now = room.now;
     let straight: Straight = Rc::default();
     let mut server = Server::handed_over(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "Taker", RoomSeats::new(4).unwrap(), host_room.octets()).unwrap();
+    server.hold_game(kept);
     let to = server.socket_mut().local_addr().unwrap();
     let (mut admission, mut clients, mut shared, mut sockets, mut rooms) = (Returning(Vec::new()), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (seat, member) in (7..).zip(room.members.drain(..)) {

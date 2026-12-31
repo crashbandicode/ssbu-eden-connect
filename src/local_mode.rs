@@ -4,23 +4,25 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 #[derive(Default)]
-pub struct LocalMode(AtomicU64);
+pub struct LocalMode { visit: AtomicU64, pub kept: crate::kept_room::Lease }
 
 impl LocalMode {
-    pub const fn new() -> Self { Self(AtomicU64::new(0)) }
+    pub const fn new() -> Self { Self { visit: AtomicU64::new(0), kept: crate::kept_room::Lease::new() } }
     // Native scene lifecycle callbacks are serialized on the game's scene thread.
     pub fn enter(&self) {
-        let previous=self.0.load(Relaxed);
-        if let Some(next)=(previous & !1).checked_add(3) { self.0.store(next, Release); }
+        let previous=self.visit.load(Relaxed);
+        if let Some(next)=(previous & !1).checked_add(3) { self.visit.store(next, Release); }
     }
-    pub fn exit(&self) { self.0.fetch_and(!1,AcqRel); }
+    pub fn exit(&self) { self.visit.fetch_and(!1,AcqRel); }
     pub fn visit(&self) -> Option<NonZeroU64> {
-        let v=self.0.load(Acquire);
+        let v=self.visit.load(Acquire);
         NonZeroU64::new(v).filter(|_|v&1==1)
     }
     pub fn permits(&self, session: Option<NonZeroU64>) -> bool {
-        session.is_some() && self.visit()==session
+        session.is_some_and(|room| self.kept.permits(room.get(), self.visit().map_or(0, NonZeroU64::get)))
     }
+    /// The visit a room lives in: its own, or a later one it was kept for (`kept_room`).
+    pub fn current(&self, room: NonZeroU64) -> NonZeroU64 { NonZeroU64::new(self.kept.current(room.get())).unwrap_or(room) }
 }
 
 /// Read directly by the import stubs. The low three bits select dispatch
