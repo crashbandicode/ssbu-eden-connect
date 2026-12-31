@@ -224,7 +224,7 @@ pub unsafe extern "C" fn eden_room_v3_open(
     if config.version != VERSION
         || config.size as usize != std::mem::size_of::<SecureConfig>()
         || config.host > 1
-        || config.use_lan > 1
+        || config.use_lan > 2
     {
         return INVALID;
     }
@@ -247,14 +247,14 @@ pub unsafe extern "C" fn eden_room_v3_open(
             },
             _ => return INVALID,
         };
-        let lan = if config.use_lan == 1 {
+        let lan = if config.use_lan != 0 {
             let Some(lan) = LanConfig::new(
                 Ipv4Addr::from(config.lan_ipv4),
                 Ipv4Addr::from(config.lan_mask),
             ) else {
                 return INVALID;
             };
-            Some(lan)
+            Some(if config.use_lan == 2 { lan.without_broadcast() } else { lan })
         } else {
             None
         };
@@ -384,7 +384,7 @@ fn multi_host_transport(
     let common = &config.common;
     if config.version != 1 || config.size as usize != std::mem::size_of::<MultiHostConfig>()
         || common.version != VERSION || common.size as usize != std::mem::size_of::<SecureConfig>()
-        || common.host != 1 || common.use_lan > 1
+        || common.host != 1 || common.use_lan > 2
         || !(u32::from(MIN_ROOM_CAPACITY)..=u32::from(MAX_ROOM_CAPACITY)).contains(&config.capacity)
     {
         return Err(INVALID);
@@ -394,8 +394,9 @@ fn multi_host_transport(
     if bound.port() == 0 {
         return Err(INVALID);
     }
-    let lan = if common.use_lan == 1 {
+    let lan = if common.use_lan != 0 {
         Some(LanConfig::new(Ipv4Addr::from(common.lan_ipv4), Ipv4Addr::from(common.lan_mask))
+            .map(|lan| if common.use_lan == 2 { lan.without_broadcast() } else { lan })
             .ok_or(INVALID)?)
     } else {
         None

@@ -38,6 +38,7 @@ use crate::p2p::pairs::{standby::StandbyHost, Announced, Chair, Departure, Hando
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
 use crate::p2p::admission::{self, AdmissionScene};
 use crate::p2p::member_dht::{DhtGate, MemberDht};
+use crate::p2p::ports;
 use super::dashboard::Scene;
 use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Ballot, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors, RoomFullObservation};
 
@@ -1063,6 +1064,9 @@ pub(super) struct Attempt {
     host: bool,
     /// A guest's typed code until the worker opens the room; a host draws its own there.
     typed: Option<Code>,
+    /// The same, kept for a second try on a new port, and the sockets this join has used.
+    again: Option<Code>,
+    tries: u8,
     lan: Option<LanConfig>,
     /// The guest broadcast to observe, only for the automatic LAN Online profile.
     watch: Option<Ipv4Addr>,
@@ -1143,14 +1147,25 @@ pub(super) struct Attempt {
     hosted: bool,
 }
 
-/// The LAN the room socket may broadcast on.
+/// The LAN whose address goes into the room's masked records, and which the room socket may
+/// broadcast on where `ports::LAN_SEARCH` says so.
 fn lan_of(socket: &BoundUdp) -> (Option<LanConfig>, Option<Ipv4Addr>) {
     let on: i32 = 1;
     let broadcast = unsafe {
         libc::setsockopt(socket.0, libc::SOL_SOCKET, libc::SO_BROADCAST, (&on as *const i32).cast(), size_of::<i32>() as _)
     } == 0;
     let Some(config) = ip_config().filter(|_| broadcast) else { return (None, None) };
-    (LanConfig::new(config[0], config[1]), crate::p2p::lan_online::watched(config))
+    let lan = LanConfig::new(config[0], config[1]).map(|lan| if ports::LAN_SEARCH { lan } else { lan.without_broadcast() });
+    (lan, crate::p2p::lan_online::watched(config))
+}
+
+/// The room socket: a port the system picks, or the role's old LAN port, any port serving the
+/// rest when that one is taken.
+fn room_socket(side: Side) -> std::io::Result<(BoundUdp, &'static str)> {
+    if ports::LAN_SEARCH {
+        if let Ok(socket) = BoundUdp::bind_socket(preferred_lan_port(side)) { return Ok((socket, "lan")); }
+    }
+    BoundUdp::bind_socket(0).map(|socket| (socket, "os"))
 }
 
 /// The counts as the tail of a log line.
@@ -1172,17 +1187,19 @@ impl Attempt {
         P2P.begin(host, accepted);
         let fail = |end: End| { P2P.ended(end); end };
         if !normal_io() || !local_scene::MODE.permits(Some(visit)) || (!host && crate::p2p::cancel::CANCEL.requested()) { return Err(fail(End::Cancelled)); }
-        // The role's LAN port lets the peer's broadcast find us; any port serves the rest.
         let side = if host { Side::Host } else { Side::Guest };
-        let (socket, port) = match BoundUdp::bind_socket(preferred_lan_port(side)) {
-            Ok(socket) => (socket, "lan"),
-            Err(_) => (BoundUdp::bind_socket(0).map_err(|_| fail(End::Socket))?, "os"),
-        };
+        let (socket, port) = room_socket(side).map_err(|_| fail(End::Socket))?;
         let (lan, watch) = lan_of(&socket);
+        // Eden's LAN Online is told apart by the error of one broadcast, sent only on the network
+        // that this setting makes: without the old search nothing else sends one.
+        if let Some(to) = watch.filter(|_| !ports::LAN_SEARCH) {
+            let error = socket.write_unlogged(SocketAddrV4::new(to, preferred_lan_port(Side::Host)), &[0]).err();
+            if error.is_some_and(|error| crate::p2p::lan_online::signature(watch, to, error.raw_os_error())) { crate::p2p::lan_online::seen(visit); }
+        }
         // For this console's draws only: see `entropy::bound`.
         crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
         Ok(Box::new(Self {
-            visit, socket: Arc::new(socket), host, typed: code, lan, watch, port, room: None,
+            visit, socket: Arc::new(socket), host, typed: code, again: code, tries: 1, lan, watch, port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
@@ -1239,7 +1256,7 @@ impl Attempt {
         let mut showing = Showing::default();
         showing.set(Notice::Hosting, now);
         Ok(Box::new(Self {
-            visit, socket, host: true, typed: None, lan, watch: None, port: "kept", room: Some(room),
+            visit, socket, host: true, typed: None, again: None, tries: 1, lan, watch: None, port: "kept", room: Some(room),
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
@@ -1811,6 +1828,11 @@ impl Attempt {
             return Outcome::Running;
         }
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
+        match self.retry(now) {
+            Ok(false) => (),
+            Ok(true) => return Outcome::Running,
+            Err(end) => return self.failed(end, now_ms(), routing),
+        }
         if self.host && self.leaving.is_none() { self.screen_gate(screen, now); }
         // Before the tick dispatches anything: publication, handshakes and grants.
         if self.host { self.may_admit(); }
@@ -1825,6 +1847,33 @@ impl Attempt {
             }
             Err(end) => self.failed(end, now_ms(), routing),
         }
+    }
+
+    /// A guest whose host is known and silent starts over on a new socket (`p2p::ports`): a
+    /// router that shut itself to the first port knows nothing of the second, and there the host
+    /// speaks first. The old room goes before the new one is built: one key workspace at a time.
+    /// Without a second socket the first try goes on.
+    #[inline(never)]
+    fn retry(&mut self, now: u64) -> Result<bool, End> {
+        let since = now.saturating_sub(self.accepted.saturating_add(self.marks.at(0)));
+        if self.host || !ports::retry_due(self.tries, self.view.peer_seen, self.marks.heard, since) { return Ok(false); }
+        // A carrier that is being asked keeps its flight: it knows this socket.
+        if self.room.as_ref().is_none_or(|room| room.asks_a_carrier()) { return Ok(false); }
+        self.tries += 1;
+        let Ok((socket, port)) = BoundUdp::bind_socket(0).map(|socket| (socket, "os")) else { return Ok(false) };
+        let contacts = self.room.as_mut().map(|room| { let contacts = room.contacts(); room.close(); contacts }).unwrap_or_default();
+        self.room = None;
+        let (lan, _) = lan_of(&socket);
+        crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
+        (self.socket, self.lan, self.port, self.typed, self.view) = (Arc::new(socket), lan, port, self.again, View::new());
+        self.open(now)?;
+        self.view.opened = true;
+        let Some(room) = self.room.as_mut() else { return Err(End::Stopped) };
+        let first = room.let_host_go_first(ports::HOST_FIRST_MS);
+        let known = room.seed(&contacts).is_ok();
+        event(&format!("p2p retry try={} port={port} host_first={} contacts={} ms={}", self.tries, u8::from(first), if known { contacts.len() } else { 0 }, now.saturating_sub(self.accepted)));
+        Self::marks(room, &mut self.marks, &mut self.worked, &mut self.answered);
+        Ok(true)
     }
 
     /// Revoke the old revision before the next tick or any helper completion.
@@ -1948,6 +1997,7 @@ impl Attempt {
             // Any of these shows the DHT answered this attempt.
             *worked |= matches!(record.step, mark::MAIN_TOKEN | mark::MAIN_ACK | mark::PEER_SEEN);
             *answered |= matches!(record.step, mark::CHALLENGE_RECEIVED | mark::LAN_SOLICIT_CHALLENGE);
+            marks.heard |= matches!(record.step, mark::READY_RECEIVED | mark::PUNCH_RECEIVED | mark::CHALLENGE_RECEIVED | mark::LAN_SOLICIT_CHALLENGE);
             let step = match record.step {
                 mark::OVERFLOW => Step::Overflow,
                 mark::DERIVE => Step::Derive,
@@ -2115,7 +2165,7 @@ impl Attempt {
         // The last empty DNS result can coincide with a reply. Let this tick take its
         // handoff first, then use what the DHT showed and the cache activity together (a token
         // or a peer record counts like an ACK, for the rest of the attempt).
-        if self.exhausted && state::unreachable(self.seeded, self.lan.is_some(),
+        if self.exhausted && state::unreachable(self.seeded, ports::LAN_SEARCH && self.lan.is_some(),
             self.worked, progress.cache_bootstrap_active) {
             return Err(crate::p2p::lan_online::ending(End::DhtUnreachable, self.visit));
         }

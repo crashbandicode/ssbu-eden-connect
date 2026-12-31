@@ -189,7 +189,15 @@ pub fn drain<T>(budget: &mut Budget, mut read: impl FnMut() -> io::Result<Option
             budget.spent = true;
             return Ok(None);
         }
-        match read()? {
+        let next = match read() {
+            // Somebody refused an earlier datagram of ours. The socket is fine: read on.
+            Err(error) if super::ports::refused_elsewhere(error.raw_os_error()) => {
+                budget.left -= 1;
+                continue;
+            }
+            next => next?,
+        };
+        match next {
             None => return Ok(None),
             Some(Read::Deliver(datagram)) => {
                 budget.left -= 1;

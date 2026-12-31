@@ -202,6 +202,8 @@ pub struct Marks {
     /// with; the adapter counts from there.
     offset: u64,
     overflowed: bool,
+    /// The host was heard on this socket: its Ready, or an answer to a Hello.
+    pub heard: bool,
     /// The code on the screen, while one is.
     code: Option<[u8; 8]>,
 }

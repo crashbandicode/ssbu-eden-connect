@@ -66,6 +66,8 @@ typedef uint32_t (*eden_room_v3_entropy)(void*, uint8_t*, size_t);
 typedef struct {
     uint32_t version, size;
     eden_dht_endpoint bind;
+    /* use_lan: 0 off; 1 broadcast to the fixed ports and masked address records;
+       2 masked address records only, for a port the system chose. */
     uint32_t host, use_lan;
     uint8_t lan_ipv4[4], lan_mask[4];
     eden_room_v3_entropy entropy;

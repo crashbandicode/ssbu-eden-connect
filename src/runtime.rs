@@ -228,7 +228,8 @@ impl BoundUdp {
         };
         if n < 0 {
             let e = errno();
-            if model::would_block(e.raw_os_error()) {
+            // A refusal of an earlier datagram can come back here too: this one was not sent.
+            if model::would_block(e.raw_os_error()) || crate::p2p::ports::refused_elsewhere(e.raw_os_error()) {
                 Ok(0)
             } else {
                 Err(e)
