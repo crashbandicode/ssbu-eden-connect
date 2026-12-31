@@ -2,9 +2,9 @@
 
 Play Super Smash Bros. Ultimate over the internet with friends: one player creates a room and reads out a short code, the others type it in. It works on a modded Nintendo Switch and in the Eden emulator, and can also switch the game's Online button to community online services.
 
-<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/40c626e5c2b83dcdac2c3af3f6e090e652899035" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/ssc-030-four-players.mp4)
+<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/2625d14bd998bc3f33a38ef65189225711be92c8" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/ssc-032-flow-full.mp4)
 
-Watch: a Switch, two computers and a phone join one room by code, then fight.
+Watch: a PC creates a room, a Switch joins by code, then four players fight in another room.
 
 **[Download Smash Switch Connect 0.3.4](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.4)**
 
@@ -40,8 +40,8 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 | **Join a friend's room** | **Connect by: Room Code** → **Join Room**, then type the code. [More](docs/ROOMS.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/0e91c175727d709bdbfbf77147fd2a1f906d0e14" autoplay muted loop playsinline controls></video><br>[Join](docs/media/ssc-032-join-code-full.mp4) |
 | **Wait for late friends** | Stay in the waiting room. The new code is shown there. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/83d3d4d6d838316e3f93683ee2718bbb48635190" autoplay muted loop playsinline controls></video><br>[New code](docs/media/ssc-031-new-code.mp4)<br>Watch: the timer ends and a new code appears. |
 | **Change online service** | Highlight **Online**, press **L3** (GameCube controller: hold **X + Y**) and pick from the list. [More](docs/ONLINE-SERVICES.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/47fa0c9bba7411472313662d1d6cbbc6f29c00c7" autoplay muted loop playsinline controls></video><br>[The list](docs/media/ssc-032-service.mp4) |
-| **Find a random opponent** | Pick a service, then play **Quickplay** as usual. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/720b9587e10e987143a5f245c63b9a0deb49dfa0" autoplay muted loop playsinline controls></video><br>[Quickplay](docs/media/ssc-032-opensmash-quickplay.mp4)<br>Watch: L3, OpenSmash, search, match, results. |
-| **Join a public arena** | Pick a service, then open **Battle Arenas** as usual. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/5346921d941aa2b409d4cb644ff62c0842ef66bb" autoplay muted loop playsinline controls></video><br>[Battle Arenas](docs/media/ssc-032-opensmash-arenas.mp4)<br>Watch: create an arena, a friend joins, results. |
+| **Find a random opponent** | Pick a service, then play **Quickplay** as usual. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/dccd245da334556f7237942589d7b6be0d3239e4" autoplay muted loop playsinline controls></video><br>[Quickplay](docs/media/ssc-032-opensmash-quickplay-2.mp4)<br>Watch: L3, OpenSmash, search, match, results. |
+| **Join a public arena** | Pick a service, then open **Battle Arenas** as usual. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/0468f00cf8f2626a5f9774d6990c23667d00a707" autoplay muted loop playsinline controls></video><br>[Battle Arenas](docs/media/ssc-032-opensmash-arenas-2.mp4)<br>Watch: create an arena, a friend joins, results. |
 | **Join by address instead** | **Connect by: IP Address** → choose **Room Type** → **Create Room** or **Join Room**. [More](docs/ROOMS.md#rooms-by-address) | *Clip follows* |
 
 A room made by this plugin holds four players. You can also join a room made in Eden, which holds up to eight.
