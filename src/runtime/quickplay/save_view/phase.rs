@@ -219,6 +219,8 @@ mod tests {
         let guard = panel.split_once("let Some(selector)").unwrap().0;
         assert!(!guard.contains("if captured != 0 && super::quickplay::save_view::returning() { return; }"),
             "the visit is still retiring but owns no image; the captured panel never reads B");
+        assert!(guard.contains("if back_only && !super::quickplay::save_view::releasing() { return; }"));
+        assert!(include_str!("../save_view.rs").contains("fn releasing() -> bool { PHASE.load(Acquire) == RELEASING }"));
         let input = panel.split_once("let edge=held & !nav.held; nav.held=held;").unwrap().1;
         let gate = input.split_once("if editor::REQUEST").unwrap().0;
         assert!(gate.contains("back_only") && gate.contains("edge&B==0") && gate.contains("return;"),

@@ -51,6 +51,9 @@ pub(in crate::runtime) fn can_resume_park() -> bool {
     returning_with_native(PHASE.load(Acquire), super::NATIVE.load(Acquire) != 0)
 }
 
+/// The title has both of its own images, but the visit still owes its ratings and transport.
+pub(in crate::runtime) fn releasing() -> bool { PHASE.load(Acquire) == RELEASING }
+
 pub(in crate::runtime) fn owns_image() -> bool {
     owns_image_in(PHASE.load(Acquire))
 }

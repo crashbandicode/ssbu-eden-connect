@@ -772,8 +772,10 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         if *((ctx+0x1f3) as *const u8)==1 { super::quickplay::save_view::panel_up(); }
         if super::quickplay::save_view::stuck() || super::quickplay::save_view::holds_main() { return; }
     }
-    // Returning control to stock must follow restoration of both title buffers.
-    if captured != 0 && super::quickplay::save_view::returning() { return; }
+    // A park may time out with the panel still captured. Once both images are back, let the
+    // player back out to Main for L3, without queuing a request the retiring editor cannot take.
+    let back_only = captured != 0 && super::quickplay::save_view::returning();
+    if back_only && !super::quickplay::save_view::releasing() { return; }
     let Some(selector)=ptr(ctx,0x138) else {
         if crate::local_mode::native_input_on_miss(captured,None) {clear_main_row();original!()(ctx);}
         return;
@@ -809,6 +811,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     };
     if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.asked=None;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
+    if back_only && edge&B==0 { return; }
     if editor::REQUEST.keyboard_owns_input(held) && nav.page.has_keyboard() {
         return;
     }
