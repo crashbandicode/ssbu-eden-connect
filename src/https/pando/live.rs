@@ -27,8 +27,13 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
+    /// A failed check does not supersede the last refusal, which can still be waiting for Main.
     pub(crate) fn notice_update(&self) -> Option<super::Notice> {
-        Some(match self { Self::Barred(refusal) => refusal.notice, _ => Default::default() })
+        match self {
+            Self::Failed => None,
+            Self::Barred(refusal) => Some(refusal.notice),
+            Self::Fresh(_) | Self::SignedOut => Some(super::Notice::NONE),
+        }
     }
 }
 

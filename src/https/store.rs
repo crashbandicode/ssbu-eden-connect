@@ -359,9 +359,11 @@ impl<K: Kind> Store<K> {
 
 #[cfg(any(target_os = "switch", test))]
 impl Store<OpenSmash> {
-    pub(crate) fn initial_answer(&mut self, root: &Path, generation: u64, _resuming: bool,
+    /// A browser handoff is not the saved credential. Only a successful rotation can
+    /// replace a record this boot could not open.
+    pub(crate) fn initial_answer(&mut self, root: &Path, generation: u64, resuming: bool,
         answer: &io::Result<super::Response>) -> io::Result<()> {
-        self.answered(root, generation, answer)
+        if resuming { self.answered(root, generation, answer) } else { Ok(()) }
     }
 }
 

@@ -54,8 +54,12 @@ impl FormRequests {
         self.put(visit, action as u8, action.opens_keyboard())
     }
 
+    /// A switch keeps the same Settings page. Sign Out may still be queued while the
+    /// editor is parking; only carry that exact press, never a stale form or switch id.
     pub(crate) fn switch_form(&self, form: &AtomicU32) {
-        form.fetch_add(1, AcqRel);
+        let old = form.fetch_add(1, AcqRel);
+        let sign_out = |visit| (u64::from(visit) << 32) | Action::SignOut as u64;
+        let _ = self.0.compare_exchange(sign_out(old), sign_out(old.wrapping_add(1)), AcqRel, Relaxed);
     }
 
     /// A request that was taken and had to wait: posted once more, for the form of now.
