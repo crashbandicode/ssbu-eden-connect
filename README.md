@@ -6,7 +6,9 @@ Play Super Smash Bros. Ultimate over the internet with friends: one player creat
 
 Watch: a Switch, two computers and a phone join one room by code, then fight.
 
-**[Download Smash Switch Connect 0.3.2](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.2)**
+**[Download Smash Switch Connect 0.3.3](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.3)**
+
+New in 0.3.3: **Sign Out** also ends the sign-in at Pando or OpenSmash, clearer sign-in messages, and a crash fix.
 
 New in 0.3.2: join a room through another player or a volunteer when a direct join is blocked, a simpler menu, and a list to pick your online service.
 
@@ -24,7 +26,7 @@ New in 0.3.2: join a room through another player or a volunteer when a direct jo
 1. Close Smash.
 2. Copy `libsmash_switch_connect.nro` to this folder on your SD card: `atmosphere/contents/01006A800016E000/romfs/skyline/plugins/`
 3. In Eden only: **Airplane Mode** must be off. Eden 0.3.1 and newer start with it off. [Where to find it](docs/INSTALL.md#eden-airplane-mode).
-4. Start Smash. The title screen shows `Smash Switch Connect Ver. 0.3.2`.
+4. Start Smash. The title screen shows `Smash Switch Connect Ver. 0.3.3`.
 
 Upgrading, or coming from Eden Connect? [Read this first](docs/INSTALL.md).
 

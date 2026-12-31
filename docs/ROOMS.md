@@ -34,7 +34,7 @@ Another player in the room, or a volunteer, passes your request on and carries y
 
 | Good to know | Detail |
 | --- | --- |
-| Versions | The new player, the creator and whoever is in between all need 0.3.2. |
+| Versions | The new player, the creator and whoever is in between all need 0.3.2 or newer. |
 | A player in the room carries you and leaves | Another player takes over if one can reach you. Otherwise you see **Connection lost**. Join again. |
 | A volunteer carries you and leaves | Your connection ends. Join again with the room code. |
 | After an Eden creator hands the room over | Joining through a player is off until the room is made again. |
@@ -78,7 +78,7 @@ Watch: eight join a room made in Eden, then a match starts.
 
 | You have | The room is | You see |
 | --- | --- | --- |
-| SSC 0.3.2, 0.3.1 or 0.3.0 | SSC or the Eden fork, 0.3.0 or newer | You can join directly and play together. |
+| SSC 0.3.3, 0.3.2, 0.3.1 or 0.3.0 | SSC or the Eden fork, 0.3.0 or newer | You can join directly and play together. |
 | SSC 0.3.x | Older | Usually **Update required**. |
 | SSC 0.2.8 | 0.3.x | **Could not connect. Check code, version and network.** |
 | Eden 2026.12.26 | Newer | Eden says the other player's Eden uses an incompatible direct-connection version. |

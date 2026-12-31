@@ -2,6 +2,13 @@
 
 Earlier versions are described on their [release pages](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases).
 
+## v0.3.3
+
+- **Sign Out** now also ends the sign-in at Pando or OpenSmash. Before, it stayed open there. A sign-in you cancel no longer stays open there either.
+- Smash no longer crashes when you leave Local Wireless with an SSC room open. This only happened where ozone loads the plugins, for example in Jadyx; Skyline was not affected.
+- If a sign-in page cannot open because there is no network, SSC says **No network. Turn off Airplane or Offline mode.** instead of **Pando sign-in ended**.
+- If Pando does not let your account play online, SSC shows Pando's own message with the reason.
+
 ## v0.3.2
 
 - Works with OpenSmash 0.6.4 and newer. The first 0.3.2 file, from December 30, can no longer enter OpenSmash Online; if you have it, download 0.3.2 again.

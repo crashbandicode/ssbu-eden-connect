@@ -33,7 +33,7 @@ The steps are the same for Pando and OpenSmash. The Switch is on the left, the p
 | 7. Send it | Go back to the first page, paste it into **Return address** and tap **Send**. |
 | 8. Done | The phone says **Received. Go back to the game.** **Online Settings** shows your **Account**. |
 
-You stay signed in, also after a restart, until you choose **Sign Out**.
+You stay signed in, also after a restart, until you choose **Sign Out**. That also ends the sign-in at Pando or OpenSmash.
 
 ## In Eden
 

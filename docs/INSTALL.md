@@ -16,7 +16,7 @@ On a Switch, tested with firmware [23.6.0](https://en-americas-support.nintendo.
 | Step | What to do |
 | --- | --- |
 | 1 | Close Smash. |
-| 2 | Download `libsmash_switch_connect.nro` from the [0.3.2 release page](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.2). |
+| 2 | Download `libsmash_switch_connect.nro` from the [0.3.3 release page](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.3). |
 | 3 | Copy it to the folder below. |
 | 4 | Start Smash. The title screen shows `Smash Switch Connect Ver. <version>` under the game's and ARCropolis's versions. |
 
@@ -46,6 +46,8 @@ Eden 0.3.1 and newer start with it off; older Eden builds start with it on. Whil
 | --- | --- |
 | PC | **Emulation → Configure... → Network → Enable Airplane Mode** |
 | Android | **Settings → Advanced settings → Applets → Airplane Mode** |
+
+In Jadyx on Xbox and similar Eden ports, the setting is called **Offline mode**. It must be off too.
 
 ## Build it yourself
 

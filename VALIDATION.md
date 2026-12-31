@@ -1,5 +1,25 @@
 # Hardware and Eden validation
 
+## v0.3.3
+
+**The file to download** is `libsmash_switch_connect.nro`, {BYTES} bytes, SHA-256 `{SHA256}`, built from `{COMMIT8}` with networking core `875226c5`. Its automated tests: {TESTS} passed, 0 failed, 1 skipped.
+
+| Check with this file | Result |
+| --- | --- |
+| On a Nintendo Switch: start, create, join and leave a room by code | Not run yet. <!-- OPEN: Switch run of the final file --> |
+| In Eden with ozone: make a room by code, leave Local Wireless, make a second room | Not run yet. <!-- OPEN: ozone run of the final file; 0.3.2 crashes there --> |
+| In Eden: a sign-in page without a network | Not run yet. <!-- OPEN: the no-network message seen in the game --> |
+| Pando's message for an account it does not let play online | Not run yet. <!-- OPEN: Pando's reason seen in the game, or remove this row and its changelog line --> |
+
+The runs below are from December 30, 2026, with test build `111f3f28` in Eden on a PC. The sign-in code has not changed after it except for the two new messages. <!-- OPEN: check this sentence against the final tip -->
+
+| Row | Result |
+| --- | --- |
+| Pando: sign in, restart Smash, sign out | Passed. The sign-in was on Pando's own list, was still there after the restart, and was gone after **Sign Out**. All other sign-ins of the account stayed. |
+| OpenSmash: sign in, restart Smash, sign out | Still signed in after the restart. <!-- OPEN: OpenSmash Sign Out, end=confirmed --> |
+
+Matches were not played again for this version; the networking core is the same as in 0.3.2.
+
 ## v0.3.2
 
 **The file to download** is `libsmash_switch_connect.nro`, 2,117,632 bytes, SHA-256 `1a5cbb8855fc709ac80c4147f5fadf4424419679e3e0435caf9b4e0cb2bb988d`, built from `2de72f41` with networking core `875226c5`. Its automated tests: 1635 passed, 0 failed, 1 skipped. It replaced the first 0.3.2 file, which has the same size. One thing changed: it sends the version numbers of OpenSmash 0.6.5. If a later OpenSmash asks for an update, **Online** shows **Update required**.
