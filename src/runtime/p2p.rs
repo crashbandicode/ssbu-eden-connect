@@ -737,6 +737,8 @@ impl Chair for Leaving<'_> {
         self.room.seal_live_migration(control, self.utc_ms, now, out)
     }
 
+    fn hosts_eight(&self, roster: &Roster) -> u8 { self.room.hosts_eight_mask(roster) }
+
     fn reach_ask(&mut self, control: &mut MemberControl, collection: Collection, now: u64, out: &mut [u8]) -> Option<usize> {
         self.room.seal_handover_reachability(control, collection, now, out)
     }
@@ -1209,6 +1211,7 @@ impl Attempt {
         let RestoredHost { driver: mut room, seats } = SecureRendezvous::new_successor(dht, *successor, lan, (now, utc_ms), &mut fill).map_err(|_| "restore")?;
         room.enable_room_routing();
         let capacity = room.occupancy(now).and_then(|s| crate::model::RoomSeats::new(s.capacity)).ok_or("capacity")?;
+        let capacity = crate::p2p::handover::taken_seats(capacity, seats.iter().flatten().count());
         let (mut hub, mut held) = (Hub::taken(member, proof, chair, now), [None; MAX]);
         let mut installed = Vec::with_capacity(MAX);
         for (slot, seat) in held.iter_mut().zip(seats.into_iter().flatten()) {
@@ -1245,7 +1248,7 @@ impl Attempt {
         }))
     }
 
-    /// The creator's original capacity.
+    /// The room's seats: four, also in a room taken over from a larger one (`taken_seats`).
     pub(super) fn capacity(&self) -> crate::model::RoomSeats { self.capacity }
 
     #[inline(never)]
@@ -1459,7 +1462,7 @@ impl Attempt {
     ///
     #[inline(never)]
     fn hand_over(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
-        if !crate::p2p::handover::CREATOR_HANDS_OVER || !self.host || self.stopped || self.leaving.is_some() || self.hub.restored() { return false; }
+        if !crate::p2p::handover::CREATOR_HANDS_OVER || !self.host || self.stopped || self.leaving.is_some() || self.hub.taken_over() { return false; }
         let now = now_ms();
         let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
         let Some(room) = self.room.as_mut() else { return false };
@@ -1492,8 +1495,8 @@ impl Attempt {
     /// A room that is being handed over, was handed over or was taken over does nothing
     /// with it. A room that cannot be handed over right now says so for a moment.
     pub(super) fn requested(&mut self, has_guest: bool) -> bool {
-        // A press is taken and dropped while the creator starts no hand-over.
-        let eligible = crate::p2p::handover::CREATOR_HANDS_OVER && has_guest && !self.frozen();
+        // A press is taken and dropped: only leaving starts a hand-over.
+        let eligible = crate::p2p::handover::HOLD_HANDS_OVER && has_guest && !self.frozen();
         crate::game_integration::smash::handover_input::HOLD.request(eligible, &mut self.eligible_since, now_ms())
     }
 
@@ -1519,7 +1522,7 @@ impl Attempt {
     #[inline(never)]
     pub(super) fn exit(&mut self, left: bool, guests: bool, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> Option<&'static str> {
         use crate::p2p::handover::{exit, Exit};
-        let eligible = guests && self.host && !self.stopped && !self.hub.restored();
+        let eligible = guests && self.host && !self.stopped && !self.hub.taken_over();
         match exit(left, eligible, self.exit, self.leaving, self.began, now_ms()) {
             Exit::Stay => None,
             Exit::Begin if self.leaving.is_some() => {
@@ -1610,8 +1613,9 @@ impl Attempt {
     /// The coordinator's permit to admit, sampled now and given to the adapter whenever it
     /// changes: before each tick, when a helper job is taken and at each attach dispatch.
     /// Only the frame hook's positive observation of this visit's safe waiting room or stable
-    /// Rooms List grants it (`p2p::admission`); a room that is handed over, taken over or
-    /// stopped has none. Existing members' traffic never depends on it.
+    /// Rooms List grants it (`p2p::admission`); a room that is handed over or stopped has none,
+    /// nor has one taken over from a larger room once four are in it. Existing members' traffic
+    /// never depends on it.
     #[inline(never)]
     fn may_admit(&mut self) -> bool {
         let Some(room) = self.room.as_mut().filter(|_| self.host) else { return false };
@@ -1625,7 +1629,8 @@ impl Attempt {
             self.hub.abandon();
         }
         let observed = self.permit.sample(word, self.visit.get(), tick);
-        let wanted = observed && self.leaving.is_none() && !self.hub.restored() && !self.stopped;
+        let wanted = observed && self.leaving.is_none() && !self.hub.restored() && !self.stopped
+            && !room.occupancy(now_ms()).is_some_and(|seats| crate::p2p::handover::taken_full((seats.members, seats.capacity), self.capacity));
         if wanted == self.eligible { return wanted; }
         let now = now_ms();
         let eligible = room.set_waiting_eligible(wanted, now) && wanted;

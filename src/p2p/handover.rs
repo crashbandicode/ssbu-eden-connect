@@ -7,24 +7,39 @@ use crate::p2p::pairs::{Handover, HAND_OVER_MS};
 /// How long a passing text stays before the room's usual line is back.
 pub const SHOWN_MS: u64 = 3_000;
 
-/// Whether the creator of a room by code starts a hand-over, by leaving its native room
-/// with a guest inside or by the hold: OFF (operator decision 2026-12-27). Its leaving ends
-/// the room for every member, with the closed-room text, as a room whose host left; the
-/// hold does nothing. A member still follows a hand-over that another coordinator starts.
-pub const CREATOR_HANDS_OVER: bool = false;
+/// Whether the creator of a room by code starts a hand-over by leaving its native room with a
+/// guest inside: ON since 0.3.4 (PLAN-034; off from 2026-12-27 to 0.3.3). When nobody who stays
+/// can take the room, or the room was itself taken over, the leaving ends it for every member.
+pub const CREATOR_HANDS_OVER: bool = true;
 
 /// Whether the Left Stick hold in the waiting room starts a hand-over as well: OFF. Leaving is
 /// the one way (PLAN-034).
 pub const HOLD_HANDS_OVER: bool = false;
 
 /// The seats of a room this console took over, which held `held` and brings `kept` members.
+/// A console holds four (PLAN-034 decision 2). An older creator that hands over more than that
+/// does not know the rule: whoever stayed keeps the seat.
 #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-pub(crate) fn taken_seats(held: RoomSeats, _kept: usize) -> RoomSeats { held }
+pub(crate) fn taken_seats(held: RoomSeats, kept: usize) -> RoomSeats {
+    let seats = usize::from(held.get().min(RoomSeats::BY_CODE.get())).max(kept + 1);
+    u8::try_from(seats).ok().and_then(RoomSeats::new).unwrap_or(held)
+}
 
 /// Whether a room of `seats` admits nobody more, although the adapter, which counts `members`
 /// of `places`, still would.
+// restriction: HANDOVER-FOUR
 #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-pub(crate) fn taken_full((_members, _places): (u8, u8), _seats: RoomSeats) -> bool { false }
+pub(crate) fn taken_full((members, places): (u8, u8), seats: RoomSeats) -> bool { places > seats.get() && members >= seats.get() }
+
+/// 0.3.4: who may take a room over, in the order they are tried (bit i: roster place i), as
+/// Eden's `HandOverPasses`. `survivors` stay; `hosts_eight` said in their join that they can host
+/// eight. Eden keeps the room open whatever the game shows, so it comes first. A Switch, or an
+/// older Eden, which cannot say it, holds four: when more stay and only such players could take
+/// the room, nobody does and it closes for everyone (PLAN-034 decision 2).
+pub(crate) fn passes(survivors: u8, hosts_eight: u8) -> [u8; 2] {
+    let others = if survivors.count_ones() <= u32::from(RoomSeats::BY_CODE.get()) { survivors & !hosts_eight } else { 0 };
+    [survivors & hosts_eight, others]
+}
 
 /// What the creator's leaving of its native room does to its room by code on one pass.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -522,6 +522,10 @@ impl Hub {
 
     pub(crate) fn restored(&self) -> bool { self.taken.is_some() && !self.activated }
 
+    /// This host took the room over from its creator: it is not handed over a second time.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn taken_over(&self) -> bool { self.taken.is_some() }
+
     /// The adapter activated the planned transfer this host took the room by.
     pub(crate) fn activated(&mut self) { self.activated = true; }
 
@@ -1257,16 +1261,17 @@ impl Hub {
 
     /// Ruling 835: the attempt's graph from the survivors' reports, once every survivor's is
     /// in. The successor is the shared core's direct Leave qualifier: the first survivor in
-    /// roster order with a demonstrated direct edge to every other survivor. Three checks stay
+    /// roster order with a demonstrated direct edge to every other survivor, asked of the Eden
+    /// players first and then of the others (`handover::passes`, 0.3.4). Three checks stay
     /// here, outside the core: the evidence's age, edges lost after a report was filed (a
     /// survivor that lost one is not eligible), and (in `fell_back`) the candidate's pair lost
-    /// before Retire. The sealed graph keeps every universally reachable survivor eligible for
-    /// later turns; its first candidate is the qualifier's. Err when none qualifies, or the
+    /// before Retire. The sealed graph keeps every universally reachable survivor of that kind
+    /// eligible for later turns; its first candidate is the qualifier's. Err when none qualifies, or the
     /// evidence is absent or older than the core's direct evidence window (DIRECT_EVIDENCE_MS
     /// since the collection was asked): the attempt is cancelled. Ok(None) while reports are
     /// still due within that window. With one survivor there is nothing to demonstrate.
     #[inline(never)]
-    fn reachable(transfer: &Transfer, now: u64) -> Result<Option<Reachability>, ()> {
+    fn reachable(transfer: &Transfer, driver: &dyn Chair, now: u64) -> Result<Option<Reachability>, ()> {
         let roster = &transfer.roster;
         let members = roster.members();
         let chair = members.binary_search(&roster.coordinator()).map_err(|_| ())?;
@@ -1278,11 +1283,12 @@ impl Hub {
         if reach.heard < survivors.count_ones() as usize { return Ok(None); }
         let lost = (0..members.len()).filter(|&index| reach.lost[index] & survivors & !(1 << index) != 0).fold(0u8, |mask, index| mask | 1 << index);
         let next = Self::next_cohort(transfer).ok_or(())?;
-        let successor = reach.reports.direct_leave_qualifier(&next, survivors & !lost).ok_or(())?;
+        let passes = crate::p2p::handover::passes(survivors, driver.hosts_eight(roster));
+        let (kind, successor) = passes.into_iter().find_map(|kind| Some((kind, reach.reports.direct_leave_qualifier(&next, kind & !lost)?))).ok_or(())?;
         let (mut rows, _) = reach.reports.graph(survivors).ok_or(())?.fields();
         for (row, lost) in rows.iter_mut().zip(reach.lost) { *row &= !lost; }
         let universal = (0..members.len()).filter(|&index| survivors & (1 << index) != 0 && (rows[index] | 1 << index) & survivors == survivors).fold(0u8, |mask, index| mask | 1 << index);
-        let graph = Reachability::new(roster, rows, universal).ok_or(())?;
+        let graph = Reachability::new(roster, rows, universal & kind).ok_or(())?;
         // The same member by construction; never seal a graph that names another.
         if graph.candidate(0).map(|index| members[index]) != Some(successor) { return Err(()); }
         Ok(Some(graph))
@@ -1419,7 +1425,7 @@ impl Hub {
             // evidence is absent or stale: cancelled, the room as it was. After a joint change
             // the collection is asked here, once its members began the attempt.
             if transfer.reach.is_none() && transfer.roster.members().len() > 2 { return Self::ask_reach(transfer, seats, now, driver, send); }
-            let graph = match Self::reachable(transfer, now) {
+            let graph = match Self::reachable(transfer, &*driver, now) {
                 Ok(Some(graph)) => graph,
                 Ok(None) => return true,
                 Err(()) => {

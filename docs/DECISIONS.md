@@ -426,3 +426,14 @@ A saved sign-in is erased by Sign Out, by a new sign-in that takes its place, or
 - A record that does not open at one start, or is not one this build knows, stays. The console's identity call can fail once, the card can spend a start in another console, and another build may have written the record. The start says "not signed in" and logs one line (`store unopened reason=...`). A new sign-in replaces the record. The first builds' record, with the credential in the clear, is still erased.
 - A sign-in for this boot only (no device key) leaves the saved one on the card. The next start with the key has the saved one again.
 - A 400 from Pando is about the request and not the sign-in: it was enough that Pando no longer took a field of a presence report. Only a 401 ends the sign-in. OpenSmash's credential renewal keeps 400 and 401, except for its account policy answers.
+
+### 2026-12-31 · 0.3.4: an SSC creator hands its room over by leaving
+
+PLAN-034, packages D and F. This supersedes the entry of 2026-12-27 where it says that SSC never starts a hand-over.
+
+- A creator that leaves its Smash lobby with a guest inside starts the hand-over (`CREATOR_HANDS_OVER`). The Left Stick hold stays off (`HOLD_HANDS_OVER`). If nobody can take the room, it closes for everyone, as before.
+- Eden players come first, because Eden keeps the room open whatever the game shows. Then a Switch, but only while at most four stay. Eden says in its join that it can host eight; SSC does not, and an Eden before 0.3.4 cannot, so it counts as a Switch. The rule is the same as in Eden (`HandOverPasses`).
+- A Switch that took a room over holds four. From four on it admits nobody and shows n/4. If an older creator hands over more than four, everyone who stayed keeps the seat.
+- A room is handed over once. When the second host leaves, it closes.
+- Volunteer packets now reach the networking core while a player is seated and while the creator is in a match. So a player whose volunteer disappears can go on through a second one. Networking core 75be94b.
+- Not yet tested: a live game, an emulator or a console.
