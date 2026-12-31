@@ -502,6 +502,10 @@ mod tests {
         // The shared state behaves the same way.
         assert!(status_changed("Left the room"));
         assert!(!status_changed("Left the room"));
+        // A text of several lines goes to the log as one: its first.
+        let source = include_str!("../runtime.rs");
+        let log = &source[source.find("fn log_status(").unwrap()..source.find("enum Session {").unwrap()];
+        assert!(log.contains("text.lines().next()"), "{log}");
     }
 
     #[test]
