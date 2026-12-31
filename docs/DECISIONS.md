@@ -334,3 +334,12 @@ Sign Out only erased the saved session on the console. The service kept it, so e
 - The local record goes first and whatever the service answers. The rest runs on the account's own helper: one try, 12 s for all of it, the service's own origin, one class line (`pando sign-in end=confirmed`, `already_over` or `unconfirmed`). A Sign In pressed meanwhile starts right after it.
 - A barred Pando sign-in was kept and shown as signed in. It now ends with the existing text "Pando sign-in ended". A saved session that is barred later stays, as before.
 - Not covered: Smash closed before the request left, no connection, a record this console can no longer open, a deleted `smash-switch-connect` folder, and the browser's own web sign-in, which SSC never holds.
+
+### 2026-12-30 · Smash does not close the socket library while SSC is installed
+
+Smash opens nnSdk's socket library on the way into a network mode and closes it on every way out (`nn::socket::Finalize`, main+0x3704c04 after Local Wireless, +0x3714164 and +0x3703dc8 in the general teardown). There is one library for the whole process, and each of its calls aborts the game while it is closed. A room by code still uses its socket for up to a second after Local Wireless, and rooms, sign-in and the parked services use sockets at the main menu.
+
+- Skyline drops the game's call, so nothing ever closed there. Ozone lets it through. On Jadyx (Eden on Xbox, ozone) Smash aborted in `RecvFrom` under the room worker 5 seconds after a room by code was opened.
+- Smash's import of `Finalize` is now one of the imports SSC qualifies and replaces together; it answers success and calls nothing. If it does not qualify, rooms stay unavailable, as for every other import.
+- A check before each socket call was not used: Smash can close the library between the check and the call, and on ozone the library would then stay closed at the main menu.
+- Ozone and Skyline answer Smash's next `Initialize` themselves while the library is open.

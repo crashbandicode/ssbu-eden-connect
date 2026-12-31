@@ -260,6 +260,12 @@ entry!(scan_private, 29);
 entry!(connect_private, 30);
 entry!(accept_policy, 31);
 entry!(reject, 32);
+// Smash closes nnSdk's socket library on every way out of Local Wireless and opens it again on the
+// next way in. The worker, the account jobs and the parked services use it in between. The answer is
+// success and the library stays open, as under Skyline, which drops this call for every plugin; ozone
+// does not. Both loaders answer the next Initialize themselves while it is open.
+#[unsafe(naked)]
+unsafe extern "C" fn keep_library() { core::arch::naked_asm!("mov x0,xzr", "ret") }
 pub(super) fn install() -> Result<(), &'static str> {
     if ENABLED.load(Acquire) { return Ok(()); }
     use skyline::{
@@ -298,6 +304,7 @@ pub(super) fn install() -> Result<(), &'static str> {
         errno_import,
         close, open_ap, close_ap, advertise, create, destroy, try_wait_event,
         create_private, scan_private, connect_private, accept_policy, reject,
+        keep_library,
     ];
     ORIGINAL.set(orig.map(|v|v.map_or(0,|v|v.0))).map_err(|_|"duplicate install")?;
     IDLE_TARGETS.store(ORIGINAL.get().unwrap().as_ptr() as usize, Release);

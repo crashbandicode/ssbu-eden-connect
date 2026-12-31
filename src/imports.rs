@@ -123,13 +123,17 @@ const PRIVATE_AND_POLICY: [Import; 5] = [
     import!(0x39c0f20,0x529f670,c"_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE"),
     import!(0x39c0f30,0x529f678,c"_ZN2nn3ldn6RejectENS0_11Ipv4AddressE"),
 ];
-pub const COUNT: usize = GUEST.len() + HOST.len() + 1 + PRIVATE_AND_POLICY.len();
+/// nnSdk has one socket library for the whole process, and closing it aborts Smash at the next
+/// socket call of anyone. SSC's sockets need it open, so Smash's calls to close it end in SSC.
+const LIBRARY: Import = import!(0x39c7720,0x52a2a70,c"_ZN2nn6socket8FinalizeEv");
+pub const COUNT: usize = GUEST.len() + HOST.len() + 1 + PRIVATE_AND_POLICY.len() + 1;
 pub fn site(i: usize) -> &'static Import {
     match i {
         0..=21 => &GUEST[i],
         22..=26 => &HOST[i - GUEST.len()],
         27 => &POLL,
-        _ => &PRIVATE_AND_POLICY[i - 28],
+        28..=32 => &PRIVATE_AND_POLICY[i - 28],
+        _ => &LIBRARY,
     }
 }
 pub fn all_qualified(qualified: &[bool; COUNT]) -> bool {
