@@ -7,7 +7,7 @@
 | Check with this file | Result |
 | --- | --- |
 | In Eden on a PC, Quickplay against OpenSmash 0.6.5 on another PC, on our own test server | Passed. Four matches of two went to Results. In each, both games showed the same positions, damage and stocks in every compared frame. The first pairing ended with error 2618-0006 before a match; it did not happen again in five more. One more match ended because our computer player stood still and the game disconnected both sides for inactivity. |
-| On a Nintendo Switch | Not run yet. <!-- OPEN: the run of this file on the old Switch: start, title screen, room by code, OpenSmash Online --> |
+| On a Nintendo Switch | Passed. Smash started to the main menu. OpenSmash Online let the Switch in, public Quickplay found a match 18 seconds after the search began, and the match went to Results. Rooms by code were not run again with this file; their code did not change. |
 
 **The first file** was 2,117,632 bytes, SHA-256 `c434cbe414bbc9a172dda3e9ea2294c1ebbcd3f06d841b0c7d169311fc520eb1`, built from `c9080bcd` with networking core `875226c5`. Its automated tests: 1635 passed, 0 failed, 1 skipped.
 
