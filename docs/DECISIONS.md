@@ -485,7 +485,7 @@ The operator wants the Rooms List of the same room after **OK** on the game's er
 
 - **What the game does.** Local Wireless is one scene with a state machine. A player who closes a lobby goes to state 14 (close the session) and 5 (Rooms List). A lost host is a network error of level 3: the game stops its local network and the parent goes to state 4, then 2, the main menu.
 - **What SSC does.** While the worker has the room marked as kept, the level 3 message stays with SSC. The parent's frame waits until the game's own tests say that the lobby's scenes, the session and the network are gone. Then the visit ends and the next one begins with the kept room, by the functions the main menu's way uses. The parent goes on in state 3, the game's own way from "no network" to the Rooms List.
-- **When not.** No kept room, another level, or a parent that already leaves: the game's own way. After 15 seconds from **OK**, without the room, or when the game asks for another scene: state 4, the main menu.
+- **When not.** No kept room, another level, or a parent that already leaves: the game's own way. After 15 seconds of black screen, without the room, or when the game asks for another scene: state 4, the main menu.
 - **New hook.** One slot more of the table SSC already patches: `LocalSequenceScene` +0x70 (`main+0x50b7ee8`, handler `main+0x2330ea0`). Guarded with the 64-byte windows of everything it relies on. If a guard fails, only this way is off.
 - **Words.** "Becoming host" and "Loading Rooms List" stand on the game's black picture, as "Searching for room" does. No new code hook.
 - The Smash lobby is not carried over. The new host chooses **Create a Room**.

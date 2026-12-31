@@ -100,7 +100,7 @@ impl Lease {
 /// The game's error message to its scenes, by its level: this one sends Local Wireless to the
 /// main menu.
 const LEAVE_LEVEL: u8 = 3;
-/// How long the way straight back to the Rooms List may take before the main menu opens instead.
+/// How long the screen may stay black on the way straight back to the Rooms List before the main menu opens instead.
 pub const DIRECT_MS: u64 = 15_000;
 
 /// What the Local Wireless parent does in this frame.
@@ -169,9 +169,10 @@ impl Direct {
         let word = self.word.load(SeqCst);
         let stage = word & 7;
         if !self.active() { return Step::Stock; }
-        // The game stands still while its error window is up: the time counts from OK.
+        // The time counts on the black screen: not while the game stands still under its error
+        // window, and not while a page of the lobby, such as Results, waits for the player.
         let stood = now.saturating_sub(self.last.swap(now, SeqCst)) > GAP_MS;
-        let since = if stood && stage == CLOSING { now } else { word >> 3 };
+        let since = if stage == CLOSING && (stood || !sight.gone) { now } else { word >> 3 };
         let took = now.saturating_sub(since);
         let (next, step) = match stage {
             _ if sight.called || took >= DIRECT_MS => (0, Step::Main),
