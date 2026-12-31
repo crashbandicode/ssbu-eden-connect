@@ -1222,11 +1222,13 @@ impl Hub {
         queued
     }
 
-    /// Ruling 835: with two or more survivors, the attempt's reachability collection (the
+    /// Ruling 835: the attempt's reachability collection (the
     /// core's EDAE 9 with the attempt's nonce) on every member's control, once, in the
     /// ordered channel behind what the attempt already told it. A member answers with the
     /// core's report from its own pairs' direct evidence; the Prepare waits for every
-    /// survivor's. With one survivor nothing is asked. False when a member could not be told
+    /// survivor's. The room's last state goes ahead of it: an Eden survivor takes a collection
+    /// only after the state, and a Prepare only after its report, also when it stays alone.
+    /// False when a member could not be told
     /// (it was sent away) or the core opens no collection: the attempt is cancelled.
     /// R846: ahead of the collection, on the same control, the core's on-demand ask (EDAE 19)
     /// when the adapter seals it for this frozen attempt: each member then proves its existing
@@ -1234,7 +1236,6 @@ impl Hub {
     /// age. Without it the member reports its standing evidence, as before.
     #[inline(never)]
     fn ask_reach(transfer: &mut Transfer, seats: &mut [Seat], now: u64, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
-        if transfer.roster.members().len() <= 2 { return true; }
         let Some(room) = seats.first().map(|seat| seat.control.grant().room) else { return false };
         let collection = Collection { room, term: transfer.term, roster_generation: transfer.roster.generation(), nonce: transfer.nonce };
         let Some(reports) = Reports::new(collection, transfer.roster) else { return false };
@@ -1243,7 +1244,14 @@ impl Hub {
         let Some(n) = Message::encode(REACHABILITY_COLLECTION, &collection.encode(), &mut wire) else { return false };
         let mut message = [0; 1 + allocate::COLLECTION_FRAME];
         message[0] = CONTROL_MESSAGE;
+        let mut state = vec![0; 1 + STATE_FRAME];
+        state[0] = CONTROL_MESSAGE;
         for seat in seats.iter_mut() {
+            let Some(size) = driver.state(&mut seat.control, now, &mut state[1..]) else { return false };
+            if !send(&seat.member, Some(&state[..1 + size])) {
+                seat.retired = true;
+                return false;
+            }
             if let Some(size) = driver.reach_ask(&mut seat.control, collection, now, &mut message[1..]) {
                 if !send(&seat.member, Some(&message[..1 + size])) {
                     seat.retired = true;
@@ -1269,16 +1277,19 @@ impl Hub {
     /// eligible for later turns; its first candidate is the qualifier's. Err when none qualifies, or the
     /// evidence is absent or older than the core's direct evidence window (DIRECT_EVIDENCE_MS
     /// since the collection was asked): the attempt is cancelled. Ok(None) while reports are
-    /// still due within that window. With one survivor there is nothing to demonstrate.
+    /// still due within that window. With one survivor there is nothing to demonstrate: its
+    /// report is waited for, but not needed.
     #[inline(never)]
     fn reachable(transfer: &Transfer, driver: &dyn Chair, now: u64) -> Result<Option<Reachability>, ()> {
         let roster = &transfer.roster;
         let members = roster.members();
         let chair = members.binary_search(&roster.coordinator()).map_err(|_| ())?;
         let survivors = (0..members.len()).filter(|index| *index != chair).fold(0u8, |mask, index| mask | 1 << index);
-        let Some(reach) = transfer.reach.as_deref() else {
-            return if survivors.count_ones() == 1 { Reachability::new(roster, EdgeRows::default(), survivors).map(Some).ok_or(()) } else { Err(()) };
-        };
+        let Some(reach) = transfer.reach.as_deref() else { return Err(()) };
+        if survivors.count_ones() == 1 {
+            let due = reach.heard == 0 && now.saturating_sub(reach.asked) <= DIRECT_EVIDENCE_MS;
+            return if due { Ok(None) } else { Reachability::new(roster, EdgeRows::default(), survivors).map(Some).ok_or(()) };
+        }
         if now.saturating_sub(reach.asked) > DIRECT_EVIDENCE_MS { return Err(()); }
         if reach.heard < survivors.count_ones() as usize { return Ok(None); }
         let lost = (0..members.len()).filter(|&index| reach.lost[index] & survivors & !(1 << index) != 0).fold(0u8, |mask, index| mask | 1 << index);
@@ -1368,7 +1379,11 @@ impl Hub {
     }
 
     fn stood(transfer: &Transfer) -> &'static str {
-        if transfer.reach_failed { return "reachability"; }
+        // Told apart for the log: a survivor that never reported, and nobody who reaches everybody.
+        if transfer.reach_failed {
+            let missing = transfer.reach.as_deref().is_some_and(|reach| reach.heard + 1 < transfer.roster.members().len());
+            return if missing { "reports" } else { "reachability" };
+        }
         if let Some(private) = transfer.private.as_deref() {
             let reported = transfer.reports >= private.next.voters().count();
             return if private.certified { "taker" } else if transfer.prepared.is_none() { "prepare" } else if reported && !private.approved() { "ballots" } else { "installed" };
@@ -1424,7 +1439,7 @@ impl Hub {
             // survivor's report within the core's evidence window; none qualifies, or the
             // evidence is absent or stale: cancelled, the room as it was. After a joint change
             // the collection is asked here, once its members began the attempt.
-            if transfer.reach.is_none() && transfer.roster.members().len() > 2 { return Self::ask_reach(transfer, seats, now, driver, send); }
+            if transfer.reach.is_none() { return Self::ask_reach(transfer, seats, now, driver, send); }
             let graph = match Self::reachable(transfer, &*driver, now) {
                 Ok(Some(graph)) => graph,
                 Ok(None) => return true,
@@ -1433,18 +1448,8 @@ impl Hub {
                     return false;
                 }
             };
-            // Every member has the attempt's roster (sent when the hand-over began, in the
-            // same ordered channel ahead of this): the room's last state for each, then the
-            // signed Prepare over it.
-            let mut state = vec![0; 1 + STATE_FRAME];
-            state[0] = CONTROL_MESSAGE;
-            for seat in seats.iter_mut() {
-                let Some(n) = driver.state(&mut seat.control, now, &mut state[1..]) else { return false };
-                if !send(&seat.member, Some(&state[..1 + n])) {
-                    seat.retired = true;
-                    return false;
-                }
-            }
+            // Every member has the attempt's roster and the room's last state (`ask_reach`, in
+            // the same ordered channel ahead of this): the signed Prepare over it.
             // The manifest and the signed commitment over the state just sealed, sent to
             // every survivor on its own control (EDAE 11).
             let Some(prepared) = Self::prepare(transfer, graph, now, driver) else { return false };
@@ -8480,7 +8485,7 @@ mod tests {
         assert_eq!(room.announce(), Announced::default());
         // Frozen before anybody is told; the attempt's roster to every member before any
         // state; no lease, no vote asked of the members for the creator.
-        assert_eq!(driver.asked, ["freeze", "roster"]);
+        assert_eq!(driver.asked, ["freeze", "roster", "state"]);
         assert_eq!(room.step(&mut driver, &[]), Some(Handover::Running));
         assert_eq!(driver.asked[2..], ["state", "prepare"]);
         assert_eq!(driver.candidate, Some(room.members[0].id));
@@ -9608,7 +9613,7 @@ mod tests {
         driver.asked.clear();
         assert!(room.hand_over(&mut driver));
         assert_eq!(room.hub.declined(), (None, 0));
-        assert_eq!(driver.asked, ["freeze", "roster"]);
+        assert_eq!(driver.asked, ["freeze", "roster", "state"]);
         assert!(room.members[0].pairs.joint.is_none() && room.members[0].pairs.succession.is_some());
     }
 
@@ -9698,7 +9703,7 @@ mod tests {
         assert_eq!((room.hub.declined(), driver.private_asked), ((None, 0), 1));
         // The adapter froze the room itself; no joint change, and the chair was not enrolled
         // in the live cohort: its electorate is the certified one.
-        assert_eq!(driver.asked, ["roster"]);
+        assert_eq!(driver.asked, ["roster", "state"]);
         assert!(room.hub.transfer.as_ref().unwrap().joint.is_none());
         assert_eq!(room.electorate(), electorate);
         // D saw for itself that the certified majority is gone: no joint vote, no cohort
@@ -9864,7 +9869,7 @@ mod tests {
         driver.asked.clear();
         assert!(room.hand_over(&mut driver));
         assert_eq!(room.hub.declined(), (None, 0));
-        assert_eq!(driver.asked, ["freeze", "roster"]);
+        assert_eq!(driver.asked, ["freeze", "roster", "state"]);
     }
 
     #[test]

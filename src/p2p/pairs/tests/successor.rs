@@ -49,7 +49,7 @@ fn mask(room: &Room, members: &[usize]) -> u8 { members.iter().fold(0, |mask, &a
 fn cancelled_at_once(room: &mut Room, driver: &mut Driver) {
     let anchor = driver.frozen.unwrap();
     assert_eq!(room.lead(driver, &[]), Some(Handover::Cancelled));
-    assert!(!driver.asked.contains(&"state") && !driver.asked.contains(&"prepare"), "{:?}", driver.asked);
+    assert!(!driver.asked.contains(&"prepare"), "{:?}", driver.asked);
     assert_eq!(driver.cancels, [anchor]);
     assert!(driver.frozen.is_none() && !driver.retired && driver.signed == 0);
     assert!(room.hub.transfer.is_none() && room.hub.retirement().is_none());
