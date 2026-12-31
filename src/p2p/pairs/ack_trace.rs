@@ -355,6 +355,104 @@ mod tests {
         assert_eq!(lines.len(), 3);
     }
 
+    #[test]
+    fn a_link_that_loses_nothing_has_one_line_of_each_kind_a_minute() {
+        let (mut ack, mut stream, mut at) = (AckTrace::default(), StreamTrace::default(), Vec::new());
+        for now in (0..200_000).step_by(100) {
+            ack.counts.data_out += 1;
+            stream.counts.sent += 6;
+            ack.lines(0, (0, 0), now, &mut |_| at.push(("ack", now)));
+            stream.line(Some(0), now, &mut |_| at.push(("stream", now)));
+        }
+        assert_eq!(at, [0, 60_000, 120_000, 180_000].map(|now| [("ack", now), ("stream", now)]).concat());
+    }
+
+    #[test]
+    fn loss_stalls_and_gaps_are_written_at_once() {
+        type Change = fn(&mut AckTrace, &mut StreamTrace);
+        let worse: [(&str, Change); 10] = [
+            ("ack", |ack, _| ack.counts.open_gap += 1), ("ack", |ack, _| ack.counts.open_other += 1),
+            ("ack", |ack, _| ack.counts.hedges += 1), ("ack", |ack, _| ack.counts.fallbacks += 1),
+            ("ack", |ack, _| ack.counts.window_dropped += 1), ("stream", |_, stream| stream.counts.missing += 1),
+            ("stream", |_, stream| stream.counts.stalls += 1), ("stream", |_, stream| stream.counts.holds += 1),
+            ("stream", |_, stream| stream.counts.via_budget += 1), ("", |ack, _| ack.counts.open_dup += 1),
+        ];
+        for (kind, change) in worse {
+            let (mut ack, mut stream, mut at) = (AckTrace::default(), StreamTrace::default(), Vec::new());
+            (ack.counts.data_out, stream.counts.sent) = (1, 1);
+            for now in (0..60_000).step_by(100) {
+                if now == 30_000 { change(&mut ack, &mut stream); }
+                ack.lines(0, (0, 0), now, &mut |_| at.push(("ack", now)));
+                stream.line(Some(0), now, &mut |_| at.push(("stream", now)));
+            }
+            let mut wanted = vec![("ack", 0), ("stream", 0)];
+            if !kind.is_empty() { wanted.push((kind, 30_000)); }
+            assert_eq!(at, wanted);
+        }
+        let mut inbox = AckTrace::default();
+        let mut at = Vec::new();
+        inbox.counts.data_out = 1;
+        for now in (0..60_000).step_by(100) { inbox.lines(0, (0, u32::from(now >= 30_000)), now, &mut |_| at.push(now)); }
+        assert_eq!(at, [0, 30_000]);
+    }
+
+    /// How long a line about a failed join stays on the card while a match goes on: `links`
+    /// other players, 60 packets a second each way, and one lost packet on each link every
+    /// `loss_ms`. The real lines, written through the real file code.
+    fn covered_minutes(name: &str, links: usize, loss_ms: u64) -> u64 {
+        use crate::event_log::{append_to, format_line, RoomCounts, RoomLog, CAP};
+        let dir = std::env::temp_dir().join(format!("ssc-evening-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.log");
+        let written = std::cell::Cell::new(0u64);
+        let write = |now: u64, text: &str| {
+            let mut line = [0; 512];
+            let n = format_line(&mut line, 45_000_000 + now, text);
+            append_to(&path, &line[..n]).unwrap();
+            written.set(written.get() + n as u64);
+        };
+        write(0, "p2p joiner missed reason=no_packet seen_ms_ago=60000");
+        let there = || ["events.log", "events.previous.log"].iter()
+            .any(|name| std::fs::read_to_string(dir.join(name)).is_ok_and(|text| text.contains("joiner missed")));
+        let mut room = RoomLog::default();
+        let mut counts = RoomCounts { role: "guest", epoch: 1, members: links as u32 + 1, ..Default::default() };
+        let mut traces: Vec<_> = (0..links).map(|_| (AckTrace::default(), StreamTrace::default())).collect();
+        let mut sure = 0;
+        for now in (0..48 * 3_600_000).step_by(100) {
+            counts.kinds[0] += 6;
+            counts.kinds[1] += 6 * links as u64;
+            room.service(&counts, now, |line| write(now, line));
+            for (index, (ack, stream)) in traces.iter_mut().enumerate() {
+                if now % 500 == 0 { ack.counts.data_out += 1; ack.counts.open_new += 1; ack.counts.ack_in_adv += 1; ack.counts.ack_out_direct += 1; }
+                stream.counts.sent += 6;
+                stream.counts.received += 6;
+                if now % loss_ms == loss_ms - 100 { stream.counts.missing += 1; }
+                ack.lines(index, (0, 0), now, &mut |line| write(now, line));
+                stream.line(Some(index), now, &mut |line| write(now, line));
+            }
+            // What is certain: the last CAP bytes. A player who sends the log can be anywhere
+            // between one and two full files.
+            if written.get() <= CAP { sure = now; }
+            if now % 60_000 == 0 && !there() { break; }
+        }
+        assert!(!there(), "bounded");
+        println!("{name}: a failed join stays for at least {} minutes", sure / 60_000);
+        sure / 60_000
+    }
+
+    #[test]
+    fn a_failed_join_outlasts_a_long_evening() {
+        // Before 0.3.4 kept two files: 44 minutes for two players.
+        let two = covered_minutes("two players", 1, 3_600_000);
+        assert!(two >= 480, "{two}");
+        let four = covered_minutes("four players", 3, 3_600_000);
+        assert!(four >= 180, "{four}");
+        // A bad connection: a loss every second all the time.
+        let bad = covered_minutes("two players, bad connection", 1, 1_000);
+        assert!(bad >= 420, "{bad}");
+    }
+
     /// The false missing count: a bare chair feedback frame takes its place in the sequence, so
     /// data, feedback, data leaves no hole.
     #[test]

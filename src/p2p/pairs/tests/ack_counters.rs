@@ -148,3 +148,40 @@ fn the_gate_counts_a_full_pass_and_a_taken_lock_on_every_link_line() {
     room.members[1].pairs.ack_trace(room.now, &mut |line| lines.push(line.to_owned()));
     assert!(lines.iter().any(|line| line.contains(" inbox_busy=1 inbox_full=3 ")), "{lines:?}");
 }
+
+fn trace(room: &mut Room, member: usize) -> Vec<String> {
+    let (now, mut lines) = (room.now, Vec::new());
+    room.members[member].pairs.ack_trace(now, &mut |line| lines.push(line.to_owned()));
+    lines
+}
+
+#[test]
+fn the_last_counts_of_a_link_are_written_when_its_room_or_its_player_goes() {
+    let mut room = Room::of(3);
+    room.settle();
+    for member in 0..3 { trace(&mut room, member); }
+    room.now += 10_000;
+    for to in [1, 2] {
+        let packet = room.packet(0, to, b"late");
+        assert!(room.send(0, &packet));
+    }
+    room.settle();
+    assert!(trace(&mut room, 0).is_empty(), "nothing got worse and the minute is not over");
+    // The player of link 1 leaves: its counts, once, on the next turn.
+    let gone = room.members[0].pairs.links.iter().position(|link| link.member == room.members[2].id).unwrap();
+    room.leave(2);
+    let lines = trace(&mut room, 0);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with(&format!("p2p links ack link={gone} data_out=")), "{lines:?}");
+    assert!(trace(&mut room, 0).is_empty());
+    // The room ends for this guest: the other link, once.
+    let end = |room: &mut Room| {
+        let mut lines = Vec::new();
+        room.members[0].pairs.ack_trace_end(&mut |line| lines.push(line.to_owned()));
+        lines
+    };
+    let lines = end(&mut room);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("p2p links ack link=0 data_out="), "{lines:?}");
+    assert!(end(&mut room).is_empty());
+}

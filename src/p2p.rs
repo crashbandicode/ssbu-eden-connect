@@ -30,6 +30,9 @@ pub(crate) mod member_dht;
 pub(crate) mod volunteer;
 #[cfg(test)]
 mod joiners;
+/// The players a host of a room by code missed, for `events.log`.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+pub(crate) mod missed;
 pub(crate) mod pairs;
 pub(crate) mod participant;
 // Eden test seats only (feature `test-block-direct`, Ruling 799); absent from every release build.

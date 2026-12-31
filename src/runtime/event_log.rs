@@ -469,16 +469,71 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"kept\n");
     }
 
+    /// A log in a folder of its own, and the name its full file gets.
+    fn own_folder(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ssc-events-log-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        (dir.join("events.log"), dir.join("events.previous.log"))
+    }
+
     #[test]
-    fn append_across_the_cap_starts_over_with_exactly_the_new_line() {
-        for size in [262_140_usize, 262_143, 262_144, 262_145, 1_000_000] {
-            let path = temp("over.log");
+    fn a_full_file_becomes_the_previous_one_and_a_new_one_starts() {
+        for size in [262_140_usize, 262_143, 262_144, 262_145] {
+            let (path, previous) = own_folder("over");
             fs::write(&path, vec![b'a'; size]).unwrap();
-            append_to(&path, b"only\n").unwrap();
-            assert_eq!(fs::read(&path).unwrap(), b"only\n");
+            fs::write(&previous, b"older\n").unwrap();
+            append_to(&path, b"first\n").unwrap();
+            assert_eq!(fs::read(&previous).unwrap(), vec![b'a'; size], "the older one is replaced");
+            assert_eq!(fs::read(&path).unwrap(), b"first\n");
             append_to(&path, b"second\n").unwrap();
-            assert_eq!(fs::read(&path).unwrap(), b"only\nsecond\n");
+            assert_eq!(fs::read(&path).unwrap(), b"first\nsecond\n");
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
         }
+    }
+
+    #[test]
+    fn the_last_256_kib_are_always_there_in_at_most_two_files() {
+        let (path, previous) = own_folder("last");
+        let mut all = Vec::new();
+        for number in 0..60_000u64 {
+            let next = line(number, "status \"Connection pending\"");
+            append_to(&path, &next).unwrap();
+            all.extend(next);
+            if number % 1_777 == 0 || number > 59_990 {
+                let mut kept = fs::read(&previous).unwrap_or_default();
+                kept.extend(fs::read(&path).unwrap());
+                assert!(kept.len() as u64 <= 2 * CAP);
+                assert!(kept.len() >= all.len().min(CAP as usize - 512) && all.ends_with(&kept));
+            }
+        }
+        assert!(all.len() as u64 > 8 * CAP);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_power_loss_at_any_step_of_the_change_loses_no_file() {
+        let full = vec![b'a'; CAP as usize];
+        // Lost before the full file has its new name: the next line does it.
+        let (path, previous) = own_folder("power");
+        fs::write(&path, &full).unwrap();
+        append_to(&path, b"next\n").unwrap();
+        assert_eq!((fs::read(&previous).unwrap(), fs::read(&path).unwrap()), (full.clone(), b"next\n".to_vec()));
+        // Lost after it, before the new file is there.
+        fs::remove_file(&path).unwrap();
+        append_to(&path, b"after\n").unwrap();
+        assert_eq!((fs::read(&previous).unwrap(), fs::read(&path).unwrap()), (full, b"after\n".to_vec()));
+    }
+
+    #[test]
+    fn a_full_file_that_cannot_be_kept_starts_over_and_stays_bounded() {
+        let (path, previous) = own_folder("stuck");
+        fs::write(&path, vec![b'a'; CAP as usize]).unwrap();
+        // A folder in the way that cannot be removed as a file.
+        fs::create_dir(&previous).unwrap();
+        fs::write(previous.join("x"), b"x").unwrap();
+        append_to(&path, b"only\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"only\n");
     }
 
     #[test]
@@ -613,6 +668,39 @@ mod tests {
         // Closed once; a second close and a close with no room write nothing.
         log.close(64_000, |_| panic!("a second end line"));
         RoomLog::default().close(0, |_| panic!("an end line with no room"));
+    }
+
+    /// The `room link live` lines of `minutes`, with `change` called on every pass of 100 ms.
+    fn live_lines(minutes: u64, mut change: impl FnMut(&mut RoomCounts, u64)) -> Vec<u64> {
+        let mut log = RoomLog::default();
+        let mut counts = RoomCounts { role: "host", epoch: 1, members: 2, ..Default::default() };
+        let mut at = Vec::new();
+        for now in (0..minutes * 60_000).step_by(100) {
+            counts.kinds[0] += 6;
+            counts.kinds[1] += 6;
+            change(&mut counts, now);
+            log.service(&counts, now, |line| if line.starts_with("room link live") { at.push(now); });
+        }
+        at
+    }
+
+    #[test]
+    fn a_match_that_loses_nothing_has_one_counters_line_a_minute() {
+        assert_eq!(live_lines(5, |_, _| ()), [60_000, 120_000, 180_000, 240_000]);
+        // Broadcasts are traffic, not trouble.
+        assert_eq!(live_lines(3, |counts, _| counts.host[4] += 1), [60_000, 120_000]);
+    }
+
+    #[test]
+    fn a_loss_is_written_at_once_and_a_lasting_one_ever_more_rarely() {
+        let once = |counts: &mut RoomCounts, now| if now == 90_000 { counts.loss[6] += 1; };
+        assert_eq!(live_lines(4, once), [60_000, 90_000, 150_000, 210_000]);
+        let failed = |counts: &mut RoomCounts, now| if now == 90_000 { counts.host[0] += 1; };
+        assert_eq!(live_lines(4, failed), [60_000, 90_000, 150_000, 210_000]);
+        // It loses on every pass from 90 s on.
+        let lasting = live_lines(30, |counts, now| if now >= 90_000 { counts.loss[4] += 1; });
+        assert_eq!(lasting[..6], [60_000, 90_000, 100_000, 120_000, 160_000, 220_000]);
+        assert!(lasting.windows(2).skip(5).all(|two| two[1] - two[0] == 60_000), "{lasting:?}");
     }
 
     #[test]

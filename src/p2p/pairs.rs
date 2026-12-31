@@ -3288,6 +3288,10 @@ impl Pairs {
         self.stream.line(None, now, line);
     }
 
+    /// The room is over for this guest: the counts of each link not written yet.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn ack_trace_end(&mut self, _line: &mut dyn FnMut(&str)) {}
+
     /// Ruling 1006 B8: this guest's forwarder's stream counts (forwarded, over the allowance,
     /// refused by the socket).
     pub(crate) fn stream_forwarded(&self) -> (u64, u64, u64) {
