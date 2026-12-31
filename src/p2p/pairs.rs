@@ -10862,8 +10862,10 @@ mod tests {
     fn staged_heap(capacity: u8, guests: u8) -> (usize, usize, usize) {
         let members = usize::from(guests);
         let (mut room, _kept) = Room::staged_at(capacity, guests, true, None);
+        // More than four stay only behind a player that can host eight (`handover::passes`).
+        let hosts_eight = room.members.iter().map(|member| member.id).collect();
         HEAP.with(|heap| heap.set((0, 0, true)));
-        let mut driver = Driver::default();
+        let mut driver = Driver { hosts_eight, ..Default::default() };
         assert!(room.hand_over(&mut driver));
         room.run(&mut driver, |room| (0..members).any(|index| room.succession(index).lease.is_some()));
         assert_eq!(driver.signed, 1);
