@@ -3,7 +3,7 @@
 pub(crate) mod main_online;
 pub(crate) mod lobby_keys;
 
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 
 /// Where the side panel is. The menu pages are `menu_model::Page`'s; the rest are the panel's
 /// own states around them.
@@ -40,9 +40,8 @@ pub(crate) enum Action {
 
 impl Action {
     /// The actions that open a keyboard: the request stays until the applet returns.
-    pub(crate) const fn opens_keyboard(self) -> bool {
-        matches!(self, Self::Address | Self::Port | Self::Password | Self::Email | Self::AccountPassword | Self::LobbyCode | Self::CodeJoin)
-    }
+    pub(crate) fn opens_keyboard(self) -> bool { Self::KEYBOARD.contains(&self) }
+    const KEYBOARD: [Self; 7] = [Self::Address, Self::Port, Self::Password, Self::Email, Self::AccountPassword, Self::LobbyCode, Self::CodeJoin];
 }
 const APPLET: u64 = 1 << 8;
 const RELEASE: u64 = 1 << 9;
@@ -52,7 +51,24 @@ impl FormRequests {
     pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
 
     pub(crate) fn post(&self, visit: u32, action: Action) -> bool {
-        let word = (u64::from(visit) << 32) | if action.opens_keyboard() { APPLET } else { 0 } | action as u64;
+        self.put(visit, action as u8, action.opens_keyboard())
+    }
+
+    /// A switch keeps the same Settings page. Sign Out may still be queued while the
+    /// editor is parking; only carry that exact press, never a stale form or switch id.
+    pub(crate) fn switch_form(&self, form: &AtomicU32) {
+        let old = form.fetch_add(1, AcqRel);
+        let sign_out = |visit| (u64::from(visit) << 32) | Action::SignOut as u64;
+        let _ = self.0.compare_exchange(sign_out(old), sign_out(old.wrapping_add(1)), AcqRel, Relaxed);
+    }
+
+    /// A request that was taken and had to wait: posted once more, for the form of now.
+    pub(crate) fn post_again(&self, visit: u32, action: u8) -> bool {
+        self.put(visit, action, Action::KEYBOARD.iter().any(|a| *a as u8 == action))
+    }
+
+    fn put(&self, visit: u32, action: u8, keyboard: bool) -> bool {
+        let word = (u64::from(visit) << 32) | if keyboard { APPLET } else { 0 } | u64::from(action);
         self.0.compare_exchange(0, word, AcqRel, Relaxed).is_ok()
     }
 
@@ -97,56 +113,281 @@ impl FormRequests {
     }
 }
 
+/// Who holds native Online and the title's save while the panel asks for something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// No private service is in charge.
+    Free,
+    /// A private service is armed at Main: admitted or not, nobody entered Online with it. Its
+    /// save view is attached; that alone is no visit.
+    Armed,
+    /// A switch runs, or the chosen service is still opening. Bound by the switch limit.
+    Opening,
+    /// The player came back from Online and the visit is whole at Main: Online would take it again.
+    Back,
+    /// Inside Online, or a visit still being taken down, or an interrupted start.
+    Visit,
+}
+
+/// What `Hold` is read from (`quickplay::hold`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Facts {
+    /// The start found a private save that was not given back.
+    pub(crate) interrupted: bool,
+    /// A private visit is being taken down; a recorded Back alone is not that.
+    pub(crate) retiring: bool,
+    /// The game entered Online with the private service.
+    pub(crate) entered: bool,
+    /// That visit is back at Main and still whole.
+    pub(crate) back: bool,
+    /// A switch is queued, working or opening.
+    pub(crate) switching: bool,
+    /// A private service is selected at Main.
+    pub(crate) armed: bool,
+    /// The title's working save is not, or not yet, the player's own.
+    pub(crate) save_view: bool,
+}
+
+impl Hold {
+    pub(crate) const fn of(f: Facts) -> Self {
+        if f.interrupted || f.retiring { return Self::Visit; }
+        // A switch starts at Main only and Online stays closed until it ends. Its park still
+        // holds the old visit for a while.
+        if f.switching { return Self::Opening; }
+        if f.entered { return if f.back { Self::Back } else { Self::Visit }; }
+        if f.armed || f.save_view { Self::Armed } else { Self::Free }
+    }
+}
+
 /// Where the editor sends a request it took from the queue (after the stale-generation check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
-    /// A private visit owns the editor through its terminal cleanup: dropped.
-    Owned,
-    /// The editor's own handling.
-    Editor,
+    /// A private visit owns the editor through its terminal cleanup: nothing changes and the
+    /// player reads why.
+    Refused,
+    /// At once.
+    Act,
+    /// The armed service is disarmed first, as B does, then at once.
+    Disarm,
+    /// Kept until `after` lets it act.
+    Later,
 }
 
-impl Route {
-    /// The routes that end here without a keyboard: the editor finishes the request at once, so
-    /// a field-kind request does not keep the queue for a keyboard that never opens.
-    pub(crate) const fn finishes_now(self) -> bool { !matches!(self, Self::Editor) }
+/// The route of `action`. `shows_selected`: the page shows the selected service's own settings.
+pub(crate) fn route(action: u8, hold: Hold, shows_selected: bool) -> Route {
+    if action == Action::InternalOnline as u8 { return Route::Act; }
+    match hold {
+        Hold::Visit => Route::Refused,
+        _ if !disarms(action, shows_selected) => Route::Act,
+        Hold::Free => Route::Act,
+        Hold::Armed if action != Action::SignOut as u8 => Route::Disarm,
+        _ => Route::Later,
+    }
 }
 
-/// The route of `action` while a private visit is or is not open (Ruling 1330 A: a private
-/// service only armed at Main does not count; the editor passes `quickplay::private_visit_open`).
-pub(crate) fn route(action: u8, visit_open: bool) -> Route {
-    if visit_open && action != Action::InternalOnline as u8 { return Route::Owned; }
-    Route::Editor
+/// The next step of a request that waits (`Route::Later`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum After { Wait, Park, Act, Refuse }
+
+/// Sign Out parks the visit, as picking another service does, so that the visit has left its
+/// relay and given the save back before its sign-in ends. A visit the player entered cannot be
+/// disarmed, so everything that ends it parks it.
+pub(crate) fn after(action: u8, hold: Hold) -> After {
+    match hold {
+        Hold::Visit => After::Refuse,
+        Hold::Opening => After::Wait,
+        Hold::Free => After::Act,
+        Hold::Back => After::Park,
+        Hold::Armed => if action == Action::SignOut as u8 { After::Park } else { After::Act },
+    }
 }
 
-/// Ruling 1330 A: whether `action` first disarms the private service armed at Main (as B does):
-/// Create Room, Join Room and an IP room's submit always; sign-in, sign-out, region, room and
-/// its code when the page shows the selected service's own settings. The rest acts at once.
+/// Whether `action` ends the private visit at Main before it acts: every room (it goes into
+/// Local Wireless, which must find the player's own save), and sign-in, sign-out, region, room
+/// and its code when the page shows the selected service's own settings. The rest acts at once.
 pub(crate) fn disarms(action: u8, shows_selected: bool) -> bool {
-    const ROOMS: [Action; 5] = [Action::CodeCreate, Action::CodeJoin, Action::IpCreate, Action::IpJoin, Action::Submit];
+    const ROOMS: [Action; 6] = [Action::CodeCreate, Action::CodeJoin, Action::IpCreate, Action::IpJoin, Action::Submit, Action::Browse];
     const OWN: [Action; 6] = [Action::SignIn, Action::SignOut, Action::RegionNext, Action::RegionPrev, Action::RoomPrivacy, Action::LobbyCode];
     ROOMS.iter().any(|a| *a as u8 == action) || (shows_selected && OWN.iter().any(|a| *a as u8 == action))
+}
+
+/// The editor's answer to a request that opens a page. The panel stays where it is until then,
+/// so it never shows a page the editor does not serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Answer {
+    Waiting,
+    Opened,
+    Refused,
+    /// The form was renewed meanwhile: ask again.
+    Stale,
+}
+
+pub(crate) struct PageAnswer(AtomicU64);
+impl PageAnswer {
+    pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
+    /// The panel, before it posts a request that opens a page.
+    pub(crate) fn ask(&self) { self.0.store(0, Release); }
+    /// The editor.
+    pub(crate) fn answer(&self, form: u32, answer: Answer) { self.0.store(u64::from(form) << 32 | answer as u64, Release); }
+    /// The panel: the answer to the request it posted under `asked`; `form` is the form now.
+    pub(crate) fn read(&self, asked: u32, form: u32) -> Answer {
+        let word = self.0.load(Acquire);
+        if (word >> 32) as u32 == asked {
+            for answer in [Answer::Opened, Answer::Refused, Answer::Stale] {
+                if word as u8 == answer as u8 { return answer; }
+            }
+        }
+        if asked == form { Answer::Waiting } else { Answer::Stale }
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A private visit owns the editor: every menu request is dropped and finished at once,
-    /// so a keyboard row does not keep the page; the switch's InternalOnline still passes.
+    /// Admitted at Main, as ssc-signout-live read it: visit=admitted, park=none, nobody entered
+    /// Online, and the private save view attached.
+    const ADMITTED: Facts = Facts { armed: true, save_view: true, interrupted: false, retiring: false, entered: false, back: false, switching: false };
+
+    /// A real visit refuses every menu request and finishes it at once, so a keyboard row does
+    /// not keep the page; the switch's InternalOnline still passes.
     #[test]
-    fn a_private_owner_drops_menu_requests_and_frees_the_page() {
+    fn a_visit_refuses_menu_requests_and_frees_the_page() {
+        for facts in [
+            Facts { entered: true, ..ADMITTED },
+            Facts { retiring: true, ..ADMITTED },
+            Facts { retiring: true, entered: true, back: true, ..ADMITTED },
+            Facts { interrupted: true, ..Facts::default() },
+        ] {
+            assert_eq!(Hold::of(facts), Hold::Visit, "{facts:?}");
+        }
+        for action in KINDS.into_iter().filter(|a| *a != Action::InternalOnline) {
+            for shows in [false, true] { assert_eq!(route(action as u8, Hold::Visit, shows), Route::Refused, "{action:?}"); }
+            assert_eq!(after(action as u8, Hold::Visit), After::Refuse, "{action:?}");
+        }
+        for hold in [Hold::Free, Hold::Armed, Hold::Opening, Hold::Back, Hold::Visit] {
+            assert_eq!(route(Action::InternalOnline as u8, hold, true), Route::Act);
+        }
         let q = FormRequests::new();
         for action in [Action::Email, Action::LobbyCode, Action::SignIn, Action::ConnectBy] {
             assert!(q.post(7, action));
-            let (generation, taken) = q.take_next(false, false, true).unwrap();
-            let routed = route(taken, true);
-            assert_eq!(routed, Route::Owned);
-            if routed.finishes_now() { q.finished(generation); }
+            let (generation, _) = q.take_next(false, false, true).unwrap();
+            q.finished(generation);
             let _ = q.keyboard_owns_input(0);
             assert!(!q.keyboard_owns_input(0), "{action:?}");
         }
-        assert_eq!(route(Action::InternalOnline as u8, true), Route::Editor);
-        assert_eq!(route(Action::Email as u8, false), Route::Editor);
+    }
+
+    /// The fault read live: with OpenSmash admitted at Main every row of Online Settings was
+    /// dropped, because its save view was attached. Nothing is refused there.
+    #[test]
+    fn an_admitted_service_at_main_refuses_nothing() {
+        assert_eq!(Hold::of(ADMITTED), Hold::Armed);
+        // Disarmed, the save on its way back.
+        assert_eq!(Hold::of(Facts { armed: false, ..ADMITTED }), Hold::Armed);
+        assert_eq!(Hold::of(Facts { switching: true, ..ADMITTED }), Hold::Opening);
+        // Its park: the old visit still owns native, and its entry has ended.
+        assert_eq!(Hold::of(Facts { switching: true, entered: true, armed: false, ..ADMITTED }), Hold::Opening);
+        // Back from Online, the visit whole.
+        assert_eq!(Hold::of(Facts { entered: true, back: true, ..ADMITTED }), Hold::Back);
+        assert_eq!(Hold::of(Facts::default()), Hold::Free);
+        for hold in [Hold::Free, Hold::Armed, Hold::Opening, Hold::Back] {
+            for action in KINDS {
+                for shows in [false, true] {
+                    let routed = route(action as u8, hold, shows);
+                    assert_ne!(routed, Route::Refused, "{hold:?} {action:?}");
+                    // Opening the page and the rows that touch no visit have nothing to end.
+                    if matches!(action, Action::Settings | Action::Service | Action::SignInVia | Action::Email | Action::ConnectBy) {
+                        assert_eq!(routed, Route::Act, "{hold:?} {action:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_kept_an_accepted_sign_out_survives_the_park_of_an_open_page() {
+        let q = FormRequests::new();
+        let form = AtomicU32::new(8);
+        assert!(q.post(8, Action::SignOut));
+        assert_eq!(q.take_next(true, false, true), None, "save is returning");
+        q.switch_form(&form);
+        assert_eq!(form.load(Acquire), 9);
+        assert_eq!(q.take_next(false, false, true), Some((9, Action::SignOut as u8)));
+        assert_eq!(q.take(), None, "exactly once");
+        for (old, action) in [(8, Action::SignOut), (10, Action::NextService)] {
+            assert!(q.post(old, action));
+            q.switch_form(&form);
+            assert_eq!(q.take(), Some((old, action as u8)), "no revival after Back or retagging an L3 request");
+        }
+    }
+
+    /// Sign Out of the selected service parks its visit first and acts once nothing is in charge;
+    /// the other service's Sign Out, and one with nothing in charge, act at once.
+    #[test]
+    fn sign_out_parks_the_visit_first() {
+        let out = Action::SignOut as u8;
+        for hold in [Hold::Armed, Hold::Opening, Hold::Back] {
+            assert_eq!(route(out, hold, true), Route::Later, "{hold:?}");
+            assert_eq!(route(out, hold, false), Route::Act, "{hold:?}");
+        }
+        assert_eq!(route(out, Hold::Free, true), Route::Act);
+        assert_eq!([Hold::Opening, Hold::Armed, Hold::Back, Hold::Free, Hold::Visit].map(|hold| after(out, hold)),
+            [After::Wait, After::Park, After::Park, After::Act, After::Refuse]);
+    }
+
+    /// Anything else that ends the visit: disarmed as B does while armed, parked once the player
+    /// had entered (B cannot disarm that one), and not in the middle of a switch, whose end
+    /// renews the form and would lose it.
+    #[test]
+    fn a_change_or_a_room_ends_the_visit_first() {
+        for action in [Action::RegionNext, Action::RoomPrivacy, Action::LobbyCode, Action::CodeCreate, Action::Submit, Action::Browse] {
+            assert_eq!(route(action as u8, Hold::Free, true), Route::Act, "{action:?}");
+            assert_eq!(route(action as u8, Hold::Armed, true), Route::Disarm, "{action:?}");
+            for hold in [Hold::Opening, Hold::Back] { assert_eq!(route(action as u8, hold, true), Route::Later, "{action:?}"); }
+            assert_eq!([Hold::Opening, Hold::Armed, Hold::Back, Hold::Free].map(|hold| after(action as u8, hold)),
+                [After::Wait, After::Act, After::Park, After::Act], "{action:?}");
+        }
+    }
+
+    /// Browse Rooms goes into Local Wireless like every room: never with a private save attached,
+    /// whichever service the page shows.
+    #[test]
+    fn browse_rooms_gives_the_save_back_first() {
+        for shows in [false, true] { assert_eq!(route(Action::Browse as u8, Hold::Armed, shows), Route::Disarm); }
+    }
+
+    /// A request that waited keeps the page's input again, as it did when it was first posted.
+    #[test]
+    fn a_request_that_waited_is_posted_as_it_was() {
+        for action in KINDS {
+            let (first, again) = (FormRequests::new(), FormRequests::new());
+            assert!(first.post(8, action) && again.post_again(8, action as u8));
+            assert_eq!(again.keyboard_owns_input(1), first.keyboard_owns_input(1), "{action:?}");
+            assert!(!again.post_again(8, action as u8), "one at a time");
+            assert_eq!(again.take(), first.take());
+        }
+    }
+
+    /// The panel turns to a page only on the editor's answer to that very request.
+    #[test]
+    fn a_page_opens_only_on_the_editors_answer() {
+        let pages = PageAnswer::new();
+        pages.ask();
+        assert_eq!(pages.read(7, 7), Answer::Waiting, "queued is not accepted");
+        pages.answer(7, Answer::Refused);
+        assert_eq!(pages.read(7, 7), Answer::Refused);
+        pages.ask();
+        assert_eq!(pages.read(7, 7), Answer::Waiting, "an old answer is not this one's");
+        pages.answer(7, Answer::Opened);
+        assert_eq!(pages.read(7, 7), Answer::Opened);
+        // A renewal keeps the page the editor opened (`service`), so the answer stands.
+        assert_eq!(pages.read(7, 8), Answer::Opened);
+        // The form was renewed before the editor got to it: ask again, do not wait for ever.
+        pages.ask();
+        assert_eq!(pages.read(8, 9), Answer::Stale);
+        pages.answer(9, Answer::Stale);
+        assert_eq!(pages.read(9, 9), Answer::Stale);
     }
 
     #[test]
@@ -307,19 +548,16 @@ mod tests {
         }
     }
 
-    /// Ruling 1330 A: with a private service armed at Main (no visit open) every panel request
-    /// reaches the editor; rooms and changes to the armed service's own account, region or room
-    /// disarm it first, the rest acts at once.
+    /// What ends the visit first, and what acts at once.
     #[test]
-    fn an_armed_service_leaves_the_panel_working() {
-        for action in KINDS { assert_eq!(route(action as u8, false), Route::Editor, "{action:?}"); }
+    fn rooms_and_the_services_own_settings_end_the_visit_first() {
         for action in [Action::CodeCreate, Action::CodeJoin, Action::IpCreate, Action::IpJoin, Action::Submit] {
             assert!(disarms(action as u8, false) && disarms(action as u8, true), "{action:?}");
         }
         for action in [Action::SignIn, Action::SignOut, Action::RegionNext, Action::RegionPrev, Action::RoomPrivacy, Action::LobbyCode] {
             assert!(disarms(action as u8, true) && !disarms(action as u8, false), "{action:?}");
         }
-        for action in [Action::ConnectBy, Action::Volunteer, Action::Settings, Action::Service, Action::Browse, Action::RoomTypeNext, Action::Email] {
+        for action in [Action::ConnectBy, Action::Volunteer, Action::Settings, Action::Service, Action::RoomTypeNext, Action::Email] {
             assert!(!disarms(action as u8, true), "{action:?}");
         }
     }

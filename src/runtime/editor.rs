@@ -13,6 +13,8 @@ use crate::helper::{Helper, Poll};
 
 pub(super) use crate::form_input::Action;
 pub(super) static REQUEST: crate::form_input::FormRequests = crate::form_input::FormRequests::new();
+/// The editor's answers to the requests that open a page (`ask_page`).
+static PAGES: crate::form_input::PageAnswer = crate::form_input::PageAnswer::new();
 static VISIT: AtomicU32 = AtomicU32::new(1);
 // The worker owns the fields and password. Only a form generation crosses
 // the frame boundary. A stock dashboard decision never arms this handoff.
@@ -26,6 +28,8 @@ static ADMITTING: AtomicU64 = AtomicU64::new(0);
 static ENTERED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn take_native_entry() -> bool {
+    // Every room goes into Local Wireless: not before the title has the player's own save back.
+    if super::quickplay::save_view::busy() { return false; }
     let generation = VISIT.load(Ordering::Acquire);
     if generation == 0 || SUBMITTED.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return false;
@@ -83,9 +87,12 @@ pub(super) fn leave_page() {
     close();
 }
 
-pub(super) fn close() {
+pub(super) fn close() { close_form(false); }
+pub(super) fn switched() { close_form(true); }
+fn close_form(keep_page: bool) {
     super::quickplay::revoke();
-    VISIT.fetch_add(1, Ordering::AcqRel);
+    if keep_page { REQUEST.switch_form(&VISIT); }
+    else { VISIT.fetch_add(1, Ordering::AcqRel); }
     AWAIT_DECISION.store(0, Ordering::Release);
     release_native();
     SUBMITTED.store(0, Ordering::Release);
@@ -96,6 +103,14 @@ pub(super) fn request(action: Action) -> bool {
     let visit = VISIT.load(Ordering::Acquire);
     REQUEST.post(visit, action)
 }
+
+/// Frame: asks for a page. The form it was asked under, for `page_answer`; None: not posted.
+pub(super) fn ask_page(action: Action) -> Option<u32> {
+    PAGES.ask();
+    let form = VISIT.load(Ordering::Acquire);
+    REQUEST.post(form, action).then_some(form)
+}
+pub(super) fn page_answer(asked: u32) -> crate::form_input::Answer { PAGES.read(asked, VISIT.load(Ordering::Acquire)) }
 
 /// What the panel draws: the menu model's view and the font's glyphs. Published by the editor,
 /// read by the frame hook with `try_lock`.
@@ -121,6 +136,10 @@ struct Menu {
     service: crate::menu_model::Service,
     via: crate::menu_model::SignInVia,
 }
+/// A request that waits for the end of the visit in charge (`Route::Later`), with the service it
+/// was made for.
+#[derive(Clone, Copy)]
+struct Waiting { action: u8, service: crate::menu_model::Service }
 pub(super) struct Editor {
     visit: u32,
     submitted: bool,
@@ -144,6 +163,7 @@ pub(super) struct Editor {
     online: Option<super::quickplay::Entry>,
     preparing_region: Option<u32>,
     switching: Option<super::quickplay::switch::Change>,
+    waiting: Option<Waiting>,
     // Set when a switch failed after retiring its old owner; cleared once
     // the route's service owns the transport registry again.
     unowned: Option<(u32, super::quickplay::BoundService)>,
@@ -164,11 +184,26 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
     if value.len() < N { output[..value.len()].copy_from_slice(value.as_bytes()); }
     output
 }
+/// The chosen service did not open, with this message: its own words, if it gave any for it, come
+/// up in the panel for a player who asked for it.
+fn turned_away(message: &str) {
+    use crate::{menu_model::Service, service_notice as notice};
+    let Some(service) = super::menu_view::selected().and_then(notice::service_of) else { return };
+    let said = match service {
+        Service::Pando => message == crate::relay::quickplay::pando::text::NOT_ALLOWED,
+        Service::OpenSmash => !notice::get(service).is_empty(),
+    };
+    notice::POPUP.ended(service, said);
+}
+/// The route is `service`'s: its visit is the one in charge, whatever is chosen since.
+fn in_charge(service: crate::menu_model::Service) -> bool {
+    super::quickplay::route_service().and_then(crate::service_notice::service_of) == Some(service)
+}
 impl Editor {
     pub(super) fn new() -> Self {
         Self {visit:0,submitted:false,hosting:false,menu_signin:None,private:false,code:None,official:None,profile:Profile::Eden,
             form:Form::None,menu:Menu::default(),settings_loaded:false,join_after_code:false,picker_stamp:0,
-            trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
+            trial:Default::default(),online:None,preparing_region:None,switching:None,waiting:None,unowned:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None,keyboard:Helper::new("eden-keyboard",None,show)}
     }
@@ -207,6 +242,8 @@ impl Editor {
     fn set_labels(&mut self, message: &'static str) {
         use crate::menu_model::{Service, View};
         let pando = self.menu.service == Service::Pando;
+        // Pando's short text is Pando's wherever it stands; else the page's own service.
+        let speaks = if message == crate::relay::quickplay::pando::text::NOT_ALLOWED { Service::Pando } else { self.menu.service };
         // Ruling 1330 B: the sign-in state is service-select's status, not a store read.
         use crate::relay::quickplay::service::ServiceId;
         let (signed_in, account) = if pando {
@@ -222,7 +259,7 @@ impl Editor {
             region: self.region_value(),
             private: self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
             code_set: self.lobby_editor.as_ref().is_some_and(solo::Draft::has_code),
-            message, ..View::default()
+            message, notice: crate::service_notice::get(speaks), ..View::default()
         };
         let address = self.ip.map(|ip| ip.to_string()).unwrap_or_default();
         view.address = label(&address);
@@ -426,6 +463,7 @@ impl Editor {
                 self.trial.cancel_native_region(generation);
                 qp::rejected(generation);
                 let _ = self.open_failed(generation, true, cause, message);
+                turned_away(message);
                 super::socket_error_summary();
             }
         }
@@ -605,7 +643,9 @@ impl Editor {
             let message = labels.view.message;
             self.set_labels(message);
         }
-    }    /// Sign in from the Account page (Ruling 1307 B2): a visit of the page's own, and the job of
+    }
+
+    /// Sign in from the Account page (Ruling 1307 B2): a visit of the page's own, and the job of
     /// the service the page shows. Its line and QR code are drawn on the side panel.
     fn start_menu_signin(&mut self) {
         use super::https_probe::{pando_account, pando_page, MENU};
@@ -642,6 +682,63 @@ impl Editor {
         };
         self.account_note = if signed_in || closed { status } else { ended };
         if self.form == Form::Settings { self.publish(self.account_note); }
+    }
+
+    /// A room, or a change to the armed service's own account, region or room, disarms it as B
+    /// does (Ruling 1330 A); the choice stays and the next settled Main takes it up. Its entry
+    /// ends here: found ended on a later pass, it would say that the service closed.
+    #[inline(never)]
+    fn disarm(&mut self) {
+        super::quickplay::revoke();
+        if let Some(entry) = self.online.take_if(|entry| super::quickplay::preparing_service(entry.owner()).is_none()) {
+            let key = entry.owner();
+            drop(entry);
+            super::quickplay::teardown::retired(key);
+        }
+    }
+
+    /// Sign Out on Online Settings, for the service its page showed.
+    #[inline(never)]
+    fn sign_out(&mut self, service: crate::menu_model::Service) {
+        use crate::menu_model::Service;
+        self.account_note = if service == Service::Pando {
+            super::https_probe::pando_account().sign_out()
+        } else {
+            erase(&mut self.account.password);
+            self.trial.sign_out()
+        };
+        // The chosen service has no account now: the tile says so, as after a pick of it.
+        if super::menu_view::selected().and_then(crate::service_notice::service_of) == Some(service) {
+            use crate::relay::quickplay::pando::text;
+            super::quickplay::switch::note(if service == Service::Pando { text::SIGN_IN_FIRST } else { text::OPENSMASH_SIGN_IN_FIRST });
+        }
+        self.publish(self.account_note);
+    }
+
+    /// The request that waits (`Route::Later`): the visit in charge is parked, or its opening
+    /// waited for, and then the request acts. An error ends the request; nothing was changed.
+    #[inline(never)]
+    fn after_visit(&mut self) -> Result<(), &'static str> {
+        use crate::form_input::After;
+        let Some(Waiting { action, service }) = self.waiting else { return Ok(()) };
+        let sign_out = action == Action::SignOut as u8;
+        let hold = super::quickplay::hold();
+        // A pick made meanwhile put another service in charge: this one has left already.
+        let gone = sign_out && hold == crate::form_input::Hold::Armed && !in_charge(service);
+        match if gone { After::Act } else { crate::form_input::after(action, hold) } {
+            After::Wait => (),
+            After::Refuse => return Err(super::quickplay::refusal()),
+            After::Park => self.switching = Some(super::quickplay::switch::Change::park()?),
+            // The entry goes with its relay and its account jobs, and then the sign-in.
+            _ if sign_out && !gone && self.online.is_some() => (),
+            After::Act => {
+                // A page's own request goes the usual way once more, under the form of now.
+                if !sign_out && !REQUEST.post_again(VISIT.load(Ordering::Acquire), action) { return Ok(()); }
+                self.waiting = None;
+                if sign_out { self.sign_out(service); }
+            }
+        }
+        Ok(())
     }
 
     /// True while a native Online visit forwards datagrams on this loop.
@@ -686,6 +783,7 @@ impl Editor {
                         crate::relay::official::refusal_message(reason, "OpenSmash Online closed")
                     } else { "OpenSmash Online closed" };
                     let cause = crate::relay::quickplay::service::switching::Cause::of(message);
+                    turned_away(message);
                     if self.switching.is_none() && !self.open_failed(key as u32, false, cause, message)
                         && super::quickplay::switch::banner().is_none() {
                         // A visit that ended after its admission keeps its route.
@@ -714,6 +812,9 @@ impl Editor {
                     if let Some(line) = change.park_timeout_line() { super::event(&line); }
                     self.unowned = change.stranded();
                     self.switching = None;
+                    // What waited for this park does not happen: the player reads why.
+                    self.waiting = None;
+                    crate::service_notice::POPUP.ask(None);
                     if current { super::quickplay::switch::note(reason); self.publish(reason); }
                 }
             }
@@ -725,7 +826,10 @@ impl Editor {
             // Ruling 1330 B: a switch renewed the generation under an open page: every page stays
             // and reads its rows again; only leaving it (B, the panel closing) forgets it.
             match self.form {
-                _ if LEAVE.swap(false, Ordering::AcqRel) => { self.lobby_editor = None; self.form = Form::None; self.code = None; self.publish(""); }
+                _ if LEAVE.swap(false, Ordering::AcqRel) => {
+                    // A Sign Out the player asked for is still done.
+                    self.waiting = self.waiting.filter(|waiting| waiting.action == Action::SignOut as u8);
+                    self.lobby_editor = None; self.form = Form::None; self.code = None; self.publish(""); }
                 Form::Settings => self.open_settings(false),
                 Form::Ip => self.open_ip(self.menu.ip_form == crate::menu_model::IpForm::Create),
                 Form::Main | Form::None => { self.code = None; self.publish(""); }
@@ -752,6 +856,12 @@ impl Editor {
         }
         self.complete();
         if self.pending.is_some() { return; }
+        if let Err(reason) = self.after_visit() {
+            self.waiting = None;
+            super::quickplay::switch::note(reason);
+            self.publish(reason);
+        }
+        if self.switching.is_some() { return; }
         // A returning save holds every request back, except the L3 that
         // resumes a park whose old visit still owns native at Main.
         let Some((generation,action))=REQUEST.take_next(
@@ -766,28 +876,44 @@ impl Editor {
             match switch::Change::begin(generation, || self.trial.has_session(),
                 || super::https_probe::pando_account().has_session()) {
                 Ok(change) => self.switching = change,
-                Err(reason) => { if switch::reject(generation) { switch::note(reason); self.publish(reason); } }
+                Err(reason) => {
+                    crate::service_notice::POPUP.ask(None);
+                    if switch::reject(generation) { switch::note(reason); self.publish(reason); }
+                }
             }
             return;
         }
+        use crate::form_input::{Answer, Route};
         if generation!=visit {
-            REQUEST.finished(generation); return;
+            REQUEST.finished(generation);
+            PAGES.answer(generation, Answer::Stale);
+            return;
         }
-        use crate::form_input::Route;
-        // Ruling 1330 A: only an open private visit (or its teardown) drops the panel's requests;
-        // a private service that is only armed at Main does not.
-        let routed = crate::form_input::route(action, super::quickplay::private_visit_open());
-        // A route that opens no keyboard ends the request here, so a field-kind row frees the page.
-        if routed.finishes_now() { REQUEST.finished(generation); }
-        if routed == Route::Owned { return; }
         self.load_settings();
         use crate::menu_model::{ConnectBy, Service, SignInVia};
-        let shows_selected = matches!((self.menu.service, super::menu_view::selected()),
-            (Service::OpenSmash, Some(crate::relay::quickplay::service::ServiceId::OpenSmash)) | (Service::Pando, Some(crate::relay::quickplay::service::ServiceId::Pando)));
-        if crate::form_input::disarms(action, self.form == Form::Settings && shows_selected) {
-            // Ruling 1330 A: a room, or a change to the armed service's own account, region or room,
-            // disarms it first as B does; the choice and its fence stay, the next settled Main takes it up.
-            super::quickplay::revoke();
+        let shows_selected = in_charge(self.menu.service)
+            || super::menu_view::selected().and_then(crate::service_notice::service_of) == Some(self.menu.service);
+        // Ruling 1330 A: only a visit (or its teardown) refuses the panel's requests; a private
+        // service that is only admitted at Main does not. A request that ends or waits here opens
+        // no keyboard, so it is finished at once and a field-kind row frees the page.
+        match crate::form_input::route(action, super::quickplay::hold(), self.form == Form::Settings && shows_selected) {
+            Route::Refused => {
+                REQUEST.finished(generation);
+                PAGES.answer(generation, Answer::Refused);
+                self.publish(super::quickplay::refusal());
+                return;
+            }
+            Route::Later => {
+                REQUEST.finished(generation);
+                // The first one stands; the next pass begins it.
+                if self.waiting.is_none() {
+                    self.waiting = Some(Waiting { action, service: self.menu.service });
+                    self.publish(crate::dashboard_layout::BannerMode::Pending.label());
+                }
+                return;
+            }
+            Route::Disarm => self.disarm(),
+            Route::Act => (),
         }
         match action {
             n if n == Action::InternalOnline as u8 => {
@@ -834,13 +960,19 @@ impl Editor {
                 self.join_after_code = true;
                 self.edit(Field::Code);
             }
-            n if n == Action::IpCreate as u8 || n == Action::IpJoin as u8 => self.open_ip(n == Action::IpCreate as u8),
+            n if n == Action::IpCreate as u8 || n == Action::IpJoin as u8 => {
+                self.open_ip(n == Action::IpCreate as u8);
+                PAGES.answer(generation, Answer::Opened);
+            }
             n if n == Action::Address as u8 && self.form == Form::Ip && !self.hosting => self.edit(Field::Address),
             n if n == Action::Port as u8 && self.form == Form::Ip => self.edit(Field::Port),
             n if n == Action::Password as u8 && self.form == Form::Ip && !self.private => self.edit(Field::Password),
             n if n == Action::Submit as u8 && self.form == Form::Ip => self.submit(visit),
             // Online Settings.
-            n if n == Action::Settings as u8 => self.open_settings(true),
+            n if n == Action::Settings as u8 => {
+                self.open_settings(true);
+                PAGES.answer(generation, Answer::Opened);
+            }
             n if n == Action::Service as u8 && self.form == Form::Settings => {
                 self.menu.service = self.menu.service.other();
                 super::https_probe::set_pando_page(self.menu.service == Service::Pando);
@@ -854,15 +986,7 @@ impl Editor {
             }
             // Ruling 1307 B2: the sign-in opens on this page; the game stays at the main menu.
             n if n == Action::SignIn as u8 && self.form == Form::Settings => self.start_menu_signin(),
-            n if n == Action::SignOut as u8 && self.form == Form::Settings => {
-                self.account_note = if self.menu.service == Service::Pando {
-                    super::https_probe::pando_account().sign_out()
-                } else {
-                    erase(&mut self.account.password);
-                    self.trial.sign_out()
-                };
-                self.publish(self.account_note);
-            }
+            n if n == Action::SignOut as u8 && self.form == Form::Settings => self.sign_out(self.menu.service),
             n if n == Action::Email as u8 && self.form == Form::Settings && self.menu.service == Service::OpenSmash => self.edit(Field::Email),
             n if n == Action::AccountPassword as u8 && self.form == Form::Settings && self.menu.service == Service::OpenSmash => self.edit(Field::AccountPassword),
             n if (n == Action::RegionNext as u8 || n == Action::RegionPrev as u8) && self.lobby_editor.is_some() => {
@@ -888,7 +1012,8 @@ impl Editor {
                 self.official = Some(region);
                 self.private = false; self.hosting = false; self.code = None;
                 self.submit(visit);
-            }            _=>REQUEST.finished(generation),
+            }
+            _=>REQUEST.finished(generation),
         }
     }
 }

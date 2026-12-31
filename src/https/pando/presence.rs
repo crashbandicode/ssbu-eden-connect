@@ -79,10 +79,10 @@ pub(crate) fn request(session: &Session, report: Report) -> io::Result<Scratch> 
     crate::https::request_with_auth(host, PATH, Some(body.bytes()), Some((None, Some(session.bearer))), Some(client))
 }
 
-/// 200 is taken whatever its body; 400 or 401 signs out as every account answer does.
+/// 200 is taken whatever its body; 401 signs out as every account answer does.
 pub(crate) fn answer(response: &io::Result<crate::https::Response>) -> Answer<()> {
     match response {
-        Ok(r) if matches!(r.status, 400 | 401) => Answer::SignedOut,
+        Ok(r) if r.status == 401 => Answer::SignedOut,
         Ok(r) if r.status == 200 => Answer::Ok(()),
         _ => Answer::Failed,
     }

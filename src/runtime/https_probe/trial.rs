@@ -3,6 +3,7 @@
 use super::{current, sdk, Attempt, BUSY};
 use crate::https::{
     self,
+    ending::{self, Next, Queue, Turns, Unsaved},
     login::{Completion, Login},
     official, Response, Scratch, Visit,
 };
@@ -45,6 +46,8 @@ pub(in crate::runtime) struct Trial {
     saved: Saved,
     /// The sign-in job, on one helper thread kept for good.
     job: Runner<io::Result<Completion>>,
+    /// The sign-ins to end at OpenSmash, on the same helper; a sign-in waits as `start_in`'s arguments.
+    turns: Turns<(Visit, bool, bool)>,
     message: Option<&'static str>,
     // Why the last sign-in job ended without a grant, for the Online banner.
     ended: Option<crate::relay::quickplay::service::switching::Cause>,
@@ -84,7 +87,7 @@ impl Trial {
     /// their original account visit until this worker has collected them.
     pub(in crate::runtime) fn idle_for_private_online(&self) -> bool {
         super::super::local_scene::account_visit().is_none()
-            && self.native.is_none() && self.region.idle() && self.job.is_none()
+            && self.native.is_none() && self.region.idle() && !self.signing_in()
             && self.maintenance.is_none() && !BUSY.load(Ordering::Acquire)
     }
 
@@ -109,8 +112,11 @@ impl Trial {
         self.leave_region();
         cancel_and_is_busy();
         self.login.sign_out();
+        self.turns.cancel();
+        crate::service_notice::clear(crate::menu_model::Service::OpenSmash);
+        // Here first, and then at OpenSmash.
         let mut saved = self.saved.lock().unwrap();
-        let erased = saved.clear(Path::new(STORE));
+        let erased = ending::sign_out(&mut saved, Path::new(STORE), self.turns.queue());
         let files = clear_handoff();
         let message = if erased.and(files).is_ok() {
             "Signed out"
@@ -128,7 +134,7 @@ impl Trial {
                 self.start(true, false);
                 *stage = 1;
             }
-            1 if self.job.is_none() => {
+            1 if !self.signing_in() => {
                 if !self.login.signed_in() { return Err(self.message()); }
                 self.region.start(&self.login, region, code)?;
                 *stage = 2;
@@ -177,7 +183,7 @@ impl Trial {
                 return Err("Another OpenSmash visit is active");
             }
             self.start(true, false);
-            if self.job.is_none() {
+            if !self.signing_in() {
                 return Err(self.message());
             }
             self.native = Some(NativeAttempt { game, account, resolving: false });
@@ -186,7 +192,7 @@ impl Trial {
         let attempt = self.native.as_ref().filter(|p| p.game == game && p.account == account)
             .ok_or("Quickplay selection closed")?;
         if !attempt.resolving {
-            if self.job.is_some() {
+            if self.signing_in() {
                 return Ok(None);
             }
             if !self.login.signed_in() {
@@ -276,7 +282,7 @@ impl Trial {
 
     pub(in crate::runtime) fn service(&mut self, _scratch: &mut [u8]) {
         // R1321 f: the picker's OpenSmash status, from this account only.
-        let running = self.job.is_some();
+        let running = self.signing_in();
         crate::runtime::quickplay::selection::account_pass(
             crate::relay::quickplay::service::ServiceId::OpenSmash, running, || self.has_session());
         if let Some(message) = self.region.service() {
@@ -294,14 +300,15 @@ impl Trial {
         let menu = self.menu.filter(|visit| super::live(*visit).is_none());
         let live_menu = self.menu.and_then(super::live);
         self.login.release_closed_visit(|| live_menu.or_else(current));
-        if menu.is_some() && self.job.is_none() { self.menu = None; }
+        if menu.is_some() && !self.signing_in() { self.menu = None; }
         else if was && !self.login.signed_in() && menu.is_none() {
             self.message = Some("Signed out");
         }
-        if self.job.is_finished() {
+        self.next_turn();
+        if self.job.is_finished() && !self.turns.ending() {
             use crate::relay::quickplay::service::switching::Cause;
             let result = self.job.join();
-            // The certificate check failed on the console's date: the approved text (2026-12-29).
+            // The console's date (approved text, 2026-12-29) or no network, otherwise today's text.
             let failed = match &result { Some(Err(error)) => https::failure::shown("Sign-in ended", error), _ => "Sign-in ended" };
             let ended = match &result {
                 Some(Ok(_)) => None,
@@ -324,8 +331,31 @@ impl Trial {
                 else { failed });
         }
     }
-    /// True while a sign-in job is running.
-    pub(in crate::runtime) fn signing_in(&self) -> bool { self.job.is_some() }
+    /// Collects a finished ending and, on a free helper, starts the next sign-in to end at
+    /// OpenSmash, or a sign-in that waited for one.
+    // Out of line: the worker loop's frame stays as it was.
+    #[inline(never)]
+    fn next_turn(&mut self) {
+        if self.turns.ending() && self.job.is_finished() {
+            let _ = self.job.join();
+            self.turns.finished();
+        }
+        if self.job.is_some() { return; }
+        match self.turns.next() {
+            // An ending has no result to show; `next_turn` drops this one.
+            Next::End(ending) => if !self.job.start("ssc-account", Some(96 * 1024), move || {
+                super::end(&ending);
+                Err(io::ErrorKind::Interrupted.into())
+            }) { self.turns.finished(); },
+            Next::SignIn((visit, require_saved, file)) => self.start_in(Some(visit), require_saved, file),
+            Next::Nothing => (),
+        }
+    }
+
+    /// True while a sign-in job is running, or waits for an ending.
+    pub(in crate::runtime) fn signing_in(&self) -> bool {
+        self.turns.waiting() || (self.job.is_some() && !self.turns.ending())
+    }
 
     /// Why the last sign-in job ended without a grant; read once.
     pub(in crate::runtime) fn take_ended(&mut self) -> Option<crate::relay::quickplay::service::switching::Cause> {
@@ -350,7 +380,7 @@ impl Trial {
         // A lobby-ticket renewal in flight rotates the same saved record: no
         // second renewal starts from the old record until its answer is saved.
         let ticket_renewal = self.maintenance.is_some() && !self.ticket.is_finished();
-        if https::store::renewal_blocked(self.job.is_some(), ticket_renewal)
+        if https::store::renewal_blocked(self.signing_in(), ticket_renewal)
             || BUSY.swap(true, Ordering::AcqRel)
         {
             self.message = Some("Applet already active");
@@ -376,6 +406,12 @@ impl Trial {
             self.message = Some(crate::relay::quickplay::pando::text::OPENSMASH_SIGN_IN_FIRST);
             return;
         }
+        if self.turns.hold((visit, require_saved, file)).is_none() {
+            BUSY.store(false, Ordering::Release);
+            self.message = Some(if resuming { "Resuming sign-in" } else { LAN_MESSAGE });
+            return;
+        }
+        crate::service_notice::clear(crate::menu_model::Service::OpenSmash);
         // 24 state bytes and two independent port bytes.
         let mut random = [0u8; 24 + 2];
         if crate::entropy::fill(&mut random).is_err() {
@@ -390,6 +426,7 @@ impl Trial {
         https::wipe(&mut random);
         let (_, generation) = self.login.scope(Some(visit)).unwrap();
         let serial = SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let ends = self.turns.queue().clone();
         let started_job = self.job.start("ssc-account", Some(96 * 1024), move || {
                 sdk::take_note();
                 let result = attempt.and_then(|a| {
@@ -402,7 +439,7 @@ impl Trial {
                         SavedAttempt {
                             saved,
                             generation: store_generation,
-                            initial, file, started,
+                            initial, file, started, ends,
                         },
                     )
                 });
@@ -504,6 +541,7 @@ struct SavedAttempt {
     initial: Option<Scratch>,
     file: bool,
     started: Instant,
+    ends: Queue,
 }
 
 fn run(
@@ -522,6 +560,7 @@ fn run(
     let scope = || super::live(visit).filter(|_| valid(serial)).map(|v| (v, generation));
     let started = storage.started;
     let launch = a.launcher_url();
+    let resuming = storage.initial.is_some();
     let exchange = |stage: &str, q: &Scratch| {
         let renewal = stage == "refresh";
         let result = request(visit, serial, q, deadline, renewal);
@@ -530,8 +569,9 @@ fn run(
                 .saved
                 .lock()
                 .unwrap()
-                .answered(Path::new(STORE), storage.generation, &result)?;
+                .initial_answer(Path::new(STORE), storage.generation, resuming, &result)?;
         }
+        if let Some(said) = official::said(&result) { crate::service_notice::set(crate::menu_model::Service::OpenSmash, said); }
         result
     };
     let token = if let Some(token) = storage.initial.take() {
@@ -544,7 +584,7 @@ fn run(
         sdk::begin(https::failure::Step::Listen);
         let lan = super::super::room_status::lan_address()
             .filter(|ip| crate::relay::unicast(*ip))
-            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+            .ok_or_else(sdk::no_address)?;
         if !(lan.is_private() || lan.is_link_local()) {
             crate::net_state::widened(crate::net_state::Wide::Host);
         }
@@ -583,29 +623,34 @@ fn run(
         set_line("Finishing sign-in");
         returned?
     };
+    // The browser's credential is an open sign-in at OpenSmash until it is saved or ended.
+    let mut unsaved = if resuming { Unsaved::default() } else { Unsaved::new(&token) };
     let grant = a.redeem_saving(
         token,
         scope,
         official::PUBLIC_CLIENT_KEY,
         started.elapsed().as_secs(),
         |q| exchange("refresh", q),
-        |new| {
-            storage
-                .saved
-                .lock()
-                .unwrap()
-                .rotated(Path::new(STORE), storage.generation, new)
-        },
+        |new| unsaved.rotated(&mut storage.saved.lock().unwrap(), Path::new(STORE), storage.generation, new, budget.check()),
     );
-    let mut grant = grant?;
-    grant.trial_checks(
+    let mut grant = match grant {
+        Ok(grant) => grant,
+        Err(error) => { unsaved.ended(&error, &storage.ends); return Err(error) }
+    };
+    let checked = grant.trial_checks(
         official::PUBLIC_CLIENT_KEY,
         started.elapsed().as_secs(),
         unix_seconds()?,
         scope,
         |step, q| exchange(step.name(), q),
         |_, _| Ok(()),
-    )?;
+    );
+    // The response, not the displayed words, decides whether this sign-in was rejected.
+    if !resuming && checked.as_ref().is_err_and(ending::service_said_no) {
+        // An erase that failed is finished by the store's next load.
+        let _ = ending::turned_down(&mut storage.saved.lock().unwrap(), Path::new(STORE), storage.generation, &storage.ends);
+    }
+    checked?;
     budget.check()?;
     Ok(grant)
 }

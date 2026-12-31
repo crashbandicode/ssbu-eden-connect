@@ -47,6 +47,8 @@ pub(crate) enum Code {
     Lookup(i32),
     /// The HTTP status.
     Status(u16),
+    /// The console has no address of its own. Not a number: the event line says so by its kind.
+    NoAddress,
 }
 
 /// The last step a sign-in's thread began, and the number its failure gave.
@@ -64,12 +66,24 @@ pub(crate) const CLOCK_FLOOR_UNIX: i64 = 1_798_502_400;
 /// (2026-12-29), for Pando and OpenSmash.
 pub(crate) const CONSOLE_DATE_TEXT: &str = "The console's date is wrong. Set it in System Settings, then try again.";
 
+/// The socket layer's errno for "network is down": the console, or an emulator, has its network
+/// turned off.
+const NETWORK_DOWN: i32 = 100;
+/// Eden's Airplane Mode refuses every new TCP socket with "not connected". Opening a listener gives
+/// it for no other reason.
+const NOT_CONNECTED: i32 = 107;
+/// Provisional text (2026-12-30, the operator approves the wording) for a sign-in page that could
+/// not open because there is no network, for Pando and OpenSmash.
+pub(crate) const NO_NETWORK_TEXT: &str = "No network. Turn off Airplane or Offline mode.";
+
 /// Why a sign-in failed, as far as the player is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
     /// The TLS handshake failed while the console's clock read a day before this build: the
     /// certificate check failed on the date (a certificate not valid yet at that date).
     ConsoleDate,
+    /// The sign-in page did not open: the network is down, or the console has no address.
+    NoNetwork,
     /// Anything else: today's texts.
     Other,
 }
@@ -79,32 +93,32 @@ pub(crate) enum Cause {
 /// before `CLOCK_FLOOR_UNIX` is the date; other TLS, lookup and network failures are not, nor
 /// is a handshake that the player closed or that ran out of time (no SDK result).
 pub(crate) fn cause(note: Note, clock: Option<i64>) -> Cause {
+    if note.step == Step::Listen && matches!(note.code, Code::Errno(NETWORK_DOWN | NOT_CONNECTED) | Code::NoAddress) { return Cause::NoNetwork; }
     let failed_handshake = note.step == Step::Handshake && matches!(note.code, Code::Sdk(_));
     if failed_handshake && clock.is_some_and(|now| now < CLOCK_FLOOR_UNIX) { Cause::ConsoleDate } else { Cause::Other }
 }
 
-/// The mark a sign-in's error carries when its cause is the console's date. Its kind stays.
+/// The mark a sign-in's error carries when the player is told its cause. Its kind stays.
 #[derive(Debug)]
-struct ConsoleDate;
-impl std::fmt::Display for ConsoleDate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("console date") }
+struct Marked(Cause);
+impl std::fmt::Display for Marked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?}", self.0) }
 }
-impl std::error::Error for ConsoleDate {}
+impl std::error::Error for Marked {}
 
-/// The job's error with its cause: marked for the console's date, unchanged otherwise.
+/// The job's error with its cause: marked when the player is told it, unchanged otherwise.
 pub(crate) fn classify(cause: Cause, error: io::Error) -> io::Error {
-    match cause { Cause::ConsoleDate => io::Error::new(error.kind(), ConsoleDate), Cause::Other => error }
+    match cause { Cause::Other => error, known => io::Error::new(error.kind(), Marked(known)) }
 }
 
-/// Whether a job's error was the console's date.
-pub(crate) fn is_console_date(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| inner.is::<ConsoleDate>())
+fn marked(error: &io::Error) -> Cause {
+    error.get_ref().and_then(|inner| inner.downcast_ref::<Marked>()).map_or(Cause::Other, |mark| mark.0)
 }
 
-/// What the player is shown for a failed sign-in: the date text for that cause, otherwise the
+/// What the player is shown for a failed sign-in: the text of a cause that has one, otherwise the
 /// text the service shows today (`ended`).
 pub(crate) fn shown(ended: &'static str, error: &io::Error) -> &'static str {
-    if is_console_date(error) { CONSOLE_DATE_TEXT } else { ended }
+    match marked(error) { Cause::ConsoleDate => CONSOLE_DATE_TEXT, Cause::NoNetwork => NO_NETWORK_TEXT, Cause::Other => ended }
 }
 
 /// The words of an error kind the sign-in paths give.
@@ -133,14 +147,14 @@ fn kind(error: &io::Error) -> &'static str {
 pub(crate) fn line(service: &str, note: Note, error: &io::Error) -> String {
     let mut out = format!("{service} sign-in failed step={}", note.step.word());
     let _ = match note.code {
-        Code::None => Ok(()),
+        Code::None | Code::NoAddress => Ok(()),
         Code::Sdk(result) => write!(out, " sdk={result:#x}"),
         Code::Errno(errno) => write!(out, " errno={errno}"),
         Code::Lookup(code) => write!(out, " lookup={code}"),
         Code::Status(status) => write!(out, " status={status}"),
     };
     let _ = write!(out, " kind={}", kind(error));
-    if is_console_date(error) { out.push_str(" cause=console_date"); }
+    if marked(error) == Cause::ConsoleDate { out.push_str(" cause=console_date"); }
     out
 }
 
@@ -198,6 +212,33 @@ mod tests {
         }
     }
 
+    /// The sign-in page's listener under an emulator's switched-off network: Jadyx answers 100 and
+    /// Eden's Airplane Mode 107 (both read in a run, 2026-12-30). Both services say what to do; the
+    /// event line stays.
+    #[test]
+    fn a_sign_in_page_without_a_network_says_so_for_both_services() {
+        for errno in [100, 107] {
+        let note = Note { step: Step::Listen, code: Code::Errno(errno) };
+        for (service, today) in [("pando", "Pando sign-in ended"), ("opensmash", "Sign-in ended")] {
+            for clock in [None, Some(CLOCK_FLOOR_UNIX - 1), Some(CLOCK_FLOOR_UNIX)] {
+                let error = classify(cause(note, clock), io::Error::from_raw_os_error(errno));
+                assert_eq!(shown(today, &error), "No network. Turn off Airplane or Offline mode.");
+                assert!(line(service, note, &error).starts_with(&format!("{service} sign-in failed step=listen errno={errno} kind=")));
+                assert!(!line(service, note, &error).contains("cause="));
+            }
+            // No address (Airplane mode on a Switch): the same text, and the event line of before.
+            let note = Note { step: Step::Listen, code: Code::NoAddress };
+            let error = classify(cause(note, None), io::Error::from(io::ErrorKind::AddrNotAvailable));
+            assert_eq!(shown(today, &error), NO_NETWORK_TEXT);
+            assert_eq!(line(service, note, &error), format!("{service} sign-in failed step=listen kind=addr_not_available"));
+        }
+        }
+        // Both sign-ins note a missing address as such.
+        for job in [include_str!("../runtime/https_probe/trial.rs"), include_str!("../runtime/https_probe/pando_account.rs")] {
+            assert_eq!(job.matches(".ok_or_else(sdk::no_address)?").count(), 1);
+        }
+    }
+
     #[test]
     fn other_failures_keep_todays_text() {
         let today = "Pando unreachable";
@@ -214,6 +255,11 @@ mod tests {
             (Note { step: Step::Connect, code: Code::Errno(65) }, Some(console_date)),
             (Note { step: Step::Setup, code: Code::Sdk(0x1c87b) }, Some(console_date)),
             (Note { step: Step::Answer, code: Code::Status(503) }, Some(console_date)),
+            // The page was closed or ran out of time, its port was taken, or the network went later.
+            (Note { step: Step::Listen, code: Code::None }, Some(console_date)),
+            (Note { step: Step::Listen, code: Code::Errno(98) }, Some(console_date)),
+            (Note { step: Step::Connect, code: Code::Errno(NETWORK_DOWN) }, Some(console_date)),
+            (Note { step: Step::Exchange, code: Code::Errno(NOT_CONNECTED) }, Some(console_date)),
         ] {
             assert_eq!(cause(note, clock), Cause::Other, "{note:?} {clock:?}");
             let error = classify(cause(note, clock), io::Error::from(io::ErrorKind::NotConnected));

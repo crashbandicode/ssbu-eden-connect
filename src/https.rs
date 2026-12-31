@@ -2,6 +2,8 @@
 use std::io::{self, Read, Write};
 
 #[cfg(any(test, target_os = "switch"))]
+pub(crate) mod ending;
+#[cfg(any(test, target_os = "switch"))]
 pub(crate) mod failure;
 pub mod json;
 pub mod login;

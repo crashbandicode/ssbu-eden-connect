@@ -17,6 +17,9 @@ pub const ORIGIN: &str = match std::str::from_utf8(SDK_ORIGIN.to_bytes()) {
 };
 const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
 const TICKET: &str = "/rest/v1/rpc/lobby_ticket";
+// Without a scope the issuer ends every sign-in of the account.
+#[cfg(any(target_os = "switch", test))]
+const LOGOUT: &str = "/auth/v1/logout?scope=local";
 
 struct Grant {
     access: Scratch,
@@ -79,6 +82,27 @@ fn escaped(out: &mut Scratch, s: &[u8]) {
     }
 }
 
+/// OpenSmash account policy is not a rejected credential, even without a drawable message.
+fn policy_field(r: &Response) -> Option<&'static str> {
+    if !(400..500).contains(&r.status) || !r.json_content { return None; }
+    let text = |key| json::field(r.body.bytes(), key).ok().flatten().and_then(|value| json::string(value.as_bytes()).ok());
+    if text("code").is_some_and(|code| code.bytes() == b"P0001") { Some("message") }
+    else if text("error_code").is_some_and(|code| code.bytes() == b"user_banned") { Some("msg") }
+    else { None }
+}
+
+pub(super) fn rejected_credential(r: &Response) -> bool {
+    matches!(r.status, 400 | 401) && policy_field(r).is_none()
+}
+
+/// Only words meant for the player, not technical answers.
+#[cfg(any(target_os = "switch", test))]
+pub(crate) fn said(response: &io::Result<Response>) -> Option<crate::service_notice::Notice> {
+    let r = response.as_ref().ok()?;
+    let value = json::field(r.body.bytes(), policy_field(r)?).ok()??;
+    crate::service_notice::Notice::outside(json::string(value.as_bytes()).ok()?.bytes())
+}
+
 impl Session {
     /// Seed only from an approved bootstrap. Exclusive access across a call
     /// serializes rotation and prevents overlapping replies from reinstalling old tokens.
@@ -119,6 +143,7 @@ impl Session {
             200..=299 => Ok(response),
             400 | 401 => {
                 *self = Self::default();
+                if !rejected_credential(&response) { return Err(invalid()); }
                 Err(io::ErrorKind::PermissionDenied.into())
             }
             _ => Err(io::ErrorKind::InvalidData.into()),
@@ -136,7 +161,7 @@ impl Session {
         let request = request_with_auth(ORIGIN, REFRESH, Some(body.bytes()), Some((Some(key), None)), None)?;
         drop(body);
         // A transport error does not tell us whether the issuer rotated the
-        // token. Keep it for an explicit retry; a parsed 400/401 signs out.
+        // token. Keep it for an explicit retry; a rejected credential signs out.
         let response = exchange(&request);
         drop(request);
         let response = self.checked(response?)?;
@@ -188,6 +213,13 @@ impl Session {
             .and_then(|t| t.grant.as_ref())
             .filter(|g| now < g.expires_at)
             .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+    }
+
+    /// Ends this sign-in, and only this one, at the issuer.
+    #[cfg(any(target_os = "switch", test))]
+    pub(super) fn logout_request(&self, key: &[u8], now: u64) -> io::Result<Scratch> {
+        let access = self.grant(now)?.access.bytes();
+        request_with_auth(ORIGIN, LOGOUT, Some(b"{}"), Some((Some(key), Some(access))), None)
     }
 
     #[cfg(any(target_os = "switch", test))]

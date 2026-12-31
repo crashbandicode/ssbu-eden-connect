@@ -421,10 +421,27 @@ pub(super) fn regional_game_visit(generation: u32) -> Option<crate::https::Visit
     (account.scene == visit.scene).then_some(visit)
 }
 
-/// A private visit is open or still being taken down (Ruling 1330 A): the menu's requests wait.
-/// A private service that is only armed at Main (`SELECTED`) is not one.
-pub(super) fn private_visit_open() -> bool {
-    interrupted_boot() || NATIVE.load(Ordering::Acquire) != 0 || TEARDOWN.busy() || save_view::busy()
+/// Who holds native Online and the title's save, for the menu's requests (Ruling 1330 A). The
+/// save view of a service that is only admitted at Main is attached too: that alone is no visit.
+/// Editor only; atomics and one try_lock.
+pub(super) fn hold() -> crate::form_input::Hold {
+    crate::form_input::Hold::of(crate::form_input::Facts {
+        interrupted: interrupted_boot(),
+        // A recorded Back alone is no teardown: that visit is whole at Main.
+        retiring: TEARDOWN.busy() && teardown::back_owner().is_none(),
+        entered: NATIVE.load(Ordering::Acquire) != 0,
+        back: teardown::whole_at_main(),
+        switching: switch::running(),
+        armed: SELECTED.load(Ordering::Acquire) != 0,
+        save_view: save_view::busy(),
+    })
+}
+
+/// Why a visit (`Hold::Visit`) refuses the menu's request, in the switch's own texts.
+pub(super) fn refusal() -> &'static str {
+    if interrupted_boot() { "Previous private save has not retired" }
+    else if TEARDOWN.busy() { "Previous Online visit has not retired" }
+    else { "Previous Online visit is still open" }
 }
 
 pub(super) fn private_owner_present() -> bool {

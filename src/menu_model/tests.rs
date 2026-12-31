@@ -132,9 +132,44 @@ fn every_message_fits_its_box() {
         assert!(crate::dashboard_layout::message_layout(rows(page, &v).len(), n).is_some(), "{page:?}");
     }
     // A text the panes cannot hold is not drawn in part.
-    assert_eq!(message_lines("a\nb\nc\nd\ne\nf"), [None; crate::dashboard_layout::MESSAGE_LINES]);
+    assert_eq!(message_lines("a\nb\nc\nd\ne\nf\ng\nh\ni"), [None; crate::dashboard_layout::MESSAGE_LINES]);
     assert_eq!(message_lines(&"x".repeat(96)), [None; crate::dashboard_layout::MESSAGE_LINES]);
     assert_eq!(message_lines(""), [None; crate::dashboard_layout::MESSAGE_LINES]);
+}
+
+/// Pando's own words stand under the rows after a sign-in and after a refused visit, whole; the
+/// other messages keep their place, and so does each service's page.
+#[test]
+fn a_services_own_words_stand_in_the_message_box() {
+    use crate::{relay::quickplay::pando::text, service_notice::Notice};
+    let words = "Your linked Discord account is too new to play online. It needs to be at least 3 days old; try again later.";
+    let mut v = view();
+    v.service = Service::Pando;
+    v.signed_in = true;
+    assert_eq!(message(Page::Settings, None, &v), v.message, "nothing was said");
+    v.notice = Notice::outside(words.as_bytes()).unwrap();
+    for shown in ["", text::STATUS_SIGNED_IN, text::STATUS_THIS_BOOT, text::SIGN_IN_ENDED, text::NOT_ALLOWED] {
+        v.message = shown;
+        assert_eq!(message(Page::Settings, Some(Row::Account), &v), words, "{shown}");
+    }
+    for kept in [text::STATUS_STORAGE, text::UNREACHABLE, "Keyboard unavailable"] {
+        v.message = kept;
+        assert_eq!(message(Page::Settings, None, &v), kept);
+    }
+    // On the other pages only while the short text is up; what volunteering means stays.
+    v.message = text::NOT_ALLOWED;
+    for page in [Page::Main, Page::Ip] { assert_eq!(message(page, None, &v), words); }
+    assert_eq!(message(Page::Main, Some(Row::Volunteering), &v), crate::p2p::volunteer::SETTING_TEXT);
+    v.message = "";
+    assert_eq!(message(Page::Main, None, &v), "");
+    // The longest page has three lines: a text that does not fit there leaves the message.
+    v.service = Service::OpenSmash;
+    v.private = true;
+    v.message = "Sign-in ended";
+    assert_eq!(rows(Page::Settings, &v).len(), MAX_ROWS);
+    assert_eq!(message(Page::Settings, None, &v), words);
+    v.notice = Notice::outside("more words ".repeat(26).as_bytes()).unwrap();
+    assert_eq!(message(Page::Settings, None, &v), "Sign-in ended");
 }
 
 /// Finding C: B on the IP page (and on Online Settings) goes back to Main with the cursor on the
@@ -157,7 +192,7 @@ fn back_returns_to_the_row_that_opened_the_page() {
     let b = &dashboard[dashboard.find("// B: one screen back").unwrap()..];
     let b = &b[..b.find("} else if").unwrap()];
     assert!(b.contains("nav.row=nav.page.menu().and_then(|_| model::back_row(nav.opener.take()));"), "{b}");
-    assert!(dashboard.contains("if editor::request(action) { nav.opener = Some(row); nav.page = Page::of(next);"));
+    assert!(dashboard.contains("nav.opener = Some(asked.row); nav.page = Page::of(asked.next);"));
 }
 
 /// Picture 4: the picker shows up to eight entries, the cursor always among them, and its frame
@@ -395,7 +430,7 @@ fn every_row_has_one_name() {
 }
 
 /// Ruling 1322: the title always stays; every message goes to the status line under the rows,
-/// wrapped inside the panel. Every text that can be shown there fits its box: the date text and
+/// wrapped inside the panel. Every text that can be shown there fits its box: the date and network texts and
 /// every literal message of the editor, the account jobs and Pando's texts.
 #[test]
 fn the_title_stays_and_every_status_text_fits_its_box() {
@@ -408,7 +443,7 @@ fn the_title_stays_and_every_status_text_fits_its_box() {
         include_str!("../runtime/https_probe/pando_account.rs"), include_str!("../relay/quickplay/pando.rs"),
         include_str!("../relay/official.rs"),
     ];
-    let mut texts = vec![crate::https::failure::CONSOLE_DATE_TEXT];
+    let mut texts = vec![crate::https::failure::CONSOLE_DATE_TEXT, crate::https::failure::NO_NETWORK_TEXT];
     for source in sources {
         // String literals that read as a player text: a capital first, no format braces.
         for (i, part) in source.split('"').enumerate() {
@@ -549,5 +584,98 @@ fn status_dots_are_clear_and_readable_on_both_backgrounds() {
         assert!(g > 2 * r && g > 2 * b, "green");
         let [r, g, b] = Status::Unknown.rgb(focused);
         assert!(r == g && g == b, "gray");
+    }
+}
+
+/// Which service's own words stand in the message box: Pando's wherever its short text is up, else
+/// the ones of the service the page shows; none for SSC's own texts.
+#[test]
+fn the_message_box_knows_whose_words_it_shows() {
+    use crate::{relay::quickplay::pando::text, service_notice::Notice};
+    let notice = Notice::outside(b"Your linked Discord account is too new to play online.").unwrap();
+    for service in [Service::OpenSmash, Service::Pando] {
+        for page in [Page::Main, Page::Settings] {
+            let mut view = View { service, signed_in: true, notice, message: "Signed in", ..View::default() };
+            let shown = message(page, None, &view);
+            assert_eq!(words_of(shown, &view), (page == Page::Settings).then_some(service));
+            view.message = text::NOT_ALLOWED;
+            assert_eq!(words_of(message(page, None, &view), &view), Some(Service::Pando));
+            view.message = "Sign-in busy";
+            assert_eq!(words_of(message(page, None, &view), &view), None);
+            view.notice = Notice::NONE;
+            view.message = "";
+            assert_eq!(words_of(message(page, None, &view), &view), None);
+        }
+    }
+}
+
+/// The runtime's side of `form_input::{Hold, route, after}` (Switch-only sources). The live fault
+/// of 2026-12-30: OpenSmash admitted at Main, Settings requests dropped without a word, and the
+/// panel on a page the editor had never opened.
+mod admitted_at_main {
+    const EDITOR: &str = include_str!("../runtime/editor.rs");
+    const PANEL: &str = include_str!("../runtime/dashboard.rs");
+    const ENTRY: &str = include_str!("../runtime/quickplay.rs");
+    const SWITCH: &str = include_str!("../runtime/quickplay/switch.rs");
+    const TEARDOWN: &str = include_str!("../runtime/quickplay/teardown.rs");
+
+    fn body<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
+        let rest = &source[source.find(from).unwrap_or_else(|| panic!("{from}"))..];
+        &rest[..rest.find(to).unwrap_or(rest.len())]
+    }
+
+    #[test]
+    fn the_editor_asks_who_holds_online_and_says_why_it_refuses() {
+        let service = body(EDITOR, "    pub(super) fn service(&mut self", "\n    }\n}");
+        assert!(service.contains("match crate::form_input::route(action, super::quickplay::hold(), "));
+        let refused = body(service, "Route::Refused => {", "return;");
+        assert!(refused.contains("REQUEST.finished(generation);") && refused.contains("PAGES.answer(generation, Answer::Refused);"));
+        assert!(refused.contains("self.publish(super::quickplay::refusal());"), "never without a word");
+        // An attached save view alone is no visit; a recorded Back is not a teardown.
+        let hold = body(ENTRY, "pub(super) fn hold()", "\n}\n");
+        assert!(hold.contains("save_view: save_view::busy()") && hold.contains("armed: SELECTED.load(Ordering::Acquire) != 0"));
+        assert!(hold.contains("retiring: TEARDOWN.busy() && teardown::back_owner().is_none()"));
+        assert!(hold.contains("back: teardown::whole_at_main()"));
+        assert!(!ENTRY.contains("fn private_visit_open"));
+        // Reading it records nothing and takes nothing.
+        let whole = body(TEARDOWN, "fn whole_at_main()", "\n    }\n");
+        assert!(whole.contains("teardown_native::at_main()") && whole.contains("old_at_main(key)"));
+        assert!(!whole.contains("readmit") && !whole.contains("request("));
+    }
+
+    /// Sign Out: park, wait for the save and the transport, then the account. A park that fails
+    /// keeps the sign-in and says so.
+    #[test]
+    fn a_sign_in_ends_only_after_its_visit() {
+        let waits = body(EDITOR, "    fn after_visit(&mut self)", "\n    }\n");
+        let act = waits.find("After::Act =>").unwrap();
+        assert!(waits[..act].contains("After::Park => self.switching = Some(super::quickplay::switch::Change::park()?),"));
+        assert!(waits[act..].contains("self.sign_out(service);") && waits.contains("self.online.is_some()"));
+        assert_eq!(EDITOR.matches("self.trial.sign_out()").count(), 1);
+        assert_eq!(EDITOR.matches("pando_account().sign_out()").count(), 1);
+        let failed = body(EDITOR, "let current = super::quickplay::switch::reject(change.id);", "\n                }\n");
+        assert!(failed.contains("self.waiting = None;"));
+        // The park is the switch's own: the same limits, witnesses and save restore, the choice kept.
+        let park = body(SWITCH, "pub(in crate::runtime) fn park()", "\n    }\n");
+        assert!(park.contains("teardown::switchable_at_main()") && park.contains("teardown::request_park(id)"));
+        assert!(park.contains("Step::Park") && !park.contains("SELECTION.choose") && !park.contains("save_view::"));
+    }
+
+    /// No room leaves for Local Wireless before the player's own save is back.
+    #[test]
+    fn a_room_waits_for_the_players_own_save() {
+        let entry = body(EDITOR, "pub(super) fn take_native_entry()", "\n}\n");
+        let save = entry.find("if super::quickplay::save_view::busy() { return false; }").expect("the save");
+        assert!(save < entry.find("SUBMITTED.compare_exchange(").unwrap());
+    }
+
+    #[test]
+    fn the_panel_turns_the_page_on_the_editors_answer() {
+        let open = body(PANEL, "model::Act::Open(next, action) =>", "\n");
+        assert!(open.contains("nav.asked = editor::ask_page(action)") && !open.contains("nav.page ="), "{open}");
+        let asked = body(PANEL, "if let Some(asked) = nav.asked {", "\n        } else {");
+        assert!(asked.contains("Answer::Opened => { nav.asked = None; nav.opener = Some(asked.row); nav.page = Page::of(asked.next);"));
+        assert!(asked.contains("Answer::Refused => nav.asked = None,"));
+        assert_eq!(EDITOR.matches("PAGES.answer(generation, Answer::Opened);").count(), 2, "the IP page and Online Settings");
     }
 }

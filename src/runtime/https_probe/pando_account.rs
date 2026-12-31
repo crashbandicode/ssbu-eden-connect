@@ -7,13 +7,14 @@
 //! page. The console checks it, exchanges the code itself with the seat's device id, and saves
 //! only the access bearer, sealed (`Store<Pando>`). The seat's device id lives in its own file
 //! (`device.id`) beside the session, so signing out does not change it. Eden serves the same
-//! page on its host's network address.
+//! page on its host's network address. A session this seat stops keeping is ended at Pando too
+//! (`https::ending`).
 //!
 //! Written from fact documents only; no code of any GPL or AGPL Pando client is used. No log
 //! line here names a code, verifier, state, device id, bearer, account or address.
 use super::{current, sdk, trial, Attempt, BUSY};
 use crate::helper::Runner;
-use crate::https::{self, handoff, pando, store::{Pando, Store}, Scratch};
+use crate::https::{self, ending::{self, Next, Queue, Turns}, handoff, pando, store::{Pando, Store}, Scratch};
 use crate::relay::quickplay::pando::text;
 use std::{
     cell::RefCell,
@@ -44,6 +45,20 @@ fn keep_name(username: Option<&Scratch>) {
     if let Some(name) = name { *NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name); }
 }
 
+/// Pando's words for a refusal, or none: whatever the account jobs found last. A refusal comes up
+/// by itself the first time; a job that failed says nothing about it.
+fn hear(outcome: &pando::live::Outcome) {
+    use crate::service_notice::POPUP;
+    use pando::live::Outcome;
+    let Some(notice) = outcome.notice_update() else { return };
+    crate::service_notice::set(crate::menu_model::Service::Pando, notice);
+    match outcome {
+        Outcome::Barred(refusal) => POPUP.refused(refusal.class as u8),
+        Outcome::Fresh(_) | Outcome::SignedOut => POPUP.over(),
+        Outcome::Failed => (),
+    }
+}
+
 /// The Pando account. Editor/worker threads only.
 pub(in crate::runtime) fn account() -> std::sync::MutexGuard<'static, PandoAccount> {
     ACCOUNT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -58,6 +73,8 @@ pub(in crate::runtime) struct PandoAccount {
     saved: Saved,
     /// The sign-in job, on one helper thread kept for good.
     job: Runner<io::Result<()>>,
+    /// The sign-ins to end at Pando, on the same helper.
+    turns: Turns<https::Visit>,
     message: Option<&'static str>,
 }
 
@@ -132,8 +149,11 @@ impl PandoAccount {
     pub(in crate::runtime) fn sign_out(&mut self) -> &'static str {
         *NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         trial::cancel_and_is_busy();
-        // The seat's device id stays: only the session goes.
-        let erased = self.saved.lock().unwrap().clear(Path::new(ROOT));
+        self.turns.cancel();
+        crate::service_notice::clear(crate::menu_model::Service::Pando);
+        crate::service_notice::POPUP.over();
+        // The seat's device id stays: only the session goes, here first and then at Pando.
+        let erased = ending::sign_out(&mut self.saved.lock().unwrap(), Path::new(ROOT), self.turns.queue());
         let message = if erased.and(clear_files()).is_ok() { text::SIGNED_OUT } else { text::STATUS_STORAGE };
         self.message = Some(message);
         crate::runtime::quickplay::selection::signed_out(crate::relay::quickplay::service::ServiceId::Pando);
@@ -145,11 +165,33 @@ impl PandoAccount {
     #[inline(never)]
     pub(in crate::runtime) fn service(&mut self) {
         // R1321 f: the picker's Pando status, from this account only.
-        let running = self.job.is_some();
+        let running = self.signing_in();
         crate::runtime::quickplay::selection::account_pass(
             crate::relay::quickplay::service::ServiceId::Pando, running, || self.has_session());
-        if !self.job.is_finished() { return; }
+        if self.job.is_finished() { self.collect(); }
+        self.next_turn();
+    }
+
+    /// The helper is free: the next sign-in to end at Pando, or a sign-in that waited for one.
+    // Out of line: the worker loop's frame stays as it was.
+    #[inline(never)]
+    fn next_turn(&mut self) {
+        if self.job.is_some() { return; }
+        match self.turns.next() {
+            Next::End(ending) => if !self.job.start("ssc-pando-account", Some(64 * 1024), move || { super::end(&ending); Ok(()) }) {
+                self.turns.finished();
+            },
+            Next::SignIn(visit) => self.start_in(Some(visit)),
+            Next::Nothing => (),
+        }
+    }
+
+    // Out of line: the worker loop's frame stays as it was.
+    #[inline(never)]
+    fn collect(&mut self) {
         let result = self.job.join();
+        // An ending has nothing to show.
+        if self.turns.finished() { return; }
         // Sign-out owns the status even if the helper finished just before it.
         if self.message != Some(trial::LAN_MESSAGE) { return; }
         let ok = matches!(result, Some(Ok(())));
@@ -158,7 +200,7 @@ impl PandoAccount {
         let kept = ok && self.saved.lock().unwrap().persistent(Path::new(ROOT));
         self.message = Some(if kept { text::STATUS_SIGNED_IN } else if ok { text::STATUS_THIS_BOOT }
             else {
-                // The certificate check failed on the console's date: the approved text (2026-12-29).
+                // The console's date (approved text, 2026-12-29) or no network, otherwise today's text.
                 let today = if unreachable { text::UNREACHABLE } else { text::SIGN_IN_ENDED };
                 match &result { Some(Err(error)) => https::failure::shown(today, error), _ => today }
             });
@@ -177,12 +219,17 @@ impl PandoAccount {
     #[inline(never)]
     pub(in crate::runtime) fn start_menu(&mut self, visit: https::Visit) { self.start_in(Some(visit)); }
 
-    /// True while a sign-in job is running.
-    pub(in crate::runtime) fn signing_in(&self) -> bool { self.job.is_some() }
+    /// True while a sign-in job is running, or waits for an ending.
+    pub(in crate::runtime) fn signing_in(&self) -> bool {
+        self.turns.waiting() || (self.job.is_some() && !self.turns.ending())
+    }
 
     fn start_in(&mut self, visit: Option<https::Visit>) {
         let Some(visit) = visit else { return };
-        if self.job.is_some() { return; }
+        if self.signing_in() { return; }
+        let Some(visit) = self.turns.hold(visit) else { self.message = Some(trial::LAN_MESSAGE); return };
+        crate::service_notice::clear(crate::menu_model::Service::Pando);
+        crate::service_notice::POPUP.over();
         if BUSY.swap(true, Ordering::AcqRel) {
             self.message = Some("Applet already active");
             return;
@@ -202,11 +249,11 @@ impl PandoAccount {
         // The port is always dynamic, so this cannot fail; if it did, nothing is opened.
         let Ok(sign_in) = sign_in else { return fail(self, text::SIGN_IN_ENDED) };
         let generation = self.saved.lock().unwrap().generation();
-        let saved = self.saved.clone();
+        let seat = Seat { saved: self.saved.clone(), generation, ends: self.turns.queue().clone() };
         let serial = trial::serial();
         let started = self.job.start("ssc-pando-account", Some(64 * 1024), move || {
             sdk::take_note();
-            let result = run(visit, serial, path, device, sign_in, saved, generation);
+            let result = run(visit, serial, path, device, sign_in, seat);
             // Ruling 1308 B: the step and number it ended at, never an address, code or body.
             // A failed handshake under a clock before this build is the console's date.
             let result = result.map_err(|error| {
@@ -222,9 +269,11 @@ impl PandoAccount {
     }
 }
 
-fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], sign_in: pando::SignIn, saved: Saved, generation: u64)
-    -> io::Result<()>
-{
+/// Where a sign-in is saved: the store, its generation at the start, and the sign-ins to end.
+struct Seat { saved: Saved, generation: u64, ends: Queue }
+
+fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], sign_in: pando::SignIn, seat: Seat) -> io::Result<()> {
+    let Seat { saved, generation, ends } = seat;
     let mut budget = Attempt::new(visit, pando::SIGN_IN_LIMIT.as_secs());
     budget.trial_serial = Some(serial);
     budget.deadline = sign_in.deadline();
@@ -240,7 +289,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
     sdk::begin(https::failure::Step::Listen);
     let lan = super::super::room_status::lan_address()
         .filter(|ip| crate::relay::unicast(*ip))
-        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        .ok_or_else(sdk::no_address)?;
     if !(lan.is_private() || lan.is_link_local()) {
         crate::net_state::widened(crate::net_state::Wide::Host);
     }
@@ -274,19 +323,18 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
     budget.check()?;
     let exchange = sign_in.into_inner().token_request(&code, &device);
     drop(code);
-    let bearer = pando::token_answer(&request(visit, serial, &exchange?))?;
-    budget.check()?;
+    // Its answer opens a sign-in at Pando: once it has left it is read even if the player signs
+    // out or goes back meanwhile, so that sign-in can be ended.
+    let bearer = pando::token_answer(&request(visit, serial, &exchange?, true))?;
     let value = pando::Session { origin: pando::ORIGIN.as_bytes(), device: &device, bearer: bearer.bytes() }.encode()?;
     drop(bearer);
-    let generation = {
-        let mut store = saved.lock().unwrap();
-        store.rotated(Path::new(ROOT), generation, value.bytes())?;
-        store.generation()
-    };
+    let live = budget.check();
+    let generation = ending::keep(&mut saved.lock().unwrap(), Path::new(ROOT), generation, value.bytes(), live, &ends)?;
     // Part 2: the account jobs once, inside this visit, so the first run shows the whole chain.
     let session = pando::Session::parse(value.bytes())?;
     let outcome = refresh(&session, visit, serial)?;
     use pando::live::Outcome;
+    hear(&outcome);
     let (line, result) = match outcome {
         Outcome::Fresh(fresh) => { keep_name(fresh.username.as_ref()); ("pando account jobs ok", Ok(())) }
         Outcome::SignedOut => {
@@ -295,11 +343,16 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
             ("pando account jobs signed_out", Err(io::ErrorKind::PermissionDenied.into()))
         }
         // restriction: PANDO-ACCOUNT
-        Outcome::Barred(class) => (match class.word() {
-            "disabled" => "pando account jobs barred=disabled",
-            "email" => "pando account jobs barred=email",
-            _ => "pando account jobs barred=other",
-        }, Err(io::ErrorKind::PermissionDenied.into())),
+        // What passes keeps the sign-in, so that the player need not sign in again for it. It is
+        // this seat's one sign-in either way: `keep` ended the one before it.
+        Outcome::Barred(refusal) if refusal.passes => (refusal.class.line(), Ok(())),
+        // restriction: PANDO-ACCOUNT
+        Outcome::Barred(refusal) => {
+            // A new sign-in that can never play is not kept, here or at Pando. An erase that failed
+            // is finished by the store's next load.
+            let _ = ending::turned_down(&mut saved.lock().unwrap(), Path::new(ROOT), generation, &ends);
+            (refusal.class.line(), Err(io::ErrorKind::PermissionDenied.into()))
+        }
         Outcome::Failed => ("pando account jobs failed", Err(io::ErrorKind::NotConnected.into())),
     };
     crate::runtime::event(line);
@@ -314,12 +367,13 @@ fn refresh(session: &pando::Session<'_>, visit: https::Visit, serial: u64) -> io
     let seeds = pando::envelope::Random { sub: chunk(0), jti: chunk(1), di: chunk(2), did: chunk(3) };
     https::wipe(&mut random);
     Ok(pando::live::refresh(session, unix_seconds()?, None, &seeds,
-        super::super::quickplay::pando_seconds, |q| request(visit, serial, q)))
+        super::super::quickplay::pando_seconds, |q| request(visit, serial, q, false)))
 }
 
 /// The account jobs for a Pando visit (`quickplay::pando_account_visit`) from the saved
 /// session. Plugin threads only. No saved session, or no clock or random source, is Failed:
-/// the session stays and nothing is published. SignedOut clears the session the jobs ran
+/// the session stays and nothing is published, as when Pando does not let the account play
+/// (`hear` keeps its words for the player). SignedOut clears the session the jobs ran
 /// with, as a sign-in's jobs do (a newer sign-in's session is kept).
 pub(in crate::runtime) fn visit_refresh(visit: https::Visit, serial: u64) -> pando::live::Outcome {
     let saved = account().saved.clone();
@@ -332,7 +386,9 @@ pub(in crate::runtime) fn visit_refresh(visit: https::Visit, serial: u64) -> pan
     };
     let Ok(session) = pando::Session::parse(value.bytes()) else { return pando::live::Outcome::Failed };
     let outcome = refresh(&session, visit, serial).unwrap_or(pando::live::Outcome::Failed);
+    hear(&outcome);
     if let pando::live::Outcome::Fresh(fresh) = &outcome { keep_name(fresh.username.as_ref()); }
+    if let pando::live::Outcome::Barred(refusal) = &outcome { crate::runtime::event(refusal.class.line()); }
     if matches!(outcome, pando::live::Outcome::SignedOut) {
         let _ = saved.lock().unwrap().refused(Path::new(ROOT), generation);
     }
@@ -368,7 +424,7 @@ pub(in crate::runtime) fn visit_counts(visit: https::Visit, serial: u64, host: s
 }
 
 /// One presence report (Ruling 994 A) with the saved session, inside this visit. No saved
-/// session is Failed and sends nothing; 400 or 401 clears the session it ran with, as the
+/// session is Failed and sends nothing; 401 clears the session it ran with, as the
 /// account jobs do. `host` is the address the visit pinned for the origin: nothing is looked up.
 pub(in crate::runtime) fn visit_presence(visit: https::Visit, serial: u64, report: pando::presence::Report, host: std::net::Ipv4Addr) -> pando::Answer<()> {
     let saved = account().saved.clone();
@@ -401,14 +457,16 @@ fn request_pinned(visit: https::Visit, serial: u64, host: std::net::Ipv4Addr, q:
 }
 
 /// One account request: the pinned account origin for DNS, TLS name verification (system
-/// roots, P2f default) and the Host header; inside this visit, 12 s.
-fn request(visit: https::Visit, serial: u64, q: &Scratch) -> io::Result<https::Response> {
+/// roots, P2f default) and the Host header; inside this visit, 12 s. The answer of a request that
+/// `grants` a sign-in is read once it has left, whatever happens to the visit.
+fn request(visit: https::Visit, serial: u64, q: &Scratch, grants: bool) -> io::Result<https::Response> {
     debug_assert_eq!(API.to_bytes(), pando::ORIGIN.as_bytes());
     let mut a = Attempt::new(visit, 12);
     a.trial_serial = Some(serial);
     let ip = sdk::resolve(&a, API)?;
     let response = sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), API, |stream| {
         stream.send(q.bytes())?;
+        if grants { stream.mark_sent(); }
         https::response(stream)
     });
     note_status(&response);

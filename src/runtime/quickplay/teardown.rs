@@ -495,7 +495,7 @@ mod active {
 
     pub(in crate::runtime) fn back_owner() -> Option<u32> { STATE.owner(Requested) }
 
-    // Called only from the qualified top-level Main L3 decision.
+    // Called from the qualified top-level Main decision, and by the editor for Online Settings.
     pub(in crate::runtime::quickplay) fn switchable_at_main() -> bool {
         use crate::runtime::quickplay::save_view;
         STATE.switchable(NATIVE.load(Acquire), |key| super::returned_to_main(
@@ -508,6 +508,12 @@ mod active {
                 save_view::returning() && save_view::can_resume_park())
             || super::entry_failed_at_main(key, teardown_native::at_main(), old_at_main(key),
                 teardown_native::owns_secure_session(u64::from(key)), teardown_native::entry_error()))
+    }
+
+    /// The player came back from Online and that visit is whole at Main: Online would take it
+    /// again and a switch would park it. Only reads.
+    pub(in crate::runtime::quickplay) fn whole_at_main() -> bool {
+        u32::try_from(NATIVE.load(Acquire)).is_ok_and(|key| key != 0 && teardown_native::at_main() && old_at_main(key))
     }
 
     // Retire only this private visit. A newer admission or a Failed owner

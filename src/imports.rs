@@ -123,13 +123,17 @@ const PRIVATE_AND_POLICY: [Import; 5] = [
     import!(0x39c0f20,0x529f670,c"_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE"),
     import!(0x39c0f30,0x529f678,c"_ZN2nn3ldn6RejectENS0_11Ipv4AddressE"),
 ];
-pub const COUNT: usize = GUEST.len() + HOST.len() + 1 + PRIVATE_AND_POLICY.len();
+/// nnSdk has one socket library for the whole process, and closing it aborts Smash at the next
+/// socket call of anyone. SSC's sockets need it open, so Smash's calls to close it end in SSC.
+const LIBRARY: Import = import!(0x39c7720,0x52a2a70,c"_ZN2nn6socket8FinalizeEv");
+pub const COUNT: usize = GUEST.len() + HOST.len() + 1 + PRIVATE_AND_POLICY.len() + 1;
 pub fn site(i: usize) -> &'static Import {
     match i {
         0..=21 => &GUEST[i],
         22..=26 => &HOST[i - GUEST.len()],
         27 => &POLL,
-        _ => &PRIVATE_AND_POLICY[i - 28],
+        28..=32 => &PRIVATE_AND_POLICY[i - 28],
+        _ => &LIBRARY,
     }
 }
 pub fn all_qualified(qualified: &[bool; COUNT]) -> bool {
@@ -236,6 +240,33 @@ mod tests {
             }
         }
         println!("22 dump windows; 22 SDK and 22 relocated resolver slots accepted; 110 foreign slots, 22 unresolved lookups and 352 window mutations rejected");
+    }
+    /// nnSdk's socket library is one for the whole process, and every call into it aborts Smash once
+    /// it is closed. Smash closes it on every way out of Local Wireless, while the room worker still
+    /// uses its sockets. Skyline drops that call, ozone lets it through (Jadyx, 2026-12-30: abort in
+    /// `nn::socket::detail::RecvFrom` under `BoundUdp::read_unlogged`). So the call must end here.
+    #[test]
+    fn the_game_cannot_close_the_socket_library_under_a_room() {
+        let finalize: Vec<usize> = (0..COUNT).filter(|&i| site(i).symbol == c"_ZN2nn6socket8FinalizeEv").collect();
+        assert_eq!(finalize.len(), 1, "main's one import of nn::socket::Finalize is ours");
+        // Main's own four stubs at that address, 13.0.5.
+        let mut words = [
+            0xf000c6d0, 0xf9453a11, 0x9129c210, 0xd61f0220, 0xf000c6d0, 0xf9453e11, 0x9129e210, 0xd61f0220,
+            0xf000c6d0, 0xf9454211, 0x912a0210, 0xd61f0220, 0xf000c6d0, 0xf9454611, 0x912a2210, 0xd61f0220,
+        ];
+        let s = site(finalize[0]);
+        assert!(s.guarded(&words));
+        for bit in 0..512 {
+            words[bit / 32] ^= 1 << (bit % 32);
+            assert!(!s.guarded(&words));
+            words[bit / 32] ^= 1 << (bit % 32);
+        }
+        // It answers success and calls nothing: no SDK, no lock, no Rust frame on the game's thread.
+        let game = include_str!("runtime/game.rs");
+        let table = &game[game.find("let funcs: [").unwrap()..];
+        let table = &table[table.find("= [").unwrap() + 3..table.find("];").unwrap()];
+        assert_eq!(table.split(',').map(str::trim).filter(|f| !f.is_empty()).nth(finalize[0]), Some("keep_library"));
+        assert!(game.contains("unsafe extern \"C\" fn keep_library() { core::arch::naked_asm!(\"mov x0,xzr\", \"ret\") }"));
     }
     #[test]
     fn get_state_window_rejects_each_mutated_bit() {

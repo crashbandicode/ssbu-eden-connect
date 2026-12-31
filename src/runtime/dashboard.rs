@@ -30,8 +30,11 @@ use crate::menu_model::{self as model, Row};
 /// The panel: its page, the cursor (index and the row it is on, for `model::follow`), and for
 /// the picker over Online Settings the Settings cursor to go back to.
 #[derive(Clone,Copy,Default)]
-struct Navigation {page:Page,index:usize,row:Option<Row>,under:usize,opener:Option<Row>,held:u64,controller:usize,visible:bool}
-static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,row:None,under:0,opener:None,held:0,controller:0,visible:false});
+struct Navigation {page:Page,index:usize,row:Option<Row>,under:usize,opener:Option<Row>,asked:Option<Asked>,held:u64,controller:usize,visible:bool}
+/// A page the player opened and the editor has not answered for yet: the panel stays where it is.
+#[derive(Clone,Copy)]
+struct Asked {form:u32,action:editor::Action,next:model::Page,row:Row}
+static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,row:None,under:0,opener:None,asked:None,held:0,controller:0,visible:false});
 
 /// The service picker (Ruling 1319): 0 closed, 1 opened by L3 on the main menu's tiles, 2 over
 /// Online Settings. Its cursor, and the input it last saw on the tiles. Atomics only: the
@@ -43,6 +46,12 @@ static PICK_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static PICK_SHOWN: AtomicBool = AtomicBool::new(false);
 const PICK_TILES: u8 = 1;
 const PICK_PANEL: u8 = 2;
+/// A service's own words in the picker's panes, over the main menu's tiles; A or B closes them.
+const PICK_NOTICE: u8 = 3;
+/// Whose words: a `menu_model::Service`.
+static NOTICE_OF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The row that closes them.
+const NOTICE_CLOSE: &str = "OK";
 
 /// The picker's cursor before a published view placed it (Ruling 1330 B: it waits a frame).
 const UNSET: u8 = u8::MAX;
@@ -103,7 +112,11 @@ static CAPTURED_SELECTOR:AtomicUsize=AtomicUsize::new(0);
 static MAIN_ROW:AtomicBool=AtomicBool::new(false);
 static SERVICE_BUTTON: ServiceButton = ServiceButton::new();
 
-pub(super) fn retire_service_button() { SERVICE_BUTTON.retire(); }
+pub(super) fn retire_service_button() {
+    SERVICE_BUTTON.retire();
+    crate::service_notice::POPUP.left_main();
+    let _ = PICK.compare_exchange(PICK_NOTICE, 0, Ordering::AcqRel, Ordering::Acquire);
+}
 
 pub(super) fn clear_main_row() { MAIN_ROW.store(false,Ordering::Release); CAPTURED_SELECTOR.store(0,Ordering::Release); }
 pub(super) fn main_entry_selected() -> bool {
@@ -114,11 +127,14 @@ pub(super) fn main_entry_selected() -> bool {
 pub(super) fn b_down()->bool { (unsafe { buttons() }) & B != 0 }
 
 pub(super) unsafe fn buttons()->u64 {
+    connected_buttons().unwrap_or(0)
+}
+unsafe fn connected_buttons() -> Option<u64> {
     for id in [0u32,0x20] {
         let style=hid::GetNpadStyleSet(&id).flags;
         if style==0 {continue;}
         if style & 32 != 0 {
-            let mut s=hid::NpadGcState::default();hid::GetNpadGcState(&mut s,&id);return s.Buttons;
+            let mut s=hid::NpadGcState::default();hid::GetNpadGcState(&mut s,&id);return Some(s.Buttons);
         }
         let mut s=hid::NpadHandheldState::default();
         if style&2!=0 {hid::GetNpadHandheldState(&mut s,&id);}
@@ -126,9 +142,9 @@ pub(super) unsafe fn buttons()->u64 {
         else if style&8!=0 {hid::GetNpadJoyLeftState(&mut s,&id);}
         else if style&16!=0 {hid::GetNpadJoyRightState(&mut s,&id);}
         else {hid::GetNpadFullKeyState(&mut s,&id);}
-        return s.Buttons;
+        return Some(s.Buttons);
     }
-    0
+    None
 }
 unsafe fn ptr(owner:usize,offset:usize)->Option<usize> {
     if owner<0x10000 || !owner.is_multiple_of(8) {return None;}
@@ -349,7 +365,7 @@ unsafe fn paint_dot(pane:*mut Pane, status:Option<model::Status>, focused:bool) 
 /// The message box's panes: its backing, then its lines from the top, each a plain pane (the
 /// sign-in's status pane carries no message line: smoke boot aa5df7d lost every first line there).
 const MESSAGE_BG:&CStr=c"eden_msg_bg";
-const MESSAGE_PANES:[&CStr;crate::dashboard_layout::MESSAGE_LINES]=[c"eden_msg_0",c"eden_msg_1",c"eden_msg_2",c"eden_msg_3",c"eden_msg_4"];
+const MESSAGE_PANES:[&CStr;crate::dashboard_layout::MESSAGE_LINES]=[c"eden_msg_0",c"eden_msg_1",c"eden_msg_2",c"eden_msg_3",c"eden_msg_4",c"eden_msg_5",c"eden_msg_6",c"eden_msg_7"];
 
 /// Hides the message box: its backing and its lines.
 unsafe fn hide_message(root:*mut Pane) {
@@ -366,6 +382,17 @@ unsafe fn place(pane:*mut Pane, y:f32, h:f32, text:bool) {
         (*pane).flags |= 1 << 4;
         if text { (*pane.cast::<TextBox>()).bits |= 1 << TextBoxFlag::IsPTDirty as u8; }
     }
+}
+
+/// A text box's whole place, only when something of it changes.
+unsafe fn place_text(pane:*mut Pane, (x,y):(f32,f32), (w,h):(f32,f32), font:(f32,f32)) {
+    let tb = &mut *pane.cast::<TextBox>();
+    if (tb.pos_x, tb.size_x, tb.font_size_x, tb.font_size_y) != (x, w, font.0, font.1) {
+        tb.pos_x = x; tb.size_x = w; tb.font_size_x = font.0; tb.font_size_y = font.1;
+        tb.flags |= 1 << 4;
+        tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;
+    }
+    place(pane, y, h, true);
 }
 
 /// The message box under the rows (Ruling 1322): the room's line, else the page's message (on
@@ -398,6 +425,8 @@ unsafe fn paint_status(root:*mut Pane, nav:&Navigation, view:&model::View) {
     let lines = model::message_lines(text);
     let count = lines.iter().take_while(|line| line.is_some()).count();
     let layout = crate::dashboard_layout::message_layout(rows.len(), count);
+    // The player has the service's words before them here: they need not come up once more.
+    if let Some(service) = model::words_of(message, view).filter(|_| layout.is_some()) { crate::service_notice::POPUP.read(service); }
     if let Some(bg) = find(root, MESSAGE_BG) {
         if let Some((y, h, _)) = layout {
             (*(bg as *mut Picture)).vertex_colors = [[3,3,3,255];4];
@@ -519,6 +548,7 @@ unsafe fn draw_picker(root:*mut Pane) {
         }
         return;
     }
+    if PICK.load(Ordering::Acquire) == PICK_NOTICE { draw_notice(root); return; }
     let Some(labels) = editor::labels() else { return };
     let view = &labels.view;
     PICK_SHOWN.store(true, Ordering::Release);
@@ -540,8 +570,14 @@ unsafe fn draw_picker(root:*mut Pane) {
         let mut scratch = [0; 192];
         let line = match (i, row) { (0, _) => model::PICKER_TITLE, (_, Some(row)) => model::text(row, view, labels.glyphs, &mut scratch), _ => "" };
         let selected = i >= 1 && first + i - 1 == cursor;
-        if let Some(pane) = find(root, PICK_ROWS[i]) { row_color(pane, selected); show(pane, !line.is_empty()); }
-        if let Some(text) = find(root, PICK_TEXTS[i]) { show(text, !line.is_empty()); if !line.is_empty() { paint_text(text, line, selected); } }
+        // Each pane at the picker's own place: a notice may have moved it.
+        use crate::dashboard_layout::{pick_y, PICK_TEXT, ROW_FONT, ROW_HEIGHT, ROW_TEXT_WIDTH};
+        if let Some(pane) = find(root, PICK_ROWS[i]) { place(pane, pick_y(i), ROW_HEIGHT, false); row_color(pane, selected); show(pane, !line.is_empty()); }
+        if let Some(text) = find(root, PICK_TEXTS[i]) {
+            let (x, w) = if i == 0 { (0.0, ROW_TEXT_WIDTH) } else { PICK_TEXT };
+            place_text(text, (x, pick_y(i)), (w, ROW_HEIGHT - 2.0), ROW_FONT);
+            show(text, !line.is_empty()); if !line.is_empty() { paint_text(text, line, selected); }
+        }
         if i == 0 { continue; }
         if let Some(mark) = find(root, PICK_MARKS[i - 1]) {
             let marked = row.is_some_and(|row| model::marked(row, view));
@@ -551,21 +587,71 @@ unsafe fn draw_picker(root:*mut Pane) {
         if let Some(dot) = find(root, PICK_DOTS[i - 1]) { paint_dot(dot, row.and_then(|row| model::dot(row, view)), selected); }
     }
 }
+
+/// Why the service turned the player away, in its own words, in the picker's panes: the service's
+/// name, the lines, and the row that closes it.
+unsafe fn draw_notice(root:*mut Pane) {
+    use crate::dashboard_layout::{notice_layout, NOTICE_FONT, NOTICE_LINE, ROW_FONT, ROW_HEIGHT, ROW_TEXT_WIDTH};
+    use crate::relay::quickplay::service::ServiceId;
+    let (service, title) = if NOTICE_OF.load(Ordering::Relaxed) == model::Service::Pando as u8 { (model::Service::Pando, ServiceId::Pando.banner()) }
+        else { (model::Service::OpenSmash, ServiceId::OpenSmash.banner()) };
+    // A frame that finds a plugin thread writing it keeps its last picture.
+    let Some(notice) = crate::service_notice::peek(service) else { return };
+    PICK_SHOWN.store(true, Ordering::Release);
+    let mut wrapped = [0; 2 * model::MESSAGE_UNITS];
+    let (text, _) = crate::signin_page::wrap(notice.as_str(), crate::service_notice::PANEL_EM, &mut wrapped);
+    let lines = model::message_lines(text);
+    let at = notice_layout(lines.iter().take_while(|line| line.is_some()).count());
+    if let Some(bg) = find(root, c"ssc_pick_bg") {
+        (*(bg as *mut Picture)).vertex_colors = [[24,24,24,255];4];
+        place(bg, 0.0, at.height, false);
+        show(bg, true);
+    }
+    let last = PICK_ROWS.len() - 1;
+    for i in 0..=last {
+        // The words lie on the backing: only the title and the closing row have a row of their own.
+        let row = match i { 0 => Some(at.title), i if i == last => Some(at.close), _ => None };
+        if let Some(pane) = find(root, PICK_ROWS[i]) {
+            if let Some(y) = row { place(pane, y, ROW_HEIGHT, false); row_color(pane, i == last); }
+            show(pane, row.is_some());
+        }
+        let Some(pane) = find(root, PICK_TEXTS[i]) else { continue };
+        let line = match i { 0 => title, i if i == last => NOTICE_CLOSE, _ => lines.get(i - 1).copied().flatten().unwrap_or("") };
+        // The entries' panes start at their left edge: the closing word's box is as wide as the word.
+        let (y, size, font) = match i {
+            0 => (at.title, (ROW_TEXT_WIDTH, ROW_HEIGHT - 2.0), ROW_FONT),
+            i if i == last => (at.close, (42.0, ROW_HEIGHT - 2.0), ROW_FONT),
+            _ => (at.lines.get(i - 1).copied().unwrap_or(0.0), (ROW_TEXT_WIDTH, NOTICE_LINE), NOTICE_FONT),
+        };
+        place_text(pane, (0.0, y), size, font);
+        show(pane, !line.is_empty());
+        if !line.is_empty() { paint_text(pane, line, i == last); }
+    }
+    for &name in PICK_MARKS.iter().chain(PICK_DOTS.iter()) { if let Some(pane) = find(root, name) { show(pane, false); } }
+}
+
 // The selector job runs independently of the dashboard controller. It consumes
 // the input context and updates focus (+0x254) and decisions (+0x25c).
 #[skyline::hook(offset=0x376bce0)]
 unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
     if super::local_scene::main_menu() {
         let base = getRegionAddress(Region::Text) as usize;
-        if main_owner::takeover(base) { SERVICE_BUTTON.consume(buttons()); }
+        let takeover = main_owner::takeover(base);
+        if takeover { SERVICE_BUTTON.consume(buttons()); }
         // Ruling 1319: the service picker L3 opened owns the main menu's input while it is
         // up. The tiles keep their focus and take no decision; pad state and atomics only.
-        if PICK.load(Ordering::Acquire) == PICK_TILES && main_owner::top_selector(base, selector) {
-            let held = buttons();
-            let edge = held & !PICK_HELD.swap(held, Ordering::Relaxed);
+        // A service's words over the tiles own it the same way until A or B.
+        let pick = PICK.load(Ordering::Acquire);
+        if matches!(pick, PICK_TILES | PICK_NOTICE) && main_owner::top_selector(base, selector) {
+            let pad = connected_buttons();
+            let held = pad.unwrap_or(0);
             SERVICE_BUTTON.consume(held);
-            let closed = picker_input(edge);
-            let focus = Some(PICK_CURSOR.load(Ordering::Relaxed)).filter(|c| !closed && *c != UNSET).map(Row::Entry);
+            let closed = if pick == PICK_NOTICE {
+                let close = crate::service_notice::Popup::close_pressed(&PICK_HELD, pad, takeover);
+                if close { PICK.store(0, Ordering::Release); }
+                close
+            } else { picker_input(held & !PICK_HELD.swap(held, Ordering::Relaxed)) };
+            let focus = Some(PICK_CURSOR.load(Ordering::Relaxed)).filter(|c| !closed && pick == PICK_TILES && *c != UNSET).map(Row::Entry);
             crate::form_state::FORM.nav(if closed { Page::Native } else { Page::Picker }, focus, !closed);
             ((selector+0x280) as *mut u16).write(0);
             ((selector+0x25c) as *mut i32).write(-1);
@@ -628,10 +714,26 @@ unsafe fn main_service_button(lua: usize) {
         // Ruling 1319: L3 (and the GameCube X+Y hold) opens the service picker; nothing cycles.
         PICK_HELD.store(buttons(), Ordering::Relaxed);
         open_picker(PICK_TILES);
-    } else if top_input().is_some_and(|top| top.accepts_switch(settled)) {
-        // A row passed through for want of a session moves on by itself after its notice.
-        super::quickplay::switch::auto_request();
+    } else if let Some(top) = top_input().filter(|top| top.settled_main(settled)) {
+        if let Some(service) = notice_due() {
+            // The service said why the player cannot go online: on any tile.
+            PICK_HELD.store(connected_buttons().unwrap_or(A | B), Ordering::Relaxed);
+            NOTICE_OF.store(service as u8, Ordering::Relaxed);
+            PICK.store(PICK_NOTICE, Ordering::Release);
+        } else if top.tile == ONLINE_TILE {
+            // A row passed through for want of a session moves on by itself after its notice.
+            super::quickplay::switch::auto_request();
+        }
     }
+}
+
+/// The service whose words come up over the free main menu now: the one the player asked for, or
+/// Pando's refusal that is news. Atomics and one try_lock.
+fn notice_due() -> Option<model::Service> {
+    use crate::service_notice::{peek, service_of, POPUP};
+    let service = POPUP.take().filter(|service| super::menu_view::selected().and_then(service_of) == Some(*service))
+        .or_else(|| POPUP.take_new(|service| peek(service).is_some_and(|notice| !notice.is_empty())))?;
+    (!peek(service).is_some_and(|notice| notice.is_empty())).then_some(service)
 }
 
 unsafe fn move_native_cursor(selector:usize,index:i32) {
@@ -659,7 +761,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         nav.visible=false;
         // Ruling 1322: the panel is no longer active, so a sign-in page open on it is gone.
         super::https_probe::MENU.gone();
-        if PICK.load(Ordering::Acquire) != PICK_TILES { crate::form_state::FORM.nav(Page::Native,None,false); }
+        if !matches!(PICK.load(Ordering::Acquire), PICK_TILES | PICK_NOTICE) { crate::form_state::FORM.nav(Page::Native,None,false); }
         if nav.controller==ctx {
             if let Some(p)=root(ctx,selector) {
                 hide_controls(p);
@@ -672,14 +774,14 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
             drop(nav);return original!()(ctx);
         }
         if nav.page!=Page::Departing && nav.page!=Page::Native {editor::leave_page();}
-        nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
+        nav.asked=None;nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
     }
     let Some(root)=root(ctx,selector) else {
         drop(nav);
         if crate::local_mode::native_input_on_miss(captured,Some(selector)) {clear_main_row();original!()(ctx);}
         return;
     };
-    if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.page=Page::Native;}
+    if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.asked=None;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
     if editor::REQUEST.keyboard_owns_input(held) && nav.page.has_keyboard() {
         return;
@@ -721,7 +823,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         }
     } else if nav.page.menu().is_some() && edge&B!=0 {
         // B: one screen back (`menu_model::back`); Main goes back to the button.
-        editor::leave_page();
+        editor::leave_page(); nav.asked=None;
         let back = nav.page.menu().and_then(|page| model::back(page, None));
         nav.page = back.map_or(Page::Button, Page::of);
         // "Preserve cursor position": back on the row that opened the page (`follow` finds it).
@@ -740,19 +842,32 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     } else if let (Some(page), Some(labels)) = (nav.page.menu(), editor::labels()) {
         stock=false;
         decided.write(-1);
-        // The model's rows for what the editor last published; the cursor follows its row.
-        let rows = model::rows(page, &labels.view);
-        nav.index = model::follow(rows.as_slice(), nav.row, nav.index);
-        if edge&UP!=0 { nav.index=nav.index.saturating_sub(1); }
-        if edge&DOWN!=0 { nav.index=(nav.index+1).min(rows.len().saturating_sub(1)); }
-        nav.row = rows.get(nav.index);
-        let key = if edge&A!=0 { Some(model::Key::A) } else if edge&LEFT!=0 { Some(model::Key::Left) } else if edge&RIGHT!=0 { Some(model::Key::Right) } else { None };
-        if let (Some(key), Some(row)) = (key, nav.row) {
-            match model::press(page, row, key, &labels.view) {
-                model::Act::None | model::Act::Choose(_) => (),
-                model::Act::Post(action) => { editor::request(action); }
-                model::Act::Open(next, action) => if editor::request(action) { nav.opener = Some(row); nav.page = Page::of(next); nav.index = 0; nav.row = None; },
-                model::Act::Picker => { nav.under = nav.index; open_picker(PICK_PANEL); nav.page = Page::Picker; }
+        if let Some(asked) = nav.asked {
+            // The page turns on the editor's answer, so it is never one the editor does not serve.
+            use crate::form_input::Answer;
+            match editor::page_answer(asked.form) {
+                Answer::Waiting => (),
+                Answer::Opened => { nav.asked = None; nav.opener = Some(asked.row); nav.page = Page::of(asked.next); nav.index = 0; nav.row = None; },
+                // The editor says why under the rows.
+                Answer::Refused => nav.asked = None,
+                // A switch renewed the form: ask again.
+                Answer::Stale => if let Some(form) = editor::ask_page(asked.action) { nav.asked = Some(Asked { form, ..asked }); },
+            }
+        } else {
+            // The model's rows for what the editor last published; the cursor follows its row.
+            let rows = model::rows(page, &labels.view);
+            nav.index = model::follow(rows.as_slice(), nav.row, nav.index);
+            if edge&UP!=0 { nav.index=nav.index.saturating_sub(1); }
+            if edge&DOWN!=0 { nav.index=(nav.index+1).min(rows.len().saturating_sub(1)); }
+            nav.row = rows.get(nav.index);
+            let key = if edge&A!=0 { Some(model::Key::A) } else if edge&LEFT!=0 { Some(model::Key::Left) } else if edge&RIGHT!=0 { Some(model::Key::Right) } else { None };
+            if let (Some(key), Some(row)) = (key, nav.row) {
+                match model::press(page, row, key, &labels.view) {
+                    model::Act::None | model::Act::Choose(_) => (),
+                    model::Act::Post(action) => { editor::request(action); }
+                    model::Act::Open(next, action) => nav.asked = editor::ask_page(action).map(|form| Asked { form, action, next, row }),
+                    model::Act::Picker => { nav.under = nav.index; open_picker(PICK_PANEL); nav.page = Page::Picker; }
+                }
             }
         }
     } else {
@@ -760,7 +875,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         stock=false;
         decided.write(-1);
     }
-    if nav.page.menu().is_some() && nav.page != Page::Picker {        if editor::take_native_entry() {move_native_cursor(selector,3);((selector+0x280) as *mut u16).write(0);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.page=Page::Departing;decided.write(3);stock=true;}
+    if nav.page.menu().is_some() && nav.page != Page::Picker {
+        if editor::take_native_entry() {move_native_cursor(selector,3);((selector+0x280) as *mut u16).write(0);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.asked=None;nav.page=Page::Departing;decided.write(3);stock=true;}
     }
     MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
     // Ruling 1322: a sign-in page ends when the panel shows another page, not by elapsed time.
@@ -985,6 +1101,7 @@ pub(super) fn install() {
     // Complete initialization for every dashboard reader before publication.
     drop(NAV.lock().unwrap());
     editor::prepare_labels();
+    crate::service_notice::prepare();
     super::v3_lobby::prepare();
     super::room_status::prepare_line();
     let base=unsafe{getRegionAddress(Region::Text)} as usize;

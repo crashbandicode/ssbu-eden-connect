@@ -70,6 +70,8 @@ pub enum OpenFailure {
     NoRoutes,
     /// The account jobs gave no fresh envelope.
     Jobs,
+    /// Pando does not let the account play now. The account stays signed in.
+    Barred,
     /// The selection or the attempt closed while opening.
     Closed,
     /// The private image could not be bound or opened.
@@ -77,12 +79,13 @@ pub enum OpenFailure {
 }
 
 impl OpenFailure {
-    pub const ALL: [Self; 4] = [Self::NoRoutes, Self::Jobs, Self::Closed, Self::Save];
+    pub const ALL: [Self; 5] = [Self::NoRoutes, Self::Jobs, Self::Barred, Self::Closed, Self::Save];
 
-    /// The banner text, which `Cause::of` maps to `PandoUnreachable` or `PandoOpenFailed`.
+    /// The banner text, which `Cause::of` maps to `PandoUnreachable`, `PandoNotAllowed` or `PandoOpenFailed`.
     pub const fn text(self) -> &'static str {
         match self {
             Self::NoRoutes | Self::Jobs => text::UNREACHABLE,
+            Self::Barred => text::NOT_ALLOWED,
             Self::Closed | Self::Save => text::OPEN_FAILED,
         }
     }
@@ -92,6 +95,7 @@ impl OpenFailure {
         match self {
             Self::NoRoutes => "pando visit open ended step=routes",
             Self::Jobs => "pando visit open ended step=jobs",
+            Self::Barred => "pando visit open ended step=barred",
             Self::Closed => "pando visit open ended step=closed",
             Self::Save => "pando visit open ended step=save",
         }
@@ -864,6 +868,7 @@ mod tests {
     #[test]
     fn open_failures_map_to_the_pando_causes() {
         let expected = [(OpenFailure::NoRoutes, Cause::PandoUnreachable), (OpenFailure::Jobs, Cause::PandoUnreachable),
+                        (OpenFailure::Barred, Cause::PandoNotAllowed),
                         (OpenFailure::Closed, Cause::PandoOpenFailed), (OpenFailure::Save, Cause::PandoOpenFailed)];
         assert_eq!(expected.map(|(f, _)| f), OpenFailure::ALL);
         for (failure, cause) in expected {

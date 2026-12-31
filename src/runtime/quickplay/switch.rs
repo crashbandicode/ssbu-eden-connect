@@ -127,8 +127,12 @@ pub(in crate::runtime) fn banner() -> Option<BannerMode> {
 }
 
 /// A switch toward the SELECTED service (Rulings 1319, 1321). There is no cycle: the target is
-/// the player's choice. Lua/UI pass or a game hook; try_lock only, never waits.
-pub(in crate::runtime) fn request() -> bool { start() }
+/// the player's choice. Lua/UI pass or a game hook; try_lock only, never waits. The player asked
+/// for it: a service that does not let the account play says why in the panel.
+pub(in crate::runtime) fn request() -> bool {
+    crate::service_notice::POPUP.ask(super::selection::selected().and_then(crate::service_notice::service_of));
+    start()
+}
 
 /// A switch is queued, working or opening (or the state is busy this instant). try_lock only.
 pub(in crate::runtime) fn running() -> bool { ui_state().is_none_or(|s| !s.idle()) }
@@ -163,14 +167,17 @@ pub(in crate::runtime) fn select(id: ServiceId) -> bool {
         PRIVATE_BOOT.store(true, Release);
     }
     let Some(previous) = SELECTION.choose(id) else { return false };
+    if id != ServiceId::Pando { crate::service_notice::POPUP.put_off(); }
     // Already in charge: nothing to switch (Nintendo opens at once when it is chosen again).
     // An earlier pick's latched refusal and its cause end here, as a new request would end them,
     // for every service: otherwise its text stays on the tile and Online stays closed (boot
     // ssc032-int-sf1, finding A).
     if !super::selection::needs_take_up() {
+        crate::service_notice::POPUP.ask(None);
         if state.settle(&CLOCK) { clear_cause(); }
         return true;
     }
+    crate::service_notice::POPUP.ask(crate::service_notice::service_of(id));
     // `start` takes the state again.
     drop(state);
     if start() { return true; }
@@ -222,6 +229,7 @@ pub(super) fn publish_ready(key: u64) -> io::Result<()> {
     crate::net_state::TAPS.visit(crate::net_state::Visit::Admitted);
     OPENING.store(0, Release);
     clear_cause();
+    crate::service_notice::POPUP.ask(None);
     Ok(())
 }
 
@@ -359,6 +367,33 @@ impl Change {
         Ok(None)
     }
 
+    /// Online Settings ends the visit of the service in charge before a change to its account:
+    /// the park of any switch, with its limit, its witnesses and its restore of the save, back to
+    /// Nintendo's closed row. The choice stays. Editor thread only.
+    #[inline(never)]
+    pub(in crate::runtime) fn park() -> Result<Self, &'static str> {
+        if !local_scene::main_menu() || editor::pending_transition() { return Err("Online menu changed"); }
+        if !teardown::switchable_at_main() { return Err("Previous Online visit is still open"); }
+        let from = destination().filter(|service| *service != ServiceId::Nintendo)
+            .ok_or("Previous private save has not retired")?;
+        let old = super::park::owner().filter(|old| old.service == from)
+            .ok_or("Online transport ownership unknown")?;
+        let mut s = worker();
+        let (form, tick) = (editor::form_generation(), super::super::dashboard::tick());
+        let id = s.start(form, tick, &CLOCK).ok_or(CLOSED)?;
+        clear_cause();
+        let armed = if s.claim(id, form) {
+            s.arm(id, tick, &CLOCK, ServiceId::Nintendo, &PRIVATE_BOOT, || teardown::request_park(id))
+        } else { Err(CLOSED) };
+        if armed.is_ok() && s.commit(id, Step::Park, tick, &CLOCK) {
+            crate::net_state::TAPS.visit(crate::net_state::Visit::Requested);
+            return Ok(Self { id, target: ServiceId::Nintendo, old, retired: false });
+        }
+        teardown::abandon_park(id);
+        s.refuse(id, &CLOCK);
+        Err(armed.err().unwrap_or(CLOSED))
+    }
+
     /// The open of `generation` failed after the route moved to a private
     /// service. Start the return to Nintendo: the same park as a switch from
     /// that service, with the target fixed. The private service is drained as
@@ -442,14 +477,14 @@ impl Change {
             if !super::park::activate(super::BoundService { service: self.target, generation }) {
                 return Err(CLOSED);
             }
-            editor::close();
+            editor::switched();
             PRIVATE_ROUTE.store(self.target as u8, Release);
             s.phase = Phase::Idle;
         } else {
             if !s.commit(self.id, Step::Open, super::super::dashboard::tick(), &CLOCK) {
                 return Err(CLOSED);
             }
-            editor::close();
+            editor::switched();
             let generation = editor::form_generation();
             OPENING.store(generation, Release);
             // The routes carried by a Pando selection stay for the open, which takes them once.

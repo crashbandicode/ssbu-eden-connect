@@ -27,9 +27,9 @@ pub(crate) const PANEL_ROWS: usize = ROW_NAMES.len() - 2;
 const ROW_NAMES: [&[u8]; 10] = [b"eden_btn", b"eden_title", b"eden_field_1", b"eden_field_2", b"eden_field_3", b"eden_field_4", b"eden_field_5", b"eden_field_6", b"eden_field_7", b"eden_field_8"];
 const BACKGROUND:usize = 2892;
 const BACKGROUND_SIZE:usize = 136;
-/// The message box: 256 UTF-16 units, so the approved volunteering text fits whole.
+/// The message box: 320 UTF-16 units, so a service's own words (`service_notice`) fit whole.
 #[cfg(any(test, target_os = "switch"))]
-pub(crate) const MESSAGE_UNITS: usize = 256;
+pub(crate) const MESSAGE_UNITS: usize = 320;
 /// The message box is one 96-unit text pane per line, the reserve every other panel text pane
 /// has. A single pane with a 256-unit reserve (a5e5efd) was never drawn on the boot of
 /// ssc032-int-sf1, while the 96-unit status line of 573e615 was.
@@ -37,8 +37,8 @@ const FORM_STATUS_SIZE:usize=LABEL_SIZE;
 /// The message box's lines, each its own plain pane. The status pane (`eden_form_status`) holds
 /// only a sign-in's lines: it is moved and restored by the sign-in, and as a message line its
 /// line went missing (smoke boot aa5df7d).
-pub(crate) const MESSAGE_LINES: usize = 5;
-const MESSAGE_NAMES: [&[u8]; MESSAGE_LINES] = [b"eden_msg_0", b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4"];
+pub(crate) const MESSAGE_LINES: usize = 8;
+const MESSAGE_NAMES: [&[u8]; MESSAGE_LINES] = [b"eden_msg_0", b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4", b"eden_msg_5", b"eden_msg_6", b"eden_msg_7"];
 const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
 
@@ -55,7 +55,7 @@ pub(crate) const ROW_WIDTH: f32 = 640.0;
 #[cfg(test)]
 const BORDER_CLEAR: f32 = 45.0;
 /// A row's text box: 20 units inside the row on each side.
-const ROW_TEXT_WIDTH: f32 = ROW_WIDTH - 40.0;
+pub(crate) const ROW_TEXT_WIDTH: f32 = ROW_WIDTH - 40.0;
 pub(crate) const ROW_HEIGHT: f32 = 78.0;
 pub(crate) const ROW_STEP: f32 = 82.0;
 pub(crate) const TITLE_Y: f32 = 365.5;
@@ -111,7 +111,27 @@ const PICK_SECTIONS: usize = 1 + 2 * PICK_ROW_NAMES.len() + 2 * PICK_ENTRIES;
 /// The picker's columns: its mark, its dot, then its text from the left.
 const PICK_MARK_X: f32 = -270.0;
 const PICK_DOT_X: f32 = -232.0;
-const PICK_TEXT: (f32, f32) = (45.0, 490.0);
+pub(crate) const PICK_TEXT: (f32, f32) = (45.0, 490.0);
+
+/// A service's words in the picker's own panes, over the middle of the main menu: the title row,
+/// the lines, then the row that closes it.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const NOTICE_FONT: (f32, f32) = (20.0, 28.0);
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const NOTICE_LINE: f32 = 32.0;
+#[cfg(any(test, target_os = "switch"))]
+const NOTICE_PAD: f32 = 16.0;
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) struct NoticeLayout { pub height: f32, pub title: f32, pub lines: [f32; MESSAGE_LINES], pub close: f32 }
+/// Around y 0; `lines` lines, at most the panes there are.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn notice_layout(lines: usize) -> NoticeLayout {
+    let text = lines.min(MESSAGE_LINES) as f32 * NOTICE_LINE + 2.0 * NOTICE_PAD;
+    let height = 2.0 * ROW_HEIGHT + text + 12.0;
+    let title = height / 2.0 - 6.0 - ROW_HEIGHT / 2.0;
+    let first = title - ROW_HEIGHT / 2.0 - NOTICE_PAD - NOTICE_LINE / 2.0;
+    NoticeLayout { height, title, lines: core::array::from_fn(|i| first - i as f32 * NOTICE_LINE), close: -title }
+}
 
 const PANEL_ADDED: usize = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + BACKGROUND_SIZE + FORM_STATUS_SIZE + QR_SIZE + SMALL_SIZE
     + LABEL_SIZE * MESSAGE_NAMES.len();
@@ -593,7 +613,7 @@ mod qr_tests {
         const { assert!(crate::signin_page::LINE_BYTES <= 96) };
         assert!(crate::https::failure::CONSOLE_DATE_TEXT.encode_utf16().count() < 96);
         // Boot ssc032-int-sf1, picture 4: every message line is a 96-unit pane, as the status line
-        // that was drawn on 573e615; the lines together hold the 256-unit message.
+        // that was drawn on 573e615; the lines together hold the longest message.
         assert_eq!(FORM_STATUS_SIZE, LABEL_SIZE, "the status line keeps the drawn 96-unit reserve");
         const { assert!(MESSAGE_LINES * 95 >= crate::menu_model::MESSAGE_UNITS) };
         const { assert!((LABEL_SIZE - 168) / 2 == crate::menu_model::TEXT_UNITS) };
@@ -659,6 +679,24 @@ mod qr_tests {
         assert!(message_layout(5, 0).is_none() && message_layout(5, MESSAGE_LINES + 1).is_none());
     }
 
+    /// The panel with a service's words: its lines lie between the title and the closing row,
+    /// inside the backing, over the middle of the main menu and clear of the help bar; each has
+    /// a pane of its own, and font 20 keeps `PANEL_EM` inside the rows' text width.
+    #[test]
+    fn a_services_words_fit_the_panel_over_the_main_menu() {
+        const { assert!(MESSAGE_LINES < PICK_LABEL_NAMES.len() - 1, "a title, the lines, the closing row") };
+        for lines in 1..=MESSAGE_LINES {
+            let at = notice_layout(lines);
+            assert!(at.height / 2.0 < 390.0 && -at.height / 2.0 > HELP_BAR_TOP, "{lines}");
+            assert!(at.title + ROW_HEIGHT / 2.0 < at.height / 2.0 && at.close - ROW_HEIGHT / 2.0 > -at.height / 2.0);
+            assert!(at.lines[0] + NOTICE_LINE / 2.0 <= at.title - ROW_HEIGHT / 2.0);
+            assert!(at.lines[lines - 1] - NOTICE_LINE / 2.0 >= at.close + ROW_HEIGHT / 2.0, "{lines}");
+            for pair in at.lines.windows(2) { assert_eq!(pair[0] - pair[1], NOTICE_LINE); }
+        }
+        const { assert!(NOTICE_FONT.1 <= NOTICE_LINE) };
+        assert!(crate::service_notice::PANEL_EM as f32 / 100.0 * NOTICE_FONT.0 * 0.97 <= ROW_TEXT_WIDTH);
+    }
+
     /// Boot ssc032-fix-xp1, finding D: the status line (the message box's first line) was the one
     /// line not drawn. Every pane SSC adds starts with its own zero user data, never the cloned
     /// clock label's or background's, so the runtime's flag byte there (`PANEL_MOVED`) starts clear.
@@ -693,7 +731,7 @@ mod qr_tests {
     /// is now its own plain pane; the status pane serves the sign-in only.
     #[test]
     fn message_lines_are_plain_panes_not_the_sign_in_status() {
-        let expected: [&[u8]; 5] = [b"eden_msg_0", b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4"];
+        let expected: [&[u8]; 8] = [b"eden_msg_0", b"eden_msg_1", b"eden_msg_2", b"eden_msg_3", b"eden_msg_4", b"eden_msg_5", b"eden_msg_6", b"eden_msg_7"];
         assert_eq!(&MESSAGE_NAMES[..], &expected[..]);
         let runtime = include_str!("runtime/dashboard.rs");
         let panes = &runtime[runtime.find("const MESSAGE_PANES").unwrap()..];

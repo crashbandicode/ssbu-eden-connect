@@ -40,11 +40,11 @@ fn a_report_is_one_signed_in_post_with_the_platforms_spelling_and_no_app_field()
 }
 
 #[test]
-fn a_200_is_taken_whatever_its_body_and_400_or_401_sign_out() {
+fn a_200_is_taken_whatever_its_body_and_only_a_401_signs_out() {
     let reply = |status, json| -> io::Result<Response> { Ok(Response { status, json_content: json, body: Scratch::concat(&[&b"{}"[..]]) }) };
     assert_eq!(answer(&reply(200, true)), Answer::Ok(()));
     assert_eq!(answer(&reply(200, false)), Answer::Ok(()));
-    assert_eq!(answer(&reply(400, true)), Answer::SignedOut);
+    assert_eq!(answer(&reply(400, true)), Answer::Failed);
     assert_eq!(answer(&reply(401, false)), Answer::SignedOut);
     assert_eq!(answer(&reply(500, true)), Answer::Failed);
     assert_eq!(answer(&Err(io::ErrorKind::TimedOut.into())), Answer::Failed);
@@ -422,10 +422,10 @@ fn outcome_is_recorded(visit_rs: &str) -> bool {
 #[test]
 fn the_visit_records_a_report_as_sent_only_on_a_200_and_as_missed_when_it_could_not_start() {
     assert!(outcome_is_recorded(VISIT_RS));
-    // A sign-out answer (400 or 401) taken as sent: the next report would wait 60 s and a
+    // A sign-out answer (401) taken as sent: the next report would wait 60 s and a
     // status 0 could follow a report the site never took.
     let signed_out = VISIT_RS.replace("matches!(answer, Answer::Ok(()))", "matches!(answer, Answer::Ok(()) | Answer::SignedOut)");
-    assert!(!outcome_is_recorded(&signed_out), "400 or 401 is not sent");
+    assert!(!outcome_is_recorded(&signed_out), "a 401 is not sent");
     // Every answer taken as sent, as before Ruling 1003 D2.
     let always = VISIT_RS.replace("{ Delivery::Sent } else { Delivery::Failed }", "{ Delivery::Sent } else { Delivery::Sent }");
     assert!(!outcome_is_recorded(&always), "a failure is not sent");

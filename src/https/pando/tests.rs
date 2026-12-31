@@ -84,14 +84,14 @@ fn the_pando_session_rotates_survives_a_restart_and_is_sealed() {
 }
 
 #[test]
-fn sign_out_and_a_400_or_401_clear_the_session_and_nothing_else_does() {
+fn sign_out_and_a_401_clear_the_session_and_nothing_else_does() {
     let root = root("clear");
     let mut s = Store::<store::Pando>::default();
     s.rotated(&root, 0, value(BEARER_A).bytes()).unwrap();
     let answer = |status| -> io::Result<Response> {
         Ok(Response { status, json_content: true, body: Scratch::concat(&[]) })
     };
-    for kept in [answer(200), answer(403), answer(429), answer(500), Err(io::ErrorKind::TimedOut.into())] {
+    for kept in [answer(200), answer(400), answer(403), answer(429), answer(500), Err(io::ErrorKind::TimedOut.into())] {
         s.answered(&root, s.generation(), &kept).unwrap();
         assert!(Store::<store::Pando>::default().load(&root).unwrap().is_some());
     }
@@ -101,12 +101,10 @@ fn sign_out_and_a_400_or_401_clear_the_session_and_nothing_else_does() {
     s.rotated(&root, s.generation(), value(BEARER_B).bytes()).unwrap();
     s.answered(&root, old, &answer(401)).unwrap();
     assert!(Store::<store::Pando>::default().load(&root).unwrap().is_some());
-    for status in [400, 401] {
-        s.rotated(&root, s.generation(), value(BEARER_A).bytes()).unwrap();
-        s.answered(&root, s.generation(), &answer(status)).unwrap();
-        assert!(Store::<store::Pando>::default().load(&root).unwrap().is_none(), "{status}");
-        assert!(!root.join("session.bin").exists());
-    }
+    s.rotated(&root, s.generation(), value(BEARER_A).bytes()).unwrap();
+    s.answered(&root, s.generation(), &answer(401)).unwrap();
+    assert!(Store::<store::Pando>::default().load(&root).unwrap().is_none());
+    assert!(!root.join("session.bin").exists());
     // Explicit sign-out.
     s.rotated(&root, s.generation(), value(BEARER_A).bytes()).unwrap();
     s.clear(&root).unwrap();
@@ -120,14 +118,14 @@ fn one_providers_record_never_opens_as_the_others() {
     let opensmash = root("cross-o");
     Store::<store::Pando>::default().rotated(&pando, 0, value(BEARER_A).bytes()).unwrap();
     Store::<store::OpenSmash>::default().rotated(&opensmash, 0, b"opensmash-refresh-token-value").unwrap();
-    // Swap the two files: each is erased by the other provider's store, not opened.
+    // Swap the two files: neither store opens the other's.
     let p = fs::read(pando.join("session.bin")).unwrap();
     let o = fs::read(opensmash.join("session.bin")).unwrap();
     fs::write(pando.join("session.bin"), &o).unwrap();
     fs::write(opensmash.join("session.bin"), &p).unwrap();
     assert!(Store::<store::Pando>::default().load(&pando).unwrap().is_none());
     assert!(Store::<store::OpenSmash>::default().load(&opensmash).unwrap().is_none());
-    assert!(!pando.join("session.bin").exists() && !opensmash.join("session.bin").exists());
+    assert!(fs::read(pando.join("session.bin")).unwrap() == o && fs::read(opensmash.join("session.bin")).unwrap() == p);
     fs::remove_dir_all(pando).unwrap();
     fs::remove_dir_all(opensmash).unwrap();
 }
@@ -504,7 +502,7 @@ fn account_requests_carry_only_the_bearer_to_the_sessions_origin() {
 }
 
 #[test]
-fn account_answers_sign_out_only_on_400_or_401() {
+fn account_answers_sign_out_only_on_401() {
     assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":77,"username":"fixture","verified":true}}"#)), Answer::Ok((77, None)));
     // The account number is inside `account`, never a top-level one.
     // The menu's Account row: the name only from a 200 answer that carries one.
@@ -516,9 +514,8 @@ fn account_answers_sign_out_only_on_400_or_401() {
     assert_eq!(me_answer(&reply(200, r#"{"account":{"id":5}}"#)), Answer::Failed);
     assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":0}}"#)), Answer::Failed);
     assert_eq!(me_answer(&reply(200, r#"{"account":{"username":"x"}}"#)), Answer::Failed);
-    assert_eq!(me_answer(&reply(400, "{}")), Answer::SignedOut);
     assert_eq!(me_answer(&reply(401, "{}")), Answer::SignedOut);
-    for status in [403, 429, 500, 503] { assert_eq!(me_answer(&reply(status, "{}")), Answer::Failed); }
+    for status in [400, 403, 429, 500, 503] { assert_eq!(me_answer(&reply(status, "{}")), Answer::Failed); }
     assert_eq!(me_answer(&Err(io::ErrorKind::TimedOut.into())), Answer::Failed);
     let mut not_json = reply(200, r#"{"account":{"pid":77}}"#).unwrap();
     not_json.json_content = false;
@@ -533,6 +530,21 @@ fn account_answers_sign_out_only_on_400_or_401() {
         assert_eq!(game_token_answer(&reply(200, bad)), Answer::Failed, "{bad}");
     }
     assert_eq!(game_token_answer(&reply(401, "{}")), Answer::SignedOut);
+}
+
+/// A 400 says that Pando did not like the request, for example a field of a presence report it
+/// no longer takes, and nothing about the sign-in. Only a 401 does.
+#[test]
+fn a_bad_request_does_not_sign_the_player_out() {
+    let bad = reply(400, r#"{"error":"invalid_request"}"#);
+    assert_eq!(me_answer(&bad), Answer::Failed);
+    assert_eq!(online_status_answer(&bad), Answer::Failed);
+    assert_eq!(game_token_answer(&bad), Answer::Failed);
+    assert_eq!(presence::answer(&bad), Answer::Failed);
+    for answer in [reply(401, "{}"), reply(401, "")] {
+        assert_eq!(me_answer(&answer), Answer::SignedOut);
+        assert_eq!(presence::answer(&answer), Answer::SignedOut);
+    }
 }
 
 #[test]
@@ -566,25 +578,84 @@ fn a_proof_is_renewed_a_minute_early_never_sooner_than_30_s_or_after_it_expires(
     assert!(!snapshot.due(839) && snapshot.due(840));
 }
 
+/// What Pando answered on 2026-12-30.
+const TOO_NEW: &str = r#"{"allow":false,"reason":"discord_too_new","message":"Your linked Discord account is too new to play online. It needs to be at least 3 days old; try again later.","email_verified":true,"until":null}"#;
+
+fn refused(response: &io::Result<Response>) -> Box<Refusal> {
+    match online_status_answer(response) { Answer::Ok(Some(refusal)) => refusal, other => panic!("{other:?}") }
+}
+
 #[test]
-fn online_status_gives_a_class_never_the_services_text() {
+fn a_refusal_keeps_pandos_own_words_whole() {
+    let refusal = refused(&reply(200, TOO_NEW));
+    assert_eq!((refusal.class, refusal.passes), (Barred::DiscordNew, true));
+    assert_eq!(refusal.notice.as_str(), "Your linked Discord account is too new to play online. It needs to be at least 3 days old; try again later.");
+    // The 403 form, on any account request.
+    let answer = reply(403, r#"{"error":"account_disabled","message":"Your account is disabled."}"#);
+    for refusal in [refused(&answer), turned_away(&answer).unwrap()] {
+        assert_eq!((refusal.class, refusal.passes, refusal.notice.as_str()), (Barred::Disabled, false, "Your account is disabled."));
+    }
+    // Only Pando's own refusal: a page, another JSON or another status is none.
+    let mut page = reply(403, r#"{"error":"x"}"#).unwrap();
+    page.json_content = false;
+    for other in [Ok(page), reply(403, "{}"), reply(403, r#"{"error":{"a":1}}"#), reply(401, r#"{"error":"x"}"#), reply(500, r#"{"error":"x"}"#),
+                  Err(io::ErrorKind::TimedOut.into())] {
+        assert!(turned_away(&other).is_none());
+    }
+}
+
+#[test]
+fn a_refusal_without_usable_words_gets_ssc_s_own_for_its_class() {
+    let own = |reason: &str, message: &str| refused(&reply(200, &format!(r#"{{"allow":false,"reason":"{reason}","message":{message}}}"#))).notice;
+    for message in ["null", r#""""#, r#""\u0001""#, "7", r#""アカウント""#] {
+        assert_eq!(own("discord_too_new", message).as_str(), "Your Discord account is too new for Pando. Try again in a few days.", "{message}");
+    }
+    let mut texts = std::collections::BTreeSet::new();
+    for reason in ["account_disabled", "banned", "suspended", "email_unverified", "discord_too_new", "discord_required", "maintenance", "other"] {
+        let notice = own(reason, "null");
+        assert!(notice.as_str().starts_with("Pando ") || notice.as_str().contains("for Pando"), "{notice:?}");
+        assert!(texts.insert(notice.as_str().to_owned()), "one text per class");
+    }
+    // A 403 that is no JSON still names Pando's refusal.
+    assert_eq!(refused(&reply(403, "")).notice.as_str(), own("other", "null").as_str());
+}
+
+/// discord, email, maintenance and unknown reasons, and anything with an end, can pass: the
+/// sign-in is worth keeping. A ban, a disabled account and a suspension without an end are not.
+#[test]
+fn only_a_refusal_for_good_ends_a_new_sign_in() {
+    let refusal = |reason: &str, more: &str| refused(&reply(200, &format!(r#"{{"allow":false,"reason":"{reason}"{more}}}"#)));
+    for (reason, class, passes) in [
+        ("account_disabled", Barred::Disabled, false), ("disabled", Barred::Disabled, false),
+        ("account_banned", Barred::Banned, false), ("banned", Barred::Banned, false),
+        ("account_suspended", Barred::Suspended, false), ("suspended", Barred::Suspended, false),
+        ("email_unverified", Barred::EmailUnverified, true), ("discord_too_new", Barred::DiscordNew, true),
+        ("discord_required", Barred::Discord, true), ("discord", Barred::Discord, true),
+        ("maintenance", Barred::Maintenance, true), ("something_new", Barred::Other, true), ("", Barred::Other, true),
+    ] {
+        let found = refusal(reason, "");
+        assert_eq!((found.class, found.passes), (class, passes), "{reason}");
+        // An end: it passes. An empty one is none.
+        assert!(refusal(reason, r#","until":"2027-01-02T00:00:00Z""#).passes && refusal(reason, r#","suspended_until":1798700000"#).passes);
+        for none in ["null", r#""""#, "0", "false"] { assert_eq!(refusal(reason, &format!(r#","until":{none}"#)).passes, passes); }
+    }
+    assert_eq!(refused(&reply(200, r#"{"allow":false,"reason":null,"email_verified":false}"#)).class, Barred::EmailUnverified);
+}
+
+#[test]
+fn online_status_is_a_refusal_only_when_it_says_so_and_the_log_gets_the_class() {
     assert_eq!(online_status_answer(&reply(200, r#"{"allow":true,"reason":null,"message":null,"email_verified":true}"#)), Answer::Ok(None));
-    assert_eq!(online_status_answer(&reply(200, r#"{"allow":false,"reason":"email_unverified","message":"Verify your email","email_verified":false}"#)),
-               Answer::Ok(Some(Barred::EmailUnverified)));
-    assert_eq!(online_status_answer(&reply(200, r#"{"allow":false,"reason":"maintenance","message":"x","email_verified":true}"#)),
-               Answer::Ok(Some(Barred::Other)));
-    assert_eq!(online_status_answer(&reply(200, r#"{"allow":false,"reason":null,"message":"x","email_verified":false}"#)),
-               Answer::Ok(Some(Barred::EmailUnverified)));
-    assert_eq!(online_status_answer(&reply(403, r#"{"error":"account_disabled","message":"Your account is disabled"}"#)),
-               Answer::Ok(Some(Barred::Disabled)));
-    assert_eq!(online_status_answer(&reply(403, "")), Answer::Ok(Some(Barred::Other)));
     assert_eq!(online_status_answer(&reply(401, "{}")), Answer::SignedOut);
     for bad in [reply(200, r#"{"allow":"yes"}"#), reply(200, "{}"), reply(500, "{}"), Err(io::ErrorKind::TimedOut.into())] {
         assert_eq!(online_status_answer(&bad), Answer::Failed);
     }
-    for class in [Barred::Disabled, Barred::EmailUnverified, Barred::Other] {
-        assert!(!class.word().contains("refus") && class.word().len() < 12);
+    for class in [Barred::Disabled, Barred::Banned, Barred::Suspended, Barred::EmailUnverified, Barred::DiscordNew, Barred::Discord,
+                  Barred::Maintenance, Barred::Other] {
+        let line = class.line();
+        assert!(line.starts_with("pando account jobs barred=") && !line.contains("refus") && line.len() < 48, "{line}");
+        assert!(line.bytes().all(|b| b.is_ascii_lowercase() || b"_= ".contains(&b)), "{line}");
     }
+    assert!(!format!("{:?}", refused(&reply(200, TOO_NEW))).contains("too new"), "Debug has no service text");
 }
 
 #[test]

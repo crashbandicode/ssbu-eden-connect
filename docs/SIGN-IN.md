@@ -51,6 +51,7 @@ It works the same way, with these differences.
 | --- | --- |
 | **No Pando account** or **No OpenSmash account** on **Online** | You are not signed in yet. Follow the steps above. |
 | **The console's date is wrong. Set it in System Settings, then try again.** | Do that. |
+| **No network. Turn off Airplane or Offline mode.** | Do that, and check that the Switch or the emulator is online. |
 | The sign-in ends by itself | It has a ten-minute limit. Choose **Sign In** again. |
 | The phone page does not open | Use the same Wi-Fi as the Switch, and check the Eden rows above. |
 | **Sign in again** | Choose **Sign In** and repeat the steps. |
@@ -66,6 +67,7 @@ It works the same way, with these differences.
 - For Pando, only the account's access token is kept, sealed like the OpenSmash session, in `smash-switch-connect/pando/session.bin`.
 - For OpenSmash, only the renewable credential is saved. **Sign Out** removes it.
 - The saved sign-in is locked to the console's identifier. An emulator that gives none, such as stock Eden, gets one that SSC makes once and keeps in its folder (`seal.id`). On a Switch without an identifier, sign-in lasts for this boot.
+- The saved sign-in stays over restarts. It goes when you choose **Sign Out**, sign in again, or the service no longer accepts it.
 - This protects against a copied SD file being loaded on another console and against tampering; it does not protect against someone who has both the SD and that console's identifier.
 
 </details>

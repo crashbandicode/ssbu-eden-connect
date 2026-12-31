@@ -196,6 +196,8 @@ pub(crate) struct View {
     /// Selected Service says so; never Nintendo.
     pub(crate) unnamed: bool,
     pub(crate) message: &'static str,
+    /// Why the service the page shows does not let the account play, in its own words.
+    pub(crate) notice: crate::service_notice::Notice,
 }
 
 impl View {
@@ -414,10 +416,31 @@ pub(crate) fn title(page: Page, v: &View) -> &'static str {
 }
 
 /// The message box under the rows: on the volunteering row what volunteering means, word for
-/// word (Ruling 1283; the coordinator's answer of 13:3xZ), else the editor's message.
-pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &'static str {
+/// word (Ruling 1283; the coordinator's answer of 13:3xZ), else the editor's message. A service's
+/// own words (operator, 2026-12-30) stand in for the messages that only say "signed in" or
+/// "ended": on Online Settings for the service it shows, elsewhere while Pando's short text is up.
+pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &str {
+    use crate::relay::quickplay::pando::text::{NOT_ALLOWED, SIGN_IN_ENDED, STATUS_SIGNED_IN, STATUS_THIS_BOOT};
+    const YIELD: [&str; 8] = ["", STATUS_SIGNED_IN, STATUS_THIS_BOOT, SIGN_IN_ENDED,
+        "Signed in", "Signed in for this boot", "Sign-in ended", "OpenSmash Online closed"];
     if page == Page::Main && focus == Some(Row::Volunteering) { return crate::p2p::volunteer::SETTING_TEXT; }
+    let yields = v.message == NOT_ALLOWED || page == Page::Settings && YIELD.contains(&v.message);
+    if yields && !v.notice.is_empty() && fits_under(page, v.notice.as_str(), v) { return v.notice.as_str(); }
     v.message
+}
+
+/// The service whose own words `message` gave for `v`, if it did.
+pub(crate) fn words_of(message: &str, v: &View) -> Option<Service> {
+    if v.notice.is_empty() || message != v.notice.as_str() { return None; }
+    Some(if v.message == crate::relay::quickplay::pando::text::NOT_ALLOWED { Service::Pando } else { v.service })
+}
+
+/// `text` has room under this page's rows: drawn whole or not at all.
+fn fits_under(page: Page, text: &str, v: &View) -> bool {
+    let mut out = [0; 2 * MESSAGE_UNITS];
+    let (wrapped, _) = crate::signin_page::wrap(text, STATUS_EM, &mut out);
+    let lines = message_lines(wrapped).iter().take_while(|line| line.is_some()).count();
+    crate::dashboard_layout::message_layout(rows(page, v).len(), lines).is_some()
 }
 
 /// The message box's lines, one pane each (`dashboard_layout::MESSAGE_LINES`, 96 units a pane),
