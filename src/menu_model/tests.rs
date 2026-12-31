@@ -395,7 +395,7 @@ fn every_row_has_one_name() {
 }
 
 /// Ruling 1322: the title always stays; every message goes to the status line under the rows,
-/// wrapped inside the panel. Every text that can be shown there fits its box: the date text and
+/// wrapped inside the panel. Every text that can be shown there fits its box: the date and network texts and
 /// every literal message of the editor, the account jobs and Pando's texts.
 #[test]
 fn the_title_stays_and_every_status_text_fits_its_box() {
@@ -408,7 +408,7 @@ fn the_title_stays_and_every_status_text_fits_its_box() {
         include_str!("../runtime/https_probe/pando_account.rs"), include_str!("../relay/quickplay/pando.rs"),
         include_str!("../relay/official.rs"),
     ];
-    let mut texts = vec![crate::https::failure::CONSOLE_DATE_TEXT];
+    let mut texts = vec![crate::https::failure::CONSOLE_DATE_TEXT, crate::https::failure::NO_NETWORK_TEXT];
     for source in sources {
         // String literals that read as a player text: a capital first, no format braces.
         for (i, part) in source.split('"').enumerate() {

@@ -184,7 +184,7 @@ impl PandoAccount {
         let kept = ok && self.saved.lock().unwrap().persistent(Path::new(ROOT));
         self.message = Some(if kept { text::STATUS_SIGNED_IN } else if ok { text::STATUS_THIS_BOOT }
             else {
-                // The certificate check failed on the console's date: the approved text (2026-12-29).
+                // The console's date (approved text, 2026-12-29) or no network, otherwise today's text.
                 let today = if unreachable { text::UNREACHABLE } else { text::SIGN_IN_ENDED };
                 match &result { Some(Err(error)) => https::failure::shown(today, error), _ => today }
             });
@@ -271,7 +271,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
     sdk::begin(https::failure::Step::Listen);
     let lan = super::super::room_status::lan_address()
         .filter(|ip| crate::relay::unicast(*ip))
-        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        .ok_or_else(sdk::no_address)?;
     if !(lan.is_private() || lan.is_link_local()) {
         crate::net_state::widened(crate::net_state::Wide::Host);
     }

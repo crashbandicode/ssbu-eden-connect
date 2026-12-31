@@ -47,6 +47,7 @@ It works the same way, with these differences.
 | --- | --- |
 | **No Pando account** or **No OpenSmash account** on **Online** | You are not signed in yet. Follow the steps above. |
 | **The console's date is wrong. Set it in System Settings, then try again.** | Do that. |
+| **No network. Turn off Airplane or Offline mode.** | Do that, and check that the Switch or the emulator is online. |
 | The sign-in ends by itself | It has a ten-minute limit. Choose **Sign In** again. |
 | The phone page does not open | Use the same Wi-Fi as the Switch, and check the Eden rows above. |
 | **Sign in again** | Choose **Sign In** and repeat the steps. |

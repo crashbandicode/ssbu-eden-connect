@@ -307,7 +307,7 @@ impl Trial {
         if self.job.is_finished() && !self.turns.ending() {
             use crate::relay::quickplay::service::switching::Cause;
             let result = self.job.join();
-            // The certificate check failed on the console's date: the approved text (2026-12-29).
+            // The console's date (approved text, 2026-12-29) or no network, otherwise today's text.
             let failed = match &result { Some(Err(error)) => https::failure::shown("Sign-in ended", error), _ => "Sign-in ended" };
             let ended = match &result {
                 Some(Ok(_)) => None,
@@ -581,7 +581,7 @@ fn run(
         sdk::begin(https::failure::Step::Listen);
         let lan = super::super::room_status::lan_address()
             .filter(|ip| crate::relay::unicast(*ip))
-            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+            .ok_or_else(sdk::no_address)?;
         if !(lan.is_private() || lan.is_link_local()) {
             crate::net_state::widened(crate::net_state::Wide::Host);
         }

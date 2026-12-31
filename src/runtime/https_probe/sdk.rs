@@ -80,6 +80,8 @@ static LOOKUP_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 pub(in crate::runtime) fn begin(step: fail::Step) { NOTE.with(|n| n.set(fail::Note { step, code: fail::Code::None })); }
 pub(in crate::runtime) fn failed(code: fail::Code) { NOTE.with(|n| n.set(fail::Note { code, ..n.get() })); }
 fn failed_errno(error: &io::Error) { if let Some(errno) = error.raw_os_error() { failed(fail::Code::Errno(errno)); } }
+/// The sign-in page has no address of the console to open at.
+pub(super) fn no_address() -> io::Error { failed(fail::Code::NoAddress); io::ErrorKind::AddrNotAvailable.into() }
 /// An SDK result travels as the error's raw code (sdk).
 fn failed_sdk(error: &io::Error) { if let Some(result) = error.raw_os_error() { failed(fail::Code::Sdk(result as u32)); } }
 /// This thread's note, reset.

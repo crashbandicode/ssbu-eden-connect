@@ -343,3 +343,7 @@ Smash opens nnSdk's socket library on the way into a network mode and closes it 
 - Smash's import of `Finalize` is now one of the imports SSC qualifies and replaces together; it answers success and calls nothing. If it does not qualify, rooms stay unavailable, as for every other import.
 - A check before each socket call was not used: Smash can close the library between the check and the call, and on ozone the library would then stay closed at the main menu.
 - Ozone and Skyline answer Smash's next `Initialize` themselves while the library is open.
+
+### 2026-12-30 · A sign-in page without a network says so
+
+When the sign-in page cannot open because the network is down (errno 100) or the console has no address, Pando and OpenSmash show "No network. Turn off Airplane or Offline mode." instead of "Pando sign-in ended" and "Sign-in ended". The wording is provisional. The event line stays. A network that goes away later in a sign-in keeps the text of before.
