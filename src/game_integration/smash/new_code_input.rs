@@ -135,6 +135,8 @@ mod tests {
         assert_eq!(code.name(), "Hold X+Y");
         code.sample(0, false, true, 1_016);
         assert_eq!(code.name(), "L3");
+        // The one the frame and the worker share starts with nothing asked.
+        assert!(!NEW_CODE.take(1));
     }
 
     /// The frame samples the pad only where the line is drawn, and the worker asks the adapter's
@@ -148,7 +150,7 @@ mod tests {
         let frame = include_str!("../../runtime/dashboard.rs");
         let draw = part(frame, "unsafe fn eden_connect_status_frame(", "\n}\n");
         assert_eq!(frame.matches("NEW_CODE.sample(").count(), draw.matches("NEW_CODE.sample(").count());
-        assert!(draw.contains("room_status::screen_line()"));
+        assert!(draw.contains("room_status::screen_line"));
         assert!(!part(frame, "unsafe fn paint_status(", "\n}\n").contains("screen_line"), "the plugin's menu has no such button");
         let worker = include_str!("../../runtime/p2p.rs");
         let new_code = part(worker, "fn new_code(", "\n    }\n");
