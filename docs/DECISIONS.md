@@ -460,3 +460,12 @@ A creator of a room by code that leaves its lobby and then Local Wireless, befor
 - Tiles, offline scenes and Local Wireless do not end it, and the player cannot come back into it.
 - Online waits for the end: a press on the tile does nothing until then, and no private service starts to open. Should Online be entered another way, the room is silenced first.
 - A private transfer (Ruling 754) still ends with the waiting scene: the adapter ties it to that. So does a hand-over that did not begin by leaving, which stays with `retire`; nothing starts one today.
+
+### 2026-12-31 · What the first live run in Eden changed
+
+Two seats in Eden and one with SSC as creator, build c835944e: the kept room ended by itself, and an SSC creator's hand-over was cancelled.
+
+- **The kept room.** The game builds one more scene parent (table 0x50b7a78) about 45 ms after every main menu, at boot too. SSC took it for another scene and silenced the room. Another scene now counts only once the main menu itself has ended.
+- **The hand-over.** An Eden survivor takes the reachability collection only after the room's last state, and the Prepare only after its own report. SSC sent the collection first and the state with the Prepare, and asked nothing when one player stayed. So an Eden survivor never answered. SSC now sends the state ahead of the collection and always collects; with one survivor it goes on without the report after five seconds. Eden and the core are unchanged. This also serves Eden 0.3.2 and 0.3.3.
+- **The good-bye.** After its search ended, a creator's last messages waited in a queue nobody emptied. Its players read "Connection lost" many seconds later. They now go out directly. A player carried by someone else still notices only by the lost connection.
+- Diagnostic builds write the scene and selector calls to events.log (`scene ...`). A cancelled hand-over says `at=reports` when a player never answered, and `at=reachability` when nobody reaches everybody.

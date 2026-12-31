@@ -556,6 +556,9 @@ fn close_creator(session: &mut Session) -> bool {
         return false;
     }
     keep_joined(server);
+    // The search that carried the direct seats' datagrams is gone: the good-bye goes straight to
+    // them. Without this they were never told and lost the connection seconds later.
+    server.socket_mut().4.stop_discovery();
     game::finish_creator(server);
     let start = dashboard::tick();
     server.close_ordered(|socket| {

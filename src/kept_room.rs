@@ -63,8 +63,9 @@ impl Lease {
     pub fn ask(&self) { self.change(&[KEPT], ASKED); }
     pub fn cut(&self) { self.change(&[KEPT, ASKED], CUT); }
     /// Scene hook: the game builds a scene's parent. `stays`: the main menu's or Local
-    /// Wireless's own. `at_main`: the main menu is up and was not left.
-    pub fn parent(&self, stays: bool, _at_main: bool) { if !stays { self.cut(); } }
+    /// Wireless's own. `at_main`: the main menu is up and was not left. One more parent follows
+    /// every main menu by itself; another scene comes only after the main menu ended.
+    pub fn parent(&self, stays: bool, at_main: bool) { if !stays && !at_main { self.cut(); } }
     /// Scene hook: Online opens. A hand-over ends here too.
     pub fn silence(&self) { self.change(&[KEPT, ASKED, LEAVING], CUT); }
     /// Worker: the kept room is gone. Whether a visit had taken it, and waits.

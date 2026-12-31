@@ -264,6 +264,9 @@ fn the_runtime_keeps_the_room_by_these_rules() {
     let served = part(parked, "fn service(", "\n    }\n");
     assert!(served.contains("client.tick_room(normal_io, |_, _| None)") && !served.contains("forward_transit"));
     let worker = include_str!("../runtime.rs");
+    // The good-bye of a creator whose search is gone does not wait in that search's queue.
+    let good_bye = part(worker, "fn close_creator(", "\n}\n");
+    assert!(good_bye.find("stop_discovery()").unwrap() < good_bye.find("server.close_ordered(").unwrap());
     assert!(worker.find("parked::keep(").unwrap() < worker.find("parked::turn(").unwrap());
     assert!(worker.contains("let p2p_failure = if full && kept.is_none() {"));
 }
