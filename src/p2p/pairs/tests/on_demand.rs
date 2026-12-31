@@ -262,3 +262,54 @@ fn the_core_timing_profile_values_equal_the_literals_they_replaced() {
     assert_eq!(PROVE_MS, 12_000);
     assert_eq!(TimingConfig::new(500, 12_000), Some(TIMING));
 }
+
+/// What an Eden survivor takes, in its own order (pair_engine.cpp: OnSnapshot, OnCollection,
+/// OnPrepare): the collection only after the attempt's roster and the frozen state, the Prepare
+/// only after it reported. Anything earlier is ignored, for good.
+#[derive(Default, Debug)]
+struct EdenSurvivor { roster: bool, state: bool, reported: bool, ignored: Vec<&'static str> }
+
+impl EdenSurvivor {
+    fn hears(&mut self, message: &[u8], control: &mut MemberControl) {
+        if message[1..] == ROSTER { *self = Self { roster: true, ..Self::default() }; return; }
+        if message[1..] == STATE { self.state |= self.roster; return; }
+        let mut plain = vec![0; MESSAGE_MAX];
+        let Some(n) = control.open_authority_message(&message[1..], &mut plain) else { return };
+        if kind(&plain[..n]) == Some(REACHABILITY_COLLECTION) {
+            if self.state { self.reported = true; } else { self.ignored.push("collection"); }
+        } else if kind(&plain[..n]) == Some(PLANNED_PREPARE) && !self.reported { self.ignored.push("prepare"); }
+    }
+}
+
+/// Live, 2026-12-31: the Eden survivor of an SSC creator logged "collection ignored" in the
+/// millisecond it was asked, never reported, and the hand-over was cancelled at=reachability.
+#[test]
+fn an_eden_survivor_can_take_an_ssc_creators_hand_over_in_the_order_it_is_sent() {
+    for guests in 1..=3u8 {
+        let mut room = Room::planned(guests);
+        let mut driver = Driver::default();
+        let mut eden = EdenSurvivor::default();
+        let member = room.members[0].id;
+        let mut hear = |room: &mut Room, messages: &[(Id, Vec<u8>)]| {
+            for (_, message) in messages.iter().filter(|(to, _)| *to == member) { eden.hears(message, &mut room.members[0].pairs.control); }
+        };
+        let (mut seed, mut sent, now, generation) = (room.seed, Vec::new(), room.now, room.generation);
+        assert!(room.hub.hand_over(Some(generation), now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut driver, &mut |to, message| {
+            message.is_some_and(|message| { sent.push((*to, message.to_vec())); true })
+        }));
+        room.seed = seed;
+        hear(&mut room, &sent);
+        for _ in 0..3 {
+            let (mut sent, now) = (Vec::new(), room.now);
+            let at = room.hub.transfer(now, &mut driver, &crate::reliable::Budget::default(), &mut |_| true, &mut |to, message| {
+                message.is_some_and(|message| { sent.push((*to, message.to_vec())); true })
+            });
+            assert_eq!(at, Some(Handover::Running));
+            hear(&mut room, &sent);
+            room.now += 100;
+        }
+        assert!(eden.ignored.is_empty() && eden.reported, "{guests} stay: {eden:?}");
+        // The creator waits for the reports it asked for, with one member as with more.
+        assert!(!driver.asked.contains(&"prepare"), "{guests} stay: {:?}", driver.asked);
+    }
+}
