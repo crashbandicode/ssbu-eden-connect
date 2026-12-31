@@ -53,6 +53,9 @@ pub mod text {
     pub const NO_ACCOUNT: &str = "No Pando account";
     /// Pando not reachable.
     pub const UNREACHABLE: &str = "Pando unreachable";
+    /// Pando answered that this account may not play now; its own words are in the panel and in
+    /// Online Settings. Provisional (2026-12-30, the operator approves the wording).
+    pub const NOT_ALLOWED: &str = "Pando: can't play";
     /// Pando not set up, or the emulator's redirect is missing.
     pub const NOT_SET_UP: &str = "Pando not set up";
     /// Open failed.
@@ -1191,10 +1194,10 @@ mod tests {
     #[test]
     fn texts_fit_the_banner_and_say_nothing_of_refusal() {
         use text::*;
-        for banner in [BANNER, NO_ACCOUNT, UNREACHABLE, NOT_SET_UP, OPEN_FAILED, TIMED_OUT, REDIRECTED] {
+        for banner in [BANNER, NO_ACCOUNT, UNREACHABLE, NOT_ALLOWED, NOT_SET_UP, OPEN_FAILED, TIMED_OUT, REDIRECTED] {
             assert!(banner.len() <= 21, "{banner}");
         }
-        for any in [BANNER, NO_ACCOUNT, UNREACHABLE, NOT_SET_UP, OPEN_FAILED, TIMED_OUT, SIGN_IN_FIRST, NOT_ACTIVE, REDIRECTED,
+        for any in [BANNER, NO_ACCOUNT, UNREACHABLE, NOT_ALLOWED, NOT_SET_UP, OPEN_FAILED, TIMED_OUT, SIGN_IN_FIRST, NOT_ACTIVE, REDIRECTED,
                     STATUS_SIGNED_IN, STATUS_THIS_BOOT, STATUS_SIGN_IN, STATUS_STORAGE, SIGNED_OUT, SIGN_IN_ENDED] {
             assert!(!any.to_ascii_lowercase().contains("refus"), "{any}");
             assert!(any.contains("Pando"), "{any}");

@@ -127,8 +127,12 @@ pub(in crate::runtime) fn banner() -> Option<BannerMode> {
 }
 
 /// A switch toward the SELECTED service (Rulings 1319, 1321). There is no cycle: the target is
-/// the player's choice. Lua/UI pass or a game hook; try_lock only, never waits.
-pub(in crate::runtime) fn request() -> bool { start() }
+/// the player's choice. Lua/UI pass or a game hook; try_lock only, never waits. The player asked
+/// for it: a service that does not let the account play says why in the panel.
+pub(in crate::runtime) fn request() -> bool {
+    crate::service_notice::POPUP.ask(super::selection::selected().and_then(crate::service_notice::service_of));
+    start()
+}
 
 /// A switch is queued, working or opening (or the state is busy this instant). try_lock only.
 pub(in crate::runtime) fn running() -> bool { ui_state().is_none_or(|s| !s.idle()) }
@@ -171,6 +175,7 @@ pub(in crate::runtime) fn select(id: ServiceId) -> bool {
         if state.settle(&CLOCK) { clear_cause(); }
         return true;
     }
+    crate::service_notice::POPUP.ask(crate::service_notice::service_of(id));
     // `start` takes the state again.
     drop(state);
     if start() { return true; }
@@ -222,6 +227,7 @@ pub(super) fn publish_ready(key: u64) -> io::Result<()> {
     crate::net_state::TAPS.visit(crate::net_state::Visit::Admitted);
     OPENING.store(0, Release);
     clear_cause();
+    crate::service_notice::POPUP.ask(None);
     Ok(())
 }
 

@@ -113,6 +113,7 @@ impl Trial {
         cancel_and_is_busy();
         self.login.sign_out();
         self.turns.cancel();
+        crate::service_notice::clear(crate::menu_model::Service::OpenSmash);
         // Here first, and then at OpenSmash.
         let mut saved = self.saved.lock().unwrap();
         let erased = ending::sign_out(&mut saved, Path::new(STORE), self.turns.queue());
@@ -410,6 +411,7 @@ impl Trial {
             self.message = Some(if resuming { "Resuming sign-in" } else { LAN_MESSAGE });
             return;
         }
+        crate::service_notice::clear(crate::menu_model::Service::OpenSmash);
         // 24 state bytes and two independent port bytes.
         let mut random = [0u8; 24 + 2];
         if crate::entropy::fill(&mut random).is_err() {
@@ -568,6 +570,7 @@ fn run(
                 .unwrap()
                 .answered(Path::new(STORE), storage.generation, &result)?;
         }
+        if let Some(said) = official::said(&result) { crate::service_notice::set(crate::menu_model::Service::OpenSmash, said); }
         result
     };
     let resuming = storage.initial.is_some();
@@ -642,8 +645,9 @@ fn run(
         |step, q| exchange(step.name(), q),
         |_, _| Ok(()),
     );
-    // A new sign-in the service turned down (400 or 401) is not kept, here or at OpenSmash.
-    if !resuming && checked.as_ref().is_err_and(ending::service_said_no) {
+    // A new sign-in the service turned down (400 or 401) is not kept, here or at OpenSmash. One it
+    // has words for is: they may pass, and the player reads them.
+    if !resuming && crate::service_notice::get(crate::menu_model::Service::OpenSmash).is_empty() && checked.as_ref().is_err_and(ending::service_said_no) {
         // An erase that failed is finished by the store's next load.
         let _ = ending::turned_down(&mut storage.saved.lock().unwrap(), Path::new(STORE), storage.generation, &storage.ends);
     }

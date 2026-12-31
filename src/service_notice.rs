@@ -1,0 +1,126 @@
+//! A service's own words for why it does not let an account play online ("Your linked Discord
+//! account is too new to play online. ..."), shown whole: in the message box of Online Settings,
+//! and in a panel over the main menu when the player asked for Online and was turned away.
+//!
+//! The words come from outside and are treated so: bounded, plain printable ASCII only (the
+//! characters every font set of the game draws), on one line, never a format code, never logged
+//! (`Debug` gives the length) and never published to the Bridge. RAM only.
+use crate::{
+    menu_model::{message_lines, Service, MESSAGE_UNITS, STATUS_EM},
+    relay::quickplay::service::ServiceId,
+    signin_page::{width, wrap},
+};
+use std::sync::{atomic::{AtomicU32, AtomicU8, Ordering::{AcqRel, Acquire, Release}}, Mutex, PoisonError};
+
+/// The longest text kept whole. A longer one ends at a word, with "...".
+pub(crate) const LIMIT: usize = 300;
+const BYTES: usize = LIMIT + 3;
+/// The panel's lines at font 20 inside the row's text width, in hundredths of an em.
+pub(crate) const PANEL_EM: u32 = 3_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Notice { len: u16, text: [u8; BYTES] }
+
+impl Default for Notice { fn default() -> Self { Self::NONE } }
+
+impl std::fmt::Debug for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Notice({})", self.len) }
+}
+
+/// Every line of `text` fits both places it is shown in.
+fn fits(text: &str) -> bool {
+    [STATUS_EM, PANEL_EM].into_iter().all(|em| {
+        let mut out = [0; 2 * MESSAGE_UNITS];
+        let (wrapped, _) = wrap(text, em, &mut out);
+        message_lines(wrapped)[0].is_some() && wrapped.lines().all(|line| width(line.trim_end()) <= em)
+    })
+}
+
+impl Notice {
+    pub(crate) const NONE: Self = Self { len: 0, text: [0; BYTES] };
+
+    fn of(text: &str) -> Option<Self> {
+        if text.len() > BYTES || !fits(text) { return None; }
+        let mut notice = Self::NONE;
+        notice.text[..text.len()].copy_from_slice(text.as_bytes());
+        notice.len = text.len() as u16;
+        Some(notice)
+    }
+
+    /// SSC's own text for a class the service gave no usable words for.
+    pub(crate) fn own(text: &'static str) -> Self { let _ = text; Self::NONE }
+
+    /// A service's text. Any blank becomes one space, typographic quotes, dashes and dots their
+    /// plain forms; other signs and every control or format character go. None when nothing
+    /// readable is left, or when it has letters the font may not have: a text with holes in it
+    /// says something else than the service did.
+    pub(crate) fn outside(raw: &[u8]) -> Option<Self> {
+        let _ = (raw, Self::of);
+        None // 0.3.2: the service's words are dropped.
+    }
+
+    pub(crate) fn as_str(&self) -> &str { std::str::from_utf8(&self.text[..usize::from(self.len)]).unwrap_or("") }
+    pub(crate) fn is_empty(&self) -> bool { self.len == 0 }
+}
+
+// Written by plugin threads (the account helpers, the editor, the lobby lease); each lock is held
+// for one copy. The frame only tries it.
+static NOTICES: [Mutex<Notice>; 2] = [const { Mutex::new(Notice::NONE) }; 2];
+/// Counts the changes, for the page's own stamp.
+static STAMP: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn get(service: Service) -> Notice { *NOTICES[service as usize].lock().unwrap_or_else(PoisonError::into_inner) }
+
+/// What `service` said last. `NONE` takes it back.
+pub(crate) fn set(service: Service, notice: Notice) {
+    let mut held = NOTICES[service as usize].lock().unwrap_or_else(PoisonError::into_inner);
+    if *held != notice { *held = notice; STAMP.fetch_add(1, AcqRel); }
+}
+
+pub(crate) fn clear(service: Service) { set(service, Notice::NONE); }
+
+/// Frame hook: never waits. None when a plugin thread is writing it this instant.
+pub(crate) fn peek(service: Service) -> Option<Notice> { NOTICES[service as usize].try_lock().ok().map(|held| *held) }
+
+pub(crate) fn stamp() -> u32 { STAMP.load(Acquire) }
+
+/// Before the frame hook is installed: the locks' own first use.
+pub(crate) fn prepare() { for service in [Service::OpenSmash, Service::Pando] { let _ = get(service); } }
+
+/// The services that have words of their own.
+pub(crate) fn service_of(id: ServiceId) -> Option<Service> {
+    match id { ServiceId::OpenSmash => Some(Service::OpenSmash), ServiceId::Pando => Some(Service::Pando), _ => None }
+}
+
+/// The panel over the main menu: only for a player who asked for Online (a press of the tile, or
+/// a pick), never for the take-up at a start. Atomics only; hooks may call it.
+pub(crate) struct Popup { asked: AtomicU8, due: AtomicU8 }
+#[cfg(target_os = "switch")]
+pub(crate) static POPUP: Popup = Popup::new();
+
+impl Popup {
+    pub(crate) const fn new() -> Self { Self { asked: AtomicU8::new(0), due: AtomicU8::new(0) } }
+
+    fn code(service: Option<Service>) -> u8 { service.map_or(0, |service| service as u8 + 1) }
+
+    /// The player asked for `service`; None: nothing is asked any more (it opened).
+    pub(crate) fn ask(&self, service: Option<Service>) { self.asked.store(Self::code(service), Release); self.due.store(0, Release); }
+
+    /// The opening of `service` ended without it. `said`: the service gave its words for it.
+    pub(crate) fn ended(&self, service: Service, said: bool) {
+        let code = Self::code(Some(service));
+        if self.asked.compare_exchange(code, 0, AcqRel, Acquire).is_ok() && said && code == 0 { self.due.store(code, Release); }
+    }
+
+    /// The main menu is gone: a panel not shown yet is not shown later.
+    pub(crate) fn left_main(&self) { if self.due.load(Acquire) != 0 { self.due.store(0, Release); } }
+
+    /// The panel to show now, once.
+    pub(crate) fn take(&self) -> Option<Service> {
+        if self.due.load(Acquire) == 0 { return None; }
+        match self.due.swap(0, AcqRel) { 1 => Some(Service::OpenSmash), 2 => Some(Service::Pando), _ => None }
+    }
+}
+
+#[cfg(test)]
+mod tests;

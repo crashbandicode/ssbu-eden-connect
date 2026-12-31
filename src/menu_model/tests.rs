@@ -132,9 +132,44 @@ fn every_message_fits_its_box() {
         assert!(crate::dashboard_layout::message_layout(rows(page, &v).len(), n).is_some(), "{page:?}");
     }
     // A text the panes cannot hold is not drawn in part.
-    assert_eq!(message_lines("a\nb\nc\nd\ne\nf"), [None; crate::dashboard_layout::MESSAGE_LINES]);
+    assert_eq!(message_lines("a\nb\nc\nd\ne\nf\ng\nh\ni"), [None; crate::dashboard_layout::MESSAGE_LINES]);
     assert_eq!(message_lines(&"x".repeat(96)), [None; crate::dashboard_layout::MESSAGE_LINES]);
     assert_eq!(message_lines(""), [None; crate::dashboard_layout::MESSAGE_LINES]);
+}
+
+/// Pando's own words stand under the rows after a sign-in and after a refused visit, whole; the
+/// other messages keep their place, and so does each service's page.
+#[test]
+fn a_services_own_words_stand_in_the_message_box() {
+    use crate::{relay::quickplay::pando::text, service_notice::Notice};
+    let words = "Your linked Discord account is too new to play online. It needs to be at least 3 days old; try again later.";
+    let mut v = view();
+    v.service = Service::Pando;
+    v.signed_in = true;
+    assert_eq!(message(Page::Settings, None, &v), v.message, "nothing was said");
+    v.notice = Notice::outside(words.as_bytes()).unwrap();
+    for shown in ["", text::STATUS_SIGNED_IN, text::STATUS_THIS_BOOT, text::SIGN_IN_ENDED, text::NOT_ALLOWED] {
+        v.message = shown;
+        assert_eq!(message(Page::Settings, Some(Row::Account), &v), words, "{shown}");
+    }
+    for kept in [text::STATUS_STORAGE, text::UNREACHABLE, "Keyboard unavailable"] {
+        v.message = kept;
+        assert_eq!(message(Page::Settings, None, &v), kept);
+    }
+    // On the other pages only while the short text is up; what volunteering means stays.
+    v.message = text::NOT_ALLOWED;
+    for page in [Page::Main, Page::Ip] { assert_eq!(message(page, None, &v), words); }
+    assert_eq!(message(Page::Main, Some(Row::Volunteering), &v), crate::p2p::volunteer::SETTING_TEXT);
+    v.message = "";
+    assert_eq!(message(Page::Main, None, &v), "");
+    // The longest page has three lines: a text that does not fit there leaves the message.
+    v.service = Service::OpenSmash;
+    v.private = true;
+    v.message = "Sign-in ended";
+    assert_eq!(rows(Page::Settings, &v).len(), MAX_ROWS);
+    assert_eq!(message(Page::Settings, None, &v), words);
+    v.notice = Notice::outside("more words ".repeat(26).as_bytes()).unwrap();
+    assert_eq!(message(Page::Settings, None, &v), "Sign-in ended");
 }
 
 /// Finding C: B on the IP page (and on Online Settings) goes back to Main with the cursor on the

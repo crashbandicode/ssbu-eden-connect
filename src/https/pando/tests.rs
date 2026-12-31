@@ -566,25 +566,84 @@ fn a_proof_is_renewed_a_minute_early_never_sooner_than_30_s_or_after_it_expires(
     assert!(!snapshot.due(839) && snapshot.due(840));
 }
 
+/// What Pando answered on 2026-12-30.
+const TOO_NEW: &str = r#"{"allow":false,"reason":"discord_too_new","message":"Your linked Discord account is too new to play online. It needs to be at least 3 days old; try again later.","email_verified":true,"until":null}"#;
+
+fn refused(response: &io::Result<Response>) -> Box<Refusal> {
+    match online_status_answer(response) { Answer::Ok(Some(refusal)) => refusal, other => panic!("{other:?}") }
+}
+
 #[test]
-fn online_status_gives_a_class_never_the_services_text() {
+fn a_refusal_keeps_pandos_own_words_whole() {
+    let refusal = refused(&reply(200, TOO_NEW));
+    assert_eq!((refusal.class, refusal.passes), (Barred::DiscordNew, true));
+    assert_eq!(refusal.notice.as_str(), "Your linked Discord account is too new to play online. It needs to be at least 3 days old; try again later.");
+    // The 403 form, on any account request.
+    let answer = reply(403, r#"{"error":"account_disabled","message":"Your account is disabled."}"#);
+    for refusal in [refused(&answer), turned_away(&answer).unwrap()] {
+        assert_eq!((refusal.class, refusal.passes, refusal.notice.as_str()), (Barred::Disabled, false, "Your account is disabled."));
+    }
+    // Only Pando's own refusal: a page, another JSON or another status is none.
+    let mut page = reply(403, r#"{"error":"x"}"#).unwrap();
+    page.json_content = false;
+    for other in [Ok(page), reply(403, "{}"), reply(403, r#"{"error":{"a":1}}"#), reply(401, r#"{"error":"x"}"#), reply(500, r#"{"error":"x"}"#),
+                  Err(io::ErrorKind::TimedOut.into())] {
+        assert!(turned_away(&other).is_none());
+    }
+}
+
+#[test]
+fn a_refusal_without_usable_words_gets_ssc_s_own_for_its_class() {
+    let own = |reason: &str, message: &str| refused(&reply(200, &format!(r#"{{"allow":false,"reason":"{reason}","message":{message}}}"#))).notice;
+    for message in ["null", r#""""#, r#""\u0001""#, "7", r#""アカウント""#] {
+        assert_eq!(own("discord_too_new", message).as_str(), "Your Discord account is too new for Pando. Try again in a few days.", "{message}");
+    }
+    let mut texts = std::collections::BTreeSet::new();
+    for reason in ["account_disabled", "banned", "suspended", "email_unverified", "discord_too_new", "discord_required", "maintenance", "other"] {
+        let notice = own(reason, "null");
+        assert!(notice.as_str().starts_with("Pando ") || notice.as_str().contains("for Pando"), "{notice:?}");
+        assert!(texts.insert(notice.as_str().to_owned()), "one text per class");
+    }
+    // A 403 that is no JSON still names Pando's refusal.
+    assert_eq!(refused(&reply(403, "")).notice.as_str(), own("other", "null").as_str());
+}
+
+/// discord, email, maintenance and unknown reasons, and anything with an end, can pass: the
+/// sign-in is worth keeping. A ban, a disabled account and a suspension without an end are not.
+#[test]
+fn only_a_refusal_for_good_ends_a_new_sign_in() {
+    let refusal = |reason: &str, more: &str| refused(&reply(200, &format!(r#"{{"allow":false,"reason":"{reason}"{more}}}"#)));
+    for (reason, class, passes) in [
+        ("account_disabled", Barred::Disabled, false), ("disabled", Barred::Disabled, false),
+        ("account_banned", Barred::Banned, false), ("banned", Barred::Banned, false),
+        ("account_suspended", Barred::Suspended, false), ("suspended", Barred::Suspended, false),
+        ("email_unverified", Barred::EmailUnverified, true), ("discord_too_new", Barred::DiscordNew, true),
+        ("discord_required", Barred::Discord, true), ("discord", Barred::Discord, true),
+        ("maintenance", Barred::Maintenance, true), ("something_new", Barred::Other, true), ("", Barred::Other, true),
+    ] {
+        let found = refusal(reason, "");
+        assert_eq!((found.class, found.passes), (class, passes), "{reason}");
+        // An end: it passes. An empty one is none.
+        assert!(refusal(reason, r#","until":"2027-01-02T00:00:00Z""#).passes && refusal(reason, r#","suspended_until":1798700000"#).passes);
+        for none in ["null", r#""""#, "0", "false"] { assert_eq!(refusal(reason, &format!(r#","until":{none}"#)).passes, passes); }
+    }
+    assert_eq!(refused(&reply(200, r#"{"allow":false,"reason":null,"email_verified":false}"#)).class, Barred::EmailUnverified);
+}
+
+#[test]
+fn online_status_is_a_refusal_only_when_it_says_so_and_the_log_gets_the_class() {
     assert_eq!(online_status_answer(&reply(200, r#"{"allow":true,"reason":null,"message":null,"email_verified":true}"#)), Answer::Ok(None));
-    assert_eq!(online_status_answer(&reply(200, r#"{"allow":false,"reason":"email_unverified","message":"Verify your email","email_verified":false}"#)),
-               Answer::Ok(Some(Barred::EmailUnverified)));
-    assert_eq!(online_status_answer(&reply(200, r#"{"allow":false,"reason":"maintenance","message":"x","email_verified":true}"#)),
-               Answer::Ok(Some(Barred::Other)));
-    assert_eq!(online_status_answer(&reply(200, r#"{"allow":false,"reason":null,"message":"x","email_verified":false}"#)),
-               Answer::Ok(Some(Barred::EmailUnverified)));
-    assert_eq!(online_status_answer(&reply(403, r#"{"error":"account_disabled","message":"Your account is disabled"}"#)),
-               Answer::Ok(Some(Barred::Disabled)));
-    assert_eq!(online_status_answer(&reply(403, "")), Answer::Ok(Some(Barred::Other)));
     assert_eq!(online_status_answer(&reply(401, "{}")), Answer::SignedOut);
     for bad in [reply(200, r#"{"allow":"yes"}"#), reply(200, "{}"), reply(500, "{}"), Err(io::ErrorKind::TimedOut.into())] {
         assert_eq!(online_status_answer(&bad), Answer::Failed);
     }
-    for class in [Barred::Disabled, Barred::EmailUnverified, Barred::Other] {
-        assert!(!class.word().contains("refus") && class.word().len() < 12);
+    for class in [Barred::Disabled, Barred::Banned, Barred::Suspended, Barred::EmailUnverified, Barred::DiscordNew, Barred::Discord,
+                  Barred::Maintenance, Barred::Other] {
+        let line = class.line();
+        assert!(line.starts_with("pando account jobs barred=") && !line.contains("refus") && line.len() < 48, "{line}");
+        assert!(line.bytes().all(|b| b.is_ascii_lowercase() || b"_= ".contains(&b)), "{line}");
     }
+    assert!(!format!("{:?}", refused(&reply(200, TOO_NEW))).contains("too new"), "Debug has no service text");
 }
 
 #[test]

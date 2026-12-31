@@ -43,6 +43,12 @@ static PICK_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static PICK_SHOWN: AtomicBool = AtomicBool::new(false);
 const PICK_TILES: u8 = 1;
 const PICK_PANEL: u8 = 2;
+/// A service's own words in the picker's panes, over the main menu's tiles; A or B closes them.
+const PICK_NOTICE: u8 = 3;
+/// Whose words: a `menu_model::Service`.
+static NOTICE_OF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The row that closes them.
+const NOTICE_CLOSE: &str = "OK";
 
 /// The picker's cursor before a published view placed it (Ruling 1330 B: it waits a frame).
 const UNSET: u8 = u8::MAX;
@@ -349,7 +355,7 @@ unsafe fn paint_dot(pane:*mut Pane, status:Option<model::Status>, focused:bool) 
 /// The message box's panes: its backing, then its lines from the top, each a plain pane (the
 /// sign-in's status pane carries no message line: smoke boot aa5df7d lost every first line there).
 const MESSAGE_BG:&CStr=c"eden_msg_bg";
-const MESSAGE_PANES:[&CStr;crate::dashboard_layout::MESSAGE_LINES]=[c"eden_msg_0",c"eden_msg_1",c"eden_msg_2",c"eden_msg_3",c"eden_msg_4"];
+const MESSAGE_PANES:[&CStr;crate::dashboard_layout::MESSAGE_LINES]=[c"eden_msg_0",c"eden_msg_1",c"eden_msg_2",c"eden_msg_3",c"eden_msg_4",c"eden_msg_5",c"eden_msg_6",c"eden_msg_7"];
 
 /// Hides the message box: its backing and its lines.
 unsafe fn hide_message(root:*mut Pane) {
@@ -366,6 +372,17 @@ unsafe fn place(pane:*mut Pane, y:f32, h:f32, text:bool) {
         (*pane).flags |= 1 << 4;
         if text { (*pane.cast::<TextBox>()).bits |= 1 << TextBoxFlag::IsPTDirty as u8; }
     }
+}
+
+/// A text box's whole place, only when something of it changes.
+unsafe fn place_text(pane:*mut Pane, (x,y):(f32,f32), (w,h):(f32,f32), font:(f32,f32)) {
+    let tb = &mut *pane.cast::<TextBox>();
+    if (tb.pos_x, tb.size_x, tb.font_size_x, tb.font_size_y) != (x, w, font.0, font.1) {
+        tb.pos_x = x; tb.size_x = w; tb.font_size_x = font.0; tb.font_size_y = font.1;
+        tb.flags |= 1 << 4;
+        tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;
+    }
+    place(pane, y, h, true);
 }
 
 /// The message box under the rows (Ruling 1322): the room's line, else the page's message (on
@@ -519,6 +536,7 @@ unsafe fn draw_picker(root:*mut Pane) {
         }
         return;
     }
+    if PICK.load(Ordering::Acquire) == PICK_NOTICE { draw_notice(root); return; }
     let Some(labels) = editor::labels() else { return };
     let view = &labels.view;
     PICK_SHOWN.store(true, Ordering::Release);
@@ -540,8 +558,14 @@ unsafe fn draw_picker(root:*mut Pane) {
         let mut scratch = [0; 192];
         let line = match (i, row) { (0, _) => model::PICKER_TITLE, (_, Some(row)) => model::text(row, view, labels.glyphs, &mut scratch), _ => "" };
         let selected = i >= 1 && first + i - 1 == cursor;
-        if let Some(pane) = find(root, PICK_ROWS[i]) { row_color(pane, selected); show(pane, !line.is_empty()); }
-        if let Some(text) = find(root, PICK_TEXTS[i]) { show(text, !line.is_empty()); if !line.is_empty() { paint_text(text, line, selected); } }
+        // Each pane at the picker's own place: a notice may have moved it.
+        use crate::dashboard_layout::{pick_y, PICK_TEXT, ROW_FONT, ROW_HEIGHT, ROW_TEXT_WIDTH};
+        if let Some(pane) = find(root, PICK_ROWS[i]) { place(pane, pick_y(i), ROW_HEIGHT, false); row_color(pane, selected); show(pane, !line.is_empty()); }
+        if let Some(text) = find(root, PICK_TEXTS[i]) {
+            let (x, w) = if i == 0 { (0.0, ROW_TEXT_WIDTH) } else { PICK_TEXT };
+            place_text(text, (x, pick_y(i)), (w, ROW_HEIGHT - 2.0), ROW_FONT);
+            show(text, !line.is_empty()); if !line.is_empty() { paint_text(text, line, selected); }
+        }
         if i == 0 { continue; }
         if let Some(mark) = find(root, PICK_MARKS[i - 1]) {
             let marked = row.is_some_and(|row| model::marked(row, view));
@@ -551,6 +575,49 @@ unsafe fn draw_picker(root:*mut Pane) {
         if let Some(dot) = find(root, PICK_DOTS[i - 1]) { paint_dot(dot, row.and_then(|row| model::dot(row, view)), selected); }
     }
 }
+
+/// Why the service turned the player away, in its own words, in the picker's panes: the service's
+/// name, the lines, and the row that closes it.
+unsafe fn draw_notice(root:*mut Pane) {
+    use crate::dashboard_layout::{notice_layout, NOTICE_FONT, NOTICE_LINE, ROW_FONT, ROW_HEIGHT, ROW_TEXT_WIDTH};
+    use crate::relay::quickplay::service::ServiceId;
+    let (service, title) = if NOTICE_OF.load(Ordering::Relaxed) == model::Service::Pando as u8 { (model::Service::Pando, ServiceId::Pando.banner()) }
+        else { (model::Service::OpenSmash, ServiceId::OpenSmash.banner()) };
+    // A frame that finds a plugin thread writing it keeps its last picture.
+    let Some(notice) = crate::service_notice::peek(service) else { return };
+    PICK_SHOWN.store(true, Ordering::Release);
+    let mut wrapped = [0; 2 * model::MESSAGE_UNITS];
+    let (text, _) = crate::signin_page::wrap(notice.as_str(), crate::service_notice::PANEL_EM, &mut wrapped);
+    let lines = model::message_lines(text);
+    let at = notice_layout(lines.iter().take_while(|line| line.is_some()).count());
+    if let Some(bg) = find(root, c"ssc_pick_bg") {
+        (*(bg as *mut Picture)).vertex_colors = [[24,24,24,255];4];
+        place(bg, 0.0, at.height, false);
+        show(bg, true);
+    }
+    let last = PICK_ROWS.len() - 1;
+    for i in 0..=last {
+        // The words lie on the backing: only the title and the closing row have a row of their own.
+        let row = match i { 0 => Some(at.title), i if i == last => Some(at.close), _ => None };
+        if let Some(pane) = find(root, PICK_ROWS[i]) {
+            if let Some(y) = row { place(pane, y, ROW_HEIGHT, false); row_color(pane, i == last); }
+            show(pane, row.is_some());
+        }
+        let Some(pane) = find(root, PICK_TEXTS[i]) else { continue };
+        let line = match i { 0 => title, i if i == last => NOTICE_CLOSE, _ => lines.get(i - 1).copied().flatten().unwrap_or("") };
+        // The entries' panes start at their left edge: the closing word's box is as wide as the word.
+        let (y, size, font) = match i {
+            0 => (at.title, (ROW_TEXT_WIDTH, ROW_HEIGHT - 2.0), ROW_FONT),
+            i if i == last => (at.close, (42.0, ROW_HEIGHT - 2.0), ROW_FONT),
+            _ => (at.lines.get(i - 1).copied().unwrap_or(0.0), (ROW_TEXT_WIDTH, NOTICE_LINE), NOTICE_FONT),
+        };
+        place_text(pane, (0.0, y), size, font);
+        show(pane, !line.is_empty());
+        if !line.is_empty() { paint_text(pane, line, i == last); }
+    }
+    for &name in PICK_MARKS.iter().chain(PICK_DOTS.iter()) { if let Some(pane) = find(root, name) { show(pane, false); } }
+}
+
 // The selector job runs independently of the dashboard controller. It consumes
 // the input context and updates focus (+0x254) and decisions (+0x25c).
 #[skyline::hook(offset=0x376bce0)]
@@ -560,12 +627,18 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
         if main_owner::takeover(base) { SERVICE_BUTTON.consume(buttons()); }
         // Ruling 1319: the service picker L3 opened owns the main menu's input while it is
         // up. The tiles keep their focus and take no decision; pad state and atomics only.
-        if PICK.load(Ordering::Acquire) == PICK_TILES && main_owner::top_selector(base, selector) {
+        // A service's words over the tiles own it the same way until A or B.
+        let pick = PICK.load(Ordering::Acquire);
+        if matches!(pick, PICK_TILES | PICK_NOTICE) && main_owner::top_selector(base, selector) {
             let held = buttons();
             let edge = held & !PICK_HELD.swap(held, Ordering::Relaxed);
             SERVICE_BUTTON.consume(held);
-            let closed = picker_input(edge);
-            let focus = Some(PICK_CURSOR.load(Ordering::Relaxed)).filter(|c| !closed && *c != UNSET).map(Row::Entry);
+            let closed = if pick == PICK_NOTICE {
+                let close = edge & (A | B) != 0;
+                if close { PICK.store(0, Ordering::Release); }
+                close
+            } else { picker_input(edge) };
+            let focus = Some(PICK_CURSOR.load(Ordering::Relaxed)).filter(|c| !closed && pick == PICK_TILES && *c != UNSET).map(Row::Entry);
             crate::form_state::FORM.nav(if closed { Page::Native } else { Page::Picker }, focus, !closed);
             ((selector+0x280) as *mut u16).write(0);
             ((selector+0x25c) as *mut i32).write(-1);
@@ -629,8 +702,15 @@ unsafe fn main_service_button(lua: usize) {
         PICK_HELD.store(buttons(), Ordering::Relaxed);
         open_picker(PICK_TILES);
     } else if top_input().is_some_and(|top| top.accepts_switch(settled)) {
-        // A row passed through for want of a session moves on by itself after its notice.
-        super::quickplay::switch::auto_request();
+        if let Some(service) = crate::service_notice::POPUP.take() {
+            // The player asked for Online and the service said why not.
+            PICK_HELD.store(buttons(), Ordering::Relaxed);
+            NOTICE_OF.store(service as u8, Ordering::Relaxed);
+            PICK.store(PICK_NOTICE, Ordering::Release);
+        } else {
+            // A row passed through for want of a session moves on by itself after its notice.
+            super::quickplay::switch::auto_request();
+        }
     }
 }
 
@@ -659,7 +739,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         nav.visible=false;
         // Ruling 1322: the panel is no longer active, so a sign-in page open on it is gone.
         super::https_probe::MENU.gone();
-        if PICK.load(Ordering::Acquire) != PICK_TILES { crate::form_state::FORM.nav(Page::Native,None,false); }
+        if !matches!(PICK.load(Ordering::Acquire), PICK_TILES | PICK_NOTICE) { crate::form_state::FORM.nav(Page::Native,None,false); }
         if nav.controller==ctx {
             if let Some(p)=root(ctx,selector) {
                 hide_controls(p);
@@ -925,6 +1005,7 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
             return;
         }
     }
+    if !super::local_scene::main_menu() { crate::service_notice::POPUP.left_main(); }
     if !super::local_scene::main_menu() && super::local_scene::MODE.visit().is_none(){return;}
     // Same layout the stock pass loads from the holder before calculate.
     let layout=((ctx.registers[23].x() as usize+0x458) as *const *const Layout).read();
@@ -985,6 +1066,7 @@ pub(super) fn install() {
     // Complete initialization for every dashboard reader before publication.
     drop(NAV.lock().unwrap());
     editor::prepare_labels();
+    crate::service_notice::prepare();
     super::v3_lobby::prepare();
     super::room_status::prepare_line();
     let base=unsafe{getRegionAddress(Region::Text)} as usize;

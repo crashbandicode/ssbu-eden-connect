@@ -4,6 +4,7 @@
 //! Written from fact documents only (PROTOCOL.md, ENVELOPE-FACTS.md); no code, structure or
 //! comment of any GPL or AGPL Pando client is used.
 use super::{invalid, Scratch};
+use crate::service_notice::Notice;
 use std::io;
 
 /// Pando's production account origin.
@@ -332,45 +333,111 @@ pub(crate) fn online_status_request(session: &Session) -> io::Result<Scratch> {
     super::request_with_auth(host, "/api/online-status", None, Some((None, Some(session.bearer))), Some(USER_AGENT))
 }
 
-/// Why the service does not let the account online, as a class only. The service's own
-/// `message` text is never kept or logged; the row shows SSC's text for the class.
+/// Why the service does not let the account online, as a class: the only part that is logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Barred {
     Disabled,
+    Banned,
+    Suspended,
     EmailUnverified,
+    /// `discord_too_new`: the linked Discord account is not old enough yet.
+    DiscordNew,
+    /// Any other `discord...` reason: none linked, or its link is not enough.
+    Discord,
+    Maintenance,
     Other,
+}
+
+/// One refusal: its class, whether it can pass by itself or by what the player does (the sign-in
+/// is then worth keeping), and the text for the player: the service's own, or SSC's for the class.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub class: Barred,
+    pub passes: bool,
+    pub notice: Notice,
+}
+
+impl Refusal {
+    /// From an answer's JSON, with the class under `code`. A field that is missing or not what
+    /// it should be counts as absent.
+    fn of(body: &[u8], code: &str) -> Box<Self> {
+        let field = |key: &str| super::json::field(body, key).ok().flatten();
+        let class = Barred::of(field(code), field("email_verified"));
+        // A date (or any other value) says when it ends.
+        let ends = ["until", "suspended_until"].into_iter()
+            .any(|key| field(key).is_some_and(|value| !matches!(value, "null" | "false" | "0" | "\"\"")));
+        let said = field("message").and_then(|text| super::json::string(text.as_bytes()).ok())
+            .and_then(|text| Notice::outside(text.bytes()));
+        Box::new(Self {
+            class,
+            passes: ends && false, // 0.3.2: every new sign-in that is refused ends.
+            notice: said.unwrap_or_else(|| Notice::own(class.text())),
+        })
+    }
+}
+
+/// A 403 with an `error` code on any account request: the same refusal as `online-status` gives.
+pub(crate) fn turned_away(response: &io::Result<super::Response>) -> Option<Box<Refusal>> {
+    let r = response.as_ref().ok().filter(|r| r.status == 403 && r.json_content)?;
+    super::json::field(r.body.bytes(), "error").ok().flatten().filter(|code| code.starts_with('"'))?;
+    Some(Refusal::of(r.body.bytes(), "error"))
 }
 
 impl Barred {
     fn of(code: Option<&str>, email_verified: Option<&str>) -> Self {
         let code = code.and_then(|c| super::json::string(c.as_bytes()).ok());
         match code.as_ref().map(Scratch::bytes) {
-            Some(b"account_disabled" | b"account_banned" | b"account_suspended") => Self::Disabled,
-            Some(b"email_unverified" | b"email_not_verified") => Self::EmailUnverified,
+            Some(b"account_disabled" | b"disabled") => Self::Disabled,
+            Some(b"account_banned" | b"banned") => Self::Banned,
+            Some(b"account_suspended" | b"suspended") => Self::Suspended,
+            Some(b"discord_too_new") => Self::DiscordNew,
+            Some(code) if code.starts_with(b"discord") => Self::Discord,
+            Some(code) if code.starts_with(b"email") => Self::EmailUnverified,
+            Some(code) if code.starts_with(b"maintenance") => Self::Maintenance,
             _ if email_verified == Some("false") => Self::EmailUnverified,
             _ => Self::Other,
         }
     }
-    /// The class's log word (no service text).
+    /// The class's log line (no service text).
     // restriction: PANDO-ACCOUNT
-    pub(crate) fn word(self) -> &'static str {
-        match self { Self::Disabled => "disabled", Self::EmailUnverified => "email", Self::Other => "other" }
+    pub(crate) fn line(self) -> &'static str {
+        match self {
+            Self::Disabled => "pando account jobs barred=disabled",
+            Self::Banned => "pando account jobs barred=banned",
+            Self::Suspended => "pando account jobs barred=suspended",
+            Self::EmailUnverified => "pando account jobs barred=email",
+            Self::DiscordNew => "pando account jobs barred=discord_too_new",
+            Self::Discord => "pando account jobs barred=discord",
+            Self::Maintenance => "pando account jobs barred=maintenance",
+            Self::Other => "pando account jobs barred=other",
+        }
+    }
+    /// SSC's own text, when the service gave no usable one. Provisional (2026-12-30, the operator
+    /// approves the wording).
+    fn text(self) -> &'static str {
+        match self {
+            Self::Disabled => "Pando has disabled this account.",
+            Self::Banned => "Pando has banned this account from online play.",
+            Self::Suspended => "Pando has suspended this account.",
+            Self::EmailUnverified => "Pando needs you to confirm your email address. Do that on pandoproject.net, then try again.",
+            Self::DiscordNew => "Your Discord account is too new for Pando. Try again in a few days.",
+            Self::Discord => "Pando needs a linked Discord account. Check it on pandoproject.net, then try again.",
+            Self::Maintenance => "Pando is down for maintenance. Try again later.",
+            Self::Other => "Pando does not let this account play online right now. Try again later.",
+        }
     }
 }
 
-/// The answer to `/api/online-status`: `Ok(None)` = allowed, `Ok(Some(class))` = not allowed
-/// (`allow` false, or HTTP 403 with an `error` code).
-pub(crate) fn online_status_answer(response: &io::Result<super::Response>) -> Answer<Option<Barred>> {
-    if let Ok(r) = response {
-        if r.status == 403 {
-            let code = r.json_content.then(|| super::json::field(r.body.bytes(), "error").ok().flatten()).flatten();
-            return Answer::Ok(Some(Barred::of(code, None)));
-        }
+/// The answer to `/api/online-status`: `Ok(None)` = allowed, `Ok(Some(refusal))` = not allowed
+/// (`allow` false, or HTTP 403, with an `error` code when it is JSON).
+pub(crate) fn online_status_answer(response: &io::Result<super::Response>) -> Answer<Option<Box<Refusal>>> {
+    if let Some(r) = response.as_ref().ok().filter(|r| r.status == 403) {
+        return Answer::Ok(Some(Refusal::of(if r.json_content { r.body.bytes() } else { b"" }, "error")));
     }
     answer(response, |body| {
         match super::json::field(body, "allow")?.ok_or_else(invalid)? {
             "true" => Ok(None),
-            "false" => Ok(Some(Barred::of(super::json::field(body, "reason")?, super::json::field(body, "email_verified")?))),
+            "false" => Ok(Some(Refusal::of(body, "reason"))),
             _ => Err(invalid()),
         }
     })

@@ -45,6 +45,12 @@ fn keep_name(username: Option<&Scratch>) {
     if let Some(name) = name { *NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name); }
 }
 
+/// Pando's words for a refusal, or none: whatever the account jobs found last.
+fn hear(outcome: &pando::live::Outcome) {
+    let notice = match outcome { pando::live::Outcome::Barred(refusal) => refusal.notice, _ => Default::default() };
+    crate::service_notice::set(crate::menu_model::Service::Pando, notice);
+}
+
 /// The Pando account. Editor/worker threads only.
 pub(in crate::runtime) fn account() -> std::sync::MutexGuard<'static, PandoAccount> {
     ACCOUNT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -136,6 +142,7 @@ impl PandoAccount {
         *NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         trial::cancel_and_is_busy();
         self.turns.cancel();
+        crate::service_notice::clear(crate::menu_model::Service::Pando);
         // The seat's device id stays: only the session goes, here first and then at Pando.
         let erased = ending::sign_out(&mut self.saved.lock().unwrap(), Path::new(ROOT), self.turns.queue());
         let message = if erased.and(clear_files()).is_ok() { text::SIGNED_OUT } else { text::STATUS_STORAGE };
@@ -212,6 +219,7 @@ impl PandoAccount {
         let Some(visit) = visit else { return };
         if self.signing_in() { return; }
         let Some(visit) = self.turns.hold(visit) else { self.message = Some(trial::LAN_MESSAGE); return };
+        crate::service_notice::clear(crate::menu_model::Service::Pando);
         if BUSY.swap(true, Ordering::AcqRel) {
             self.message = Some("Applet already active");
             return;
@@ -316,6 +324,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
     let session = pando::Session::parse(value.bytes())?;
     let outcome = refresh(&session, visit, serial)?;
     use pando::live::Outcome;
+    hear(&outcome);
     let (line, result) = match outcome {
         Outcome::Fresh(fresh) => { keep_name(fresh.username.as_ref()); ("pando account jobs ok", Ok(())) }
         Outcome::SignedOut => {
@@ -324,15 +333,15 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], si
             ("pando account jobs signed_out", Err(io::ErrorKind::PermissionDenied.into()))
         }
         // restriction: PANDO-ACCOUNT
-        Outcome::Barred(class) => {
-            // A new sign-in that cannot play is not kept, here or at Pando. An erase that failed
+        // What passes keeps the sign-in, so that the player need not sign in again for it. It is
+        // this seat's one sign-in either way: `keep` ended the one before it.
+        Outcome::Barred(refusal) if refusal.passes => (refusal.class.line(), Ok(())),
+        // restriction: PANDO-ACCOUNT
+        Outcome::Barred(refusal) => {
+            // A new sign-in that can never play is not kept, here or at Pando. An erase that failed
             // is finished by the store's next load.
             let _ = ending::turned_down(&mut saved.lock().unwrap(), Path::new(ROOT), generation, &ends);
-            (match class.word() {
-                "disabled" => "pando account jobs barred=disabled",
-                "email" => "pando account jobs barred=email",
-                _ => "pando account jobs barred=other",
-            }, Err(io::ErrorKind::PermissionDenied.into()))
+            (refusal.class.line(), Err(io::ErrorKind::PermissionDenied.into()))
         }
         Outcome::Failed => ("pando account jobs failed", Err(io::ErrorKind::NotConnected.into())),
     };
@@ -353,7 +362,8 @@ fn refresh(session: &pando::Session<'_>, visit: https::Visit, serial: u64) -> io
 
 /// The account jobs for a Pando visit (`quickplay::pando_account_visit`) from the saved
 /// session. Plugin threads only. No saved session, or no clock or random source, is Failed:
-/// the session stays and nothing is published. SignedOut clears the session the jobs ran
+/// the session stays and nothing is published, as when Pando does not let the account play
+/// (`hear` keeps its words for the player). SignedOut clears the session the jobs ran
 /// with, as a sign-in's jobs do (a newer sign-in's session is kept).
 pub(in crate::runtime) fn visit_refresh(visit: https::Visit, serial: u64) -> pando::live::Outcome {
     let saved = account().saved.clone();
@@ -366,7 +376,9 @@ pub(in crate::runtime) fn visit_refresh(visit: https::Visit, serial: u64) -> pan
     };
     let Ok(session) = pando::Session::parse(value.bytes()) else { return pando::live::Outcome::Failed };
     let outcome = refresh(&session, visit, serial).unwrap_or(pando::live::Outcome::Failed);
+    hear(&outcome);
     if let pando::live::Outcome::Fresh(fresh) = &outcome { keep_name(fresh.username.as_ref()); }
+    if let pando::live::Outcome::Barred(refusal) = &outcome { crate::runtime::event(refusal.class.line()); }
     if matches!(outcome, pando::live::Outcome::SignedOut) {
         let _ = saved.lock().unwrap().refused(Path::new(ROOT), generation);
     }

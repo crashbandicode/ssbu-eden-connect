@@ -55,6 +55,21 @@ fn regional_installation_requires_a_live_grant_and_matching_ticket() {
 }
 
 #[test]
+fn only_words_meant_for_the_player_are_taken_from_the_accounts_server() {
+    let shown = |code: u16, body: &str| said(&reply(code, body, 64)).map(|notice| notice.as_str().to_owned());
+    assert_eq!(shown(400, r#"{"code":"P0001","message":"You are banned until Friday.","details":null,"hint":null}"#).as_deref(),
+               Some("You are banned until Friday."));
+    assert_eq!(shown(403, r#"{"code":403,"error_code":"user_banned","msg":"User is banned"}"#).as_deref(), Some("User is banned"));
+    for technical in [r#"{"code":"PGRST301","message":"JWT expired"}"#, r#"{"code":400,"error_code":"refresh_token_not_found","msg":"Invalid Refresh Token"}"#,
+                      r#"{"message":"x"}"#, "{}", "[]", r#"{"code":"P0001","message":7}"#] {
+        assert_eq!(shown(400, technical), None, "{technical}");
+    }
+    assert_eq!(shown(200, r#"{"code":"P0001","message":"x"}"#), None);
+    assert_eq!(shown(500, r#"{"code":"P0001","message":"x"}"#), None);
+    assert!(said(&Err(io::ErrorKind::TimedOut.into())).is_none());
+}
+
+#[test]
 fn account_exchange_whole_and_bytewise() {
     for step in [usize::MAX, 1] {
         let mut s = Session::from_refresh(br#"seed"\"#).unwrap();

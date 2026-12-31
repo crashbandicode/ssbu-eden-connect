@@ -6,7 +6,7 @@
 //! [`Published`], tied to the provider generation it was made for. A hook reads it with bounded
 //! atomic operations and no wait: a stale generation, an expired proof, a cleared cell or a
 //! publication racing the read all fail closed.
-use super::{envelope, game_token_answer, me_answer, me_username, online_status_answer, renew_after, Answer, Barred, Session};
+use super::{envelope, game_token_answer, me_answer, me_username, online_status_answer, renew_after, turned_away, Answer, Refusal, Session};
 use crate::https::{Response, Scratch};
 use std::{
     cell::UnsafeCell,
@@ -20,8 +20,8 @@ pub(crate) enum Outcome {
     Fresh(Fresh),
     /// 400/401 on any job: the saved session is cleared.
     SignedOut,
-    /// The service does not let the account online now (class only).
-    Barred(Barred),
+    /// The service does not let the account online now, and why. The session stays.
+    Barred(Box<Refusal>),
     /// Transport, server or malformed answer: the session stays, nothing is published.
     Failed,
 }
@@ -84,15 +84,18 @@ pub(crate) fn refresh(
     let mut run = || -> Result<Fresh, Outcome> {
         let request = |r: io::Result<Scratch>| r.map_err(|_| Outcome::Failed);
         let me = send(&request(super::me_request(session))?);
+        if let Some(refusal) = turned_away(&me) { return Err(Outcome::Barred(refusal)); }
         let (account, country) = step(me_answer(&me))?;
         let username = me_username(&me);
         // No country, no visit: a default would publish a region the account never had.
         let country = country.ok_or(Outcome::Failed)?;
-        if let Some(class) = step(online_status_answer(&send(&request(super::online_status_request(session))?)))? {
-            return Err(Outcome::Barred(class));
+        if let Some(refusal) = step(online_status_answer(&send(&request(super::online_status_request(session))?)))? {
+            return Err(Outcome::Barred(refusal));
         }
         let requested_at = proof_clock();
-        let proof = step(game_token_answer(&send(&request(super::game_token_request(session))?)))?;
+        let proof = send(&request(super::game_token_request(session))?);
+        if let Some(refusal) = turned_away(&proof) { return Err(Outcome::Barred(refusal)); }
+        let proof = step(game_token_answer(&proof))?;
         let envelope = envelope::build(proof.token.bytes(), now_unix, version, random).map_err(|_| Outcome::Failed)?;
         Ok(Fresh { account, country, envelope, requested_at, lifetime: proof.lifetime, username })
     };
@@ -291,6 +294,23 @@ mod tests {
         assert_eq!(format!("{fresh:?}"), "Fresh(3600 s)", "no envelope or account in Debug");
     }
 
+    /// Pando's refusal as a 403 on the account or the game proof is a refusal too, with its words,
+    /// and not "unreachable"; the session is not signed out by it.
+    #[test]
+    fn a_refusal_on_any_job_is_told_apart_from_a_failure() {
+        for index in 0..3 {
+            let mut answers = ok_answers();
+            answers[index] = reply(403, r#"{"error":"discord_too_new","message":"Too new, try again later."}"#);
+            match refresh(&session(), 1, None, &RANDOM, || 0, fixture(answers).0) {
+                Outcome::Barred(refusal) => assert!(refusal.passes && refusal.notice.as_str() == "Too new, try again later."),
+                other => panic!("{index}: {other:?}"),
+            }
+            let mut answers = ok_answers();
+            answers[index] = reply(503, r#"{"error":"x","message":"y"}"#);
+            assert_eq!(refresh(&session(), 1, None, &RANDOM, || 0, fixture(answers).0), Outcome::Failed);
+        }
+    }
+
     #[test]
     fn a_400_or_401_on_any_job_signs_out_and_a_bar_or_failure_publishes_nothing() {
         for (index, status) in [(0, 401), (1, 400), (2, 401)] {
@@ -301,7 +321,8 @@ mod tests {
         let mut answers = ok_answers();
         answers[1] = reply(200, r#"{"allow":false,"reason":"account_disabled"}"#);
         let (send, calls) = fixture(answers);
-        assert_eq!(refresh(&session(), 1, None, &RANDOM, || 0, send), Outcome::Barred(Barred::Disabled));
+        assert_eq!(refresh(&session(), 1, None, &RANDOM, || 0, send), Outcome::Barred(
+            super::super::turned_away(&reply(403, r#"{"error":"account_disabled"}"#)).unwrap()));
         assert_eq!(calls.get(), 2, "no game proof for a barred account");
         let mut answers = ok_answers();
         answers[2] = Err(io::ErrorKind::TimedOut.into());

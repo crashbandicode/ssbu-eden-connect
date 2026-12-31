@@ -189,6 +189,11 @@ impl Protocol for Worker {
         } else {
             if crate::relay::data_header(bytes) { taps.missed_frame(); }
             self.outer.receive_reporting(current, at, from, bytes, |reason| {
+                if self.scope.bound.service == super::ServiceId::OpenSmash {
+                    if let Some(said) = crate::relay::official::refusal_said(reason, bytes) {
+                        crate::service_notice::set(crate::menu_model::Service::OpenSmash, said);
+                    }
+                }
                 self.scope.refused.store(0x100 | u16::from(reason), Ordering::Release);
             }).map_err(|_| "Lease ended")?;
         }

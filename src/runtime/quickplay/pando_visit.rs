@@ -36,7 +36,11 @@ fn account_jobs() -> Option<impl FnOnce() -> Outcome + Send + 'static> {
 
 fn open_in_attempt(bound: BoundService, key: u64, routes: RouteSet) -> Result<Box<Prepared>, OpenFailure> {
     let jobs = account_jobs().ok_or(OpenFailure::Closed)?;
-    let Outcome::Fresh(fresh) = jobs() else { return Err(OpenFailure::Jobs) };
+    let fresh = match jobs() {
+        Outcome::Fresh(fresh) => fresh,
+        Outcome::Barred(_) => return Err(OpenFailure::Barred),
+        Outcome::SignedOut | Outcome::Failed => return Err(OpenFailure::Jobs),
+    };
     if super::preparing_service(key) != Some(bound) { return Err(OpenFailure::Closed); }
     let mut attempt = [0; 8];
     crate::entropy::fill(&mut attempt).map_err(|_| OpenFailure::Save)?;

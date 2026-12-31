@@ -164,6 +164,17 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
     if value.len() < N { output[..value.len()].copy_from_slice(value.as_bytes()); }
     output
 }
+/// The chosen service did not open, with this message: its own words, if it gave any for it, come
+/// up in the panel for a player who asked for it.
+fn turned_away(message: &str) {
+    use crate::{menu_model::Service, service_notice as notice};
+    let Some(service) = super::menu_view::selected().and_then(notice::service_of) else { return };
+    let said = match service {
+        Service::Pando => message == crate::relay::quickplay::pando::text::NOT_ALLOWED,
+        Service::OpenSmash => !notice::get(service).is_empty(),
+    };
+    notice::POPUP.ended(service, said);
+}
 impl Editor {
     pub(super) fn new() -> Self {
         Self {visit:0,submitted:false,hosting:false,menu_signin:None,private:false,code:None,official:None,profile:Profile::Eden,
@@ -207,6 +218,8 @@ impl Editor {
     fn set_labels(&mut self, message: &'static str) {
         use crate::menu_model::{Service, View};
         let pando = self.menu.service == Service::Pando;
+        // Pando's short text is Pando's wherever it stands; else the page's own service.
+        let speaks = if message == crate::relay::quickplay::pando::text::NOT_ALLOWED { Service::Pando } else { self.menu.service };
         // Ruling 1330 B: the sign-in state is service-select's status, not a store read.
         use crate::relay::quickplay::service::ServiceId;
         let (signed_in, account) = if pando {
@@ -222,7 +235,7 @@ impl Editor {
             region: self.region_value(),
             private: self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
             code_set: self.lobby_editor.as_ref().is_some_and(solo::Draft::has_code),
-            message, ..View::default()
+            message, notice: crate::service_notice::get(speaks), ..View::default()
         };
         let address = self.ip.map(|ip| ip.to_string()).unwrap_or_default();
         view.address = label(&address);
@@ -426,6 +439,7 @@ impl Editor {
                 self.trial.cancel_native_region(generation);
                 qp::rejected(generation);
                 let _ = self.open_failed(generation, true, cause, message);
+                turned_away(message);
                 super::socket_error_summary();
             }
         }
@@ -686,6 +700,7 @@ impl Editor {
                         crate::relay::official::refusal_message(reason, "OpenSmash Online closed")
                     } else { "OpenSmash Online closed" };
                     let cause = crate::relay::quickplay::service::switching::Cause::of(message);
+                    turned_away(message);
                     if self.switching.is_none() && !self.open_failed(key as u32, false, cause, message)
                         && super::quickplay::switch::banner().is_none() {
                         // A visit that ended after its admission keeps its route.
@@ -714,6 +729,7 @@ impl Editor {
                     if let Some(line) = change.park_timeout_line() { super::event(&line); }
                     self.unowned = change.stranded();
                     self.switching = None;
+                    crate::service_notice::POPUP.ask(None);
                     if current { super::quickplay::switch::note(reason); self.publish(reason); }
                 }
             }
@@ -766,7 +782,10 @@ impl Editor {
             match switch::Change::begin(generation, || self.trial.has_session(),
                 || super::https_probe::pando_account().has_session()) {
                 Ok(change) => self.switching = change,
-                Err(reason) => { if switch::reject(generation) { switch::note(reason); self.publish(reason); } }
+                Err(reason) => {
+                    crate::service_notice::POPUP.ask(None);
+                    if switch::reject(generation) { switch::note(reason); self.publish(reason); }
+                }
             }
             return;
         }

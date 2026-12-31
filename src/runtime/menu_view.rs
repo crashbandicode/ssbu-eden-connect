@@ -75,8 +75,9 @@ pub(super) fn choose(index: usize) -> bool {
 /// A pick that was not taken may be taken on a later frame (a switch or a teardown runs).
 pub(super) fn pick_waits() -> bool { super::quickplay::pick_waits() }
 
-/// A short stamp of what the picker shows, so the editor republishes when it changes.
+/// A short stamp of what the picker and the services' own words show, so the editor republishes when it changes.
 pub(super) fn stamp() -> u64 {
     let offered = selection::offered();
-    offered.as_slice().iter().fold(selection::selected().map_or(u64::MAX, |id| id as u64), |acc, id| acc.wrapping_mul(31).wrapping_add(((*id as u64) << 4) | status(*id) as u64))
+    let start = selection::selected().map_or(u64::MAX, |id| id as u64) ^ u64::from(crate::service_notice::stamp()) << 32;
+    offered.as_slice().iter().fold(start, |acc, id| acc.wrapping_mul(31).wrapping_add(((*id as u64) << 4) | status(*id) as u64))
 }

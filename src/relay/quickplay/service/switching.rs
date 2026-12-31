@@ -138,11 +138,11 @@ pub(crate) enum Cause {
     NoTicket, NotSetUp, SaveMissing, SaveInvalid, OpenFailed, SaveRestoring, EdenNso, Records,
     ServiceClosed, OnlineClosing, Unavailable, Ownership, Busy, LeftMain, StillOpen,
     TimedOut, ParkTimedOut, OpenTimedOut, Resume, ModsDiffer, PandoNotSetUp, Redirected,
-    PandoUnreachable, PandoOpenFailed, PandoNoAccount, UpdateNeeded,
+    PandoUnreachable, PandoOpenFailed, PandoNoAccount, UpdateNeeded, PandoNotAllowed,
 }
 
 impl Cause {
-    pub(crate) const ALL: [Cause; 32] = [
+    pub(crate) const ALL: [Cause; 33] = [
         Cause::NoAccount, Cause::LoginFailed, Cause::Unreachable, Cause::SignInBusy,
         Cause::AccountStorage, Cause::SignInUnavailable, Cause::NoTicket, Cause::NotSetUp,
         Cause::SaveMissing, Cause::SaveInvalid, Cause::OpenFailed, Cause::SaveRestoring,
@@ -150,7 +150,7 @@ impl Cause {
         Cause::Unavailable, Cause::Ownership, Cause::Busy, Cause::LeftMain, Cause::StillOpen,
         Cause::TimedOut, Cause::ParkTimedOut, Cause::OpenTimedOut, Cause::Resume,
         Cause::ModsDiffer, Cause::PandoNotSetUp, Cause::Redirected, Cause::PandoUnreachable,
-        Cause::PandoOpenFailed, Cause::PandoNoAccount, Cause::UpdateNeeded,
+        Cause::PandoOpenFailed, Cause::PandoNoAccount, Cause::UpdateNeeded, Cause::PandoNotAllowed,
     ];
     /// Longest banner text of a cause, in bytes.
     #[cfg(test)]
@@ -197,6 +197,8 @@ impl Cause {
             Cause::Redirected => crate::relay::quickplay::pando::text::REDIRECTED,
             // Pando visit: the routes were not found inside Pando, or its account jobs failed.
             Cause::PandoUnreachable => crate::relay::quickplay::pando::text::UNREACHABLE,
+            // Pando visit: Pando does not let the account play now.
+            Cause::PandoNotAllowed => crate::relay::quickplay::pando::text::NOT_ALLOWED, // restriction: PANDO-ACCOUNT
             // Pando visit: the private save or the visit's publication did not open.
             Cause::PandoOpenFailed => crate::relay::quickplay::pando::text::OPEN_FAILED,
             // The Pando row passed through: no saved (or this-boot) Pando session.
@@ -306,10 +308,11 @@ impl Cause {
 /// Status texts whose cause is known, with the cause the banner shows. A
 /// text that is a refusal under docs/RESTRICTIONS.md cites the same entry as
 /// the place that reports it.
-pub(crate) const STATUS: [(&str, Cause); 34] = [
+pub(crate) const STATUS: [(&str, Cause); 35] = [
     (crate::relay::quickplay::pando::text::NOT_ACTIVE, Cause::PandoNotSetUp),
     (crate::relay::quickplay::pando::text::SIGN_IN_FIRST, Cause::PandoNoAccount),
     (crate::relay::quickplay::pando::text::UNREACHABLE, Cause::PandoUnreachable),
+    (crate::relay::quickplay::pando::text::NOT_ALLOWED, Cause::PandoNotAllowed), // restriction: PANDO-ACCOUNT
     (crate::relay::quickplay::pando::text::OPEN_FAILED, Cause::PandoOpenFailed),
     ("Private save not set up for this service", Cause::NotSetUp),
     (crate::relay::quickplay::pando::text::OPENSMASH_SIGN_IN_FIRST, Cause::NoAccount),
@@ -985,13 +988,14 @@ mod tests {
     #[test]
     fn pando_causes_map_to_pando_texts() {
         use crate::relay::quickplay::pando::text;
-        for (cause, label) in [(Cause::PandoUnreachable, text::UNREACHABLE), (Cause::PandoOpenFailed, text::OPEN_FAILED)] {
+        for (cause, label) in [(Cause::PandoUnreachable, text::UNREACHABLE), (Cause::PandoOpenFailed, text::OPEN_FAILED),
+                               (Cause::PandoNotAllowed, text::NOT_ALLOWED)] {
             assert_eq!(cause.label(), label);
             assert_eq!(Cause::of(label), Some(cause));
             assert!(matches!(cause.banner(None), BannerMode::Cause(l) if l == label));
             // A built-in service keeps its fixed label, even on a file row.
             assert!(matches!(cause.banner(Some("Row")), BannerMode::Cause(l) if l == label));
-            assert!((cause as u8) < 32);
+            assert!((cause as u8) < ROW_STEP);
             assert_eq!(Cause::unpack(cause.pack(Some(2))), (Some(cause), Some(2)));
             assert!(!label.to_ascii_lowercase().contains("refus"));
         }

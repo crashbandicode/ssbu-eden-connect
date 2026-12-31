@@ -56,6 +56,16 @@ pub(crate) fn refusal_message(reason: u8, fallback: &'static str) -> &'static st
         _ => fallback,
     }
 }
+
+/// The lobby's own words in a refusal (64 bytes after the reason, NUL padded), for the reasons
+/// SSC has no text of its own for.
+#[cfg(any(target_os = "switch", test))]
+pub(crate) fn refusal_said(reason: u8, packet: &[u8]) -> Option<crate::service_notice::Notice> {
+    if !refusal_message(reason, "").is_empty() { return None; }
+    let words = packet.get(13..77)?;
+    let end = words.iter().position(|b| *b == 0).unwrap_or(words.len());
+    crate::service_notice::Notice::outside(&words[..end])
+}
 pub const JOIN_OVERHEAD: usize = 131;
 pub const MAX_TICKET: usize = 319; // released client ticket staging capacity, excluding NUL
 
@@ -831,6 +841,16 @@ mod directory_tests {
                     });
             }
         }
+    }
+    #[test]
+    fn the_lobbys_own_words_are_read_where_ssc_has_none() {
+        let mut packet = [0u8; 77];
+        packet[13..40].copy_from_slice(b"You are not allowed in here");
+        assert_eq!(super::refusal_said(4, &packet).unwrap().as_str(), "You are not allowed in here");
+        for own in [6, 8] { assert!(super::refusal_said(own, &packet).is_none(), "SSC's text says what to do"); }
+        assert!(super::refusal_said(4, &packet[..76]).is_none() && super::refusal_said(4, &[0; 77]).is_none());
+        packet[13..].fill(b'a');
+        assert!(super::refusal_said(4, &packet).is_none(), "no line holds it");
     }
     #[test]
     fn counts_only_follow_an_accepted_pong_of_an_exact_length() {

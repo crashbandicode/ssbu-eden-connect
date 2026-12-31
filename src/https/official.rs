@@ -82,6 +82,19 @@ fn escaped(out: &mut Scratch, s: &[u8]) {
     }
 }
 
+/// The words OpenSmash's accounts server has for the player: a message its own function raised
+/// (PostgREST passes that on under code P0001), or a banned account's. Every other answer is a
+/// technical one, and SSC's texts stay.
+#[cfg(any(target_os = "switch", test))]
+pub(crate) fn said(response: &io::Result<Response>) -> Option<crate::service_notice::Notice> {
+    let r = response.as_ref().ok().filter(|r| (400..500).contains(&r.status) && r.json_content)?;
+    let text = |key| json::field(r.body.bytes(), key).ok().flatten().and_then(|value| json::string(value.as_bytes()).ok());
+    let key = if text("code").is_some_and(|code| code.bytes() == b"P0001") { "message" }
+        else if text("error_code").is_some_and(|code| code.bytes() == b"user_banned") { "msg" }
+        else { return None };
+    crate::service_notice::Notice::outside(text(key)?.bytes())
+}
+
 impl Session {
     /// Seed only from an approved bootstrap. Exclusive access across a call
     /// serializes rotation and prevents overlapping replies from reinstalling old tokens.
