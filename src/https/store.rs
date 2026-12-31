@@ -703,6 +703,76 @@ mod tests {
         }
     }
 
+    /// A start that cannot open the record says "not signed in" and no more: the next start that
+    /// can open it finds the player signed in. The console's identity call can fail once, and a
+    /// card can spend a start in another console.
+    #[test]
+    fn one_start_without_the_right_key_does_not_sign_the_player_out() {
+        for (other, host) in [(None, Host::Emulator), (Some([6; 16]), Host::Console), (Some([6; 16]), Host::Emulator)] {
+            let (dir, root) = ssc("other-key");
+            set_host(host);
+            IDENTITY.with(|i| i.set(Some([5; 16])));
+            Store::default().rotated(&root, 0, b"synthetic-kept-secret").unwrap();
+            IDENTITY.with(|i| i.set(other));
+            let mut elsewhere = Store::default();
+            assert!(elsewhere.load(&root).unwrap().is_none(), "another key opens nothing");
+            assert!(elsewhere.load(&root).unwrap().is_none());
+            IDENTITY.with(|i| i.set(Some([5; 16])));
+            let next = Store::default().load(&root).unwrap();
+            assert_eq!(next.expect("signed out by one start").bytes(), b"synthetic-kept-secret");
+            // Sign Out still leaves nothing behind, whatever could be read.
+            IDENTITY.with(|i| i.set(other));
+            Store::default().clear(&root).unwrap();
+            assert!(!root.join("session.bin").exists());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A record of another build of SSC, or a damaged one, is not this build's to erase. A new
+    /// sign-in takes its place.
+    #[test]
+    fn a_record_this_build_does_not_know_waits_for_a_new_sign_in() {
+        let root = root("unknown");
+        let live = root.join("session.bin");
+        for bytes in [&b"SSC\x03a newer build's record, long enough to be one"[..], b"SSC\x02short", b""] {
+            fs::create_dir_all(&root).unwrap();
+            fs::write(&live, bytes).unwrap();
+            let mut s = Store::default();
+            assert!(s.load(&root).unwrap().is_none());
+            assert_eq!(fs::read(&live).unwrap(), bytes);
+            s.rotated(&root, s.generation(), b"synthetic-next").unwrap();
+            assert_eq!(Store::default().load(&root).unwrap().unwrap().bytes(), b"synthetic-next");
+            assert!(!root.join("session.prev").exists());
+        }
+        // The first builds wrote the credential in the clear: that one goes.
+        fs::write(&live, b"SSC1\0\x06legacy").unwrap();
+        assert!(Store::default().load(&root).unwrap().is_none() && !live.exists());
+        fs::remove_dir(root).unwrap();
+    }
+
+    /// Without a device key a sign-in is "for this boot", and the saved one is back at the next
+    /// start: neither the new sign-in nor its end at the service touches it. Sign Out does.
+    #[test]
+    fn a_sign_in_for_this_boot_leaves_the_saved_one() {
+        let root = root("this-boot");
+        let live = root.join("session.bin");
+        Store::default().rotated(&root, 0, b"synthetic-saved").unwrap();
+        let boot = || Store { binding: Binding::Unavailable, ..Store::default() };
+        let mut s = boot();
+        assert!(s.load(&root).unwrap().is_none());
+        s.rotated(&root, 0, b"synthetic-this-boot").unwrap();
+        assert_eq!(s.load(&root).unwrap().unwrap().bytes(), b"synthetic-this-boot");
+        assert_eq!(Store::default().load(&root).unwrap().expect("signed out").bytes(), b"synthetic-saved");
+        s.refused(&root, s.generation()).unwrap();
+        assert!(s.load(&root).unwrap().is_none(), "the refused one is gone");
+        assert_eq!(Store::default().load(&root).unwrap().expect("signed out").bytes(), b"synthetic-saved");
+        let mut s = boot();
+        s.rotated(&root, 0, b"synthetic-this-boot").unwrap();
+        s.clear(&root).unwrap();
+        assert!(s.load(&root).unwrap().is_none() && !live.exists());
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn unreadable_own_id_keeps_the_account_in_ram_once() {
         IDENTITY.with(|i| i.set(Some([0; 16])));

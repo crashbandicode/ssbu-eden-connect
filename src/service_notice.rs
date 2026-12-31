@@ -163,6 +163,22 @@ impl Popup {
         self.0.compare_exchange(state, 0, AcqRel, Acquire).ok()?;
         match state & !Self::DUE { 1 => Some(Service::OpenSmash), 2 => Some(Service::Pando), _ => None }
     }
+
+    /// Pando does not let the account play, found by any of its account jobs. `reason`: the
+    /// refusal's class. The first time it is known it comes up by itself.
+    pub(crate) fn refused(&self, _reason: u8) {}
+
+    /// That refusal is over: the account plays, or it was signed out or signs in again.
+    pub(crate) fn over(&self) {}
+
+    /// The player has the words before them under the rows of Online Settings.
+    pub(crate) fn read(&self, _service: Service) {}
+
+    /// The player chose another service: Pando's words do not follow them there.
+    pub(crate) fn put_off(&self) {}
+
+    /// The panel that comes up by itself, once a refusal. `words`: whether they can be read now.
+    pub(crate) fn take_new(&self, _words: impl FnOnce(Service) -> bool) -> Option<Service> { None }
 }
 
 #[cfg(test)]

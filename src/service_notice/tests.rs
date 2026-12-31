@@ -137,6 +137,120 @@ fn the_panel_opens_once_and_only_after_the_player_asked() {
     assert!(service_of(ServiceId::Nintendo).is_none() && service_of(ServiceId::Pando) == Some(Service::Pando));
 }
 
+/// Operator, 2026-12-30: the reason shows right away, not after a press of Online. Once for each
+/// refusal, whatever is tried again meanwhile.
+#[test]
+fn a_refusal_comes_up_by_itself_once() {
+    let popup = Popup::new();
+    assert!(popup.take_new(|_| true).is_none());
+    popup.refused(5);
+    assert!(popup.take().is_none(), "nobody pressed Online");
+    assert!(popup.take_new(|_| false).is_none(), "the words are being written: the next frame");
+    assert!(popup.take_new(|service| service == Service::Pando) == Some(Service::Pando));
+    for _ in 0..3 {
+        popup.refused(5);
+        assert!(popup.take_new(|_| true).is_none(), "a retry says nothing new");
+    }
+    // Another reason is news, and so is the same one after the account could play.
+    popup.refused(6);
+    assert!(popup.take_new(|_| true).is_some() && popup.take_new(|_| true).is_none());
+    popup.over();
+    popup.refused(6);
+    assert!(popup.take_new(|_| true).is_some());
+    // Over before the main menu was free: nothing to say.
+    popup.refused(5);
+    popup.over();
+    assert!(popup.take_new(|_| true).is_none());
+}
+
+/// Found in a match, in a room or while another dialog is up, it waits for the main menu.
+#[test]
+fn a_refusal_found_away_from_the_main_menu_waits_for_it() {
+    let popup = Popup::new();
+    popup.refused(5);
+    popup.left_main();
+    assert!(popup.take_new(|_| true) == Some(Service::Pando));
+}
+
+/// A press of Online shows it every time, and never a second panel for the same press.
+#[test]
+fn a_press_of_online_still_shows_it() {
+    let popup = Popup::new();
+    popup.ask(Some(Service::Pando));
+    popup.refused(5);
+    assert!(popup.take_new(|_| true).is_none(), "the press answers for it");
+    popup.ended(Service::Pando, true);
+    assert!(popup.take_new(|_| true).is_none());
+    assert!(popup.take() == Some(Service::Pando) && popup.take_new(|_| true).is_none());
+    for _ in 0..2 {
+        popup.ask(Some(Service::Pando));
+        popup.refused(5);
+        popup.ended(Service::Pando, true);
+        assert!(popup.take() == Some(Service::Pando) && popup.take_new(|_| true).is_none());
+    }
+    // The opening ended for another reason, or the player left: the refusal is still news.
+    popup.over();
+    popup.ask(Some(Service::Pando));
+    popup.refused(5);
+    popup.ended(Service::Pando, false);
+    assert!(popup.take_new(|_| true).is_some());
+}
+
+/// Read under the rows of Online Settings after a sign-in, it does not come up again; for a
+/// player who chose another service it does not come up at all.
+#[test]
+fn words_already_read_or_no_longer_wanted_stay_away() {
+    let popup = Popup::new();
+    popup.refused(5);
+    popup.read(Service::OpenSmash);
+    assert!(popup.take_new(|_| true).is_some(), "the other service's words");
+    popup.over();
+    popup.refused(5);
+    popup.read(Service::Pando);
+    popup.refused(5);
+    assert!(popup.take_new(|_| true).is_none());
+    popup.over();
+    popup.refused(5);
+    popup.put_off();
+    assert!(popup.take_new(|_| true).is_none());
+    popup.refused(5);
+    assert!(popup.take_new(|_| true).is_some(), "back on Pando");
+    // Reading nothing does not hide what comes.
+    popup.over();
+    popup.read(Service::Pando);
+    popup.put_off();
+    popup.refused(5);
+    assert!(popup.take_new(|_| true).is_some());
+}
+
+/// The runtime's side (Switch-only sources).
+#[test]
+fn the_runtime_says_what_it_knows_and_waits_for_a_free_main_menu() {
+    const ACCOUNT: &str = include_str!("../runtime/https_probe/pando_account.rs");
+    const PANEL: &str = include_str!("../runtime/dashboard.rs");
+    const SWITCH: &str = include_str!("../runtime/quickplay/switch.rs");
+    let body = |source: &'static str, from: &str, to: &str| {
+        let rest = &source[source.find(from).unwrap_or_else(|| panic!("{from}"))..];
+        &rest[..rest.find(to).unwrap()]
+    };
+    // Every account job is heard: the first of a sign-in and the ones with a saved sign-in. The
+    // words stand before the panel can want them.
+    let hear = body(ACCOUNT, "fn hear(", "\n}\n");
+    assert!(hear.find("service_notice::set(").unwrap() < hear.find("POPUP.refused(refusal.class as u8)").unwrap());
+    assert!(hear.contains("Outcome::Fresh(_) | Outcome::SignedOut => POPUP.over(),"), "a failure is no answer");
+    assert_eq!(ACCOUNT.matches("hear(&outcome);").count(), 2);
+    for start in ["fn sign_out(&mut self)", "fn start_in(&mut self"] { assert!(body(ACCOUNT, start, "\n    }\n").contains("POPUP.over();"), "{start}"); }
+    // Any tile of a settled main menu: no dialog, no popup, no picker, no other scene.
+    let main = body(PANEL, "unsafe fn main_service_button(", "\n}\n");
+    let free = main.find("top.settled_main(settled)) {\n        if let Some(service) = notice_due()").expect("free");
+    assert!(main.find("if !super::local_scene::main_menu() { return; }").unwrap() < free && main.find("PICK.load(Ordering::Acquire) != 0").unwrap() < free);
+    assert!(main[free..].contains("top.tile == ONLINE_TILE") && main[free..].contains("switch::auto_request()"), "a take-up is as before");
+    let due = body(PANEL, "fn notice_due()", "\n}\n");
+    assert!(due.contains("take_new(|service| peek(service).is_some_and(|notice| !notice.is_empty()))"));
+    assert!(body(PANEL, "unsafe fn paint_status(", "\n}\n").contains("POPUP.read(service);"));
+    assert!(body(SWITCH, "fn select(id: ServiceId)", "\n}\n").contains("POPUP.put_off();"));
+}
+
 /// The one test that uses the shared state (tests run at once).
 #[test]
 fn each_service_keeps_its_own_words_until_they_are_taken_back() {

@@ -535,6 +535,21 @@ fn account_answers_sign_out_only_on_400_or_401() {
     assert_eq!(game_token_answer(&reply(401, "{}")), Answer::SignedOut);
 }
 
+/// A 400 says that Pando did not like the request, for example a field of a presence report it
+/// no longer takes, and nothing about the sign-in. Only a 401 does.
+#[test]
+fn a_bad_request_does_not_sign_the_player_out() {
+    let bad = reply(400, r#"{"error":"invalid_request"}"#);
+    assert_eq!(me_answer(&bad), Answer::Failed);
+    assert_eq!(online_status_answer(&bad), Answer::Failed);
+    assert_eq!(game_token_answer(&bad), Answer::Failed);
+    assert_eq!(presence::answer(&bad), Answer::Failed);
+    for answer in [reply(401, "{}"), reply(401, "")] {
+        assert_eq!(me_answer(&answer), Answer::SignedOut);
+        assert_eq!(presence::answer(&answer), Answer::SignedOut);
+    }
+}
+
 #[test]
 fn me_answer_reads_country_uppercase() {
     assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":77,"country":"ca"}}"#)), Answer::Ok((77, Some(*b"CA"))));
