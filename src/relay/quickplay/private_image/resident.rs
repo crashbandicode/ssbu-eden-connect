@@ -285,6 +285,19 @@ impl<'a> Resident<'a> {
         Ok(())
     }
 
+    /// The title has its own two images back while the visit lives on: the service's image waits
+    /// here, with all that was changed in it, and can be lent again (`attach`). The same idle Main
+    /// frame and the same conditions as `restore`.
+    pub(crate) fn suspend(
+        &mut self,
+        _current: Option<Binding>,
+        _native_idle: bool,
+        _working: &mut [u8],
+        _staging: &mut [u8],
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
     /// On the file worker after exclusive callback ownership and the transport retire.
     pub(crate) fn retire(mut self, retired_transport: Binding) -> io::Result<()> {
         if !matches!(self.state, State::Prepared | State::Restored) {

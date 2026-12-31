@@ -147,6 +147,74 @@ fn offline_save_admission_does_not_lend_the_players_image() {
     resident.retire(b).unwrap();
 }
 
+/// Online, Back, offline, Online again, twice over: what is done offline is in the own save, what
+/// was won online stays in the service's, and neither ever holds the other's.
+#[test]
+fn back_from_online_returns_the_own_image_and_lends_the_services_again() {
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    f.put_seed(&image(11, 0));
+    let mut resident = f.prepare(&intent).unwrap();
+    let mut work = image(22, 0x300);
+    let mut stage = image(33, 0x300);
+    let (won, offline, common) = (143, 5000, 80);
+    for round in 1..=2u8 {
+        resident.attach(Some(b), true, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE]).unwrap();
+        assert_eq!((work[won], work[offline], work[common]), (if round == 1 { 11 } else { 101 }, 11, 11), "the service's own image");
+        assert!(work[..IMAGE_SIZE] == stage[..IMAGE_SIZE]);
+        // Won online; the title has it in memory and on its way to the service's file.
+        work[won] = 100 + round;
+        stage[won] = 100 + round;
+        resident.suspend(Some(b), true, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE]).unwrap();
+        let before = if round == 1 { (22, 33) } else { (201, 201) };
+        assert_eq!((work[offline], stage[offline]), before, "the own image");
+        assert_eq!((work[won], stage[won], work[common], stage[common]), (22, 33, 22, 33));
+        assert!(work[IMAGE_SIZE..].iter().chain(&stage[IMAGE_SIZE..]).all(|byte| matches!(byte, 22 | 33)), "the tails");
+        // Twice is refused and changes nothing.
+        assert!(resident.suspend(Some(b), true, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE]).is_err());
+        work[offline] = 200 + round;
+        stage[offline] = 200 + round;
+    }
+    assert_eq!((work[won], stage[won], work[offline], stage[offline]), (22, 33, 202, 202));
+    // The visit can end from here as before it was ever lent.
+    resident.retire(b).unwrap();
+    assert!(!intent.exists());
+}
+
+/// Not while the service's own write is out, not for another owner, not on a busy frame, and not
+/// over an image that is none: the title keeps what it has.
+#[test]
+fn the_own_image_waits_for_the_services_last_write() {
+    use super::super::visit::{NativeWrite, RESULT_OFFSET};
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    f.put_seed(&image(11, 0));
+    let mut resident = f.prepare(&intent).unwrap();
+    let mut work = image(22, 0x300);
+    let mut stage = image(33, 0x300);
+    assert!(resident.suspend(Some(b), true, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE]).is_err(), "not lent yet");
+    resident.attach(Some(b), true, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE]).unwrap();
+    for (current, idle) in [(None, true), (Some(Binding { attempt: [3; 8], ..b }), true), (Some(b), false)] {
+        assert!(resident.suspend(current, idle, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE]).is_err());
+        assert_eq!((work[80], stage[80]), (11, 11));
+    }
+    let (working, staging) = (work.as_ptr() as usize, stage.as_ptr() as usize);
+    let buffers = ImageBuffers::new(working, staging).unwrap();
+    let request = NativeWrite { buffer: staging + 80, offset: 80, size: 1, result: working + RESULT_OFFSET };
+    resident.writer(Some(b), buffers).unwrap().submit_write(buffers, request).unwrap();
+    let error = resident.suspend(Some(b), true, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE]).unwrap_err();
+    assert_eq!((error.kind(), work[80], stage[80]), (io::ErrorKind::WouldBlock, 11, 11));
+    let path = resident.writer(Some(b), buffers).unwrap().job_destination().to_owned();
+    resident.writer(Some(b), buffers).unwrap().write_dispatched(&path, request, &stage[..IMAGE_SIZE], || Some(b)).unwrap();
+    assert!(resident.writer(Some(b), buffers).unwrap().write_retired(working + RESULT_OFFSET, b, true, true));
+    resident.suspend(Some(b), true, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE]).unwrap();
+    assert_eq!((work[80], stage[80]), (22, 33));
+    // Nothing of the title's reaches the service's file meanwhile.
+    assert!(resident.writer(Some(b), buffers).is_err());
+}
+
 #[test]
 fn real_private_reservation_round_trips_two_distinct_native_images_and_preserves_tails() {
     let f = Fixture::new();

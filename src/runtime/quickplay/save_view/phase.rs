@@ -1,5 +1,5 @@
 use crate::relay::quickplay::service::switching::Deadline;
-use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire, Release}};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Release}};
 
 pub(super) const IDLE: u8 = 0;
 pub(super) const PREPARED: u8 = 1;
@@ -11,6 +11,47 @@ pub(super) const REFUSED: u8 = 6;
 // The first image of a key waits for a copy of the ordinary image, then for its commit.
 pub(super) const SEEDING: u8 = 7;
 pub(super) const SEED_TAKEN: u8 = 8;
+
+/// The visit entered Online and is back at Main, alive: the title has its own image, the service's
+/// waits to be lent again. Its ratings are still the ones lent.
+pub(super) const SUSPENDED: u8 = 9;
+/// That visit has ended: only the ratings are still to come back.
+pub(super) const RELEASING: u8 = 10;
+
+/// What `retired` makes of `phase`.
+pub(super) fn retired_in(phase: u8) -> Option<u8> {
+    match phase {
+        PREPARED | SEEDING | SEED_TAKEN | REFUSED => Some(RESTORED),
+        ATTACHED => Some(RETURNING),
+        _ => None,
+    }
+}
+
+/// What `phase` is once the title has its own image back at Main with the visit still native's.
+pub(super) fn given_back_in(_phase: u8) -> Option<u8> { None }
+
+/// Whether the visit that owns native has been in Online since it last entered, and the player is
+/// free at the top of Main again. Fed by hooks that are there anyway; atomics only.
+pub(super) struct CameBack { away: AtomicU64, back: AtomicU64, frames: AtomicU32 }
+
+impl CameBack {
+    /// Settled frames at the top after which an entry that never left it is over too.
+    pub(super) const SETTLED: u32 = 120;
+    pub(super) const fn new() -> Self { Self { away: AtomicU64::new(0), back: AtomicU64::new(0), frames: AtomicU32::new(0) } }
+    /// The visit enters Online now, or its image is lent for that.
+    pub(super) fn entered(&self) {
+        self.back.store(0, Release);
+        self.away.store(0, Release);
+        self.frames.store(0, Release);
+    }
+    /// `visit` is in Online, left Main, or its entry ended with an error.
+    pub(super) fn away(&self, visit: u64) { self.away.store(visit, Release); }
+    /// A frame of the top of Main: `free` when nothing is chosen, changing or over it.
+    pub(super) fn at_top(&self, _visit: u64, _free: bool) {}
+    /// The side panel is up at Main: that needs a free Main too.
+    pub(super) fn panel_up(&self, _visit: u64) {}
+    pub(super) fn is(&self, visit: u64) -> bool { visit != 0 && self.back.load(Acquire) == visit }
+}
 
 pub(super) fn reservation_ready(phase: u8) -> bool {
     matches!(phase, PREPARED | ATTACHED)
@@ -96,6 +137,97 @@ mod tests {
         press.cancel();
         assert!(!wants_attach(PREPARED, 7, press.owner()));
         assert_eq!(press.resume(Some(7), ATTACHED, 21), Some(false));
+    }
+
+    /// Back from Online the own image returns while the visit lives, and every end of the visit
+    /// goes through what is still lent.
+    #[test]
+    fn back_at_main_the_title_has_its_own_image_in_every_phase() {
+        assert_eq!((given_back_in(ATTACHED), given_back_in(RETURNING)), (Some(SUSPENDED), Some(RELEASING)));
+        for phase in [IDLE, PREPARED, RESTORED, UNCERTAIN, REFUSED, SEEDING, SEED_TAKEN, SUSPENDED, RELEASING] {
+            assert_eq!(given_back_in(phase), None);
+        }
+        for phase in [SUSPENDED, RELEASING] {
+            assert!(!owns_image_in(phase), "the title's writes are its own");
+        }
+        assert_eq!((retired_in(SUSPENDED), retired_in(ATTACHED), retired_in(PREPARED)), (Some(RELEASING), Some(RETURNING), Some(RESTORED)));
+        assert!([IDLE, RETURNING, RELEASING, RESTORED, UNCERTAIN].into_iter().all(|phase| retired_in(phase).is_none()));
+        // The service goes on, Online asks for the image again, and the old visit still holds an L3.
+        assert!(reservation_ready(SUSPENDED) && !reservation_ready(RELEASING));
+        assert!(wants_attach(SUSPENDED, 7, 7) && !wants_attach(SUSPENDED, 7, 0) && !wants_attach(RELEASING, 7, 7));
+        assert!(needs_frame_in(RELEASING) && returning_with_native(RELEASING, true) && !returning_with_native(SUSPENDED, true));
+        let press = Decision::new();
+        press.request(7, 10);
+        assert_eq!(press.resume(Some(7), SUSPENDED, 11), None, "held until it is lent");
+        assert_eq!(press.resume(Some(7), ATTACHED, 12), Some(true));
+    }
+
+    /// The entry itself, whose first frames are still at Main, is no return.
+    #[test]
+    fn only_a_visit_that_was_away_is_back() {
+        let visit = CameBack::new();
+        visit.entered();
+        for _ in 0..CameBack::SETTLED - 1 { visit.at_top(7, true); }
+        assert!(!visit.is(7), "the first frames of an entry");
+        visit.at_top(7, false);
+        for _ in 0..CameBack::SETTLED - 1 { visit.at_top(7, true); }
+        assert!(!visit.is(7), "counted without a break");
+        visit.panel_up(7);
+        assert!(!visit.is(7));
+        visit.at_top(7, true);
+        assert!(visit.is(7), "an entry that never left Main and ended without a word");
+        visit.entered();
+        visit.away(7);
+        visit.at_top(7, false);
+        assert!(!visit.is(7), "still changing");
+        visit.at_top(7, true);
+        assert!(visit.is(7) && !visit.is(8) && !visit.is(0));
+        visit.entered();
+        assert!(!visit.is(7));
+        visit.away(7);
+        visit.panel_up(8);
+        assert!(!visit.is(8), "another visit's absence");
+        visit.panel_up(7);
+        assert!(visit.is(7));
+    }
+
+    /// The runtime's side (Switch-only sources).
+    #[test]
+    fn no_offline_mode_starts_with_the_services_image() {
+        let part = |source: &'static str, from: &str, to: &str| {
+            let rest = &source[source.find(from).unwrap_or_else(|| panic!("{from}"))..];
+            &rest[..rest.find(to).unwrap_or(rest.len())]
+        };
+        const VIEW: &str = include_str!("../save_view.rs");
+        const ENTRY: &str = include_str!("../../quickplay.rs");
+        const PANEL: &str = include_str!("../../dashboard.rs");
+        const TEARDOWN: &str = include_str!("../teardown_native.rs");
+        let frame = part(VIEW, "pub(super) fn frame(", "\n}\n");
+        let back = frame.find("phase if own_save_due_in(phase) =>").expect("the return");
+        assert!(back < frame.find("RETURNING | RELEASING if super::NATIVE.load(Acquire) == 0").unwrap());
+        assert!(frame[back..].find(".suspend(").unwrap() < frame[back..].find("prefs.publish(view.ordinary_preferences);").unwrap());
+        // Lent again: the ratings are lent once a visit, and the return is forgotten.
+        assert!(frame.contains("if view.rating_visit == 0 {") && frame.contains("BACK.entered();"));
+        assert!(part(VIEW, "fn own_save_due_in(", "\n}\n").contains("DECISION.owner() == 0"));
+        assert!(part(VIEW, "pub(super) fn retired(", "\n}\n").contains("retired_in(PHASE.load(Acquire))"));
+        // The transport of a visit back at Main goes on; Online itself still needs the image.
+        let scope = part(ENTRY, "fn service_scope()", "\n}\n");
+        assert!(scope.contains("&& visit_permits(key)"));
+        assert!(part(ENTRY, "fn visit_permits(", "\n}\n").contains("save_view::suspended"));
+        let take = part(ENTRY, "pub(super) fn take_native_for(", "\n}\n");
+        assert!(take.contains("if !storage_permits(key) {") && take.contains("save_view::entered();"));
+        // Every way out of Main: another tile, and the side panel.
+        let input = part(PANEL, "unsafe fn eden_connect_selector_input(", "\n}\n");
+        assert!(input.contains("decision >= 0 && super::quickplay::save_view::owns_image() && main_owner::top_selector(base, selector)"));
+        let panel = part(PANEL, "unsafe fn eden_connect_dashboard_frame(", "\n}\n");
+        assert!(panel.find("if super::quickplay::save_view::holds_main() { return; }").unwrap() < panel.find("original!()").unwrap());
+        assert!(part(PANEL, "unsafe fn main_service_button(", "\n}\n").contains("save_view::at_top(|| top_input()"));
+        // Seen away: the Online byte, the scene, and the title's own error.
+        assert!(part(TEARDOWN, "unsafe fn ssc_set_sequence_online(", "\n}\n").matches("save_view::away(owner)").count() == 2);
+        assert!(part(TEARDOWN, "pub(super) fn show_entry_error(", "\n}\n").contains("save_view::away(u64::from(key));"));
+        assert!(part(ENTRY, "pub(super) fn main_transition(", "\n}\n").contains("if owner != 0 { save_view::away(owner); }"));
+        // A save that cannot come back says so and keeps offline play closed.
+        assert!(part(ENTRY, "fn banner_mode()", "\n}\n").contains("if save_view::stuck() { return BannerMode::RecoveryClosed; }"));
     }
 
     #[test]
