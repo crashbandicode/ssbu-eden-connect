@@ -86,7 +86,7 @@ pub(super) fn stock_login(result: u32) {
 
 /// The editor pass of an account with a sign-in (OpenSmash, Pando). Plugin threads only.
 pub(in crate::runtime) fn account_pass(id: ServiceId, running: bool, has_session: impl FnOnce() -> bool) {
-    SELECTION.account_pass(id, running, has_session);
+    let _ = SELECTION.account_pass(id, running, has_session);
 }
 
 /// After a sign-out on the account page. Plugin threads only.
