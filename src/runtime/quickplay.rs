@@ -300,19 +300,42 @@ fn online_decision(owns_input: bool) -> bool {
 }
 pub(super) fn take_native_for(profile: NativeProfile) -> bool {
     let key = profile.decision_key(NATIVE.load(Ordering::Acquire), editor::form_generation());
+    if key == 0 || SELECTED.load(Ordering::Acquire) != key || !local_scene::main_menu()
+        || READY.load(Ordering::Acquire) != key { return false; }
+    if !storage_permits(key) {
+        if profile == NativeProfile::OpenSmash && NATIVE.load(Ordering::Acquire) == 0 {
+            if let Some(bound) = preparing_service(key) { save_view::request_entry(bound); }
+        }
+        return false;
+    }
     // `take_native` refuses a first entry during a retirement and re-admits only this visit.
-    key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()
-        && READY.load(Ordering::Acquire) == key && storage_permits(key)
-        && park::take_native(key)
+    park::take_native(key)
+}
+
+pub(super) fn resume_online_decision(owns_input: bool) -> bool {
+    if save_view::returning() { return false; }
+    let key = SELECTED.load(Ordering::Acquire);
+    let live = preparing_service(key).filter(|bound| owns_input && READY.load(Ordering::Acquire) == key
+        && selection::selected() == Some(bound.service));
+    match save_view::resume_entry(live) {
+        None => false,
+        Some(true) if online_decision(true) => true,
+        // Nothing entered. Retire a swap that raced a takeover before returning control to stock.
+        Some(_) => {
+            if save_view::owns_image() && key != 0 { revoke(); }
+            false
+        }
+    }
 }
 
 pub(super) fn native_ready() -> bool { native_ready_for(NativeProfile::OpenSmash) }
 pub(super) fn native_ready_for(profile: NativeProfile) -> bool {
     let key = profile.decision_key(NATIVE.load(Ordering::Acquire), editor::form_generation());
-    key != 0 && READY.load(Ordering::Acquire) == key && SELECTED.load(Ordering::Acquire) == key && storage_permits(key)
+    key != 0 && READY.load(Ordering::Acquire) == key && SELECTED.load(Ordering::Acquire) == key && worker_permitted(key)
 }
 
 pub(super) fn main_transition(sequence: u32) {
+    save_view::cancel_entry();
     // The native transaction owns its old route across scene notifications.
     let owner = NATIVE.load(Ordering::Acquire);
     if TEARDOWN.draining() || teardown::back_owner().map(u64::from) == Some(owner) || teardown_native::owns_secure_session(owner) { return; }
@@ -422,7 +445,7 @@ pub(super) fn regional_game_visit(generation: u32) -> Option<crate::https::Visit
 }
 
 /// Who holds native Online and the title's save, for the menu's requests (Ruling 1330 A). The
-/// save view of a service that is only admitted at Main is attached too: that alone is no visit.
+/// reservation of a service that is only admitted at Main is not a native visit.
 /// Editor only; atomics and one try_lock.
 pub(super) fn hold() -> crate::form_input::Hold {
     crate::form_input::Hold::of(crate::form_input::Facts {
@@ -474,14 +497,23 @@ pub(super) fn pick_waits() -> bool {
 fn storage_permits(key: u64) -> bool {
     match NativeProfile::from_key(key) {
         Some(NativeProfile::OpenSmash) => preparing_service(key)
-            .is_some_and(|bound| save_view::attached(bound).unwrap_or(false)),
+            .is_some_and(save_view::attached),
         Some(NativeProfile::Arena) => !save_view::busy(),
         None => false,
     }
 }
 
+// An SSC transport may run with a reserved file. Native title callbacks still require
+// storage_permits and NATIVE; PREPARED never lends a save, ratings or preferences.
+fn worker_permitted(key: u64) -> bool {
+    if NativeProfile::from_key(key) == Some(NativeProfile::OpenSmash) && NATIVE.load(Ordering::Acquire) == 0 {
+        return preparing_service(key).is_some_and(|bound| save_view::prepared(bound).unwrap_or(false));
+    }
+    storage_permits(key)
+}
+
 fn mode(key: u64) -> OnlineMode {
-    if !storage_permits(key) { return OnlineMode::Closed; }
+    if !worker_permitted(key) { return OnlineMode::Closed; }
     preparation_mode(key)
 }
 
@@ -500,7 +532,7 @@ enum Provider<P> {
     Relay(P),
     Companion(Option<Box<(crate::relay::quickplay::eden_nso::Admitted,
                           crate::relay::quickplay::eden_nso::seat::Seat)>>),
-    /// A Pando visit: its routes and fresh envelope, published once the private image attaches.
+    /// A Pando visit: its routes and fresh envelope, published once the private image is ready.
     Pando(crate::relay::quickplay::pando::visit::Stage<Box<pando_visit::Prepared>>),
 }
 
@@ -573,7 +605,7 @@ impl<P: EntryProvider> Entry<P> {
         }
         let start = Instant::now();
         let transport = if P::PROFILE == NativeProfile::OpenSmash {
-            // The gameplay relay opens only after the native frame publishes the complete store view.
+            // Reserve the service file before the relay opens. The title still owns its save.
             let binding = relay.image_binding(bound, preparation_mode(key))?;
             save_view::open(key, binding)?;
             None
@@ -620,7 +652,7 @@ impl<P: EntryProvider> Entry<P> {
             Provider::Relay(relay) => relay,
             Provider::Companion(pending) => {
                 if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
-                if pending.is_some() && save_view::attached(bound)? {
+                if save_view::prepared(bound)? && pending.is_some() {
                     let (routes, seat) = *pending.take().unwrap();
                     routes.publish_fixture_seat(seat)?;
                     if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
@@ -635,8 +667,7 @@ impl<P: EntryProvider> Entry<P> {
             if preparing_service(key) != Some(bound) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            if !save_view::attached(bound)? { return Ok(None); }
-            // The view is published only after its stores and writer belong to this visit.
+            if !save_view::prepared(bound)? { return Ok(None); }
             self.start = Instant::now();
             let socket = Arc::new(BoundUdp::bind_private(0, bound)?);
             let lease = relay.start_lease(key, self.start, Arc::clone(&socket))?;

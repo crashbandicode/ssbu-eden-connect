@@ -2,7 +2,7 @@
 //! The runtime keeps the statics; nothing here touches the network, a file or a hook.
 //!
 //! Order at entry: the routes the selection verified, then the account jobs inside the Pando
-//! account visit, then the private image, then (once the image attaches) the routes and the
+//! account visit, then the private image, then (once the file is ready) the routes and the
 //! envelope are published together. Order at retirement: the attempt ends first, so no account
 //! job of this visit can start again, then the visit is withdrawn.
 use super::{text, RouteSet};

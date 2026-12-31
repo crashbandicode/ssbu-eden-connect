@@ -8,7 +8,7 @@ use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}, presen
 use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage, STREAM_NOTES}, RouteSet, StationClass};
 use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
 
-/// What the open verified, kept until the private image attaches.
+/// What the open verified, kept until the private file is ready.
 pub(in crate::runtime) struct Prepared {
     fresh: Fresh,
     routes: RouteSet,
@@ -50,18 +50,18 @@ fn open_in_attempt(bound: BoundService, key: u64, routes: RouteSet) -> Result<Bo
     Ok(Box::new(Prepared { fresh, routes }))
 }
 
-/// The entry's Pando arm. Once the private image attaches: the routes and the envelope,
+/// The entry's Pando arm. Once the private file is ready: the routes and the envelope,
 /// published once. A failure has already unwound what was published, and closes the visit;
 /// nothing retries it.
 #[inline(never)]
 pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepared>>) -> io::Result<Option<ServiceId>> {
     if super::preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+    if !super::save_view::prepared(bound)? { return Ok(None); }
     if stage.is_published() {
         renew(bound, key);
         return Ok(None);
     }
     if !stage.pending() { return Err(io::ErrorKind::NotConnected.into()); }
-    if !super::save_view::attached(bound)? { return Ok(None); }
     let prepared = stage.take().ok_or(io::ErrorKind::NotConnected)?;
     let (renew_at, expires_at) = super::account::publish_pando_visit(bound, &prepared.fresh, prepared.routes)?;
     // From here a failure leaves the visit published; the entry's retirement withdraws it.
