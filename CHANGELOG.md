@@ -10,6 +10,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - Smash no longer crashes when you leave Local Wireless with an SSC room open. This only happened where ozone loads the plugins, for example in Jadyx; Skyline was not affected.
 - If a sign-in page cannot open because there is no network, SSC says **No network. Turn off Airplane or Offline mode.** instead of **Pando sign-in ended**.
 - If Pando does not let your account play online, SSC shows Pando's own message with the reason. It comes up by itself on the main menu; you do not have to press **Online** first.
+- Known problem: if you enter **Online**, go back and then change a setting in **Online Settings**, the Online tile can stay on **Parking and switching...**. Open the service list with **L3** and choose your service again.
 
 ## v0.3.2
 

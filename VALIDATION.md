@@ -6,17 +6,14 @@
 
 | Check with this file | Result |
 | --- | --- |
-| On a Nintendo Switch: start, create, join and leave a room by code | Not run yet. <!-- OPEN: Switch run of the final file --> |
+| On a Nintendo Switch: start, create, join and leave a room by code | Passed. Smash started twice and stayed signed in to OpenSmash, Pando and Nintendo. The Switch created a room that Eden joined, joined a room of Eden, left Local Wireless with a room open and made a second one. No crash report. No match was played. |
 | In Eden with ozone: make a room by code, leave Local Wireless, make a second room | Passed. Six rooms by code in one start, each left with the room open; a second player joined the first one. No crash, and Smash ran on for 75 seconds after the last. v0.3.2 crashed there. ozone 1.1.3; no match was played. |
 | In Eden: a sign-in page without a network | Passed. With Eden's Airplane Mode on, Pando and OpenSmash both show **No network. Turn off Airplane or Offline mode.** With it off, both show the sign-in page. No sign-in was completed in this run. |
-| Pando's message for an account it does not let play online | Not run yet. <!-- OPEN: Pando's reason seen in the game, or remove this row and its changelog line --> |
-
-The runs below are from December 30, 2026, with test build `111f3f28` in Eden on a PC. The sign-in code has not changed after it except for the two new messages. <!-- OPEN: check this sentence against the final tip -->
-
-| Row | Result |
-| --- | --- |
-| Pando: sign in, restart Smash, sign out | Passed. The sign-in was on Pando's own list, was still there after the restart, and was gone after **Sign Out**. All other sign-ins of the account stayed. |
-| OpenSmash: sign in, restart Smash, sign out | Still signed in after the restart. <!-- OPEN: OpenSmash Sign Out, end=confirmed --> |
+| In Eden: Pando's message for an account it does not let play online | Passed. The whole message showed at once after the sign-in, and by itself on the main menu after a restart. **A** and **B** close it. |
+| In Eden: stay signed in | Passed for OpenSmash after a normal restart and after Eden was closed by force, and for Pando after one restart. |
+| In Eden: **Sign Out** | Passed. One press for each service, OpenSmash while it was connected at the main menu; both services confirmed the end of the sign-in. |
+| In Eden: rooms while OpenSmash is connected | Passed. Browse Rooms, a room by code and a room by IP address opened; the five save records checked were the player's own. |
+| In Eden and on the Switch: **Online**, back, then a change in **Online Settings** | **Known problem.** The change is saved, but the Online tile stays on **Parking and switching...**. On the Switch, choosing the service again with **L3** brought it back. |
 
 Matches were not played again for this version; the networking core is the same as in 0.3.2.
 
