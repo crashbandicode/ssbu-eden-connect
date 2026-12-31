@@ -1,4 +1,4 @@
-use crate::relay::quickplay::service::switching::Deadline;
+use crate::relay::quickplay::service::{switching::Deadline, BoundService};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Release}};
 
 pub(super) const IDLE: u8 = 0;
@@ -112,8 +112,10 @@ pub(super) fn owns_image_in(phase: u8) -> bool {
 }
 
 /// The visit can outlive the Online menu. Back clears the game's activity byte first.
-pub(super) fn private_online_menu_in(phase: u8, owner: u64, native: u64, active: bool) -> bool {
-    phase == ATTACHED && owner != 0 && owner == native && active
+pub(super) fn private_online_menu_in(phase: u8, owner: u64, native: u64, visit: Option<BoundService>, active: bool) -> bool {
+    // The image names a service and generation. Native holds only that generation.
+    phase == ATTACHED && active && visit.is_some_and(|bound|
+        owner == bound.key() && native == u64::from(bound.generation.get()))
 }
 
 pub(super) fn needs_frame_in(phase: u8) -> bool {
@@ -234,19 +236,23 @@ mod tests {
 
     #[test]
     fn online_menu_ends_before_the_visit_and_the_loan_do() {
-        use crate::relay::quickplay::service::{BoundService, ServiceId};
+        use crate::relay::quickplay::service::ServiceId;
         for service in [ServiceId::Internal, ServiceId::OpenSmash, ServiceId::Pando] {
             let visit = BoundService { service, generation: std::num::NonZeroU32::new(7).unwrap() };
             let owner = visit.key();
             let native = u64::from(visit.generation.get());
-            assert!(private_online_menu_in(ATTACHED, owner, native, true), "{service:?}");
-            assert!(!private_online_menu_in(ATTACHED, owner, native, false));
+            let online = |phase, owner, native, active| private_online_menu_in(phase, owner, native, Some(visit), active);
+            assert!(online(ATTACHED, owner, native, true), "{service:?}");
+            assert!(!online(ATTACHED, owner, native, false));
+            assert!(!private_online_menu_in(ATTACHED, owner, native, None, true));
+            let other = BoundService { service: ServiceId::File1, ..visit };
+            assert!(!online(ATTACHED, other.key(), native, true));
             assert!(owns_image_in(ATTACHED), "Back has not restored the save yet");
             for (owner, native) in [(0, 0), (owner, 0), (owner, 8)] {
-                assert!(!private_online_menu_in(ATTACHED, owner, native, true));
+                assert!(!online(ATTACHED, owner, native, true));
             }
             for phase in [IDLE, PREPARED, SUSPENDED, RETURNING, RELEASING, UNCERTAIN] {
-                assert!(!private_online_menu_in(phase, owner, native, true));
+                assert!(!online(phase, owner, native, true));
             }
         }
     }
