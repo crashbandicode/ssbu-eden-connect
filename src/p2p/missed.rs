@@ -3,7 +3,7 @@
 //! reads their kind, in and out. Room worker only. A line holds a reason and a time: no
 //! address, code, id or name. Refusals the host answers have their own lines already
 //! (`p2p room full`, `room join declined`, `room connection turned`).
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// A joiner searches directly, then through members, then through a volunteer, for about 45 s
 /// in all. Only after that has the host missed it.
@@ -62,10 +62,16 @@ pub(crate) struct Missed {
     seen: [Option<Seen>; PLACES],
     seated: Option<u64>,
     door: Door,
+    broadcast: Option<Ipv4Addr>,
 }
 
 impl Missed {
-    pub(crate) const fn new() -> Self { Self { seen: [None; PLACES], seated: None, door: Door::Open } }
+    pub(crate) const fn new() -> Self { Self { seen: [None; PLACES], seated: None, door: Door::Open, broadcast: None } }
+
+    /// Same directed broadcast as the host's `LanConfig`, including subnets smaller than /24.
+    pub(crate) fn lan(&mut self, own: Ipv4Addr, mask: Ipv4Addr) {
+        self.broadcast = Some(Ipv4Addr::from(u32::from(own) | !u32::from(mask)));
+    }
 
     pub(crate) fn door(&mut self, door: Door) { self.door = door; }
 
@@ -84,10 +90,11 @@ impl Missed {
     /// The host's search wrote `datagram`.
     pub(crate) fn sent(&mut self, to: SocketAddrV4, datagram: &[u8], now: u64) {
         let Some(kind) = kind(datagram) else { return };
+        // A Ready to the whole own network looks for nobody in particular.
+        if kind == READY && (to.ip().is_broadcast() || self.broadcast == Some(*to.ip())) { return; }
         let seen = self.find(to);
         match (kind, seen) {
-            // A Ready to the whole own network looks for nobody in particular.
-            (READY, None) if to.ip().octets()[3] != 255 => self.add(Seen { peer: to, since: now, last: Last::Probed }),
+            (READY, None) => self.add(Seen { peer: to, since: now, last: Last::Probed }),
             (CHALLENGE | HOST_SHARE, Some(seen)) if seen.last != Last::Settled => seen.last = Last::Answered,
             // It proved the code: it has a seat, or `p2p room full` has its line.
             (HOST_CONFIRM, Some(seen)) => seen.last = Last::Settled,
@@ -142,7 +149,6 @@ impl Missed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     fn frame(kind: u8) -> [u8; 8] { [b'E', b'D', b'P', b'3', 6, kind, 0, 0] }
     fn peer(host: u8) -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, host), 52_363) }
@@ -189,7 +195,7 @@ mod tests {
 
     #[test]
     fn a_joiner_that_was_found_and_never_heard_gets_one_line_and_its_old_record_no_other() {
-        let mut missed = Missed::new();
+        let mut missed = on_lan(Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(255, 255, 255, 0));
         missed.sent(peer(1), &frame(READY), 1_000);
         // The search on the own network is no joiner.
         missed.sent(SocketAddrV4::new(Ipv4Addr::BROADCAST, 52_363), &frame(READY), 1_000);
@@ -203,7 +209,9 @@ mod tests {
 
     fn on_lan(own: Ipv4Addr, mask: Ipv4Addr) -> Missed {
         assert!(eden_mainline_adapter::secure::LanConfig::new(own, mask).is_some());
-        Missed::new()
+        let mut missed = Missed::new();
+        missed.lan(own, mask);
+        missed
     }
 
     #[test]

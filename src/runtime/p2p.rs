@@ -1166,13 +1166,15 @@ impl Drop for Attempt {
 }
 
 /// The LAN the room socket may broadcast on.
-fn lan_of(socket: &BoundUdp) -> (Option<LanConfig>, Option<Ipv4Addr>) {
+fn lan_of(socket: &BoundUdp, host: bool) -> (Option<LanConfig>, Option<Ipv4Addr>) {
     let on: i32 = 1;
     let broadcast = unsafe {
         libc::setsockopt(socket.0, libc::SOL_SOCKET, libc::SO_BROADCAST, (&on as *const i32).cast(), size_of::<i32>() as _)
     } == 0;
     let Some(config) = ip_config().filter(|_| broadcast) else { return (None, None) };
-    (LanConfig::new(config[0], config[1]), crate::p2p::lan_online::watched(config))
+    let lan = LanConfig::new(config[0], config[1]);
+    if host && lan.is_some() { missed(|missed| missed.lan(config[0], config[1])); }
+    (lan, crate::p2p::lan_online::watched(config))
 }
 
 /// The counts as the tail of a log line.
@@ -1200,7 +1202,7 @@ impl Attempt {
             Ok(socket) => (socket, "lan"),
             Err(_) => (BoundUdp::bind_socket(0).map_err(|_| fail(End::Socket))?, "os"),
         };
-        let (lan, watch) = lan_of(&socket);
+        let (lan, watch) = lan_of(&socket, host);
         // For this console's draws only: see `entropy::bound`.
         crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
         Ok(Box::new(Self {
@@ -1224,7 +1226,7 @@ impl Attempt {
         let Taking { successor, proof, member, manifest, chair } = *taking;
         let now = now_ms();
         if !normal_io() || !local_scene::MODE.permits(Some(visit)) { return Err("visit"); }
-        let (lan, _) = lan_of(&socket);
+        let (lan, _) = lan_of(&socket, true);
         let mut utc = Utc::default();
         // Without the wall clock the room's code is not carried over; the room is.
         let utc_ms = utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));

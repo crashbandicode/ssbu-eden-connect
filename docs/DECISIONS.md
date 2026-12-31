@@ -497,5 +497,5 @@ A player's `events.log` held the last 105 seconds of a match and not the failed 
 
 - A full file becomes `events.previous.log`, never more than two files. The card's rename does not replace a file, so the older one is removed first; without power in between, the full file is there under one of its names.
 - The counters are cumulative. They come once a minute, at once when a count of trouble rises, and at the end of the link or room. While trouble lasts, the wait doubles from 5 s to 60 s, so a bad connection cannot fill the log either.
-- A host names the players it missed, by reason only (`p2p joiner missed`). It reads the kind of the join frames on its own socket; the core is unchanged.
+- A host names the players it missed, by reason only (`p2p joiner missed`). It reads the kind of the join frames on its own socket; the core is unchanged. Its own LAN search is no joiner: ignore the limited and subnet broadcasts, not every address ending in 255.
 - Not changed: the Quickplay lines (`net …`), which have their own pace.
