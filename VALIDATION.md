@@ -7,8 +7,8 @@
 | Check with this file | Result |
 | --- | --- |
 | On a Nintendo Switch: start, create, join and leave a room by code | Not run yet. <!-- OPEN: Switch run of the final file --> |
-| In Eden with ozone: make a room by code, leave Local Wireless, make a second room | Not run yet. <!-- OPEN: ozone run of the final file; 0.3.2 crashes there --> |
-| In Eden: a sign-in page without a network | Not run yet. <!-- OPEN: the no-network message seen in the game --> |
+| In Eden with ozone: make a room by code, leave Local Wireless, make a second room | Passed. Six rooms by code in one start, each left with the room open; a second player joined the first one. No crash, and Smash ran on for 75 seconds after the last. v0.3.2 crashed there. ozone 1.1.3; no match was played. |
+| In Eden: a sign-in page without a network | Passed. With Eden's Airplane Mode on, Pando and OpenSmash both show **No network. Turn off Airplane or Offline mode.** With it off, both show the sign-in page. No sign-in was completed in this run. |
 | Pando's message for an account it does not let play online | Not run yet. <!-- OPEN: Pando's reason seen in the game, or remove this row and its changelog line --> |
 
 The runs below are from December 30, 2026, with test build `111f3f28` in Eden on a PC. The sign-in code has not changed after it except for the two new messages. <!-- OPEN: check this sentence against the final tip -->
