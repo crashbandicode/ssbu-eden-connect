@@ -1,5 +1,41 @@
 use super::*;
 
+#[test]
+fn review_notice_late_reply_does_not_follow_the_player_out_of_main() {
+    for service in [Service::Pando, Service::OpenSmash] {
+        let popup = Popup::new();
+        popup.ask(Some(service));
+        popup.left_main();
+        popup.ended(service, true);
+        assert!(popup.take().is_none(), "previous scene supplied a new panel");
+        popup.ask(Some(service));
+        popup.ended(service, true);
+        assert!(popup.take() == Some(service));
+    }
+}
+
+#[test]
+fn review_notice_native_dialog_owns_its_own_dismissal() {
+    for button in [1, 2] {
+        let last = AtomicU64::new(0);
+        assert!(!Popup::close_pressed(&last, Some(button), true), "native confirmation also closed SSC");
+        assert!(!Popup::close_pressed(&last, Some(button), false));
+        assert!(!Popup::close_pressed(&last, Some(0), false));
+        assert!(Popup::close_pressed(&last, Some(button), false));
+    }
+}
+
+#[test]
+fn review_notice_reconnecting_a_held_pad_is_not_a_new_press() {
+    for button in [1, 2] {
+        let last = AtomicU64::new(button);
+        assert!(!Popup::close_pressed(&last, None, false));
+        assert!(!Popup::close_pressed(&last, Some(button), false), "a missing sample counted as release");
+        assert!(!Popup::close_pressed(&last, Some(0), false));
+        assert!(Popup::close_pressed(&last, Some(button), false));
+    }
+}
+
 /// Read from Pando on 2026-12-30.
 const TOO_NEW: &str = "Your linked Discord account is too new to play online. It needs to be at least 3 days old; try again later.";
 

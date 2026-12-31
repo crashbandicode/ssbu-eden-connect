@@ -172,6 +172,7 @@ pub(in crate::runtime) fn select(id: ServiceId) -> bool {
     // for every service: otherwise its text stays on the tile and Online stays closed (boot
     // ssc032-int-sf1, finding A).
     if !super::selection::needs_take_up() {
+        crate::service_notice::POPUP.ask(None);
         if state.settle(&CLOCK) { clear_cause(); }
         return true;
     }

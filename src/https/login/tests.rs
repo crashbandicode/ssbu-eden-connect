@@ -519,6 +519,21 @@ mod renewal {
     }
 
     #[test]
+    fn review_notice_an_account_restriction_does_not_erase_a_saved_session() {
+        let (mut store, root) = seeded("account-restriction");
+        for status in [403, 400, 401] {
+            let (error, sent) = renew(&mut store, &root, false, false, |_| {
+                reply(status, r#"{"error_code":"user_banned","msg":"Account suspended."}"#)
+            });
+            assert!(sent && error.is_some(), "the refusal still prevents admission");
+            assert!(record(&mut store, &root).as_deref() == Some(b"synthetic-old"), "lost the saved session on {status}");
+        }
+        let (_, sent) = renew(&mut store, &root, false, false, |_| reply(400, r#"{"error_code":"refresh_token_not_found"}"#));
+        assert!(sent && record(&mut store, &root).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn cancel_after_send_with_a_401_answer_clears_the_record() {
         let (mut store, root) = seeded("unauthorized");
         let (error, sent) = renew(&mut store, &root, false, true, |_| reply(401, "{}"));

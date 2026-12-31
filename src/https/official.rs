@@ -82,17 +82,25 @@ fn escaped(out: &mut Scratch, s: &[u8]) {
     }
 }
 
-/// The words OpenSmash's accounts server has for the player: a message its own function raised
-/// (PostgREST passes that on under code P0001), or a banned account's. Every other answer is a
-/// technical one, and SSC's texts stay.
+/// OpenSmash account policy is not a rejected credential, even without a drawable message.
+fn policy_field(r: &Response) -> Option<&'static str> {
+    if !(400..500).contains(&r.status) || !r.json_content { return None; }
+    let text = |key| json::field(r.body.bytes(), key).ok().flatten().and_then(|value| json::string(value.as_bytes()).ok());
+    if text("code").is_some_and(|code| code.bytes() == b"P0001") { Some("message") }
+    else if text("error_code").is_some_and(|code| code.bytes() == b"user_banned") { Some("msg") }
+    else { None }
+}
+
+pub(super) fn rejected_credential(r: &Response) -> bool {
+    matches!(r.status, 400 | 401) && policy_field(r).is_none()
+}
+
+/// Only words meant for the player, not technical answers.
 #[cfg(any(target_os = "switch", test))]
 pub(crate) fn said(response: &io::Result<Response>) -> Option<crate::service_notice::Notice> {
-    let r = response.as_ref().ok().filter(|r| (400..500).contains(&r.status) && r.json_content)?;
-    let text = |key| json::field(r.body.bytes(), key).ok().flatten().and_then(|value| json::string(value.as_bytes()).ok());
-    let key = if text("code").is_some_and(|code| code.bytes() == b"P0001") { "message" }
-        else if text("error_code").is_some_and(|code| code.bytes() == b"user_banned") { "msg" }
-        else { return None };
-    crate::service_notice::Notice::outside(text(key)?.bytes())
+    let r = response.as_ref().ok()?;
+    let value = json::field(r.body.bytes(), policy_field(r)?).ok()??;
+    crate::service_notice::Notice::outside(json::string(value.as_bytes()).ok()?.bytes())
 }
 
 impl Session {
@@ -135,6 +143,7 @@ impl Session {
             200..=299 => Ok(response),
             400 | 401 => {
                 *self = Self::default();
+                if !rejected_credential(&response) { return Err(invalid()); }
                 Err(io::ErrorKind::PermissionDenied.into())
             }
             _ => Err(io::ErrorKind::InvalidData.into()),
@@ -152,7 +161,7 @@ impl Session {
         let request = request_with_auth(ORIGIN, REFRESH, Some(body.bytes()), Some((Some(key), None)), None)?;
         drop(body);
         // A transport error does not tell us whether the issuer rotated the
-        // token. Keep it for an explicit retry; a parsed 400/401 signs out.
+        // token. Keep it for an explicit retry; a rejected credential signs out.
         let response = exchange(&request);
         drop(request);
         let response = self.checked(response?)?;

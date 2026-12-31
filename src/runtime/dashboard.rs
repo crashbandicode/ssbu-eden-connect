@@ -109,7 +109,11 @@ static CAPTURED_SELECTOR:AtomicUsize=AtomicUsize::new(0);
 static MAIN_ROW:AtomicBool=AtomicBool::new(false);
 static SERVICE_BUTTON: ServiceButton = ServiceButton::new();
 
-pub(super) fn retire_service_button() { SERVICE_BUTTON.retire(); }
+pub(super) fn retire_service_button() {
+    SERVICE_BUTTON.retire();
+    crate::service_notice::POPUP.left_main();
+    let _ = PICK.compare_exchange(PICK_NOTICE, 0, Ordering::AcqRel, Ordering::Acquire);
+}
 
 pub(super) fn clear_main_row() { MAIN_ROW.store(false,Ordering::Release); CAPTURED_SELECTOR.store(0,Ordering::Release); }
 pub(super) fn main_entry_selected() -> bool {
@@ -120,11 +124,14 @@ pub(super) fn main_entry_selected() -> bool {
 pub(super) fn b_down()->bool { (unsafe { buttons() }) & B != 0 }
 
 pub(super) unsafe fn buttons()->u64 {
+    connected_buttons().unwrap_or(0)
+}
+unsafe fn connected_buttons() -> Option<u64> {
     for id in [0u32,0x20] {
         let style=hid::GetNpadStyleSet(&id).flags;
         if style==0 {continue;}
         if style & 32 != 0 {
-            let mut s=hid::NpadGcState::default();hid::GetNpadGcState(&mut s,&id);return s.Buttons;
+            let mut s=hid::NpadGcState::default();hid::GetNpadGcState(&mut s,&id);return Some(s.Buttons);
         }
         let mut s=hid::NpadHandheldState::default();
         if style&2!=0 {hid::GetNpadHandheldState(&mut s,&id);}
@@ -132,9 +139,9 @@ pub(super) unsafe fn buttons()->u64 {
         else if style&8!=0 {hid::GetNpadJoyLeftState(&mut s,&id);}
         else if style&16!=0 {hid::GetNpadJoyRightState(&mut s,&id);}
         else {hid::GetNpadFullKeyState(&mut s,&id);}
-        return s.Buttons;
+        return Some(s.Buttons);
     }
-    0
+    None
 }
 unsafe fn ptr(owner:usize,offset:usize)->Option<usize> {
     if owner<0x10000 || !owner.is_multiple_of(8) {return None;}
@@ -624,20 +631,21 @@ unsafe fn draw_notice(root:*mut Pane) {
 unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
     if super::local_scene::main_menu() {
         let base = getRegionAddress(Region::Text) as usize;
-        if main_owner::takeover(base) { SERVICE_BUTTON.consume(buttons()); }
+        let takeover = main_owner::takeover(base);
+        if takeover { SERVICE_BUTTON.consume(buttons()); }
         // Ruling 1319: the service picker L3 opened owns the main menu's input while it is
         // up. The tiles keep their focus and take no decision; pad state and atomics only.
         // A service's words over the tiles own it the same way until A or B.
         let pick = PICK.load(Ordering::Acquire);
         if matches!(pick, PICK_TILES | PICK_NOTICE) && main_owner::top_selector(base, selector) {
-            let held = buttons();
-            let edge = held & !PICK_HELD.swap(held, Ordering::Relaxed);
+            let pad = connected_buttons();
+            let held = pad.unwrap_or(0);
             SERVICE_BUTTON.consume(held);
             let closed = if pick == PICK_NOTICE {
-                let close = edge & (A | B) != 0;
+                let close = crate::service_notice::Popup::close_pressed(&PICK_HELD, pad, takeover);
                 if close { PICK.store(0, Ordering::Release); }
                 close
-            } else { picker_input(edge) };
+            } else { picker_input(held & !PICK_HELD.swap(held, Ordering::Relaxed)) };
             let focus = Some(PICK_CURSOR.load(Ordering::Relaxed)).filter(|c| !closed && pick == PICK_TILES && *c != UNSET).map(Row::Entry);
             crate::form_state::FORM.nav(if closed { Page::Native } else { Page::Picker }, focus, !closed);
             ((selector+0x280) as *mut u16).write(0);
@@ -703,8 +711,10 @@ unsafe fn main_service_button(lua: usize) {
         open_picker(PICK_TILES);
     } else if top_input().is_some_and(|top| top.accepts_switch(settled)) {
         if let Some(service) = crate::service_notice::POPUP.take() {
+            if super::menu_view::selected().and_then(crate::service_notice::service_of) != Some(service)
+                || crate::service_notice::peek(service).is_some_and(|notice| notice.is_empty()) { return; }
             // The player asked for Online and the service said why not.
-            PICK_HELD.store(buttons(), Ordering::Relaxed);
+            PICK_HELD.store(connected_buttons().unwrap_or(A | B), Ordering::Relaxed);
             NOTICE_OF.store(service as u8, Ordering::Relaxed);
             PICK.store(PICK_NOTICE, Ordering::Release);
         } else {
@@ -1005,7 +1015,6 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
             return;
         }
     }
-    if !super::local_scene::main_menu() { crate::service_notice::POPUP.left_main(); }
     if !super::local_scene::main_menu() && super::local_scene::MODE.visit().is_none(){return;}
     // Same layout the stock pass loads from the holder before calculate.
     let layout=((ctx.registers[23].x() as usize+0x458) as *const *const Layout).read();
