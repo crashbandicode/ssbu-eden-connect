@@ -13,7 +13,7 @@ use crate::relay::quickplay::{
 use std::{
     io,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering::*},
+        atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering::*},
         Mutex,
     },
 };
@@ -25,6 +25,8 @@ static PHASE: AtomicU8 = AtomicU8::new(IDLE);
 static OWNER: AtomicU64 = AtomicU64::new(0);
 static DECISION: Decision = Decision::new();
 static BACK: CameBack = CameBack::new();
+/// A frame is giving the image back this instant.
+static GIVING: AtomicBool = AtomicBool::new(false);
 static VIEW: Mutex<Option<Box<View>>> = Mutex::new(None);
 
 struct View {
@@ -76,8 +78,12 @@ pub(in crate::runtime) fn stuck() -> bool { PHASE.load(Acquire) == UNCERTAIN }
 /// The visit enters Online now: from here no frame gives the image back.
 pub(super) fn entered() { BACK.entered(); }
 
-/// No frame is at the images this instant. After `entered` the phase then stands. Never waits.
-pub(super) fn unborrowed() -> bool { VIEW.try_lock().is_ok() }
+/// No frame is giving the image back. After `entered` the phase then stands: the frame announces
+/// itself before it looks at `BACK` once more. No lock: the title's own save job may need `VIEW`.
+pub(super) fn unborrowed() -> bool {
+    fence(SeqCst);
+    !GIVING.load(Acquire)
+}
 
 /// `visit` is in Online, left Main, or its entry ended with the title's own error.
 pub(super) fn away(visit: u64) { BACK.away(visit); }
@@ -216,6 +222,10 @@ pub(super) fn frame(
         }
         // Back from Online: the title's own image and preferences before anything offline starts.
         phase if own_save_due_in(phase) => {
+            GIVING.store(true, Release);
+            fence(SeqCst);
+            // Online was pressed this instant: the title keeps the service's image for it.
+            if !own_save_due_in(phase) { GIVING.store(false, Release); return; }
             match view.resident.suspend(binding, true, working, staging) {
                 Ok(()) => {
                     prefs.publish(view.ordinary_preferences);
@@ -224,6 +234,7 @@ pub(super) fn frame(
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
                 Err(_) => PHASE.store(UNCERTAIN, Release),
             }
+            GIVING.store(false, Release);
         }
         // One copy of the ordinary working image; neither working nor staging is written.
         SEEDING if preparing(key, view.binding) => {

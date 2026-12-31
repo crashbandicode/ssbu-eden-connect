@@ -219,6 +219,10 @@ mod tests {
         let back = frame.find("phase if own_save_due_in(phase) =>").expect("the return");
         assert!(back < frame.find("(RETURNING | RELEASING) if super::NATIVE.load(Acquire) == 0").unwrap());
         assert!(frame[back..].find(".suspend(").unwrap() < frame[back..].find("prefs.publish(view.ordinary_preferences);").unwrap());
+        // The frame announces itself and looks again, the entry clears and looks: one of them yields.
+        let give = &frame[back..frame[back..].find(".suspend(").unwrap() + back];
+        assert!(give.find("GIVING.store(true, Release);").unwrap() < give.find("if !own_save_due_in(phase)").unwrap());
+        assert!(!part(VIEW, "pub(super) fn unborrowed()", "\n}\n").contains("lock()"), "a save job never finds the view taken by a press");
         // Lent again: the ratings are lent once a visit, and the return is forgotten.
         assert!(frame.contains("if view.rating_visit == 0 {") && frame.contains("BACK.entered();"));
         assert!(part(VIEW, "fn own_save_due_in(", "\n}\n").contains("DECISION.owner() == 0"));
