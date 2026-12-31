@@ -459,6 +459,7 @@ Operator's order for 0.3.4: "when the user cancels joining the room code it shou
 - **The code.** It stays in memory for the next **Join Room** keyboard, until a room came about, the page is left or the main menu is left another way. It is never written or logged.
 - **Limits.** The panel is opened once. After 10 s of a main menu that does not allow it, 2 s after the command, or when the player opens another scene, it is left closed. If a guard does not match, the Rooms List opens as before.
 - No new hook: the parent's frame and the panel's frame were hooked already.
+- **Seen live.** One SSC seat in Eden, build ddd682cd: seven searches cancelled at once and after 3 or 5 seconds, two wrong codes left to fail, one address that did not answer. Every time the parent went from its first step to state 2, the local network was not started, and the panel was open on its page 1.2 to 2.7 seconds later. After a cancel the same console joined the room of a second seat by its code, twice; leaving the Rooms List with B left the panel closed.
 
 ### 2026-12-31 · A room by code is kept while its player passes the main menu
 
