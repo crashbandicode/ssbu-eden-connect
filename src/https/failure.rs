@@ -75,8 +75,13 @@ const NOT_CONNECTED: i32 = 107;
 /// Provisional text (2026-12-30, the operator approves the wording) for a sign-in page that could
 /// not open because there is no network, for Pando and OpenSmash.
 pub(crate) const NO_NETWORK_TEXT: &str = "No network. Turn off Airplane or Offline mode.";
-/// The same in an emulator.
-pub(crate) const NO_NETWORK_EMULATOR_TEXT: &str = NO_NETWORK_TEXT;
+/// The same in an emulator, with the way to Eden's setting (operator, 2026-12-31), in the words on
+/// its screens: `configure_dialog.cpp` and `configure_network.ui` on a PC, `SettingsFragmentPresenter.kt`
+/// on Android. Both ways, the PC's first: no fact tells a PC from a phone for certain
+/// (`pando::presence::EDEN_CTR`, known limits).
+pub(crate) const NO_NETWORK_EMULATOR_TEXT: &str = "No network. Turn off Airplane or Offline mode.\n\
+    In Eden go to: Emulation > Configure > System > Network and untick Enable Airplane Mode.\n\
+    On Android: Settings > Advanced settings > Applets and turn off Airplane Mode.";
 
 /// Why a sign-in failed, as far as the player is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
