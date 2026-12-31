@@ -518,7 +518,7 @@ fn the_picker_waits_for_its_view_and_keeps_an_untaken_pick() {
     // cannot be taken at all (hooks not ready, an interrupted start) closes the picker.
     let entry = include_str!("../runtime/quickplay.rs");
     let waits = &entry[entry.find("pub(super) fn pick_waits()").unwrap()..];
-    assert!(waits[..waits.find("\n}\n").unwrap()].contains("!interrupted_boot() && (switch::running() || TEARDOWN.busy() || save_view::busy())"));
+    assert!(waits[..waits.find("\n}\n").unwrap()].contains("!interrupted_boot() && (switch::running() || TEARDOWN.busy() || save_view::busy() || super::parked::held())"));
     let switch = include_str!("../runtime/quickplay/switch.rs");
     assert!(switch.contains("pub(in crate::runtime) fn running() -> bool { ui_state().is_none_or(|s| !s.idle()) }"));
     // The cursor shown is the same rule.

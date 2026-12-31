@@ -4,7 +4,7 @@
 //! stay for up to a minute, for room control and acknowledgements only, and go on in the next
 //! Local Wireless visit. The room worker keeps the room (runtime/parked.rs); here are the rules.
 use crate::model::{MEMBER_ID, PAIR_MESSAGE};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 pub const TEXT: &str = "You are still in the room. Open Local Wireless.";
 /// How long a room is kept.
@@ -13,13 +13,13 @@ pub const KEPT_MS: u64 = 60_000;
 pub const GAP_MS: u64 = 2_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase { Free, Kept, Asked, Cut, Bound }
+pub enum Phase { Free, Kept, Asked, Cut, Bound, Leaving }
 
 /// Which visit the room's sockets may be used in. A room is known by the visit it began in, for
 /// good; once kept, it lives on in a later visit (`Bound`). Written by the room worker and the
 /// game's scene hooks; atomics only.
 #[derive(Default)]
-pub struct Lease { room: AtomicU64, word: AtomicU64, armed: AtomicBool }
+pub struct Lease { room: AtomicU64, word: AtomicU64, armed: AtomicU64 }
 
 const KEPT: u64 = 1;
 /// The player chose something else: the worker still tells the members, then closes the room.
@@ -27,34 +27,42 @@ const ASKED: u64 = 2;
 /// Another scene opens: from this instant nothing is sent or read.
 const CUT: u64 = 3;
 const BOUND: u64 = 4;
+/// Its creator left while its hand-over runs: the room lives on for that alone.
+const LEAVING: u64 = 5;
 
 impl Lease {
-    pub const fn new() -> Self { Self { room: AtomicU64::new(0), word: AtomicU64::new(0), armed: AtomicBool::new(false) } }
+    pub const fn new() -> Self { Self { room: AtomicU64::new(0), word: AtomicU64::new(0), armed: AtomicU64::new(0) } }
     fn change(&self, from: &[u64], to: u64) -> bool {
         self.word.fetch_update(SeqCst, SeqCst, |word| from.contains(&word).then_some(to)).is_ok()
     }
-    /// Worker, on every full pass: the room to keep if the visit ends now. The end itself is the
-    /// scene hook's, so the room's socket never meets a moment without a visit.
-    pub fn arm(&self, room: Option<u64>) {
-        let Some(room) = room else { return self.armed.store(false, SeqCst) };
+    /// Worker, on every full pass: the room to keep if the visit ends now, and whether its creator
+    /// leaves it and hands it over. The end itself is the scene hook's, so the room's socket never
+    /// meets a moment without a visit.
+    pub fn arm(&self, room: Option<(u64, bool)>) {
+        let Some((room, _leaving)) = room else { return self.armed.store(0, SeqCst) };
         if self.room.load(SeqCst) != room {
             // The last kept room is long gone.
-            self.armed.store(false, SeqCst);
+            self.armed.store(0, SeqCst);
             self.word.store(0, SeqCst);
             self.room.store(room, SeqCst);
         }
-        self.armed.store(true, SeqCst);
+        self.armed.store(KEPT, SeqCst);
     }
     /// Scene hook, before the visit ends.
-    pub fn exit(&self) { if self.armed.swap(false, SeqCst) { self.word.store(KEPT, SeqCst); } }
+    pub fn exit(&self) {
+        let armed = self.armed.swap(0, SeqCst);
+        if armed != 0 { self.word.store(armed, SeqCst); }
+    }
     /// Scene hook: Local Wireless `visit` begins. Whether it takes the kept room.
     pub fn enter(&self, visit: u64) -> bool { self.change(&[KEPT], visit << 3 | BOUND) }
     pub fn ask(&self) { self.change(&[KEPT], ASKED); }
     pub fn cut(&self) { self.change(&[KEPT, ASKED], CUT); }
+    /// Scene hook: Online opens.
+    pub fn silence(&self) {}
     /// Worker: the kept room is gone. Whether a visit had taken it, and waits.
     pub fn free(&self) -> bool { self.word.swap(0, SeqCst) & 7 == BOUND }
     pub fn phase(&self) -> Phase {
-        match self.word.load(SeqCst) & 7 { KEPT => Phase::Kept, ASKED => Phase::Asked, CUT => Phase::Cut, BOUND => Phase::Bound, _ => Phase::Free }
+        match self.word.load(SeqCst) & 7 { KEPT => Phase::Kept, ASKED => Phase::Asked, CUT => Phase::Cut, BOUND => Phase::Bound, LEAVING => Phase::Leaving, _ => Phase::Free }
     }
     /// A kept room is not closed yet: no online service opens.
     pub fn held(&self) -> bool { matches!(self.phase(), Phase::Kept | Phase::Asked | Phase::Cut) }
@@ -87,7 +95,7 @@ pub fn ended(phase: Phase, since: u64, last: u64, now: u64, other_room: bool, io
     match phase {
         Phase::Asked | Phase::Cut => return Some("menu"),
         Phase::Free => return Some("freed"),
-        Phase::Kept | Phase::Bound => (),
+        Phase::Kept | Phase::Bound | Phase::Leaving => (),
     }
     if other_room { return Some("new_room"); }
     if !io { return Some("io"); }

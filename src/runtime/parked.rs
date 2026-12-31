@@ -30,7 +30,7 @@ pub(super) fn arm(lobby: &mut kept_room::Lobby, session: &mut Option<Session>, a
     lobby.observe(session.is_some() && in_network(), dashboard::tick(), dashboard::list_tick());
     let leaves = attempt.as_deref().is_some_and(|search| crate::p2p::handover::retires(search.handing().0));
     let room = session.as_mut().filter(|_| lobby.lost() && !leaves && local_scene::active());
-    local_scene::MODE.kept.arm(room.and_then(|room| (stays(room) && room.by_code()).then(|| room.socket().1.get())));
+    local_scene::MODE.kept.arm(room.and_then(|room| (stays(room) && room.by_code()).then(|| (room.socket().1.get(), false))));
 }
 
 /// In the room, or on the way back into it at a new host.

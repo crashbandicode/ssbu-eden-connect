@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 /// The scene hook's order: the worker armed the room on its last pass, and the hook keeps it
 /// before the visit ends. The socket is usable at every step.
 fn leave(mode: &LocalMode, room: Option<NonZeroU64>) {
-    mode.kept.arm(room.map(NonZeroU64::get));
+    mode.kept.arm(room.map(|room| (room.get(), false)));
     assert!(mode.permits(room));
     mode.kept.exit();
     assert!(mode.permits(room));
@@ -138,6 +138,56 @@ fn the_text_fits_the_panel_over_the_main_menu() {
 fn part<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
     let rest = &source[source.find(from).unwrap_or_else(|| panic!("{from}"))..];
     &rest[..rest.find(to).unwrap_or_else(|| panic!("{to}"))]
+}
+
+/// The coordinator's decision of 2026-12-31, for the operator's hand-over: a creator that leaves
+/// its lobby and goes on to the main menu, or further, does not end the hand-over it waits on.
+#[test]
+fn a_leaving_creators_hand_over_goes_on_outside_local_wireless_and_holds_online_back() {
+    let mode = LocalMode::new();
+    mode.enter();
+    let room = mode.visit();
+    mode.kept.arm(room.map(|room| (room.get(), true)));
+    mode.kept.exit();
+    mode.exit();
+    assert!(mode.permits(room) && mode.kept.held() && mode.kept.phase() == Phase::Leaving);
+    // A tile, an offline scene and Local Wireless again change nothing; no visit takes the room.
+    mode.kept.ask();
+    mode.kept.cut();
+    mode.enter();
+    assert!(!mode.kept.enter(mode.visit().unwrap().get()));
+    assert!(mode.permits(room) && mode.kept.held() && mode.kept.phase() == Phase::Leaving);
+    // Its end lets a service open. Online itself never opens over it.
+    mode.kept.silence();
+    assert!(!mode.permits(room) && mode.kept.phase() == Phase::Cut);
+    assert!(!mode.kept.free() && !mode.kept.held());
+    // Bounded by the hand-over's own twenty seconds, and here by the kept room's minute.
+    use crate::p2p::{handover::{exit, Exit}, pairs::{Handover, HAND_OVER_MS}};
+    let waits = |state, now| exit(false, true, true, Some(state), 1_000, now);
+    assert_eq!(waits(Handover::Running, 1_000 + HAND_OVER_MS), Exit::Stay);
+    assert_eq!(waits(Handover::Running, 1_001 + HAND_OVER_MS), Exit::Leave("timeout"));
+    assert_eq!(waits(Handover::Done, 1_100), Exit::Leave("done"));
+    assert_eq!(waits(Handover::Cancelled, 1_100), Exit::Leave("cancelled"));
+    assert_eq!(ended(Phase::Leaving, 1_000, 5_000, 5_010, false, true), None);
+    assert_eq!(ended(Phase::Leaving, 1_000, 60_990, 61_000, false, true), Some("timeout"));
+    assert_eq!(ended(Phase::Leaving, 1_000, 5_000, 5_010, true, true), Some("new_room"));
+}
+
+#[test]
+fn the_runtime_carries_a_leaving_creators_hand_over_to_its_end() {
+    let parked = include_str!("../runtime/parked.rs");
+    let arm = part(parked, "fn arm(", "\n}\n");
+    assert!(arm.contains("search.waiting() && crate::p2p::handover::retires(search.handing().0)"));
+    // The same exit rule as at the Rooms List, after the room's own turn.
+    let served = part(parked, "fn service(", "\n    }\n");
+    assert!(served.find("room_turn(search, server);").unwrap() < served.find("search.exit(false, ").unwrap());
+    // The attempt is abandoned only where the room's socket may not be used.
+    let transfer = part(include_str!("../runtime/p2p.rs"), "fn transfer(", "\n    }\n");
+    assert!(transfer.contains("if !local_scene::MODE.permits(Some(self.visit)) {"));
+    let scene = include_str!("../runtime/local_scene.rs");
+    assert!(part(scene, "unsafe fn eden_connect_main_exit(", "\n}\n").contains("if sequence >> 24 == 7 { MODE.kept.silence(); }"));
+    let input = part(include_str!("../runtime/dashboard.rs"), "unsafe fn eden_connect_selector_input(", "\n}\n");
+    assert!(input.find("super::parked::handing()").unwrap() < input.find("allow_online_decision(").unwrap());
 }
 
 /// The runtime only builds for the Switch: its use of these rules, by source.
