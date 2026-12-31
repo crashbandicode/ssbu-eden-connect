@@ -13,6 +13,9 @@
 use super::{official, pando, store::{self, Kind, Store}, Response, Scratch};
 use std::{ffi::CStr, io, path::Path, sync::{Arc, Mutex, MutexGuard, PoisonError}};
 
+mod resolver;
+pub(crate) use resolver::Resolver;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Service { Pando, OpenSmash }
 
@@ -142,7 +145,8 @@ impl Unsaved {
     pub(crate) fn new(token: &Scratch) -> Self { Self(Some(Scratch::concat(&[token.bytes()]))) }
 
     /// `Store::rotated`, remembering `value` when a sign-out came first.
-    pub(crate) fn rotated(&mut self, store: &mut Store, root: &Path, generation: u64, value: &[u8]) -> io::Result<()> {
+    pub(crate) fn rotated(&mut self, store: &mut Store, root: &Path, generation: u64, value: &[u8],
+        _live: io::Result<()>) -> io::Result<()> {
         let saved = store.rotated(root, generation, value);
         let late = saved.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted);
         self.0 = late.then(|| Scratch::concat(&[value]));

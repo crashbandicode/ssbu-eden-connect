@@ -177,7 +177,7 @@ fn an_opensmash_credential_that_was_never_saved_is_ended() {
     Unsaved::new(&browser).ended(&io::ErrorKind::PermissionDenied.into(), &queue);
     // Saved: the store holds it from here on.
     let mut unsaved = Unsaved::new(&browser);
-    unsaved.rotated(&mut store, &root, 0, b"fixture-next").unwrap();
+    unsaved.rotated(&mut store, &root, 0, b"fixture-next", Ok(())).unwrap();
     unsaved.ended(&interrupted(), &queue);
     // A resumed sign-in is the store's already.
     Unsaved::default().ended(&interrupted(), &queue);
@@ -185,9 +185,49 @@ fn an_opensmash_credential_that_was_never_saved_is_ended() {
     // Sign Out before the save: the store's older one, then the renewed one.
     let mut unsaved = Unsaved::new(&browser);
     sign_out(&mut store, &root, &queue).unwrap();
-    unsaved.rotated(&mut store, &root, 0, b"fixture-late").unwrap_err();
+    unsaved.rotated(&mut store, &root, 0, b"fixture-late", Ok(())).unwrap_err();
     unsaved.ended(&interrupted(), &queue);
     assert_eq!(values(&queue), [&b"fixture-next"[..], b"fixture-late"]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn expired_pando_page_ends_the_late_answer_not_the_saved_one() {
+    let (root, queue) = (root("expired"), Queue::default());
+    let mut store = Store::<store::Pando>::default();
+    for previous in [false, true] {
+        if previous { store.rotated(&root, 0, pando(BEARER_A).bytes()).unwrap(); }
+        let generation = store.generation();
+        let late = pando(BEARER_B);
+        let error = keep(&mut store, &root, generation, late.bytes(), Err(io::ErrorKind::TimedOut.into()), &queue).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(values(&queue), [late.bytes()]);
+        queue.lock().clear();
+        assert_eq!(store.load(&root).unwrap().as_ref().map(Scratch::bytes), previous.then_some(pando(BEARER_A).bytes()));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn back_during_first_renewal_does_not_sign_the_player_in() {
+    use crate::https::{login::Login, Visit};
+    use std::{cell::Cell, num::NonZeroU64};
+    let (root, queue) = (root("back"), Queue::default());
+    let mut store = Store::<store::OpenSmash>::default();
+    let visit = Visit { scene: NonZeroU64::MIN, admission: NonZeroU64::MIN };
+    let mut login = Login::default();
+    let attempt = login.begin(visit, 53211, [7; 24]).unwrap();
+    let page = Cell::new(Some(visit));
+    let browser = Scratch::concat(&[b"fixture-browser"]);
+    let mut unsaved = Unsaved::new(&browser);
+    let result = attempt.redeem_saving(browser, || login.scope(page.get()), official::PUBLIC_CLIENT_KEY, 0,
+        |_| { page.set(None); reply(200, GRANT) },
+        |new| unsaved.rotated(&mut store, &root, 0, new, page.get().map(|_| ()).ok_or(io::ErrorKind::Interrupted.into())));
+    let error = result.err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    unsaved.ended(&error, &queue);
+    assert!(store.load(&root).unwrap().is_none(), "Back left a new account signed in");
+    assert_eq!(values(&queue), [b"fixture-next"]);
     let _ = fs::remove_dir_all(root);
 }
 

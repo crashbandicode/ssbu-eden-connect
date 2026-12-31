@@ -628,7 +628,7 @@ fn run(
         official::PUBLIC_CLIENT_KEY,
         started.elapsed().as_secs(),
         |q| exchange("refresh", q),
-        |new| unsaved.rotated(&mut storage.saved.lock().unwrap(), Path::new(STORE), storage.generation, new),
+        |new| unsaved.rotated(&mut storage.saved.lock().unwrap(), Path::new(STORE), storage.generation, new, budget.check()),
     );
     let mut grant = match grant {
         Ok(grant) => grant,

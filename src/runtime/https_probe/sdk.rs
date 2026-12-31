@@ -4,11 +4,10 @@ use super::super::{close_udp, errno, libc, native};
 use super::Attempt;
 use crate::relay::park_transport::{ManagedSocket, REGISTRY};
 use crate::runtime::quickplay::{BoundService, park};
-use crate::helper::Runner;
+use crate::https::ending::Resolver;
 use crate::https::failure as fail;
 use crate::relay::quickplay::pando::key_pin::{self, Seen, Step};
 use std::sync::atomic::AtomicU8;
-use std::sync::{Mutex, PoisonError};
 use std::{
     ffi::CStr,
     io::{self, Read, Write},
@@ -174,28 +173,13 @@ const SLICE: Duration = Duration::from_millis(10);
 pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> {
     // getaddrinfo is synchronous, on one helper thread kept for good. An expired lookup may
     // only free its own result: its answer stays with the helper until the next call drops it.
-    static DNS: Mutex<Runner<io::Result<Ipv4Addr>>> = Mutex::new(Runner::new());
-    // Whether the lookup that is out belongs to an ending. An ending (`super::end`) runs beside
-    // other account work: it waits for the helper, and others wait for it, each within its own
-    // limit, so signing out of one service never fails the other's sign-in.
-    static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    use std::sync::atomic::Ordering::Relaxed;
+    static DNS: Resolver = Resolver::new();
     begin(fail::Step::Lookup);
     let ending = a.sent;
-    let mut dns = loop {
-        a.check()?;
-        let mut dns = DNS.lock().unwrap_or_else(PoisonError::into_inner);
-        if dns.is_none() { break dns; }
-        if dns.is_finished() { let _ = dns.join(); break dns; }
-        if !ending && !ENDING.load(Relaxed) { return Err(io::ErrorKind::WouldBlock.into()); }
-        drop(dns);
-        thread::sleep(SLICE);
-    };
     let visit = a.visit;
     let deadline = a.deadline;
     let serial = a.trial_serial;
-    ENDING.store(ending, Relaxed);
-    if !dns.start("ssc-https-dns", Some(32 * 1024), move || {
+    let answer = DNS.resolve(ending, || a.check(), move || {
             let live = if ending { Some(visit) } else {
                 super::live(visit).filter(|_|serial.is_none_or(super::trial::valid))
             };
@@ -206,21 +190,11 @@ pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> 
                     let _permit = owner.map(park::permit).transpose()?;
                     lookup(name)
                 })
-        }) { return Err(io::ErrorKind::OutOfMemory.into()); }
-    drop(dns);
-    loop {
-        a.check()?;
-        let mut dns = DNS.lock().unwrap_or_else(PoisonError::into_inner);
-        if dns.is_finished() {
-            let answer = dns.join().ok_or(io::ErrorKind::BrokenPipe)?;
-            if answer.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrNotAvailable) {
-                failed(fail::Code::Lookup(LOOKUP_CODE.load(std::sync::atomic::Ordering::Relaxed)));
-            }
-            return answer;
-        }
-        drop(dns);
-        thread::sleep(SLICE);
+        }, || thread::sleep(SLICE));
+    if answer.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrNotAvailable) {
+        failed(fail::Code::Lookup(LOOKUP_CODE.load(std::sync::atomic::Ordering::Relaxed)));
     }
+    answer
 }
 
 // Bind without listening, then close before ShowWebPage. The callback port is
