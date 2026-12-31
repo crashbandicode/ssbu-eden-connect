@@ -203,6 +203,7 @@ pub struct Marks {
     offset: u64,
     overflowed: bool,
     /// The host was heard on this socket: its Ready, or an answer to a Hello.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub heard: bool,
     /// The code on the screen, while one is.
     code: Option<[u8; 8]>,
