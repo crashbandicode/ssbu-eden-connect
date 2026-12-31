@@ -202,7 +202,7 @@ impl PandoAccount {
             else {
                 // The console's date (approved text, 2026-12-29) or no network, otherwise today's text.
                 let today = if unreachable { text::UNREACHABLE } else { text::SIGN_IN_ENDED };
-                match &result { Some(Err(error)) => https::failure::shown(today, error), _ => today }
+                match &result { Some(Err(error)) => https::failure::shown(today, error, crate::runtime::quickplay::emulator()), _ => today }
             });
         crate::runtime::event(if ok { "pando sign-in saved" } else { "pando sign-in ended" });
     }

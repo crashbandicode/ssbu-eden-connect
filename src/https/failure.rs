@@ -75,6 +75,13 @@ const NOT_CONNECTED: i32 = 107;
 /// Provisional text (2026-12-30, the operator approves the wording) for a sign-in page that could
 /// not open because there is no network, for Pando and OpenSmash.
 pub(crate) const NO_NETWORK_TEXT: &str = "No network. Turn off Airplane or Offline mode.";
+/// The same in an emulator, with the way to Eden's setting (operator, 2026-12-31), in the words on
+/// its screens: `configure_dialog.cpp` and `configure_network.ui` on a PC, `SettingsFragmentPresenter.kt`
+/// on Android. Both ways, the PC's first: no fact tells a PC from a phone for certain
+/// (`pando::presence::EDEN_CTR`, known limits).
+pub(crate) const NO_NETWORK_EMULATOR_TEXT: &str = "No network. Turn off Airplane or Offline mode.\n\
+    In Eden go to: Emulation > Configure > System > Network and untick Enable Airplane Mode.\n\
+    On Android: Settings > Advanced settings > Applets and turn off Airplane Mode.";
 
 /// Why a sign-in failed, as far as the player is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,9 +123,14 @@ fn marked(error: &io::Error) -> Cause {
 }
 
 /// What the player is shown for a failed sign-in: the text of a cause that has one, otherwise the
-/// text the service shows today (`ended`).
-pub(crate) fn shown(ended: &'static str, error: &io::Error) -> &'static str {
-    match marked(error) { Cause::ConsoleDate => CONSOLE_DATE_TEXT, Cause::NoNetwork => NO_NETWORK_TEXT, Cause::Other => ended }
+/// text the service shows today (`ended`). `emulator`: a fact read said that SSC runs in one.
+pub(crate) fn shown(ended: &'static str, error: &io::Error, emulator: bool) -> &'static str {
+    match marked(error) {
+        Cause::ConsoleDate => CONSOLE_DATE_TEXT,
+        Cause::NoNetwork if emulator => NO_NETWORK_EMULATOR_TEXT,
+        Cause::NoNetwork => NO_NETWORK_TEXT,
+        Cause::Other => ended,
+    }
 }
 
 /// The words of an error kind the sign-in paths give.
@@ -206,15 +218,15 @@ mod tests {
         for (service, today) in [("pando", "Pando unreachable"), ("opensmash", "Sign-in ended")] {
             let error = classify(cause(handshake, Some(CONSOLE)), io::Error::from(io::ErrorKind::NotConnected));
             assert_eq!(error.kind(), io::ErrorKind::NotConnected, "the kind stays");
-            assert_eq!(shown(today, &error), CONSOLE_DATE_TEXT, "{service}");
+            for emulator in [false, true] { assert_eq!(shown(today, &error, emulator), CONSOLE_DATE_TEXT, "{service}"); }
             assert_eq!(line(service, handshake, &error),
                 format!("{service} sign-in failed step=handshake sdk=0x5e7b kind=not_connected cause=console_date"));
         }
     }
 
     /// The sign-in page's listener under an emulator's switched-off network: Jadyx answers 100 and
-    /// Eden's Airplane Mode 107 (both read in a run, 2026-12-30). Both services say what to do; the
-    /// event line stays.
+    /// Eden's Airplane Mode 107 (both read in a run, 2026-12-30). Both services say what to do, in an
+    /// emulator also where; the event line stays.
     #[test]
     fn a_sign_in_page_without_a_network_says_so_for_both_services() {
         for errno in [100, 107] {
@@ -222,20 +234,25 @@ mod tests {
         for (service, today) in [("pando", "Pando sign-in ended"), ("opensmash", "Sign-in ended")] {
             for clock in [None, Some(CLOCK_FLOOR_UNIX - 1), Some(CLOCK_FLOOR_UNIX)] {
                 let error = classify(cause(note, clock), io::Error::from_raw_os_error(errno));
-                assert_eq!(shown(today, &error), "No network. Turn off Airplane or Offline mode.");
+                assert_eq!(shown(today, &error, false), "No network. Turn off Airplane or Offline mode.");
+                assert_eq!(shown(today, &error, true), "No network. Turn off Airplane or Offline mode.\n\
+                    In Eden go to: Emulation > Configure > System > Network and untick Enable Airplane Mode.\n\
+                    On Android: Settings > Advanced settings > Applets and turn off Airplane Mode.");
                 assert!(line(service, note, &error).starts_with(&format!("{service} sign-in failed step=listen errno={errno} kind=")));
                 assert!(!line(service, note, &error).contains("cause="));
             }
             // No address (Airplane mode on a Switch): the same text, and the event line of before.
             let note = Note { step: Step::Listen, code: Code::NoAddress };
             let error = classify(cause(note, None), io::Error::from(io::ErrorKind::AddrNotAvailable));
-            assert_eq!(shown(today, &error), NO_NETWORK_TEXT);
+            assert_eq!(shown(today, &error, false), NO_NETWORK_TEXT);
+            assert_eq!(shown(today, &error, true), NO_NETWORK_EMULATOR_TEXT);
             assert_eq!(line(service, note, &error), format!("{service} sign-in failed step=listen kind=addr_not_available"));
         }
         }
         // Both sign-ins note a missing address as such.
         for job in [include_str!("../runtime/https_probe/trial.rs"), include_str!("../runtime/https_probe/pando_account.rs")] {
             assert_eq!(job.matches(".ok_or_else(sdk::no_address)?").count(), 1);
+            assert_eq!(job.matches("https::failure::shown(").count(), job.matches(", error, crate::runtime::quickplay::emulator())").count());
         }
     }
 
@@ -263,7 +280,7 @@ mod tests {
         ] {
             assert_eq!(cause(note, clock), Cause::Other, "{note:?} {clock:?}");
             let error = classify(cause(note, clock), io::Error::from(io::ErrorKind::NotConnected));
-            assert_eq!(shown(today, &error), today);
+            for emulator in [false, true] { assert_eq!(shown(today, &error, emulator), today); }
             assert!(!line("pando", note, &error).contains("cause="));
         }
     }

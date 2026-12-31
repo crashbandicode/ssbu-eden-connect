@@ -348,6 +348,12 @@ Smash opens nnSdk's socket library on the way into a network mode and closes it 
 
 When the sign-in page cannot open because the network is down (errno 100, or 107 under Eden's Airplane Mode) or the console has no address, Pando and OpenSmash show "No network. Turn off Airplane or Offline mode." instead of "Pando sign-in ended" and "Sign-in ended". The operator approved the wording on 2026-12-30, about 21:10 EST. The event line stays. A network that goes away later in a sign-in keeps the text of before.
 
+### 2026-12-31 · In an emulator the no-network text names Eden's setting
+
+Operator, 2026-12-31: "when ssc/eden detects airplane mode can we give a tip for eden users". Where a fact read says emulator, two lines follow the message, with the names on Eden's screens: "In Eden go to: Emulation > Configure > System > Network and untick Enable Airplane Mode." and "On Android: Settings > Advanced settings > Applets and turn off Airplane Mode." A real Switch keeps the one line. Both ways show, because nothing SSC reads tells a PC from a phone for certain: `ctr_el0` tells Eden's translating CPU from its native one, an Android player can choose the translating one, and Eden on an ARM Linux computer uses the native one. events.log keeps the first line only.
+
+A room by code says nothing about Airplane Mode. Eden refuses only connections (TCP) in it and still gives its address, so the room's UDP socket opens and SSC sees no difference there.
+
 ### 2026-12-30 · A service's own words when it does not let an account play
 
 Operator order of 2026-12-30: when Pando does not let an account play online, SSC shows Pando's message in full. Before, the player read "Pando sign-in ended" or "Pando unreachable".

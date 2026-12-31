@@ -413,8 +413,10 @@ pub(crate) fn event(msg: &str) {
 fn log_only(msg: &str) {
     skyline::logging::log(msg);
 }
-// One line for each change of status text. Room worker only. Pass the fixed part of the text.
+// One line for each change of status text: a longer text's first line. Room worker only. Pass the
+// fixed part of the text.
 fn log_status(text: &str) {
+    let text = text.lines().next().unwrap_or("");
     if event_log::status_changed(text) {
         event(&format!("status \"{text}\""));
     }
