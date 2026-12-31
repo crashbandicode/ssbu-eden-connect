@@ -389,8 +389,26 @@ Main frame can restore both title buffers. That restoration never merges progres
 A genuine Online decision waits for the existing idle Main frame to swap the images. Only the
 same service and generation, still holding input on Online, can deliver that decision. A new
 service, takeover or cancellation cannot enter. The native Online route still requires the
-attached image. Existing private files are neither imported nor reset. The retirement and park
-requirements after a real Online visit are unchanged.
+attached image. Existing private files are neither imported nor reset.
+
+### 2026-12-31 · The player's own save after Online
+
+After Back from private Online the title kept the service's image until the service was parked, so
+an offline mode started from there played and saved on it. In every published version since v0.2.0.
+
+- Back at the settled Main, on the same idle frame and under the same conditions as a park's
+  restore, the title gets its own image and ten preference bytes back. The visit is not parked:
+  its connection, its ratings and its file reservation stay, and the service's image waits in
+  memory with everything changed in it. The next Online press lends it again, as the first does.
+- A visit is back when it was seen away (the Online byte, the scene, or the title's own error) and
+  the top of Main is settled, or after two seconds of a settled top without that. The first frames
+  of an entry are still at Main and are no return.
+- Until the own image is back the main menu and the side panel take no input, and no tile but
+  Online opens while the title has a service's image. That lasts as long as the game's own save
+  job. If the service's write failed for good, the tile says "Save recovery failed" and offline
+  play stays closed until a restart: what is done then could not be saved.
+- An end of the visit from there gives back the ratings only. Nothing is merged or imported, and
+  no file is removed.
 
 ### 2026-12-31 · The tile after a change in Online Settings
 

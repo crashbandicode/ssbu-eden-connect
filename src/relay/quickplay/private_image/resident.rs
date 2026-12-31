@@ -290,12 +290,30 @@ impl<'a> Resident<'a> {
     /// frame and the same conditions as `restore`.
     pub(crate) fn suspend(
         &mut self,
-        _current: Option<Binding>,
-        _native_idle: bool,
-        _working: &mut [u8],
-        _staging: &mut [u8],
+        current: Option<Binding>,
+        native_idle: bool,
+        working: &mut [u8],
+        staging: &mut [u8],
     ) -> io::Result<()> {
-        Err(io::ErrorKind::WouldBlock.into())
+        let buffers = ImageBuffers::new(working.as_ptr() as usize, staging.as_ptr() as usize)?;
+        self.check_attachment(current, buffers)?;
+        if !native_idle || !self.reservation.write_idle() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if !native_header(working) || !native_header(staging) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.state = State::Writing;
+        let kept = &mut self.private_then_original_staging;
+        staging.copy_from_slice(kept);
+        let own_staging = staging[..] == kept[..];
+        kept.copy_from_slice(working);
+        working.copy_from_slice(&self.original_working);
+        if !own_staging || working[..] != self.original_working[..] {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.state = State::Prepared;
+        Ok(())
     }
 
     /// On the file worker after exclusive callback ownership and the transport retire.

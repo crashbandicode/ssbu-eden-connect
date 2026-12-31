@@ -166,7 +166,7 @@ pub(in crate::runtime) fn repeat_notice() {
 
 pub(in crate::runtime) fn service_scope() -> ServiceScope {
     let key = NATIVE.load(Ordering::Acquire);
-    if key != 0 && READY.load(Ordering::Acquire) == key && storage_permits(key) {
+    if key != 0 && READY.load(Ordering::Acquire) == key && visit_permits(key) {
         if let Some(bound) = preparing_service(key) {
             return ServiceScope::Private(bound);
         }
@@ -223,6 +223,8 @@ pub(in crate::runtime) fn on_pando() -> bool {
 pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     use crate::dashboard_layout::BannerMode;
     use crate::relay::quickplay::service::switching::Cause;
+    // Offline play stays closed then: what is done there could not be saved.
+    if save_view::stuck() { return BannerMode::RecoveryClosed; }
     let refused = || Cause::refused_banner(
         switch::cause(), switch::cause_name(), save_view::returning() && save_view::can_resume_park(),
     );
@@ -304,13 +306,15 @@ pub(super) fn take_native_for(profile: NativeProfile) -> bool {
     if key == 0 || SELECTED.load(Ordering::Acquire) != key || !local_scene::main_menu()
         || READY.load(Ordering::Acquire) != key { return false; }
     if !storage_permits(key) {
-        if profile == NativeProfile::OpenSmash && NATIVE.load(Ordering::Acquire) == 0 {
+        if profile == NativeProfile::OpenSmash && (NATIVE.load(Ordering::Acquire) == 0 || teardown::whole_at_main()) {
             if let Some(bound) = preparing_service(key) { save_view::request_entry(bound); }
         }
         return false;
     }
     // `take_native` refuses a first entry during a retirement and re-admits only this visit.
-    park::take_native(key)
+    let entered = park::take_native(key);
+    if entered { save_view::entered(); }
+    entered
 }
 
 pub(super) fn resume_online_decision(owns_input: bool) -> bool {
@@ -324,6 +328,9 @@ pub(super) fn resume_online_decision(owns_input: bool) -> bool {
         // Nothing entered. Retire a swap that raced a takeover before returning control to stock.
         Some(_) => {
             if save_view::owns_image() && key != 0 { revoke(); }
+            // A visit that was in Online before is not revoked: its image goes back once more.
+            let native = NATIVE.load(Ordering::Acquire);
+            if native != 0 { save_view::away(native); }
             false
         }
     }
@@ -339,6 +346,7 @@ pub(super) fn main_transition(sequence: u32) {
     save_view::cancel_entry();
     // The native transaction owns its old route across scene notifications.
     let owner = NATIVE.load(Ordering::Acquire);
+    if owner != 0 { save_view::away(owner); }
     if TEARDOWN.draining() || teardown::back_owner().map(u64::from) == Some(owner) || teardown_native::owns_secure_session(owner) { return; }
     if owner == 0 || sequence >> 24 != 7 {
         NATIVE.store(0, Ordering::Release);
@@ -504,13 +512,20 @@ fn storage_permits(key: u64) -> bool {
     }
 }
 
+// The connection of a visit that was in Online lives on at Main and through an offline mode, on
+// the title's own save. Online itself still needs the service's (`storage_permits`).
+fn visit_permits(key: u64) -> bool {
+    storage_permits(key) || NativeProfile::from_key(key) == Some(NativeProfile::OpenSmash)
+        && preparing_service(key).is_some_and(save_view::suspended)
+}
+
 // An SSC transport may run with a reserved file. Native title callbacks still require
-// storage_permits and NATIVE; PREPARED never lends a save, ratings or preferences.
+// visit_permits and NATIVE; PREPARED never lends a save, ratings or preferences.
 fn worker_permitted(key: u64) -> bool {
     if NativeProfile::from_key(key) == Some(NativeProfile::OpenSmash) && NATIVE.load(Ordering::Acquire) == 0 {
         return preparing_service(key).is_some_and(|bound| save_view::prepared(bound).unwrap_or(false));
     }
-    storage_permits(key)
+    visit_permits(key)
 }
 
 fn mode(key: u64) -> OnlineMode {

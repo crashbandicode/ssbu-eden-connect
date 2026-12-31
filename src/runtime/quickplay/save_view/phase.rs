@@ -23,12 +23,19 @@ pub(super) fn retired_in(phase: u8) -> Option<u8> {
     match phase {
         PREPARED | SEEDING | SEED_TAKEN | REFUSED => Some(RESTORED),
         ATTACHED => Some(RETURNING),
+        SUSPENDED => Some(RELEASING),
         _ => None,
     }
 }
 
 /// What `phase` is once the title has its own image back at Main with the visit still native's.
-pub(super) fn given_back_in(_phase: u8) -> Option<u8> { None }
+pub(super) fn given_back_in(phase: u8) -> Option<u8> {
+    match phase {
+        ATTACHED => Some(SUSPENDED),
+        RETURNING => Some(RELEASING),
+        _ => None,
+    }
+}
 
 /// Whether the visit that owns native has been in Online since it last entered, and the player is
 /// free at the top of Main again. Fed by hooks that are there anyway; atomics only.
@@ -47,18 +54,24 @@ impl CameBack {
     /// `visit` is in Online, left Main, or its entry ended with an error.
     pub(super) fn away(&self, visit: u64) { self.away.store(visit, Release); }
     /// A frame of the top of Main: `free` when nothing is chosen, changing or over it.
-    pub(super) fn at_top(&self, _visit: u64, _free: bool) {}
+    pub(super) fn at_top(&self, visit: u64, free: bool) {
+        let frames = if free { self.frames.load(Acquire) + 1 } else { 0 };
+        self.frames.store(frames.min(Self::SETTLED), Release);
+        if free && (self.away.load(Acquire) == visit || frames >= Self::SETTLED) { self.back.store(visit, Release); }
+    }
     /// The side panel is up at Main: that needs a free Main too.
-    pub(super) fn panel_up(&self, _visit: u64) {}
+    pub(super) fn panel_up(&self, visit: u64) {
+        if self.away.load(Acquire) == visit { self.back.store(visit, Release); }
+    }
     pub(super) fn is(&self, visit: u64) -> bool { visit != 0 && self.back.load(Acquire) == visit }
 }
 
 pub(super) fn reservation_ready(phase: u8) -> bool {
-    matches!(phase, PREPARED | ATTACHED)
+    matches!(phase, PREPARED | ATTACHED | SUSPENDED)
 }
 
 pub(super) fn wants_attach(phase: u8, owner: u64, decision: u64) -> bool {
-    phase == PREPARED && owner != 0 && owner == decision
+    matches!(phase, PREPARED | SUSPENDED) && owner != 0 && owner == decision
 }
 
 /// One real Online decision, held until the save callback can borrow both native buffers.
@@ -87,7 +100,7 @@ impl Decision {
         if owner == 0 { return Some(false); }
         let current = live == Some(owner)
             && matches!(self.deadline.banner(now), Some(crate::dashboard_layout::BannerMode::Pending));
-        if current && phase == PREPARED { return None; }
+        if current && matches!(phase, PREPARED | SUSPENDED) { return None; }
         let consumed = self.owner.compare_exchange(owner, 0, AcqRel, Acquire).is_ok();
         Some(consumed && current && phase == ATTACHED)
     }
@@ -99,7 +112,7 @@ pub(super) fn owns_image_in(phase: u8) -> bool {
 }
 
 pub(super) fn needs_frame_in(phase: u8) -> bool {
-    matches!(phase, PREPARED | SEEDING | RETURNING)
+    matches!(phase, PREPARED | SEEDING | RETURNING | RELEASING)
 }
 
 // A failed seed has never owned native memory or submitted a private job. A pending
@@ -111,7 +124,7 @@ pub(super) fn settlement_phase(awaiting_seed: bool, settled: bool) -> u8 {
 
 // A writer failure keeps input held but cannot authorize another PARK.
 pub(super) fn returning_with_native(phase: u8, native_owned: bool) -> bool {
-    phase == RETURNING && native_owned
+    matches!(phase, RETURNING | RELEASING) && native_owned
 }
 
 #[cfg(test)]

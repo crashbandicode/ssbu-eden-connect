@@ -673,6 +673,14 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
     }
     if CAPTURED_SELECTOR.load(Ordering::Acquire)!=selector || !super::local_scene::main_menu() {
         original!()(selector,input);
+        // No other tile opens while the title still has a service's save.
+        let decision = *((selector+0x25c) as *const i32);
+        if super::local_scene::main_menu() && decision != ONLINE_TILE {
+            let base = getRegionAddress(Region::Text) as usize;
+            if decision >= 0 && super::quickplay::save_view::owns_image() && main_owner::top_selector(base, selector) {
+                ((selector+0x25c) as *mut i32).write(-1);
+            }
+        }
         // Stock has now built its real decision. Other selectors, buttons and
         // the existing Local Wireless path retain their native behavior.
         if super::local_scene::main_menu() && *((selector+0x25c) as *const i32) == ONLINE_TILE {
@@ -716,6 +724,7 @@ unsafe fn main_service_button(lua: usize) {
         dashboard_closed: top.dashboard_clear, popup_idle: top.popup_idle, decision: top.decision,
     });
     let settled = || main_owner::settled_lua(lua, selector);
+    super::quickplay::save_view::at_top(|| top_input().is_some_and(|top| top.settled_main(settled)));
     if super::quickplay::needs_stock_reference() && top_input().is_some_and(|top| top.settled_main(settled)) {
         super::quickplay::freeze_stock_reference();
     }
@@ -757,6 +766,13 @@ unsafe fn move_native_cursor(selector:usize,index:i32) {
 unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     let base=getRegionAddress(Region::Text) as usize;
     let captured=CAPTURED_SELECTOR.load(Ordering::Acquire);
+    // The side panel opens and takes input only with the title's own save (ZR leads to offline
+    // options and to Local Wireless).
+    if super::local_scene::main_menu() {
+        if *((ctx+0x1f3) as *const u8)==1 { super::quickplay::save_view::panel_up(); }
+        if super::quickplay::save_view::stuck() { return; }
+    }
+    if super::quickplay::save_view::holds_main() { return; }
     // Returning control to stock must follow restoration of both title buffers.
     if captured != 0 && super::quickplay::save_view::returning() { return; }
     let Some(selector)=ptr(ctx,0x138) else {

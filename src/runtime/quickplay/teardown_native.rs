@@ -73,6 +73,7 @@ pub(super) fn show_entry_error(show: impl FnOnce()) {
     };
     if let Some(key) = teardown::completed_entry_error(current, show) {
         ENTRY_ERROR.store(key, Release);
+        super::save_view::away(u64::from(key));
     }
 }
 
@@ -102,13 +103,16 @@ unsafe fn ssc_set_sequence_online(lua: usize) -> i32 {
     }
     if !super::private_selected_this_boot() { return original!()(lua); }
     let owner = super::NATIVE.load(Acquire);
-    if !owns_secure_session(owner) {
-        return original!()(lua);
-    }
     let base = BASE.load(Acquire);
+    if !owns_secure_session(owner) {
+        let result = original!()(lua);
+        if owner != 0 && unsafe { field::<u8>(base, ONLINE) } != 0 { super::save_view::away(owner); }
+        return result;
+    }
     let before = unsafe { field::<u8>(base, ONLINE) };
     let result = original!()(lua);
     let after = unsafe { field::<u8>(base, ONLINE) };
+    if after != 0 { super::save_view::away(owner); }
     teardown::on_menu_change(owner, before, after);
     result
 }

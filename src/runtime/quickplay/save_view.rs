@@ -1,4 +1,5 @@
-//! Admission reserves a private image. Only an Online decision lends it to the title.
+//! Admission reserves a private image. Only an Online decision lends it to the title, and back at
+//! the settled Main the title has its own again, while the visit lives on.
 use super::{preparation_mode, preparing_service};
 use crate::relay::quickplay::{
     private_image::{
@@ -23,6 +24,7 @@ use phase::*;
 static PHASE: AtomicU8 = AtomicU8::new(IDLE);
 static OWNER: AtomicU64 = AtomicU64::new(0);
 static DECISION: Decision = Decision::new();
+static BACK: CameBack = CameBack::new();
 static VIEW: Mutex<Option<Box<View>>> = Mutex::new(None);
 
 struct View {
@@ -54,6 +56,42 @@ pub(super) fn owns_image() -> bool {
 pub(super) fn needs_frame() -> bool {
     let phase = PHASE.load(Acquire);
     needs_frame_in(phase) && (phase != PREPARED || DECISION.owner() != 0)
+        || phase == SUSPENDED && DECISION.owner() != 0 || own_save_due_in(phase)
+}
+
+/// The visit is back at Main and the title still has the service's image: the own one is due.
+fn own_save_due_in(phase: u8) -> bool {
+    given_back_in(phase).is_some() && DECISION.owner() == 0 && BACK.is(super::NATIVE.load(Acquire))
+}
+
+/// Main takes no input for the few frames until the title has its own save back. Hooks call it.
+pub(in crate::runtime) fn holds_main() -> bool {
+    let phase = PHASE.load(Acquire);
+    own_save_due_in(phase) || super::NATIVE.load(Acquire) == 0 && matches!(phase, ATTACHED | RETURNING)
+}
+
+/// The service's image could not be settled: the own one cannot come back before a restart.
+pub(in crate::runtime) fn stuck() -> bool { PHASE.load(Acquire) == UNCERTAIN }
+
+/// The visit enters Online now.
+pub(super) fn entered() { BACK.entered(); }
+
+/// `visit` is in Online, left Main, or its entry ended with the title's own error.
+pub(super) fn away(visit: u64) { BACK.away(visit); }
+
+fn lent_visit() -> Option<u64> {
+    Some(super::NATIVE.load(Acquire)).filter(|visit| *visit != 0 && DECISION.owner() == 0
+        && given_back_in(PHASE.load(Acquire)).is_some())
+}
+
+/// A frame of Main's top. `free`: settled, nothing chosen or over it; read only when it matters.
+pub(in crate::runtime) fn at_top(free: impl FnOnce() -> bool) {
+    if let Some(visit) = lent_visit() { BACK.at_top(visit, free()); }
+}
+
+/// A frame of the side panel at Main.
+pub(in crate::runtime) fn panel_up() {
+    if let Some(visit) = lent_visit().filter(|_| super::teardown_native::at_main()) { BACK.panel_up(visit); }
 }
 
 pub(super) fn prepared(bound: BoundService) -> io::Result<bool> {
@@ -71,14 +109,19 @@ pub(super) fn attached(bound: BoundService) -> bool {
     OWNER.load(Acquire) == bound.key() && PHASE.load(Acquire) == ATTACHED
 }
 
+/// The visit entered Online before and is at Main, or in an offline mode, on the title's own save.
+pub(super) fn suspended(bound: BoundService) -> bool {
+    OWNER.load(Acquire) == bound.key() && PHASE.load(Acquire) == SUSPENDED
+}
+
 pub(super) fn request_entry(bound: BoundService) {
-    if OWNER.load(Acquire) == bound.key() && PHASE.load(Acquire) == PREPARED {
+    if OWNER.load(Acquire) == bound.key() && matches!(PHASE.load(Acquire), PREPARED | SUSPENDED) {
         DECISION.request(bound.key(), super::super::dashboard::tick());
     }
 }
 
 pub(in crate::runtime) fn entry_pending() -> bool {
-    DECISION.owner() != 0 || (super::NATIVE.load(Acquire) == 0 && owns_image())
+    DECISION.owner() != 0 || holds_main()
 }
 
 pub(super) fn cancel_entry() { DECISION.cancel(); }
@@ -140,16 +183,20 @@ pub(super) fn frame(
         {
             // Do not lend ratings or claim a private writer for an invalid ordinary pair.
             if !Resident::native_pair_valid(working, staging) {
-                PHASE.store(REFUSED, Release);
+                // A visit that was in Online keeps its ratings to give back: only the press ends.
+                if phase == SUSPENDED { DECISION.cancel(); } else { PHASE.store(REFUSED, Release); }
                 return;
             }
-            // The native queue is locked and empty across both copies.
-            match super::rating::claim(view.binding.service(), view.binding.scope(), &mut view.ordinary_ratings) {
-                Ok(visit) => view.rating_visit = visit,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
-                Err(_) => {
-                    PHASE.store(REFUSED, Release);
-                    return;
+            // The native queue is locked and empty across both copies. The ratings stay lent from
+            // the visit's first entry to its end.
+            if view.rating_visit == 0 {
+                match super::rating::claim(view.binding.service(), view.binding.scope(), &mut view.ordinary_ratings) {
+                    Ok(visit) => view.rating_visit = visit,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                    Err(_) => {
+                        PHASE.store(REFUSED, Release);
+                        return;
+                    }
                 }
             }
             view.ordinary_preferences = prefs.read_live();
@@ -161,14 +208,26 @@ pub(super) fn frame(
                     prefs.publish(private);
                     Ok(())
                 });
+            BACK.entered();
             PHASE.store(if result.is_ok() { ATTACHED } else { UNCERTAIN }, Release);
+        }
+        // Back from Online: the title's own image and preferences before anything offline starts.
+        phase if own_save_due_in(phase) => {
+            match view.resident.suspend(binding, true, working, staging) {
+                Ok(()) => {
+                    prefs.publish(view.ordinary_preferences);
+                    if let Some(next) = given_back_in(phase) { PHASE.store(next, Release); }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(_) => PHASE.store(UNCERTAIN, Release),
+            }
         }
         // One copy of the ordinary working image; neither working nor staging is written.
         SEEDING if preparing(key, view.binding) => {
             let taken = view.resident.take_seed(working).is_ok();
             PHASE.store(if taken { SEED_TAKEN } else { REFUSED }, Release);
         }
-        RETURNING if super::NATIVE.load(Acquire) == 0 && !super::TEARDOWN.busy() => {
+        phase @ (RETURNING | RELEASING) if super::NATIVE.load(Acquire) == 0 && !super::TEARDOWN.busy() => {
             if view.rating_visit != 0 {
                 match super::rating::retire(view.rating_visit, &mut view.ordinary_ratings) {
                     Ok(()) => view.rating_visit = 0,
@@ -178,6 +237,11 @@ pub(super) fn frame(
                         return;
                     }
                 }
+            }
+            // The image went back when the visit came back.
+            if phase == RELEASING {
+                let _ = PHASE.compare_exchange(RELEASING, RESTORED, AcqRel, Acquire);
+                return;
             }
             match view.resident.restore(binding, true, working, staging) {
                 Ok(()) => {
@@ -228,11 +292,7 @@ pub(super) fn retired(bound: BoundService) {
     if OWNER.load(Acquire) != bound.key() {
         return;
     }
-    match PHASE.load(Acquire) {
-        PREPARED | SEEDING | SEED_TAKEN | REFUSED => PHASE.store(RESTORED, Release),
-        ATTACHED => PHASE.store(RETURNING, Release),
-        _ => (),
-    }
+    if let Some(next) = retired_in(PHASE.load(Acquire)) { PHASE.store(next, Release); }
 }
 
 /// The editor commits the first image after the frame took its copy. The file is durable and reopened
