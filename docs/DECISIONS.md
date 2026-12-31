@@ -410,6 +410,14 @@ an offline mode started from there played and saved on it. In every published ve
 - An end of the visit from there gives back the ratings only. Nothing is merged or imported, and
   no file is removed.
 
+### 2026-12-31 · Main and Online share a selector
+
+In Eden on 67eb16a2, choosing Smash in Online set the decision to 260 and SSC wrote -1 over it.
+The game still had Main's scene and selector layout. While the game's Online activity byte is set
+and the native visit holds its attached image, the game owns those decisions, not Main's save
+guard or service picker. The side panel also leads to offline Options from there, so it waits
+for Back and the player's own image. Back clears the byte before the visit itself ends.
+
 ### 2026-12-31 · The tile after a change in Online Settings
 
 Seen in Eden and on the Switch with 0.3.3: after Online, Back and a changed region the tile stayed on "Parking and switching..." until the service was chosen again. After a new sign-in it said "No OpenSmash account" until Online was highlighted.

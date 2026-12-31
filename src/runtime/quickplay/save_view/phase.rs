@@ -111,6 +111,11 @@ pub(super) fn owns_image_in(phase: u8) -> bool {
     matches!(phase, ATTACHED | RETURNING | UNCERTAIN)
 }
 
+/// The visit can outlive the Online menu. Back clears the game's activity byte first.
+pub(super) fn private_online_menu_in(phase: u8, owner: u64, native: u64, active: bool) -> bool {
+    phase == ATTACHED && owner != 0 && owner == native && active
+}
+
 pub(super) fn needs_frame_in(phase: u8) -> bool {
     matches!(phase, PREPARED | SEEDING | RETURNING | RELEASING)
 }
@@ -225,6 +230,19 @@ mod tests {
         let gate = input.split_once("if editor::REQUEST").unwrap().0;
         assert!(gate.contains("back_only") && gate.contains("edge&B==0") && gate.contains("return;"),
             "an unfinished retirement may only let Back through");
+    }
+
+    #[test]
+    fn online_menu_ends_before_the_visit_and_the_loan_do() {
+        assert!(private_online_menu_in(ATTACHED, 7, 7, true));
+        assert!(!private_online_menu_in(ATTACHED, 7, 7, false));
+        assert!(owns_image_in(ATTACHED), "Back has not restored the save yet");
+        for (owner, native) in [(0, 0), (7, 0), (7, 8)] {
+            assert!(!private_online_menu_in(ATTACHED, owner, native, true));
+        }
+        for phase in [IDLE, PREPARED, SUSPENDED, RETURNING, RELEASING, UNCERTAIN] {
+            assert!(!private_online_menu_in(phase, 7, 7, true));
+        }
     }
 
     /// The runtime's side (Switch-only sources).

@@ -44,6 +44,10 @@ pub(super) fn at_main() -> bool {
     base != 0 && unsafe { field::<u8>(base, ONLINE) == 0 }
 }
 
+pub(super) fn online_active() -> bool {
+    verified_base().is_some_and(|base| unsafe { field::<u8>(base, ONLINE) != 0 })
+}
+
 pub(super) fn old_idle(key: u32) -> bool {
     OBSERVATION.old_idle(key)
 }
