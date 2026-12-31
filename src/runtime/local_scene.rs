@@ -221,7 +221,7 @@ pub(super) fn install() -> bool {
         bytes.iter().fold(2166136261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16777619)) == expected
     }) {
         super::editor::BACK.disable();
-        super::event("way back to the panel unavailable: guard");
+        super::event("room entry back=rooms_list cause=guard");
     }
     if Patch::in_text(TABLE+0x50).data(enter as *const () as usize).is_err(){return false;}
     if Patch::in_text(TABLE+0x58).data(exit as *const () as usize).is_err(){
