@@ -112,6 +112,40 @@ fn image(fill: u8, tail: usize) -> Vec<u8> {
 }
 
 #[test]
+fn offline_save_admission_does_not_lend_the_players_image() {
+    use crate::{save_phase, save_writer_abi};
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    let seed = image(11, 0);
+    f.put_seed(&seed);
+    let mut resident = f.prepare(&intent).unwrap();
+    let mut work = image(22, 0);
+    let mut stage = image(33, 0);
+    let mut phase = save_phase::PREPARED;
+    let system = c"save:/save_data/system_data.bin".to_bytes_with_nul();
+    for decision in [0, b.service().key() + 1, b.service().key()] {
+        if save_phase::wants_attach(phase, b.service().key(), decision) {
+            resident.attach(Some(b), true, &mut work, &mut stage).unwrap();
+            phase = save_phase::ATTACHED;
+        }
+        if decision == b.service().key() { break; }
+        assert_eq!((work[80], stage[80]), (22, 33), "only service admission, no Online entry");
+        assert!(save_writer_abi::route(8, system, save_phase::owns_image_in(phase), false)
+            == save_writer_abi::Route::Ordinary);
+        work[143] = 77;
+        stage[143] = 77;
+    }
+    assert_eq!(phase, save_phase::ATTACHED);
+    assert_eq!((work[143], stage[143]), (11, 11));
+    assert!(save_writer_abi::route(8, system, save_phase::owns_image_in(phase), false)
+        == save_writer_abi::Route::Refuse);
+    resident.restore(Some(b), true, &mut work, &mut stage).unwrap();
+    assert_eq!((work[143], stage[143]), (77, 77));
+    resident.retire(b).unwrap();
+}
+
+#[test]
 fn real_private_reservation_round_trips_two_distinct_native_images_and_preserves_tails() {
     let f = Fixture::new();
     let b = f.binding();

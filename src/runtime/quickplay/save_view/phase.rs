@@ -9,6 +9,14 @@ pub(super) const REFUSED: u8 = 6;
 pub(super) const SEEDING: u8 = 7;
 pub(super) const SEED_TAKEN: u8 = 8;
 
+pub(super) fn reservation_ready(phase: u8) -> bool {
+    phase == ATTACHED
+}
+
+pub(super) fn wants_attach(phase: u8, _owner: u64, _decision: u64) -> bool {
+    phase == PREPARED
+}
+
 // The working image is the ordinary one until ATTACHED, so SEEDING does not own it.
 pub(super) fn owns_image_in(phase: u8) -> bool {
     matches!(phase, ATTACHED | RETURNING | UNCERTAIN)
@@ -34,6 +42,22 @@ pub(super) fn returning_with_native(phase: u8, native_owned: bool) -> bool {
 mod tests {
     use super::*;
     use crate::form_input::{Action, FormRequests};
+
+    #[test]
+    fn offline_save_preparation_admits_only_the_service_worker() {
+        for phase in [IDLE, REFUSED, SEEDING, SEED_TAKEN, RETURNING, RESTORED, UNCERTAIN] {
+            assert!(!reservation_ready(phase));
+            assert!(!wants_attach(phase, 7, 7));
+        }
+        assert!(reservation_ready(PREPARED));
+        assert!(reservation_ready(ATTACHED));
+        assert!(!owns_image_in(PREPARED));
+        assert!(!wants_attach(PREPARED, 0, 0));
+        assert!(!wants_attach(PREPARED, 7, 8));
+        assert!(!wants_attach(PREPARED, 7, (1 << 32) | 7));
+        assert!(wants_attach(PREPARED, 7, 7));
+        assert!(!wants_attach(ATTACHED, 7, 7));
+    }
 
     #[test]
     fn an_uncertain_save_keeps_l3_queued_even_with_native_at_main() {

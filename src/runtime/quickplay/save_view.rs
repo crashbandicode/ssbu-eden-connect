@@ -61,7 +61,7 @@ pub(super) fn attached(bound: BoundService) -> io::Result<bool> {
     match PHASE.load(Acquire) {
         REFUSED => Err(io::ErrorKind::InvalidData.into()),
         UNCERTAIN => Err(io::ErrorKind::Interrupted.into()),
-        phase => Ok(phase == ATTACHED),
+        phase => Ok(reservation_ready(phase)),
     }
 }
 
@@ -114,7 +114,7 @@ pub(super) fn frame(
     let key = view.binding.owner();
     let binding = Some(view.binding);
     match PHASE.load(Acquire) {
-        PREPARED if preparing(key, view.binding) =>
+        phase if wants_attach(phase, view.binding.service().key(), 0) && preparing(key, view.binding) =>
         {
             // Do not lend ratings or claim a private writer for an invalid ordinary pair.
             if !Resident::native_pair_valid(working, staging) {
