@@ -56,6 +56,8 @@ const READY_MS: u64 = 600;
 pub(super) const DISPLAY_MS: u64 = 300_000;
 const PREVIEW_MS: u64 = 8_000;
 pub(super) const GRACE_MS: u64 = 60_000;
+/// A code stays this long before the host's own request may replace it.
+const NEW_CODE_GAP_MS: u64 = 10_000;
 const HOST_LAN_PORT: u16 = 52_362;
 const GUEST_LAN_PORT: u16 = 52_363;
 
@@ -916,6 +918,34 @@ impl SecureRendezvous {
     /// Drain after each tick. Log the copied values outside the room worker's locks.
     pub fn next_room_full(&mut self) -> Option<RoomFullObservation> {
         self.observer.pop_room_full()
+    }
+
+    /// The host asks for a new code now. From here on it is the timer's own renewal, brought
+    /// forward: this code leaves the display and keeps its grace, and the next one appears once
+    /// it is published. Only the replaced code keeps grace; one replaced before it ends.
+    /// False, and nothing changes, while no code is displayed (a renewal is running), during
+    /// NEW_CODE_GAP_MS after a code appeared, and while a guest's exchange is open.
+    pub fn request_new_code(&mut self) -> bool {
+        let now = self.sample();
+        if !matches!(self.code_display(), CodeDisplay::Current { .. })
+            || self.host.as_ref().is_none_or(|host| host.exchange_deadline().is_some())
+        {
+            return false;
+        }
+        let Some(mut rotation) = self.rotation.take() else { return false; };
+        let taken = rotation.display_until.is_some_and(|until| until.saturating_sub(now) <= DISPLAY_MS - NEW_CODE_GAP_MS);
+        if taken {
+            // A timed renewal starts with no grace left, and the target table is sized for that.
+            // Only a successor's first renewal carries the grace it was handed.
+            if rotation.transferred_until.is_none() {
+                for old in rotation.grace.take().into_iter().chain(rotation.inherited_grace.take().map(|old| *old)) {
+                    self.drop_grace(old);
+                }
+            }
+            rotation.display_until = Some(now);
+        }
+        self.rotation = Some(rotation);
+        taken
     }
 
     pub fn code_display(&self) -> CodeDisplay<'_> {
@@ -4167,6 +4197,146 @@ mod tests {
             assert!(invites[0].is_some());
             assert_eq!(invites[1].is_some(), good);
         }
+    }
+
+    /// Ticks the host to its next displayed code by acknowledging what it staged; the time then.
+    fn show_next_code(host: &mut SecureRendezvous, start: u64, now: u64) -> u64 {
+        host.tick(start + now / 1_000, now, &mut random).unwrap();
+        let next = host.rotation.as_ref().unwrap().prepared.as_ref().expect("the next code is prepared at once");
+        let (key, generation) = (next.epoch.routes.main, next.epoch.generation);
+        host.dht.0.fixture_ack(key.into(), generation);
+        let shown = now + 1_000;
+        host.clock.fixed = Some(shown);
+        host.tick(start + shown / 1_000, shown, &mut random).unwrap();
+        shown
+    }
+
+    fn displayed(host: &SecureRendezvous) -> Option<([u8; 8], u32)> {
+        match host.code_display() {
+            CodeDisplay::Current { code, remaining_seconds } => Some((*code, remaining_seconds)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_requested_code_is_the_timers_renewal_brought_forward() {
+        let start = 37_800;
+        let window = EpochWindow::at(start);
+        let mut host = setup(Side::Host, start);
+        assert!(!host.request_new_code(), "no code is displayed yet");
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(start, 0, &mut random).unwrap();
+        let (first, _) = displayed(&host).unwrap();
+        host.clock.fixed = Some(100_000);
+        host.tick(start + 100, 100_000, &mut random).unwrap();
+        assert!(host.request_new_code());
+        assert!(matches!(host.code_display(), CodeDisplay::Refreshing), "the code leaves the display at once");
+        // Held or hammered: one renewal.
+        for _ in 0..50 { assert!(!host.request_new_code()); }
+        assert_eq!(show_next_code(&mut host, start, 100_000), 101_000);
+        let (second, left) = displayed(&host).unwrap();
+        assert_eq!(left, 300);
+        assert_ne!(first, second);
+        // The old code keeps the grace of a timed renewal, counted from the request.
+        for (now, good) in [(101_000, true), (100_000 + GRACE_MS - 1, true), (100_000 + GRACE_MS, false)] {
+            let invites = SecureRendezvous::host_invites(host.rotation.as_deref(), &host.current, window.current, window, now);
+            assert!(invites[0].is_some());
+            assert_eq!(invites[1].is_some(), good, "{now}");
+        }
+        let steps: Vec<_> = std::iter::from_fn(|| host.next_mark()).map(|m| m.step).collect();
+        for step in [mark::NEXT_PREPARED, mark::REFRESHING, mark::NEXT_ACK, mark::NEXT_READY] {
+            assert_eq!(steps.iter().filter(|s| **s == step).count(), 1, "{step}");
+        }
+        // The timer goes on from the new code.
+        host.clock.fixed = Some(101_000 + DISPLAY_MS);
+        assert!(matches!(host.code_display(), CodeDisplay::Refreshing));
+    }
+
+    #[test]
+    fn a_requested_code_waits_for_the_gap_and_for_an_open_exchange_and_is_the_hosts_alone() {
+        let start = 37_800;
+        let mut host = setup(Side::Host, start);
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(start, 0, &mut random).unwrap();
+        for now in [0, 1, NEW_CODE_GAP_MS - 1] {
+            host.clock.fixed = Some(now);
+            assert!(!host.request_new_code(), "{now}");
+        }
+        assert_eq!(displayed(&host).unwrap().1, 291);
+
+        // A guest between its Hello and the end of its exchange.
+        let now = 20_000;
+        host.clock.fixed = Some(now);
+        host.tick(start + 20, now, &mut random).unwrap();
+        let window = EpochWindow::at(start + 20);
+        let (host_addr, guest_addr) = (host.bound(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2));
+        let mut guest = Guest::new(host_addr, &host.current, now, &mut random).unwrap();
+        for _ in 0..2 {
+            let frame = *guest.outbound(now).unwrap();
+            let invites = SecureRendezvous::host_invites(host.rotation.as_deref(), &host.current, window.current, window, now);
+            let answer = host.host.as_mut().unwrap()
+                .receive_invites(guest_addr, &frame, invites, now, &mut random).unwrap().unwrap();
+            guest.receive(host_addr, &answer, &host.current, now, &mut random).unwrap();
+        }
+        let until = host.host.as_ref().unwrap().exchange_deadline().expect("an open exchange");
+        assert!(!host.request_new_code());
+        assert!(displayed(&host).is_some(), "the refused request changed nothing");
+        host.clock.fixed = Some(until);
+        host.tick(start + until.div_ceil(1_000), until, &mut random).unwrap();
+        assert!(host.host.as_ref().unwrap().exchange_deadline().is_none());
+        assert!(host.request_new_code());
+
+        let mut guest = setup(Side::Guest, start);
+        guest.tick(start, 0, &mut random).unwrap();
+        guest.clock.fixed = Some(6_000);
+        assert!(!guest.request_new_code());
+    }
+
+    /// The fullest target table: a symmetric host on a LAN with both hours at once. A request
+    /// whenever one is taken leaves the room running, with one displayed and one previous code.
+    #[test]
+    fn requests_one_after_another_at_the_hour_keep_the_room_within_its_targets() {
+        let start = 39_300;
+        let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let dht = Rendezvous(crate::room::Room::new(bind, &[], false).unwrap());
+        let lan = LanConfig::new(Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(255, 255, 255, 0));
+        assert!(lan.is_some());
+        let mut clock = WorkerClock::new(0);
+        clock.fixed = Some(0);
+        // Every code differs, as from a real source.
+        let mut seed = 1u32;
+        let mut entropy = move |out: &mut [u8]| {
+            for byte in out {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = (seed >> 24) as u8;
+            }
+            Ok(())
+        };
+        let code = RoomCode::parse([b'1'; 8]).unwrap();
+        let mut host = SecureRendezvous::new_timed(dht, Side::Host, code, lan, start, clock, &mut entropy).unwrap();
+        host.symmetric = true;
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(start, 0, &mut entropy).unwrap();
+        let (mut now, mut renewals, mut codes) = (0, 0u64, vec![displayed(&host).unwrap().0]);
+        while now < 900_000 {
+            now += 500;
+            host.clock.fixed = Some(now);
+            host.activity(now);
+            renewals += u64::from(host.request_new_code());
+            host.tick(start + now / 1_000, now, &mut entropy).expect("the room goes on");
+            let next = host.rotation.as_ref().unwrap().prepared.as_ref()
+                .map(|next| (next.epoch.routes.main, next.epoch.generation));
+            for (key, generation) in next.into_iter().chain([(host.routes.main, host.generation)]) {
+                host.dht.0.fixture_ack(key.into(), generation);
+            }
+            assert!(host.rotation.as_ref().unwrap().aliases().count() <= 1);
+            if let Some((code, _)) = displayed(&host) {
+                if codes.last() != Some(&code) { codes.push(code); }
+            }
+        }
+        // At most one in a gap: a button held down or hammered is no flood.
+        assert!((60..=900_000 / NEW_CODE_GAP_MS).contains(&renewals), "{renewals}");
+        assert!(codes.len() as u64 >= renewals, "{} codes from {renewals} requests", codes.len());
     }
 
     #[test]
