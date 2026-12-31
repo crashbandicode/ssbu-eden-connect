@@ -2,7 +2,7 @@
 
 ## v0.3.4
 
-**The file to download** is `libsmash_switch_connect.nro`, {BYTES} bytes, SHA-256 `{SHA256}`, built from `{COMMIT8}` with networking core `75be94b`. Its automated tests: {TESTS} passed, 0 failed, 1 skipped.
+**The file to download** is `libsmash_switch_connect.nro`, 2,195,456 bytes, SHA-256 `ac310f23927936d29906cece01be7917c1ddf40c64b8dd9a16c98b61b50389e1`, built from `67eb16a2` with networking core `75be94b`. Its automated tests: 1,730 passed, 0 failed, 1 skipped.
 
 | Check | Result |
 | --- | --- |
