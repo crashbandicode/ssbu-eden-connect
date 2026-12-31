@@ -111,10 +111,11 @@ pub(super) fn owns_image_in(phase: u8) -> bool {
     matches!(phase, ATTACHED | RETURNING | UNCERTAIN)
 }
 
-/// The visit can outlive the Online menu. Back clears the game's activity byte first.
+/// The visit can outlive the Online menu. Back clears the game's activity byte first. A visit
+/// that was lost in Online (RETURNING) leaves the menu to the game too: its image is still lent.
 pub(super) fn private_online_menu_in(phase: u8, owner: u64, native: u64, visit: Option<BoundService>, active: bool) -> bool {
     // The image names a service and generation. Native holds only that generation.
-    phase == ATTACHED && active && visit.is_some_and(|bound|
+    matches!(phase, ATTACHED | RETURNING) && active && visit.is_some_and(|bound|
         owner == bound.key() && native == u64::from(bound.generation.get()))
 }
 

@@ -30,6 +30,8 @@ impl Budget {
     pub fn half_holds(&self,count:usize,len:usize)->bool {
         count.checked_mul(len.max(128)).and_then(|n| self.0.live.load(Relaxed).checked_add(n)).is_some_and(|n| n<=LIMIT/2)
     }
+    /// Nothing sent is unacknowledged, nor queued: ENet released every payload.
+    pub fn settled(&self)->bool {self.0.live.load(Relaxed)==0}
     pub fn stats(&self)->(usize,usize){(self.0.peak.load(Relaxed),self.0.refused.load(Relaxed))}
 }
 #[cfg(test)]

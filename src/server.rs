@@ -1112,7 +1112,9 @@ impl<S: Socket> Server<S> {
             }
         }
         self.close();
-        while self.members.iter().filter_map(|m| m.peer).any(|id| self.host.peer(id).state() == rusty_enet::PeerState::DisconnectLater)
+        // A room that was handed over has no good-bye to wait for, but the retirement and its
+        // certificate, which every member needs to follow, may still be on their way.
+        while (if self.handed { !self.budget.settled() } else { self.members.iter().filter_map(|m| m.peer).any(|id| self.host.peer(id).state() == rusty_enet::PeerState::DisconnectLater) })
             && live(&mut self.host.socket_mut().inner)
         {
             if self.host.service().is_err() { break; }

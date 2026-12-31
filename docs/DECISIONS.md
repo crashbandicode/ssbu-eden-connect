@@ -416,7 +416,9 @@ In Eden on 67eb16a2, choosing Smash in Online set the decision to 260 and SSC wr
 The game still had Main's scene and selector layout. While the game's Online activity byte is set
 and the native visit holds its attached image, the game owns those decisions, not Main's save
 guard or service picker. The side panel also leads to offline Options from there, so it waits
-for Back and the player's own image. Back clears the byte before the visit itself ends.
+for Back and the player's own image. Back clears the byte before the visit itself ends. A service
+lost while the player is still in Online changes nothing there (review, same day): the game says
+what happened, and the panel stays shut until Back.
 
 ### 2026-12-31 · The tile after a change in Online Settings
 
@@ -475,7 +477,7 @@ Until now only a lobby exit started the hand-over. A creator that went from the 
 
 - When Local Wireless ends for a creator of a room by code with a member in it, the room is kept as `Phase::Leaving` and the hand-over begins on its first pass there (`kept_room::keeps`, `Kept::service`). The 20 seconds, who takes over and the clean-up are the same.
 - With nobody in the room, and for a room that was itself taken over, it closes at once, as before.
-- When the new host has reported, the creator goes without closing the room (`Server::handed_on`). It used to send its good-bye in that same pass, and a third player that had not yet moved to the new host read **Room closed** (seen live with three seats, build a0fd0285, at the Rooms List; the main menu used the same close). That player leaves the old connection when it moves. A hand-over that failed still tells everyone.
+- When the new host has reported, the creator goes without closing the room (`Server::handed_on`). It used to send its good-bye in that same pass, and a third player that had not yet moved to the new host read **Room closed** (seen live with three seats, build a0fd0285, at the Rooms List; the main menu used the same close). That player leaves the old connection when it moves. The creator first waits, for the same second at most as with a good-bye, until its last messages arrived: a member needs the retirement and its certificate to follow (review, same day). A hand-over that failed still tells everyone.
 - After a lost lobby the creator still keeps its place for 60 seconds instead: it did not choose to leave. A guest that backs out leaves the room, as before. Rooms by address are unchanged.
 - Live in Eden with three SSC seats, build c5aedeeb: from the Rooms List with two guests (new host after about one second, the old creator back in with the new code, match to Results); after a match by way of the lobby and the Rooms List (both survivors back within their 60 seconds, in a new lobby); alone in the room (closed at once, new room made).
 

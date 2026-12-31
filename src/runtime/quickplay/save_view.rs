@@ -59,9 +59,8 @@ pub(in crate::runtime) fn owns_image() -> bool {
 }
 
 pub(in crate::runtime) fn private_online_menu() -> bool {
-    let phase = PHASE.load(Acquire);
-    phase == ATTACHED && private_online_menu_in(phase, OWNER.load(Acquire), super::NATIVE.load(Acquire),
-                                               super::park::owner(), super::teardown_native::online_active())
+    private_online_menu_in(PHASE.load(Acquire), OWNER.load(Acquire), super::NATIVE.load(Acquire),
+                           super::park::owner(), super::teardown_native::online_active())
 }
 
 pub(super) fn needs_frame() -> bool {
