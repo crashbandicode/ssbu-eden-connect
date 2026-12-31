@@ -2,9 +2,9 @@
 
 Play Super Smash Bros. Ultimate over the internet with friends: one player creates a room and reads out a short code, the others type it in. It works on a modded Nintendo Switch and in the Eden emulator, and can also switch the game's Online button to community online services.
 
-<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/40c626e5c2b83dcdac2c3af3f6e090e652899035" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/ssc-030-four-players.mp4)
+<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/2625d14bd998bc3f33a38ef65189225711be92c8" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/ssc-032-flow-full.mp4)
 
-Watch: a Switch, two computers and a phone join one room by code, then fight.
+Watch: a PC creates a room, a Switch joins by code, then four players fight in another room.
 
 **[Download Smash Switch Connect 0.3.3](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.3)**
 
