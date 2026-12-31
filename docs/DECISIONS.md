@@ -463,9 +463,10 @@ A creator of a room by code that leaves its lobby and then Local Wireless, befor
 
 ### 2026-12-31 · What the first live run in Eden changed
 
-Two seats in Eden and one with SSC as creator, build c835944e: the kept room ended by itself, and an SSC creator's hand-over was cancelled.
+Three seats in Eden, two of them with SSC, build c835944e: the kept room ended by itself, and an SSC creator's hand-over was cancelled.
 
 - **The kept room.** The game builds one more scene parent (table 0x50b7a78) about 45 ms after every main menu, at boot too. SSC took it for another scene and silenced the room. Another scene now counts only once the main menu itself has ended.
-- **The hand-over.** An Eden survivor takes the reachability collection only after the room's last state, and the Prepare only after its own report. SSC sent the collection first and the state with the Prepare, and asked nothing when one player stayed. So an Eden survivor never answered. SSC now sends the state ahead of the collection and always collects; with one survivor it goes on without the report after five seconds. Eden and the core are unchanged. This also serves Eden 0.3.2 and 0.3.3.
+- **The hand-over.** An Eden survivor takes the reachability collection only after the room's last state, and the Prepare only after its own report. SSC sent the collection first and the state with the Prepare, and asked nothing when one player stayed. So an Eden survivor never answered. SSC now sends the state ahead of the collection and always collects; with one survivor it goes on without the report after five seconds. The core is unchanged.
 - **The good-bye.** After its search ended, a creator's last messages waited in a queue nobody emptied. Its players read "Connection lost" many seconds later. They now go out directly. A player carried by someone else still notices only by the lost connection.
+- **Still open, in Eden.** An Eden player cannot take over a room made with SSC: Eden asks its core for a room of eight, the room holds four, and the core refuses ("successor not restored rc=1", build 69f488853c). By then the creator has retired, so everyone loses the room. Eden 0.3.2 and 0.3.3 read the same way.
 - Diagnostic builds write the scene and selector calls to events.log (`scene ...`). A cancelled hand-over says `at=reports` when a player never answered, and `at=reachability` when nobody reaches everybody.
