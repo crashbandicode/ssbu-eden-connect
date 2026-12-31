@@ -5,9 +5,11 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 ## v0.3.3
 
 - **Sign Out** now also ends the sign-in at Pando or OpenSmash. Before, it stayed open there. A sign-in you cancel no longer stays open there either.
+- **Sign Out** and the other rows of **Online Settings** now work while a service is connected at the main menu. Before, a press did nothing.
+- A temporary error, for example a failed read of the saved sign-in, no longer makes SSC forget it.
 - Smash no longer crashes when you leave Local Wireless with an SSC room open. This only happened where ozone loads the plugins, for example in Jadyx; Skyline was not affected.
 - If a sign-in page cannot open because there is no network, SSC says **No network. Turn off Airplane or Offline mode.** instead of **Pando sign-in ended**.
-- If Pando does not let your account play online, SSC shows Pando's own message with the reason.
+- If Pando does not let your account play online, SSC shows Pando's own message with the reason. It comes up by itself on the main menu; you do not have to press **Online** first.
 
 ## v0.3.2
 
