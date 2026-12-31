@@ -234,14 +234,20 @@ mod tests {
 
     #[test]
     fn online_menu_ends_before_the_visit_and_the_loan_do() {
-        assert!(private_online_menu_in(ATTACHED, 7, 7, true));
-        assert!(!private_online_menu_in(ATTACHED, 7, 7, false));
-        assert!(owns_image_in(ATTACHED), "Back has not restored the save yet");
-        for (owner, native) in [(0, 0), (7, 0), (7, 8)] {
-            assert!(!private_online_menu_in(ATTACHED, owner, native, true));
-        }
-        for phase in [IDLE, PREPARED, SUSPENDED, RETURNING, RELEASING, UNCERTAIN] {
-            assert!(!private_online_menu_in(phase, 7, 7, true));
+        use crate::relay::quickplay::service::{BoundService, ServiceId};
+        for service in [ServiceId::Internal, ServiceId::OpenSmash, ServiceId::Pando] {
+            let visit = BoundService { service, generation: std::num::NonZeroU32::new(7).unwrap() };
+            let owner = visit.key();
+            let native = u64::from(visit.generation.get());
+            assert!(private_online_menu_in(ATTACHED, owner, native, true), "{service:?}");
+            assert!(!private_online_menu_in(ATTACHED, owner, native, false));
+            assert!(owns_image_in(ATTACHED), "Back has not restored the save yet");
+            for (owner, native) in [(0, 0), (owner, 0), (owner, 8)] {
+                assert!(!private_online_menu_in(ATTACHED, owner, native, true));
+            }
+            for phase in [IDLE, PREPARED, SUSPENDED, RETURNING, RELEASING, UNCERTAIN] {
+                assert!(!private_online_menu_in(phase, owner, native, true));
+            }
         }
     }
 
