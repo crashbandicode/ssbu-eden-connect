@@ -5,6 +5,7 @@
 pub(crate) mod addressing;
 pub(crate) mod cancel;
 pub(crate) mod code;
+pub(crate) mod findable;
 pub(crate) mod admission;
 pub(crate) mod authority;
 pub(crate) mod gate;
