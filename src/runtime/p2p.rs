@@ -594,6 +594,12 @@ impl DatagramSocket for Shim {
         }
     }
 
+    fn send_short(&mut self, bytes: &[u8], to: SocketAddrV4, hops: u32) -> io::Result<()> {
+        self.permitted()?;
+        self.0.write_short(to, bytes, hops);
+        Ok(())
+    }
+
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         self.permitted()?;
         // R1270 A: after the join the room transport is the socket's only reader.
@@ -1691,7 +1697,11 @@ impl Attempt {
             SecureRendezvous::new_host_with_policy(dht, (crate::model::RoomSeats::BY_CODE.get(), crate::p2p::transfer_policy::BY_CODE), code, self.lan, utc, origin, &mut fill)
         } else {
             // A guest joins only a host that grants it a seat: before its first tick.
-            SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill).map(|mut room| { room.require_grant(); room })
+            SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill).map(|mut room| {
+                room.require_grant();
+                if self.tries == 1 { room.let_host_go_first(ports::HOST_FIRST_MS, Some(ports::OPENING_HOPS)); }
+                room
+            })
         };
         let mut room = room.map_err(|error| end_of(&error))?;
         room.enable_room_routing();
@@ -1850,8 +1860,8 @@ impl Attempt {
     }
 
     /// A guest whose host is known and silent starts over on a new socket (`p2p::ports`): a
-    /// router that shut itself to the first port knows nothing of the second, and there the host
-    /// speaks first. The old room goes before the new one is built: one key workspace at a time.
+    /// router that moved the first port to another knows nothing of the second, and there the
+    /// guest speaks first. The old room goes before the new one is built: one key workspace at a time.
     /// Without a second socket the first try goes on.
     #[inline(never)]
     fn retry(&mut self, now: u64) -> Result<bool, End> {
@@ -1869,9 +1879,8 @@ impl Attempt {
         self.open(now)?;
         self.view.opened = true;
         let Some(room) = self.room.as_mut() else { return Err(End::Stopped) };
-        let first = room.let_host_go_first(ports::HOST_FIRST_MS);
         let known = room.seed(&contacts).is_ok();
-        event(&format!("p2p retry try={} port={port} host_first={} contacts={} ms={}", self.tries, u8::from(first), if known { contacts.len() } else { 0 }, now.saturating_sub(self.accepted)));
+        event(&format!("p2p retry try={} port={port} contacts={} ms={}", self.tries, if known { contacts.len() } else { 0 }, now.saturating_sub(self.accepted)));
         Self::marks(room, &mut self.marks, &mut self.worked, &mut self.answered);
         Ok(true)
     }

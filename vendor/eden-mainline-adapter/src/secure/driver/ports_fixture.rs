@@ -21,7 +21,11 @@ struct Wire {
     /// router side, measured in the ports rig).
     outside_first_moves_the_port: bool,
     host_spoke: bool,
+    /// A packet of the guest reached the host's router.
     guest_spoke: bool,
+    /// The guest's own router is open for the host.
+    guest_open: bool,
+    openings: Vec<(u64, SocketAddrV4, u32)>,
 }
 
 #[derive(Debug)]
@@ -47,6 +51,7 @@ impl DatagramSocket for Seat {
             if seat == 1 {
                 // The host's router lets the guest's packet in only on the host's own opening.
                 wire.guest_spoke = true;
+                wire.guest_open = true;
                 if !wire.host_spoke { return Ok(()); }
             } else if !wire.host_spoke && wire.guest_spoke {
                 // The guest was first: another port, which the guest's router does not know.
@@ -54,12 +59,21 @@ impl DatagramSocket for Seat {
             } else {
                 wire.host_spoke = true;
                 // The guest's own router lets this in only after the guest has sent here.
-                if !wire.guest_spoke { return Ok(()); }
+                if !wire.guest_open { return Ok(()); }
             }
         } else if to.ip().is_private() {
             from.set_ip(Ipv4Addr::new(192, 168, 12, 10 + seat as u8));
         }
         wire.inbox[other].push_back((from, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn send_short(&mut self, _: &[u8], to: SocketAddrV4, hops: u32) -> io::Result<()> {
+        assert_eq!(self.seat, 1, "only a guest waits");
+        let mut wire = self.wire.lock().unwrap();
+        let now = wire.now;
+        wire.openings.push((now, to, hops));
+        wire.guest_open = true;
         Ok(())
     }
 
@@ -163,7 +177,7 @@ fn a_guest_that_lets_the_host_go_first_waits_for_its_ready_or_the_time() {
         let wire = Arc::new(Mutex::new(Wire { from: public.map(Some), ..Wire::default() }));
         let mut entropy = entropy();
         let mut guest = room(&wire, 1, public[1].port(), None, &mut entropy);
-        assert!(guest.let_host_go_first(4_000));
+        assert!(guest.let_host_go_first(4_000, None));
         let epoch = guest.current.epoch();
         for now in (0..5_000).step_by(10) {
             wire.lock().unwrap().now = now;
@@ -179,7 +193,8 @@ fn a_guest_that_lets_the_host_go_first_waits_for_its_ready_or_the_time() {
         let expected = ready_at.unwrap_or(4_000);
         assert!((expected..=expected + 20).contains(&first), "ready_at={ready_at:?} first={first}");
         // Too late once it ran.
-        assert!(!guest.let_host_go_first(4_000));
+        assert!(!guest.let_host_go_first(4_000, None));
+        assert!(wire.lock().unwrap().openings.is_empty());
     }
 }
 
@@ -189,7 +204,7 @@ fn an_address_on_this_lan_does_not_wait_for_the_host() {
     let wire = Arc::new(Mutex::new(Wire { from: [Some(host), Some(host)], ..Wire::default() }));
     let mut entropy = entropy();
     let mut guest = room(&wire, 1, 50_913, quiet(1), &mut entropy);
-    assert!(guest.let_host_go_first(4_000));
+    assert!(guest.let_host_go_first(4_000, Some(4)));
     let epoch = guest.current.epoch();
     guest.offer(public_pair()[0], epoch, 0);
     guest.offer(host, epoch, 0);
@@ -206,14 +221,15 @@ fn an_address_on_this_lan_does_not_wait_for_the_host() {
 #[test]
 fn a_host_whose_router_the_guest_spoke_to_first_is_reached_only_when_it_goes_first() {
     let public = public_pair();
-    for wait in [0, 4_000] {
+    for (wait, hops) in [(0, None), (4_000, None), (4_000, Some(4))] {
         let wire = Arc::new(Mutex::new(Wire {
             at: public.map(|at| vec![at]), from: public.map(Some), outside_first_moves_the_port: true, ..Wire::default()
         }));
         let mut entropy = entropy();
         let mut host = room(&wire, 0, public[0].port(), None, &mut entropy);
         let mut guest = room(&wire, 1, public[1].port(), None, &mut entropy);
-        assert!(guest.let_host_go_first(wait));
+        assert!(guest.let_host_go_first(wait, hops));
+        let mut joined = None;
         let epoch = guest.current.epoch();
         for now in (10..JOIN_WINDOW_MS).step_by(10) {
             wire.lock().unwrap().now = now;
@@ -222,8 +238,16 @@ fn a_host_whose_router_the_guest_spoke_to_first_is_reached_only_when_it_goes_fir
             if now % 2_000 == 1_510 { host.offer(public[1], epoch, now); }
             guest.tick(UTC, now, &mut entropy).unwrap();
             host.tick(UTC, now, &mut entropy).unwrap();
-            if guest.progress().handoff_ready { break; }
+            if guest.progress().handoff_ready { joined = Some(now); break; }
         }
-        assert_eq!(guest.take_handoff().is_some(), wait != 0, "wait={wait}");
+        // Without the short datagrams the host's Ready is lost at the guest's router and the whole
+        // wait passes; with them the Ready gets in and ends it. The host's first lookup is at 1.5 s.
+        let expected = match (wait, hops) { (0, _) => None, (_, None) => Some(4_000..4_700), _ => Some(1_500..2_300) };
+        assert_eq!(joined.is_some(), expected.is_some(), "wait={wait} hops={hops:?} joined={joined:?}");
+        assert!(joined.zip(expected).is_none_or(|(at, range)| range.contains(&at)), "wait={wait} hops={hops:?} joined={joined:?}");
+        let openings = std::mem::take(&mut wire.lock().unwrap().openings);
+        assert!(openings.iter().all(|&(_, to, hops)| to == public[0] && hops == 4));
+        assert_eq!(openings.is_empty(), hops.is_none());
+        assert!(openings.len() <= 6, "{openings:?}");
     }
 }

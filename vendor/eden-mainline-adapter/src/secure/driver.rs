@@ -437,6 +437,8 @@ pub struct SecureRendezvous {
     lan_solicit_available: bool,
     /// A guest's first Hello waits until this time, or until the host's Ready arrives.
     host_first_until: u64,
+    opening_hops: Option<u32>,
+    next_opening: u64,
     ready_slots: [u64; CANDIDATES],
     clock: WorkerClock,
     started: u64,
@@ -864,6 +866,8 @@ impl SecureRendezvous {
             lan_solicit: None,
             lan_solicit_available: true,
             host_first_until: 0,
+            opening_hops: None,
+            next_opening: 0,
             ready_slots: [now_ms; CANDIDATES],
             clock,
             started: now_ms,
@@ -1826,12 +1830,15 @@ impl SecureRendezvous {
 
     /// Select the persistent-room contract before the guest's first tick.
     /// A missing capacity must never select the one-shot handshake path.
-    /// A guest's new try on a new port: say nothing to a public address of the host for `wait_ms`,
-    /// so that the host's own first packet opens its router. The host's Ready ends the wait. An
-    /// address on this LAN never waits. False: not a guest, or already ticked.
-    pub fn let_host_go_first(&mut self, wait_ms: u64) -> bool {
+    /// Say nothing to a public address of the host for `wait_ms`, so that the host's own first
+    /// packet opens its router: a router that is spoken to first from outside can move the host's
+    /// packets to another port for good. The host's Ready ends the wait. An address on this LAN
+    /// never waits. `hops`: meanwhile open this side's own router with datagrams that die after
+    /// so many hops, so that the Ready gets in. False: not a guest, or already ticked.
+    pub fn let_host_go_first(&mut self, wait_ms: u64, hops: Option<u32>) -> bool {
         if self.ticked || self.host.is_some() { return false; }
         self.host_first_until = self.started.saturating_add(wait_ms);
+        self.opening_hops = hops;
         true
     }
 
@@ -3355,6 +3362,7 @@ impl SecureRendezvous {
         now: u64,
         entropy: &mut impl Entropy,
     ) -> io::Result<()> {
+        self.open_own_router(now);
         let optional_offer = self.optional_offer();
         let current = self.current.epoch();
         let adjacent = self.guest_edge.as_ref().map(|edge| &edge.keys);
@@ -3555,6 +3563,18 @@ impl SecureRendezvous {
             self.outside_probe(now, window, entropy)?;
         }
         Ok(())
+    }
+
+    /// While the host goes first: this side's own router lets its Ready in. The datagram carries
+    /// what a host's Ready does; a host passes over one that reaches it all the same.
+    fn open_own_router(&mut self, now: u64) {
+        let Some(hops) = self.opening_hops.filter(|_| now < self.host_first_until && now >= self.next_opening) else { return };
+        let mut opened = 0;
+        for (route, _) in self.queued.iter().filter(|(route, _)| !route.endpoint.ip().is_private()).take(CANDIDATES) {
+            let packet = Context::fresh(route.epoch, [0; 16]).packet(Message::Ready, &route.room_tag);
+            opened += u8::from(self.dht.0.send_opening(route.endpoint, &packet, hops).is_ok());
+        }
+        if opened != 0 { self.next_opening = now.saturating_add(READY_MS); }
     }
 
     #[inline(never)]

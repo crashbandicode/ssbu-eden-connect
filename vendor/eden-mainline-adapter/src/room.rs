@@ -902,6 +902,10 @@ impl Room {
         })
     }
 
+    pub fn send_opening(&mut self, to: SocketAddrV4, data: &[u8], hops: u32) -> io::Result<()> {
+        self.rpc.send_opening(to, data, hops)
+    }
+
     pub fn send_raw(&mut self, to: SocketAddrV4, data: &[u8]) -> io::Result<()> {
         self.rpc.send_raw(to, data)
     }

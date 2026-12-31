@@ -11,9 +11,14 @@ pub const LAN_SEARCH: bool = false;
 /// A guest that has the host's address and hears nothing from it for this long tries again on a
 /// new socket. A join that works takes less (the ports rig's join times).
 pub const RETRY_AFTER_MS: u64 = 6_000;
-/// On the new port the guest says nothing for this long, or until the host is heard: the host's
-/// packet then opens the host's router first. The other order can shut it for good.
-pub const HOST_FIRST_MS: u64 = 5_000;
+/// A guest first lets the host speak: for this long, or until the host is heard. A router without
+/// a firewall of its own, or with an "exposed host", that is spoken to from outside first moves
+/// the host's packets to another port, and the two never meet (2026-12-31). On the second port
+/// the guest speaks first, for a guest whose own router is of that kind.
+pub const HOST_FIRST_MS: u64 = 2_500;
+/// Meanwhile the guest opens its own router with datagrams that live this many hops: past its own
+/// router and a provider's, not as far as the host's.
+pub const OPENING_HOPS: u32 = 4;
 /// Sockets one join may use. Each writes one more record into the DHT.
 pub const TRIES: u8 = 2;
 
