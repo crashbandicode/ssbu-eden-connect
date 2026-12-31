@@ -640,6 +640,10 @@ unsafe fn draw_notice(root:*mut Pane) {
 #[skyline::hook(offset=0x376bce0)]
 unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
     if super::local_scene::main_menu() {
+        // Online shares Main's selector and layout. Its decisions are not Main tiles.
+        if super::quickplay::save_view::private_online_menu() {
+            return original!()(selector,input);
+        }
         let base = getRegionAddress(Region::Text) as usize;
         let takeover = main_owner::takeover(base);
         if takeover { SERVICE_BUTTON.consume(buttons()); }
@@ -736,6 +740,10 @@ unsafe fn main_service_button(lua: usize) {
     let base = getRegionAddress(Region::Text) as usize;
     let Some(selector) = main_owner::receiver(lua) else { return; };
     if !main_owner::top_selector(base, selector) { return; }
+    if super::quickplay::save_view::private_online_menu() {
+        SERVICE_BUTTON.consume(buttons());
+        return;
+    }
     let top_input = || main_owner::read(base, selector).map(|top| TopInput {
         focused: top.focused, enabled: top.enabled, tile: top.focus,
         dashboard_closed: top.dashboard_clear, popup_idle: top.popup_idle, decision: top.decision,
@@ -790,6 +798,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     // The side panel opens and takes input only with the title's own save (ZR leads to offline
     // options and to Local Wireless).
     if super::local_scene::main_menu() {
+        if super::quickplay::save_view::private_online_menu() { return; }
         if *((ctx+0x1f3) as *const u8)==1 { super::quickplay::save_view::panel_up(); }
         if super::quickplay::save_view::stuck() || super::quickplay::save_view::holds_main() { return; }
     }

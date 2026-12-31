@@ -1,4 +1,4 @@
-use crate::relay::quickplay::service::switching::Deadline;
+use crate::relay::quickplay::service::{switching::Deadline, BoundService};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Release}};
 
 pub(super) const IDLE: u8 = 0;
@@ -109,6 +109,13 @@ impl Decision {
 // The working image is the ordinary one until ATTACHED, so SEEDING does not own it.
 pub(super) fn owns_image_in(phase: u8) -> bool {
     matches!(phase, ATTACHED | RETURNING | UNCERTAIN)
+}
+
+/// The visit can outlive the Online menu. Back clears the game's activity byte first.
+pub(super) fn private_online_menu_in(phase: u8, owner: u64, native: u64, visit: Option<BoundService>, active: bool) -> bool {
+    // The image names a service and generation. Native holds only that generation.
+    phase == ATTACHED && active && visit.is_some_and(|bound|
+        owner == bound.key() && native == u64::from(bound.generation.get()))
 }
 
 pub(super) fn needs_frame_in(phase: u8) -> bool {
@@ -225,6 +232,56 @@ mod tests {
         let gate = input.split_once("if editor::REQUEST").unwrap().0;
         assert!(gate.contains("back_only") && gate.contains("edge&B==0") && gate.contains("return;"),
             "an unfinished retirement may only let Back through");
+    }
+
+    #[test]
+    fn online_menu_ends_before_the_visit_and_the_loan_do() {
+        use crate::relay::quickplay::service::ServiceId;
+        for service in [ServiceId::Internal, ServiceId::OpenSmash, ServiceId::Pando] {
+            let visit = BoundService { service, generation: std::num::NonZeroU32::new(7).unwrap() };
+            let owner = visit.key();
+            let native = u64::from(visit.generation.get());
+            let online = |phase, owner, native, active| private_online_menu_in(phase, owner, native, Some(visit), active);
+            assert!(online(ATTACHED, owner, native, true), "{service:?}");
+            assert!(!online(ATTACHED, owner, native, false));
+            assert!(!private_online_menu_in(ATTACHED, owner, native, None, true));
+            let other = BoundService { service: ServiceId::File1, ..visit };
+            assert!(!online(ATTACHED, other.key(), native, true));
+            assert!(owns_image_in(ATTACHED), "Back has not restored the save yet");
+            for (owner, native) in [(0, 0), (owner, 0), (owner, 8)] {
+                assert!(!online(ATTACHED, owner, native, true));
+            }
+            for phase in [IDLE, PREPARED, SUSPENDED, RETURNING, RELEASING, UNCERTAIN] {
+                assert!(!online(phase, owner, native, true));
+            }
+        }
+    }
+
+    /// The runtime's side (Switch-only sources).
+    fn dashboard_hook(start: &str) -> &'static str {
+        include_str!("../../dashboard.rs").split_once(start).unwrap().1.split_once("\n}\n").unwrap().0
+    }
+
+    #[test]
+    fn online_menu_choices_belong_to_native_not_to_main() {
+        // On the four Online tiles, Smash (260) and Main's Online (4) share a selector layout.
+        let hook = dashboard_hook("unsafe fn eden_connect_selector_input(");
+        let before_hold = hook.split_once("save_view::entry_pending()").unwrap().0;
+        assert!(before_hold.contains("if super::quickplay::save_view::private_online_menu()")
+            && before_hold.contains("return original!()(selector,input);"),
+            "the native decision reaches Main's offline veto even inside private Online");
+        let getter = dashboard_hook("unsafe fn main_service_button(");
+        let before_main = getter.split_once("save_view::at_top(").unwrap().0;
+        assert!(before_main.contains("save_view::private_online_menu()") && before_main.contains("SERVICE_BUTTON.consume("),
+            "an Online button edge must not open the Main picker or count as a return");
+    }
+
+    #[test]
+    fn online_menu_does_not_offer_an_offline_panel_with_the_services_save() {
+        let panel = dashboard_hook("unsafe fn eden_connect_dashboard_frame(");
+        let before_panel = panel.split_once("save_view::panel_up();").unwrap().0;
+        assert!(before_panel.contains("if super::quickplay::save_view::private_online_menu() { return; }"),
+            "ZR reached Options with both service buffers still lent, before any return to Main");
     }
 
     /// The runtime's side (Switch-only sources).
