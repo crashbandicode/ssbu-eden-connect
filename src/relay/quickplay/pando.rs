@@ -55,7 +55,7 @@ pub mod text {
     pub const UNREACHABLE: &str = "Pando unreachable";
     /// Pando answered that this account may not play now; its own words are in the panel and in
     /// Online Settings. Provisional (2026-12-30, the operator approves the wording).
-    pub const NOT_ALLOWED: &str = "Pando: can't play";
+    pub const NOT_ALLOWED: &str = "Pando: can't play"; // restriction: PANDO-ACCOUNT
     /// Pando not set up, or the emulator's redirect is missing.
     pub const NOT_SET_UP: &str = "Pando not set up";
     /// Open failed.

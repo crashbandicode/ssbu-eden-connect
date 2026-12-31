@@ -416,7 +416,7 @@ impl Barred {
     /// approves the wording).
     fn text(self) -> &'static str {
         match self {
-            Self::Disabled => "Pando has disabled this account.",
+            Self::Disabled => "Pando has disabled this account.", // restriction: PANDO-ACCOUNT
             Self::Banned => "Pando has banned this account from online play.",
             Self::Suspended => "Pando has suspended this account.",
             Self::EmailUnverified => "Pando needs you to confirm your email address. Do that on pandoproject.net, then try again.",
@@ -437,7 +437,7 @@ pub(crate) fn online_status_answer(response: &io::Result<super::Response>) -> An
     answer(response, |body| {
         match super::json::field(body, "allow")?.ok_or_else(invalid)? {
             "true" => Ok(None),
-            "false" => Ok(Some(Refusal::of(body, "reason"))),
+            "false" => Ok(Some(Refusal::of(body, "reason"))), // restriction: PANDO-ACCOUNT
             _ => Err(invalid()),
         }
     })
