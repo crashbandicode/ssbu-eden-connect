@@ -32,12 +32,15 @@ Watch: the timer ends and a new code appears.
 
 Another player in the room, or a volunteer, passes your request on and carries your connection. You do nothing extra: type the code as usual. The creator still decides who gets in. Looking for a volunteer can take up to 30 seconds.
 
+If a volunteer carries you, SSC looks for a second one while you play. When the first one goes, the second takes over: a match freezes for a moment and goes on.
+
 | Good to know | Detail |
 | --- | --- |
 | Versions | The new player, the creator and whoever is in between all need 0.3.2 or newer. |
 | A player in the room carries you and leaves | Another player takes over if one can reach you. Otherwise you see **Connection lost**. Join again. |
-| A volunteer carries you and leaves | Your connection ends. Join again with the room code. |
-| After an Eden creator hands the room over | Joining through a player is off until the room is made again. |
+| A volunteer carries you and leaves | The second volunteer takes over. This needs 0.3.4 on your side and on the creator's. If there is no second one, you see **Connection lost**. Join again with the room code. |
+| In a room made on a Switch | New volunteers are found only between matches, so one can be replaced per match. |
+| After a room got a new host | Joining through a player is off until the room is made again. |
 
 *Clip follows*
 
@@ -97,13 +100,27 @@ Watch: the ping above each side (simulated network).
 
 | What happens | What the others see |
 | --- | --- |
-| The creator leaves or the console crashes | The room closes for everyone: **Room closed**. |
-| An Eden creator hands the room over instead | A pause of about a second. An SSC player can become the new host. |
-| During a hand-over | Lobbies and a match in progress are not carried over. A room is handed over only once. |
-| A hand-over fails | **This room can't take new players anymore.** Create a new room to add people. |
+| The creator leaves its Smash lobby (or an Eden creator leaves the room) | The room gets a [new host](#a-new-host). |
+| The creator chooses **Leave** in SSC's menu, the game is closed or the console crashes | The room closes for everyone. |
 | The player who carries you leaves | Another player takes over if one can reach you. Otherwise **Connection lost**. Join again. |
-| The volunteer who carries you leaves | **Connection lost**. Join again. |
+| The volunteer who carries you leaves | A second volunteer takes over if one was found. Otherwise **Connection lost**. Join again. |
 | The host leaves a local room | Communication error 2618-0006. **OK** returns to the main menu. |
+
+### A new host
+
+When the creator leaves, the room goes to another player. This takes about one to three seconds, 20 at most.
+
+| Question | Answer |
+| --- | --- |
+| Who becomes the host? | A player with a direct connection to everyone who stays. Players on Eden come first, then a Switch. |
+| What do I see? | The new host reads **You host this room now**, the others **Room has a new host**. |
+| What about the lobby and the match? | They are not carried over. If the creator also made the Smash lobby, you get the game's error. **OK** goes to the main menu. |
+| Does my Switch stay in the room at the main menu? | Yes, for 60 seconds. It says **You are still in the room. Open Local Wireless.** Do that in time, and someone chooses **Create a Room** in Smash. |
+| What ends that early? | Choosing anything else at the main menu, another room, or sleep. |
+| May the creator go to the main menu at once? | Yes. **Online** there opens only when the room has been handed over. |
+| How many fit afterwards? | Four if a Switch is the host, even if the room held eight before. |
+| When does the room close instead? | If five or more stay and only Switches could take over, or if nobody reaches everyone else directly. |
+| How often does it work? | Once per room. When the second host leaves, the room closes. |
 
 ## Messages when joining
 
@@ -179,7 +196,7 @@ For example, in a four-player room where the host and two guests stay and the fo
 <details>
 <summary>Who a room trusts</summary>
 
-This applies when an Eden creator hands a room over and SSC players are in it. A planned handover needs a majority of the players who last confirmed the room. Rooms created by code now carry a separate policy for private rooms. Once the exception is enabled, a live host that chooses to hand over can use a majority of the players staying in the room only if the previous majority is unavailable. This does not let players replace a host that crashed.
+This applies when a creator hands a room over. A planned handover needs a majority of the players who last confirmed the room. Rooms created by code now carry a separate policy for private rooms. Once the exception is enabled, a live host that chooses to hand over can use a majority of the players staying in the room only if the previous majority is unavailable. This does not let players replace a host that crashed.
 
 The exception puts more trust in the outgoing host. A modified host could misrepresent who stayed or hand the room to two people. Ranked or public rooms would keep the stricter rule.
 

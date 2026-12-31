@@ -39,14 +39,14 @@ impl Lease {
     /// leaves it and hands it over. The end itself is the scene hook's, so the room's socket never
     /// meets a moment without a visit.
     pub fn arm(&self, room: Option<(u64, bool)>) {
-        let Some((room, _leaving)) = room else { return self.armed.store(0, SeqCst) };
+        let Some((room, leaving)) = room else { return self.armed.store(0, SeqCst) };
         if self.room.load(SeqCst) != room {
             // The last kept room is long gone.
             self.armed.store(0, SeqCst);
             self.word.store(0, SeqCst);
             self.room.store(room, SeqCst);
         }
-        self.armed.store(KEPT, SeqCst);
+        self.armed.store(if leaving { LEAVING } else { KEPT }, SeqCst);
     }
     /// Scene hook, before the visit ends.
     pub fn exit(&self) {
@@ -57,15 +57,15 @@ impl Lease {
     pub fn enter(&self, visit: u64) -> bool { self.change(&[KEPT], visit << 3 | BOUND) }
     pub fn ask(&self) { self.change(&[KEPT], ASKED); }
     pub fn cut(&self) { self.change(&[KEPT, ASKED], CUT); }
-    /// Scene hook: Online opens.
-    pub fn silence(&self) {}
+    /// Scene hook: Online opens. A hand-over ends here too.
+    pub fn silence(&self) { self.change(&[KEPT, ASKED, LEAVING], CUT); }
     /// Worker: the kept room is gone. Whether a visit had taken it, and waits.
     pub fn free(&self) -> bool { self.word.swap(0, SeqCst) & 7 == BOUND }
     pub fn phase(&self) -> Phase {
         match self.word.load(SeqCst) & 7 { KEPT => Phase::Kept, ASKED => Phase::Asked, CUT => Phase::Cut, BOUND => Phase::Bound, LEAVING => Phase::Leaving, _ => Phase::Free }
     }
     /// A kept room is not closed yet: no online service opens.
-    pub fn held(&self) -> bool { matches!(self.phase(), Phase::Kept | Phase::Asked | Phase::Cut) }
+    pub fn held(&self) -> bool { matches!(self.phase(), Phase::Kept | Phase::Asked | Phase::Cut | Phase::Leaving) }
     /// The visit that `room` lives in now.
     pub fn current(&self, room: u64) -> u64 {
         let word = self.word.load(SeqCst);
@@ -74,7 +74,7 @@ impl Lease {
     /// Whether a room's socket may be used while the game is in `visit` (0: not in Local Wireless).
     pub fn permits(&self, room: u64, visit: u64) -> bool {
         room != 0 && (self.current(room) == visit
-            || matches!(self.phase(), Phase::Kept | Phase::Asked) && self.room.load(SeqCst) == room)
+            || matches!(self.phase(), Phase::Kept | Phase::Asked | Phase::Leaving) && self.room.load(SeqCst) == room)
     }
 }
 

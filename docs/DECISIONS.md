@@ -449,3 +449,13 @@ When a lobby is lost, Smash shows its error and goes to the main menu. SSC ended
 - **Sockets.** A room is known by the visit it began in, for good (`kept_room::Lease`). `LocalMode::permits` maps it to the visit it lives in, so no socket, link or DHT node is rebuilt. The scene hook itself keeps the room, before the visit ends: a socket error in between would have ended it.
 
 No new hook. The bodies of five existing ones changed: Local Wireless enter and exit, the parent entry, the main menu's selector input and its decision getter.
+
+### 2026-12-31 · A leaving creator's hand-over goes on at the main menu
+
+A creator of a room by code that leaves its lobby and then Local Wireless, before "Room handed over" appears, no longer ends its hand-over. This replaces choice (2) of the entry on Rulings 728, 730 and 731 for this case: there the end of the visit cancelled an attempt that had not retired its creator, because the room could go on with that creator. A creator that leaves has no such room, the operator ordered the hand-over, and players leave within a second or two.
+
+- The room is kept as above, for the hand-over alone (`Phase::Leaving`): the same room and socket with the game held off. So the attempt is not abandoned (`Attempt::transfer` asks the same `permits`), and every control frame goes out, also those the narrower filter of a `Retired` room leaves out.
+- It ends with the hand-over, or 20 seconds after the hand-over began, the limit it had at the Rooms List. Then the room closes and the members still in it are told. Sleep and a request for another room end it at once.
+- Tiles, offline scenes and Local Wireless do not end it, and the player cannot come back into it.
+- Online waits for the end: a press on the tile does nothing until then, and no private service starts to open. Should Online be entered another way, the room is silenced first.
+- A private transfer (Ruling 754) still ends with the waiting scene: the adapter ties it to that. So does a hand-over that did not begin by leaving, which stays with `retire`; nothing starts one today.

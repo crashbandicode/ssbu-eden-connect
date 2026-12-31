@@ -501,7 +501,7 @@ pub(super) fn revoke() {
 /// teardown is running. Anything else (hooks not ready, an interrupted start) will not change by
 /// waiting, and the picker closes. try_lock and atomics only.
 pub(super) fn pick_waits() -> bool {
-    !interrupted_boot() && (switch::running() || TEARDOWN.busy() || save_view::busy())
+    !interrupted_boot() && (switch::running() || TEARDOWN.busy() || save_view::busy() || super::parked::held())
 }
 
 fn storage_permits(key: u64) -> bool {

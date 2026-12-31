@@ -140,6 +140,8 @@ unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
     OFFICIAL_DEPARTURE.revoke();
     ROOM_DEPARTURE.revoke();
     let sequence = unsafe { ((BASE.load(Acquire) + 0x53050f0) as *const u32).read_volatile() };
+    // The tile already waits for a room that is kept or handed over; no other way opens over it.
+    if sequence >> 24 == 7 { MODE.kept.silence(); }
     super::quickplay::main_transition(sequence);
     if super::editor::command_pending(){super::editor::close();}
     IN_MAIN.store(false,Release);

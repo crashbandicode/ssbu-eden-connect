@@ -1,5 +1,5 @@
 //! A room by code while its player passes the main menu: the rules are in `kept_room.rs`.
-//! Everything here runs on the room worker, except `ask`, `held` and `news` (atomics).
+//! Everything here runs on the room worker, except `ask`, `held`, `handing` and `news` (atomics).
 use super::*;
 use crate::kept_room::{self, Phase};
 use std::sync::atomic::AtomicBool;
@@ -10,6 +10,8 @@ static NEWS: AtomicBool = AtomicBool::new(false);
 /// The player chose something else at the main menu.
 pub(super) fn ask() { local_scene::MODE.kept.ask(); }
 pub(super) fn held() -> bool { local_scene::MODE.kept.held() }
+/// This console's creator left and its hand-over still runs: Online waits for its end.
+pub(super) fn handing() -> bool { local_scene::MODE.kept.phase() == Phase::Leaving }
 /// Once per kept room, for the panel over the main menu.
 pub(super) fn news() -> bool { local_scene::MODE.kept.phase() == Phase::Kept && NEWS.swap(false, Relaxed) }
 
@@ -20,17 +22,21 @@ pub(super) struct Kept {
     since: u64,
     /// Its last pass.
     last: u64,
+    /// Its creator left: it lives on for its hand-over alone and never comes back here.
+    leaving: bool,
 }
 
 /// Every full pass: whether the room is kept if the visit ends now. A room by code whose lobby
-/// was lost, or is lost with the visit; a creator whose own hand-over runs leaves by it (`retire`).
+/// was lost, or is lost with the visit. A creator whose leaving waits on its hand-over keeps the
+/// room for that alone; one that began otherwise leaves by `retire`.
 #[inline(never)]
 pub(super) fn arm(lobby: &mut kept_room::Lobby, session: &mut Option<Session>, attempt: &Option<Box<p2p::Attempt>>) {
     if session.is_none() { *lobby = Default::default(); }
     lobby.observe(session.is_some() && in_network(), dashboard::tick(), dashboard::list_tick());
     let leaves = attempt.as_deref().is_some_and(|search| crate::p2p::handover::retires(search.handing().0));
-    let room = session.as_mut().filter(|_| lobby.lost() && !leaves && local_scene::active());
-    local_scene::MODE.kept.arm(room.and_then(|room| (stays(room) && room.by_code()).then(|| (room.socket().1.get(), false))));
+    let leaving = attempt.as_deref().is_some_and(|search| search.waiting() && crate::p2p::handover::retires(search.handing().0));
+    let room = session.as_mut().filter(|_| (leaving || lobby.lost() && !leaves) && local_scene::active());
+    local_scene::MODE.kept.arm(room.and_then(|room| (stays(room) && room.by_code()).then(|| (room.socket().1.get(), leaving))));
 }
 
 /// In the room, or on the way back into it at a new host.
@@ -50,12 +56,13 @@ pub(super) fn keep(kept: &mut Option<Box<Kept>>, last: u64, session: &mut Option
         return false;
     }
     if let Session::Host(server, _) = room { server.hold_game(true); }
-    let role = if matches!(room, Session::Host(..)) { "host" } else { "guest" };
-    *kept = Some(Box::new(Kept { session: session.take(), attempt: attempt.take(), since: now, last: now }));
+    let leaving = handing();
+    let role = if leaving { "leaving" } else if matches!(room, Session::Host(..)) { "host" } else { "guest" };
+    *kept = Some(Box::new(Kept { session: session.take(), attempt: attempt.take(), since: now, last: now, leaving }));
     game::actions::terminate();
     local_scene::clear();
     game::retire();
-    NEWS.store(true, Relaxed);
+    NEWS.store(!leaving, Relaxed);
     event(&format!("p2p room kept=1 role={role}"));
     true
 }
@@ -86,8 +93,10 @@ pub(super) fn turn(kept: &mut Option<Box<Kept>>, nick: &str, bootstrap: &mut p2p
         return false;
     }
     if let Some(why) = room.service(nick, bootstrap, routing, keys) {
+        let leaving = room.leaving;
         close(kept, why, routing);
-        room_error(why);
+        // The hand-over's end, whatever it came to: the creator had left anyway.
+        if leaving { room_status::publish(Status::Left); } else { room_error(why); }
         return false;
     }
     let Some(visit) = visit else { return false };
@@ -137,6 +146,11 @@ impl Kept {
                     room_turn(search, server);
                 }
                 if served.is_err() { return Some("socket_error"); }
+                // The wait that began at the Rooms List, with the time it has left.
+                if let Some(search) = self.attempt.as_deref_mut().filter(|_| self.leaving) {
+                    let guests = server.member_count() > 1;
+                    if let Some(why) = search.exit(false, guests, &mut |member, message| server.send_member(member, message)) { return Some(why); }
+                }
             },
             _ => (),
         }
