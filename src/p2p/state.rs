@@ -425,6 +425,10 @@ impl Shown {
         }
     }
 
+    /// The line on the game's own two screens, where `button` makes a new code: there the count
+    /// says in short whether somebody is in the room. None while there is no code to replace.
+    pub fn button_line(&self, _room: Occupancy, _button: &str) -> Option<String> { None }
+
     /// The part of the line that may reach `events.log`: no digit, no seconds.
     pub fn fixed(&self) -> &'static str {
         match self {
@@ -444,6 +448,26 @@ mod tests {
     fn the_volunteer_search_line_is_the_operators_text() {
         assert_eq!(LOOKING_FOR_VOLUNTEER, "Looking for a volunteer\u{2026}");
         assert!(LOOKING_FOR_VOLUNTEER.encode_utf16().count() <= 96);
+    }
+
+    /// On the Rooms List and in the waiting room the host's line names the button.
+    #[test]
+    fn the_line_on_the_two_game_screens_names_the_button_and_fits_both_panes() {
+        let code = *b"12345678";
+        let (alone, two) = (Occupancy { members: 1, capacity: 4 }, Occupancy { members: 2, capacity: 4 });
+        let live = Shown::Code(code, true, Some(252));
+        assert_eq!(live.button_line(alone, "L3").as_deref(), Some("Room code: 1234-5678 · 4:12 · 1/4 · L3: New code"));
+        assert_eq!(live.button_line(two, "Hold X+Y").as_deref(), Some("Room code: 1234-5678 · 4:12 · 2/4 · Hold X+Y: New code"));
+        for shown in [Shown::Refreshing, Shown::Code(code, false, Some(9)), Shown::Code(code, true, None)] {
+            assert_eq!(shown.button_line(two, "L3"), None, "no published code with a timer, no button");
+        }
+        // It fits one line of both panes: the game's font takes at most 0.6 of its x size per
+        // letter (0.56 measured on both screens).
+        let longest = live.button_line(two, "Hold X+Y").unwrap();
+        assert!(longest.len() < 96);
+        for (width, font) in [crate::dashboard_layout::LIST_LINE, crate::dashboard_layout::WAITING_LINE] {
+            assert!(longest.chars().count() as f32 * 0.6 * font <= width, "{width} at {font}");
+        }
     }
 
     #[test]
