@@ -180,6 +180,10 @@ pub(crate) trait Chair {
     /// evidence, as before.
     fn reach_ask(&mut self, _control: &mut MemberControl, _collection: Collection, _now: u64, _out: &mut [u8]) -> Option<usize> { None }
 
+    /// 0.3.4: the members of the frozen `roster` that said they can host eight, one bit per
+    /// place in it: the adapter's `hosts_eight_mask`. A Switch and an older Eden say nothing.
+    fn hosts_eight(&self, _roster: &Roster) -> u8 { 0 }
+
     // The private voluntary transfer (Ruling 754's exception): the adapter's
     // `freeze_private_transfer` and `retire_private_transfer`. Strict by default: a room
     // without them declines a lost majority as before.
@@ -7913,6 +7917,8 @@ mod tests {
         private_asked: usize,
         /// The ballots of the private retirement, as given.
         votes: Vec<Id>,
+        /// 0.3.4: the members that said in their join that they can host eight.
+        hosts_eight: Vec<Id>,
     }
 
     // The new survivor in majority_lost_room registers this synthetic voter's real key.
@@ -7961,6 +7967,9 @@ mod tests {
     }
 
     impl Chair for Driver {
+        fn hosts_eight(&self, roster: &Roster) -> u8 {
+            roster.members().iter().enumerate().filter(|(_, id)| self.hosts_eight.contains(id)).fold(0, |mask, (at, _)| mask | 1 << at)
+        }
         fn genesis(&self) -> Option<[u8; 16]> { self.cert.as_ref().filter(|cert| cert.current.is_none()).map(|cert| cert.room) }
         fn enable_certification(&mut self, voter: &mut Voter, certified: AuthorityRoster) -> bool {
             let Some(cert) = self.cert.as_deref_mut() else { return false };

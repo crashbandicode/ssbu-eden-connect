@@ -2316,18 +2316,18 @@ mod tests {
         }
     }
 
-    /// Operator decision 2026-12-27: the creator of a full room by code that leaves its
-    /// native room ends the room for every member, and starts no hand-over. Its game's
-    /// Destroy reaches each member's game once, and each member ends with the closed-room
-    /// reply; no member hears a member control frame (a hand-over's Prepare is one).
+    /// The creator of a full room by code leaves its native room and nobody can take the room
+    /// over (PLAN-034): it ends for every member. Its game's Destroy reaches each member's game
+    /// once, and each member ends with the closed-room reply; no member hears a member control
+    /// frame.
     #[test]
     fn a_creator_that_leaves_ends_its_full_room_for_every_member_with_one_destroy_each() {
         use crate::client::State;
         use crate::p2p::handover::{exit, Exit};
         let mut full = Full::new();
         let members = full.guests.len();
-        // The creator left its native room with guests inside: the room ends, no hand-over.
-        assert_eq!(exit(true, true, false, None, 0, 100), Exit::Leave(""));
+        // The creator left with guests inside, and the hand-over it waited on was cancelled.
+        assert_eq!(exit(true, true, true, Some(crate::p2p::pairs::Handover::Cancelled), 0, 100), Exit::Leave("cancelled"));
         // Its game destroys the native room first: one Destroy per station, over the room.
         full.host_game.destroy().unwrap();
         let mut wires = Vec::new();
