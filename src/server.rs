@@ -1697,7 +1697,7 @@ mod tests {
                 }
                 mode.permits(Some(room))
             });
-            assert_eq!(result.frames, 1);
+            assert_eq!((result.end, result.frames), ("scene", 1));
         });
         assert_eq!(taken, Some(false), "the new Local Wireless parent waited for a seat already surrendered");
         assert!(!released && !mode.kept.held());

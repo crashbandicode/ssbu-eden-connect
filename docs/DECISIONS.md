@@ -447,6 +447,7 @@ When a lobby is lost, Smash shows its error and goes to the main menu. SSC ended
 - **Coming back.** The scene hook lets the Local Wireless parent wait, as for a new room, and the worker admits the room under a new epoch. The game therefore starts its LDN on the room, and the exit recorded for the lost lobby (`NativeExit`) cannot end it: it belongs to the old epoch and is dropped while no room is in the session.
 - **When it ends.** After 60 s, on sleep, on a request for another room, when the room itself ends, and on any tile, the service picker or another scene. A press lets the worker tell the members first; the opening of another scene silences the socket at once. No online service starts to open before the room is closed, and the highlighted Online tile alone does not end it.
 - **Sockets.** A room is known by the visit it began in, for good (`kept_room::Lease`). `LocalMode::permits` maps it to the visit it lives in, so no socket, link or DHT node is rebuilt. The scene hook itself keeps the room, before the visit ends: a socket error in between would have ended it.
+- **Closing.** The worker withdraws the room from the next visit before sending the good-bye. A Local Wireless parent entering during a departing guest's final vote stops the exchange instead of waiting for the surrendered seat. Online still waits for the socket to close.
 
 No new hook. The bodies of five existing ones changed: Local Wireless enter and exit, the parent entry, the main menu's selector input and its decision getter.
 

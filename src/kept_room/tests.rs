@@ -69,6 +69,25 @@ fn another_choice_lets_the_room_say_good_bye_and_another_scene_silences_it_at_on
 }
 
 #[test]
+fn a_closing_room_is_neither_returnable_nor_free_for_online() {
+    let (mode, room) = kept();
+    assert!(!mode.kept.close(|| {
+        assert!(mode.kept.held() && mode.permits(room), "the good-bye may go out");
+        mode.enter();
+        assert!(!mode.kept.enter(mode.visit().unwrap().get()));
+        assert!(mode.kept.held() && !mode.permits(room), "the next parent stops the drain");
+    }));
+    assert!(!mode.kept.held() && !mode.permits(room));
+
+    // If the parent got there first, the worker still owes it exactly one release.
+    let (mode, room) = kept();
+    mode.enter();
+    assert!(mode.kept.enter(mode.visit().unwrap().get()));
+    assert!(mode.kept.close(|| assert_eq!(mode.kept.phase(), Phase::Bound)));
+    assert!(!mode.kept.free() && !mode.permits(room));
+}
+
+#[test]
 fn every_rule_that_ends_a_kept_room() {
     let end = |phase, last, now, other, io| ended(phase, 1_000, last, now, other, io);
     assert_eq!(end(Phase::Kept, 60_900, 60_999, false, true), None);

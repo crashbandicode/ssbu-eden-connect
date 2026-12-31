@@ -54,7 +54,12 @@ impl Lease {
         if armed != 0 { self.word.store(armed, SeqCst); }
     }
     /// Scene hook: Local Wireless `visit` begins. Whether it takes the kept room.
-    pub fn enter(&self, visit: u64) -> bool { self.change(&[KEPT], visit << 3 | BOUND) }
+    pub fn enter(&self, visit: u64) -> bool {
+        if self.change(&[KEPT], visit << 3 | BOUND) { return true; }
+        // Only the good-bye was still going out. It cannot accompany another visit.
+        self.change(&[ASKED], CUT);
+        false
+    }
     pub fn ask(&self) { self.change(&[KEPT], ASKED); }
     pub fn cut(&self) { self.change(&[KEPT, ASKED], CUT); }
     /// Scene hook: Online opens. A hand-over ends here too.
@@ -63,6 +68,9 @@ impl Lease {
     pub fn free(&self) -> bool { self.word.swap(0, SeqCst) & 7 == BOUND }
     /// Worker: close the old transport, then release any visit waiting for the room.
     pub fn close(&self, drain: impl FnOnce()) -> bool {
+        // The departure vote may wait for its reply. Withdraw the seat before surrendering it,
+        // but keep Online out until the socket is gone.
+        self.ask();
         drain();
         self.free()
     }
