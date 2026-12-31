@@ -134,7 +134,7 @@ impl Popup {
         const A_OR_B: u64 = 1 | 2;
         let held = pad.unwrap_or(A_OR_B);
         let edge = held & !last.swap(held, Relaxed);
-        !takeover && edge & A_OR_B != 0
+        pad.is_some() && !takeover && edge & A_OR_B != 0
     }
 
     // A single transition from asked to due, so leaving Main cannot race a second publication.
