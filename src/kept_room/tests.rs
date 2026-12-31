@@ -412,4 +412,7 @@ fn the_parent_takes_the_straight_way_by_these_rules() {
     assert!(part(scene, "unsafe extern \"C\" fn enter(", "\n}\n").contains("begin_visit();"));
     assert!(part(scene, "unsafe extern \"C\" fn exit(", "\n}\n").contains("end_visit();"));
     assert!(!message.contains("lock") && !frame.contains("lock"));
+    // The seat is ready only while the worker holds this kept room, not from an earlier return.
+    let turn = part(include_str!("../runtime/parked.rs"), "fn turn(", "\n}\n");
+    assert!(turn.find("let Some(room) = kept.take()").unwrap() < turn.find("READY.store(false, Release);").unwrap());
 }

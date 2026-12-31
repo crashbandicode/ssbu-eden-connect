@@ -147,6 +147,7 @@ pub(super) fn turn(kept: &mut Option<Box<Kept>>, nick: &str, bootstrap: &mut p2p
     // A member on its way to the new host has its seat again first; the parent waits.
     if !room.session.as_ref().is_some_and(|room| matches!(room.state(), State::Joined(_))) { return false; }
     let Some(room) = kept.take() else { return false };
+    READY.store(false, Release);
     let since = room.since;
     (*session, *attempt) = (room.session, room.attempt);
     if let Some(Session::Host(server, _)) = session { server.hold_game(false); }

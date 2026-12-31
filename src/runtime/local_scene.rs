@@ -318,7 +318,7 @@ pub(super) fn install() -> bool {
         return false;
     }
     if !direct || Patch::in_text(TABLE+0x70).data(message as *const () as usize).is_err() {
-        super::event("straight way back to the Rooms List unavailable: guard");
+        super::event("rooms_list_direct=off reason=guard");
     }
     skyline::install_hooks!(eden_connect_parent_entry,eden_connect_main_enter,eden_connect_main_exit);
     INSTALLED.store(true,Release);
