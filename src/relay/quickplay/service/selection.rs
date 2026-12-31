@@ -330,7 +330,7 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dashboard_layout::BannerMode, relay::quickplay::service::switching::{Cause, Deadline, Request}};
+    use crate::relay::quickplay::service::switching::{Cause, Deadline, Request};
     use ServiceId::*;
 
     fn enabled(text: &str) -> EnabledServices { EnabledServices::read(text.as_bytes()) }
