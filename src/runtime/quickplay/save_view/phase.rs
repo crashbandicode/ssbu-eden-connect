@@ -217,7 +217,7 @@ mod tests {
         const TEARDOWN: &str = include_str!("../teardown_native.rs");
         let frame = part(VIEW, "pub(super) fn frame(", "\n}\n");
         let back = frame.find("phase if own_save_due_in(phase) =>").expect("the return");
-        assert!(back < frame.find("RETURNING | RELEASING if super::NATIVE.load(Acquire) == 0").unwrap());
+        assert!(back < frame.find("(RETURNING | RELEASING) if super::NATIVE.load(Acquire) == 0").unwrap());
         assert!(frame[back..].find(".suspend(").unwrap() < frame[back..].find("prefs.publish(view.ordinary_preferences);").unwrap());
         // Lent again: the ratings are lent once a visit, and the return is forgotten.
         assert!(frame.contains("if view.rating_visit == 0 {") && frame.contains("BACK.entered();"));
@@ -228,12 +228,12 @@ mod tests {
         assert!(scope.contains("&& visit_permits(key)"));
         assert!(part(ENTRY, "fn visit_permits(", "\n}\n").contains("save_view::suspended"));
         let take = part(ENTRY, "pub(super) fn take_native_for(", "\n}\n");
-        assert!(take.contains("if !storage_permits(key) {") && take.contains("save_view::entered();"));
+        assert!(take.find("save_view::entered();").unwrap() < take.find("if !storage_permits(key) || !save_view::unborrowed() {").unwrap(), "no frame takes the image back under an entry");
         // Every way out of Main: another tile, and the side panel.
         let input = part(PANEL, "unsafe fn eden_connect_selector_input(", "\n}\n");
         assert!(input.contains("decision >= 0 && super::quickplay::save_view::owns_image() && main_owner::top_selector(base, selector)"));
         let panel = part(PANEL, "unsafe fn eden_connect_dashboard_frame(", "\n}\n");
-        assert!(panel.find("if super::quickplay::save_view::holds_main() { return; }").unwrap() < panel.find("original!()").unwrap());
+        assert!(panel.find("save_view::stuck() || super::quickplay::save_view::holds_main() { return; }").unwrap() < panel.find("original!()").unwrap());
         assert!(part(PANEL, "unsafe fn main_service_button(", "\n}\n").contains("save_view::at_top(|| top_input()"));
         // Seen away: the Online byte, the scene, and the title's own error.
         assert!(part(TEARDOWN, "unsafe fn ssc_set_sequence_online(", "\n}\n").matches("save_view::away(owner)").count() == 2);
@@ -247,7 +247,7 @@ mod tests {
     fn offline_save_native_callbacks_do_not_take_worker_readiness_for_attachment() {
         let entry = include_str!("../../quickplay.rs");
         let scope = entry.split_once("fn service_scope()").unwrap().1.split_once("fn native_scope()").unwrap().0;
-        assert!(scope.contains("NATIVE.load(") && scope.contains("&& storage_permits(key)"));
+        assert!(scope.contains("NATIVE.load(") && scope.contains("&& visit_permits(key)"));
         let storage = entry.split_once("fn storage_permits(").unwrap().1.split_once("fn worker_permitted(").unwrap().0;
         assert!(storage.contains("is_some_and(save_view::attached)") && !storage.contains("save_view::prepared"));
         let decision = entry.split_once("fn take_native_for(").unwrap().1.split_once("fn resume_online_decision(").unwrap().0;

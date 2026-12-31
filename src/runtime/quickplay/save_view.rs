@@ -49,7 +49,7 @@ pub(in crate::runtime) fn can_resume_park() -> bool {
     returning_with_native(PHASE.load(Acquire), super::NATIVE.load(Acquire) != 0)
 }
 
-pub(super) fn owns_image() -> bool {
+pub(in crate::runtime) fn owns_image() -> bool {
     owns_image_in(PHASE.load(Acquire))
 }
 
@@ -73,8 +73,11 @@ pub(in crate::runtime) fn holds_main() -> bool {
 /// The service's image could not be settled: the own one cannot come back before a restart.
 pub(in crate::runtime) fn stuck() -> bool { PHASE.load(Acquire) == UNCERTAIN }
 
-/// The visit enters Online now.
+/// The visit enters Online now: from here no frame gives the image back.
 pub(super) fn entered() { BACK.entered(); }
+
+/// No frame is at the images this instant. After `entered` the phase then stands. Never waits.
+pub(super) fn unborrowed() -> bool { VIEW.try_lock().is_ok() }
 
 /// `visit` is in Online, left Main, or its entry ended with the title's own error.
 pub(super) fn away(visit: u64) { BACK.away(visit); }

@@ -305,16 +305,17 @@ pub(super) fn take_native_for(profile: NativeProfile) -> bool {
     let key = profile.decision_key(NATIVE.load(Ordering::Acquire), editor::form_generation());
     if key == 0 || SELECTED.load(Ordering::Acquire) != key || !local_scene::main_menu()
         || READY.load(Ordering::Acquire) != key { return false; }
-    if !storage_permits(key) {
-        if profile == NativeProfile::OpenSmash && (NATIVE.load(Ordering::Acquire) == 0 || teardown::whole_at_main()) {
+    save_view::entered();
+    if !storage_permits(key) || !save_view::unborrowed() {
+        let native = NATIVE.load(Ordering::Acquire);
+        if native != 0 { save_view::away(native); }
+        if profile == NativeProfile::OpenSmash && (native == 0 || teardown::whole_at_main()) {
             if let Some(bound) = preparing_service(key) { save_view::request_entry(bound); }
         }
         return false;
     }
     // `take_native` refuses a first entry during a retirement and re-admits only this visit.
-    let entered = park::take_native(key);
-    if entered { save_view::entered(); }
-    entered
+    park::take_native(key)
 }
 
 pub(super) fn resume_online_decision(owns_input: bool) -> bool {

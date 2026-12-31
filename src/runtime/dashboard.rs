@@ -770,9 +770,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     // options and to Local Wireless).
     if super::local_scene::main_menu() {
         if *((ctx+0x1f3) as *const u8)==1 { super::quickplay::save_view::panel_up(); }
-        if super::quickplay::save_view::stuck() { return; }
+        if super::quickplay::save_view::stuck() || super::quickplay::save_view::holds_main() { return; }
     }
-    if super::quickplay::save_view::holds_main() { return; }
     // Returning control to stock must follow restoration of both title buffers.
     if captured != 0 && super::quickplay::save_view::returning() { return; }
     let Some(selector)=ptr(ctx,0x138) else {
