@@ -378,6 +378,20 @@ A chosen private service is admitted at the main menu by itself, and its save vi
 - The side panel turns its page only when SSC's worker has opened it.
 - No room, Browse Rooms included, leaves for Local Wireless while the title still has the private save.
 
+### 2026-12-31 · The player's own save before Online
+
+This changes the attachment timing in the 2026-12-30 Online Settings entry above. A private
+admission from Main prepares its file and starts its service, but does not lend the title the
+service's image, ratings or preferences. Otherwise a player going straight to local Smash
+would still play on the private image: leaving Main revokes the service but only a settled
+Main frame can restore both title buffers. That restoration never merges progress.
+
+A genuine Online decision waits for the existing idle Main frame to swap the images. Only the
+same service and generation, still holding input on Online, can deliver that decision. A new
+service, takeover or cancellation cannot enter. The native Online route still requires the
+attached image. Existing private files are neither imported nor reset. The retirement and park
+requirements after a real Online visit are unchanged.
+
 ### 2026-12-30 · Only the player or the service ends a saved sign-in
 
 A saved sign-in is erased by Sign Out, by a new sign-in that takes its place, or when the service no longer takes the credential. Four other ways are gone:

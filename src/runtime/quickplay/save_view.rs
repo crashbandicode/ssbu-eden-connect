@@ -1,4 +1,4 @@
-//! The selected private service owns the title image until storage and transport retire.
+//! Admission reserves a private image. Only an Online decision lends it to the title.
 use super::{preparation_mode, preparing_service};
 use crate::relay::quickplay::{
     private_image::{
@@ -22,6 +22,7 @@ use phase::*;
 
 static PHASE: AtomicU8 = AtomicU8::new(IDLE);
 static OWNER: AtomicU64 = AtomicU64::new(0);
+static DECISION: Decision = Decision::new();
 static VIEW: Mutex<Option<Box<View>>> = Mutex::new(None);
 
 struct View {
@@ -51,10 +52,11 @@ pub(super) fn owns_image() -> bool {
 }
 
 pub(super) fn needs_frame() -> bool {
-    needs_frame_in(PHASE.load(Acquire))
+    let phase = PHASE.load(Acquire);
+    needs_frame_in(phase) && (phase != PREPARED || DECISION.owner() != 0)
 }
 
-pub(super) fn attached(bound: BoundService) -> io::Result<bool> {
+pub(super) fn prepared(bound: BoundService) -> io::Result<bool> {
     if OWNER.load(Acquire) != bound.key() {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -63,6 +65,26 @@ pub(super) fn attached(bound: BoundService) -> io::Result<bool> {
         UNCERTAIN => Err(io::ErrorKind::Interrupted.into()),
         phase => Ok(reservation_ready(phase)),
     }
+}
+
+pub(super) fn attached(bound: BoundService) -> bool {
+    OWNER.load(Acquire) == bound.key() && PHASE.load(Acquire) == ATTACHED
+}
+
+pub(super) fn request_entry(bound: BoundService) {
+    if OWNER.load(Acquire) == bound.key() && PHASE.load(Acquire) == PREPARED {
+        DECISION.request(bound.key(), super::super::dashboard::tick());
+    }
+}
+
+pub(in crate::runtime) fn entry_pending() -> bool {
+    DECISION.owner() != 0 || (super::NATIVE.load(Acquire) == 0 && owns_image())
+}
+
+pub(super) fn cancel_entry() { DECISION.cancel(); }
+
+pub(super) fn resume_entry(live: Option<BoundService>) -> Option<bool> {
+    DECISION.resume(live.map(|bound| bound.key()), PHASE.load(Acquire), super::super::dashboard::tick())
 }
 
 fn preparing(key: u64, binding: Binding) -> bool {
@@ -114,7 +136,7 @@ pub(super) fn frame(
     let key = view.binding.owner();
     let binding = Some(view.binding);
     match PHASE.load(Acquire) {
-        phase if wants_attach(phase, view.binding.service().key(), 0) && preparing(key, view.binding) =>
+        phase if wants_attach(phase, view.binding.service().key(), DECISION.owner()) && preparing(key, view.binding) =>
         {
             // Do not lend ratings or claim a private writer for an invalid ordinary pair.
             if !Resident::native_pair_valid(working, staging) {

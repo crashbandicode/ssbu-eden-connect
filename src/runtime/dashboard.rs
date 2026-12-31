@@ -642,6 +642,17 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
         // up. The tiles keep their focus and take no decision; pad state and atomics only.
         // A service's words over the tiles own it the same way until A or B.
         let pick = PICK.load(Ordering::Acquire);
+        if super::quickplay::save_view::entry_pending() && main_owner::top_selector(base, selector) {
+            let pad = connected_buttons();
+            SERVICE_BUTTON.consume(pad.unwrap_or(0));
+            let owns = pick == 0 && !takeover && pad.is_some_and(|held| held & B == 0)
+                && main_owner::read(base, selector).is_some_and(|top|
+                    top.focus == ONLINE_TILE && top.focused && top.enabled && top.dashboard_clear && top.popup_idle);
+            let enter = super::quickplay::resume_online_decision(owns);
+            ((selector+0x280) as *mut u16).write(0);
+            ((selector+0x25c) as *mut i32).write(if enter { ONLINE_TILE } else { -1 });
+            return;
+        }
         if matches!(pick, PICK_TILES | PICK_NOTICE) && main_owner::top_selector(base, selector) {
             let pad = connected_buttons();
             let held = pad.unwrap_or(0);
@@ -708,7 +719,7 @@ unsafe fn main_service_button(lua: usize) {
     if super::quickplay::needs_stock_reference() && top_input().is_some_and(|top| top.settled_main(settled)) {
         super::quickplay::freeze_stock_reference();
     }
-    if PICK.load(Ordering::Acquire) != 0 {
+    if PICK.load(Ordering::Acquire) != 0 || super::quickplay::save_view::entry_pending() {
         // The picker is up: its own input path takes the pad.
     } else if SERVICE_BUTTON.pressed(buttons(), crate::relay::quickplay::service::gc_switch(), || top_input().is_some_and(|top| top.accepts_switch(settled))) {
         // Ruling 1319: L3 (and the GameCube X+Y hold) opens the service picker; nothing cycles.

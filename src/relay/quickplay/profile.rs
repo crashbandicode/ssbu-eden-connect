@@ -113,7 +113,7 @@ impl NativeProfile {
     }
 
     /// True for a profile whose visit plays on the save the title has mounted. An OpenSmash
-    /// visit attaches its service's private image before any transport opens and the mounted
+    /// visit attaches its service's private image before native Online entry and the mounted
     /// system image is refused while it is attached, so it never plays on the mounted save.
     pub const fn plays_on_mounted_save(self) -> bool {
         match self {
