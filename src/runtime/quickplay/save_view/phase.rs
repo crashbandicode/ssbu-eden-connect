@@ -204,6 +204,27 @@ mod tests {
         assert!(visit.is(7));
     }
 
+    #[test]
+    fn captured_panel_can_back_out_after_a_timed_out_park() {
+        let phase = retired_in(given_back_in(ATTACHED).unwrap()).unwrap();
+        assert_eq!(phase, RELEASING);
+        assert!(!owns_image_in(phase) && returning_with_native(phase, true));
+
+        let requests = FormRequests::new();
+        assert!(requests.post(9, Action::IpJoin));
+        assert_eq!(requests.take_next(true, true, true), None, "an ordinary request stays queued");
+
+        let panel = include_str!("../../dashboard.rs").split_once("unsafe fn eden_connect_dashboard_frame(")
+            .unwrap().1.split_once("\n}\n").unwrap().0;
+        let guard = panel.split_once("let Some(selector)").unwrap().0;
+        assert!(!guard.contains("if captured != 0 && super::quickplay::save_view::returning() { return; }"),
+            "the visit is still retiring but owns no image; the captured panel never reads B");
+        let input = panel.split_once("let edge=held & !nav.held; nav.held=held;").unwrap().1;
+        let gate = input.split_once("if editor::REQUEST").unwrap().0;
+        assert!(gate.contains("back_only") && gate.contains("edge&B==0") && gate.contains("return;"),
+            "an unfinished retirement may only let Back through");
+    }
+
     /// The runtime's side (Switch-only sources).
     #[test]
     fn no_offline_mode_starts_with_the_services_image() {
