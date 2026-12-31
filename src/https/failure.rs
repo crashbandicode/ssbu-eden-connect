@@ -209,16 +209,18 @@ mod tests {
         }
     }
 
-    /// Jadyx with its Offline mode on (2026-12-30): the sign-in page's listener fails with 100,
-    /// network down. Both services say what to do; the event line stays.
+    /// The sign-in page's listener under an emulator's switched-off network: Jadyx answers 100 and
+    /// Eden's Airplane Mode 107 (both read in a run, 2026-12-30). Both services say what to do; the
+    /// event line stays.
     #[test]
     fn a_sign_in_page_without_a_network_says_so_for_both_services() {
-        let note = Note { step: Step::Listen, code: Code::Errno(100) };
+        for errno in [100, 107] {
+        let note = Note { step: Step::Listen, code: Code::Errno(errno) };
         for (service, today) in [("pando", "Pando sign-in ended"), ("opensmash", "Sign-in ended")] {
             for clock in [None, Some(CLOCK_FLOOR_UNIX - 1), Some(CLOCK_FLOOR_UNIX)] {
-                let error = classify(cause(note, clock), io::Error::from_raw_os_error(100));
+                let error = classify(cause(note, clock), io::Error::from_raw_os_error(errno));
                 assert_eq!(shown(today, &error), "No network. Turn off Airplane or Offline mode.");
-                assert!(line(service, note, &error).starts_with(&format!("{service} sign-in failed step=listen errno=100 kind=")));
+                assert!(line(service, note, &error).starts_with(&format!("{service} sign-in failed step=listen errno={errno} kind=")));
                 assert!(!line(service, note, &error).contains("cause="));
             }
             // No address (Airplane mode on a Switch): the same text, and the event line of before.
@@ -226,6 +228,7 @@ mod tests {
             let error = classify(cause(note, None), io::Error::from(io::ErrorKind::AddrNotAvailable));
             assert_eq!(shown(today, &error), NO_NETWORK_TEXT);
             assert_eq!(line(service, note, &error), format!("{service} sign-in failed step=listen kind=addr_not_available"));
+        }
         }
         // Both sign-ins note a missing address as such.
         for job in [include_str!("../runtime/https_probe/trial.rs"), include_str!("../runtime/https_probe/pando_account.rs")] {
