@@ -302,3 +302,85 @@ fn the_runtime_keeps_the_room_by_these_rules() {
     assert!(worker.find("parked::keep(").unwrap() < worker.find("parked::turn(").unwrap());
     assert!(worker.contains("let p2p_failure = if full && kept.is_none() {"));
 }
+
+/// What the parent sees while everything goes well: the lobby closes, the room is kept and
+/// ready, the worker admits it.
+fn sight(room: Phase) -> Sight { Sight { quiet: true, called: false, room, ready: true, held: false, admitted: true } }
+
+#[test]
+fn a_lost_lobby_goes_straight_back_to_the_rooms_list() {
+    let way = Direct::new();
+    assert_eq!(way.step(sight(Phase::Free), 0), Step::Stock);
+    // The game is told to leave for the main menu, in a visit whose room is kept.
+    assert!(way.takes(3, false, true, 1_000) && way.active() && !way.words());
+    assert!(way.takes(3, false, false, 1_010), "the same error again");
+    // Not before the lobby's scenes, session and network are gone.
+    assert_eq!(way.step(Sight { quiet: false, ..sight(Phase::Free) }, 2_000), Step::Wait);
+    assert_eq!(way.step(sight(Phase::Free), 3_000), Step::Leave);
+    assert!(way.words() && way.active());
+    // A member on its way to the new host has its seat again first.
+    assert_eq!(way.step(Sight { ready: false, ..sight(Phase::Kept) }, 3_100), Step::Wait);
+    assert_eq!(way.step(sight(Phase::Kept), 3_500), Step::Enter);
+    assert_eq!(way.step(Sight { held: true, admitted: false, ..sight(Phase::Bound) }, 3_600), Step::Wait);
+    assert_eq!(way.step(sight(Phase::Bound), 3_700), Step::Rooms);
+    // The parent is the game's again; the words stay until the list is drawn.
+    assert!(!way.active() && way.words() && way.step(sight(Phase::Bound), 3_800) == Step::Stock);
+    way.landed();
+    assert!(!way.words());
+    assert_eq!((way.told(), way.told()), (Some((true, 2_700)), None));
+    // And again.
+    assert!(way.takes(3, false, true, 9_000) && way.step(sight(Phase::Free), 9_100) == Step::Leave);
+}
+
+#[test]
+fn only_a_kept_rooms_way_to_the_main_menu_is_taken() {
+    // (level, the parent already leaves, the room is kept)
+    for case in [(3, false, false), (2, false, true), (1, false, true), (0, false, true), (3, true, true)] {
+        let way = Direct::new();
+        assert!(!way.takes(case.0, case.1, case.2, 1_000) && !way.active() && !way.words(), "{case:?}");
+        assert_eq!(way.step(sight(Phase::Free), 1_100), Step::Stock);
+    }
+    // Only the worker's word for a lost lobby counts, not a creator's own leaving.
+    let mode = LocalMode::new();
+    mode.enter();
+    let room = mode.visit().unwrap().get();
+    assert!(!mode.kept.keeps_place());
+    mode.kept.arm(Some((room, true)));
+    assert!(!mode.kept.keeps_place());
+    mode.kept.arm(Some((room, false)));
+    assert!(mode.kept.keeps_place());
+    mode.kept.arm(None);
+    assert!(!mode.kept.keeps_place());
+}
+
+#[test]
+fn the_black_screen_always_ends() {
+    let after = |stage: u8| {
+        let way = Direct::new();
+        assert!(way.takes(3, false, true, 1_000));
+        if stage > 0 { assert_eq!(way.step(sight(Phase::Free), 1_100), Step::Leave); }
+        if stage > 1 { assert_eq!(way.step(sight(Phase::Kept), 1_200), Step::Enter); }
+        way
+    };
+    let waits = |stage| match stage {
+        0 => Sight { quiet: false, ..sight(Phase::Free) },
+        1 => Sight { ready: false, ..sight(Phase::Kept) },
+        _ => Sight { held: true, admitted: false, ..sight(Phase::Bound) },
+    };
+    for stage in 0..3 {
+        let way = after(stage);
+        assert_eq!(way.step(waits(stage), 1_000 + DIRECT_MS - 1), Step::Wait, "{stage}");
+        assert_eq!(way.step(waits(stage), 1_000 + DIRECT_MS), Step::Main, "{stage}");
+        assert!(!way.active() && !way.words() && way.told() == Some((false, DIRECT_MS)));
+        assert_eq!(way.step(sight(Phase::Free), 20_000), Step::Stock);
+        // The game asked for another scene itself.
+        assert_eq!(after(stage).step(Sight { called: true, ..waits(stage) }, 1_300), Step::Main, "{stage}");
+    }
+    // The room ended while it was kept, or was not kept at all.
+    for room in [Phase::Free, Phase::Asked, Phase::Cut, Phase::Leaving] { assert_eq!(after(1).step(sight(room), 1_300), Step::Main); }
+    // The worker let the visit go without the room.
+    assert_eq!(after(2).step(Sight { admitted: false, ..sight(Phase::Free) }, 1_300), Step::Main);
+    let way = after(1);
+    way.cancel();
+    assert!(!way.active() && !way.words());
+}
