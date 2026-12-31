@@ -140,7 +140,7 @@ pub struct Sight {
 /// begins in between, by the same rules as over the main menu. Written by the game's scene
 /// thread; atomics only.
 #[derive(Default)]
-pub struct Direct { word: AtomicU64, told: AtomicU64 }
+pub struct Direct { word: AtomicU64, last: AtomicU64, told: AtomicU64 }
 
 const CLOSING: u64 = 1;
 const AWAY: u64 = 2;
@@ -149,15 +149,42 @@ const BACK: u64 = 3;
 const LANDING: u64 = 4;
 
 impl Direct {
-    pub const fn new() -> Self { Self { word: AtomicU64::new(0), told: AtomicU64::new(0) } }
+    pub const fn new() -> Self { Self { word: AtomicU64::new(0), last: AtomicU64::new(0), told: AtomicU64::new(0) } }
     /// The game's error message reached the parent. `leaving`: the parent already leaves for the
     /// main menu. `keeps`: the room is kept for its player. Whether SSC takes the message.
     pub fn takes(&self, level: u8, leaving: bool, keeps: bool, now: u64) -> bool {
-        let _ = (level, leaving, keeps, now, LEAVE_LEVEL);
-        false
+        if level != LEAVE_LEVEL || leaving { return false; }
+        if self.active() { return true; }
+        if keeps {
+            self.last.store(now, SeqCst);
+            self.word.store(now << 3 | CLOSING, SeqCst);
+        }
+        keeps
     }
     pub fn active(&self) -> bool { matches!(self.word.load(SeqCst) & 7, CLOSING | AWAY | BACK) }
-    pub fn step(&self, _sight: Sight, _now: u64) -> Step { Step::Stock }
+    /// One frame of the parent.
+    pub fn step(&self, sight: Sight, now: u64) -> Step {
+        let word = self.word.load(SeqCst);
+        let stage = word & 7;
+        if !self.active() { return Step::Stock; }
+        // The game stands still while its error window is up: the time counts from OK.
+        let stood = now.saturating_sub(self.last.swap(now, SeqCst)) > GAP_MS;
+        let since = if stood && stage == CLOSING { now } else { word >> 3 };
+        let took = now.saturating_sub(since);
+        let (next, step) = match stage {
+            _ if sight.called || took >= DIRECT_MS => (0, Step::Main),
+            CLOSING if sight.quiet => (AWAY, Step::Leave),
+            CLOSING => (CLOSING, Step::Wait),
+            AWAY if sight.room != Phase::Kept => (0, Step::Main),
+            AWAY if sight.ready => (BACK, Step::Enter),
+            BACK if !sight.held && sight.admitted => (LANDING, Step::Rooms),
+            BACK if !sight.held => (0, Step::Main),
+            stage => (stage, Step::Wait),
+        };
+        if matches!(step, Step::Rooms | Step::Main) { self.told.store(took << 2 | if step == Step::Rooms { 1 } else { 2 }, SeqCst); }
+        self.word.store(if next == 0 { 0 } else { since << 3 | next }, SeqCst);
+        step
+    }
     /// Whether the words are up on the black screen: from the end of the lobby's scenes to the
     /// first frame of the Rooms List.
     pub fn words(&self) -> bool { matches!(self.word.load(SeqCst) & 7, AWAY | BACK | LANDING) }

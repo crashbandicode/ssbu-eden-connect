@@ -275,7 +275,7 @@ fn a_creator_that_leaves_with_a_member_in_the_room_hands_it_over_without_a_lobby
 fn the_runtime_keeps_the_room_by_these_rules() {
     let scene = include_str!("../runtime/local_scene.rs");
     // The parent waits before the room is taken, so the worker's release cannot come first.
-    let enter = part(scene, "unsafe extern \"C\" fn enter(", "\n}\n");
+    let enter = part(scene, "fn begin_visit(", "\n}\n");
     assert!(enter.find("hold_native(visit)").unwrap() < enter.find("MODE.kept.enter(").unwrap());
     let parent = part(scene, "unsafe fn eden_connect_parent_entry(", "\n}\n");
     assert!(parent.contains("MODE.kept.parent(table == base + MAIN_TABLE || table == base + TABLE, main_menu());"));
@@ -289,7 +289,7 @@ fn the_runtime_keeps_the_room_by_these_rules() {
     let admit = part(include_str!("../runtime/p2p.rs"), "fn may_admit(", "\n    }\n");
     assert!(admit.contains("MODE.current(self.visit)") && !admit.contains("self.visit.get()"));
     let parked = include_str!("../runtime/parked.rs");
-    let exit = part(scene, "unsafe extern \"C\" fn exit(", "\n}\n");
+    let exit = part(scene, "fn end_visit(", "\n}\n");
     assert!(exit.find("MODE.kept.exit();").unwrap() < exit.find("MODE.exit();").unwrap());
     // The worker sees the end of the visit although the room's socket stays usable.
     assert!(scene.contains("fn active() -> bool { room_visit().is_some_and(|room| MODE.visit() == Some(room)) }"));
@@ -369,7 +369,7 @@ fn the_black_screen_always_ends() {
     };
     for stage in 0..3 {
         let way = after(stage);
-        assert_eq!(way.step(waits(stage), 1_000 + DIRECT_MS - 1), Step::Wait, "{stage}");
+        for now in (1_200..1_000 + DIRECT_MS).step_by(100) { assert_eq!(way.step(waits(stage), now), Step::Wait, "{stage}"); }
         assert_eq!(way.step(waits(stage), 1_000 + DIRECT_MS), Step::Main, "{stage}");
         assert!(!way.active() && !way.words() && way.told() == Some((false, DIRECT_MS)));
         assert_eq!(way.step(sight(Phase::Free), 20_000), Step::Stock);
@@ -380,7 +380,30 @@ fn the_black_screen_always_ends() {
     for room in [Phase::Free, Phase::Asked, Phase::Cut, Phase::Leaving] { assert_eq!(after(1).step(sight(room), 1_300), Step::Main); }
     // The worker let the visit go without the room.
     assert_eq!(after(2).step(Sight { admitted: false, ..sight(Phase::Free) }, 1_300), Step::Main);
+    // The error window stays up as long as the player likes: the time counts from OK.
+    let way = after(0);
+    assert_eq!(way.step(waits(0), 90_000), Step::Wait);
+    assert_eq!(way.step(waits(0), 91_000), Step::Wait);
+    assert_eq!((way.step(sight(Phase::Free), 92_000), way.step(sight(Phase::Free), 92_016)), (Step::Leave, Step::Main));
+    assert_eq!(way.told(), Some((false, 2_016)));
     let way = after(1);
     way.cancel();
     assert!(!way.active() && !way.words());
+}
+
+/// The scene side by source: one more slot of the parent's own table and no lock; the visit ends
+/// and begins by the functions the main menu's way uses; the game goes on in its own states.
+#[test]
+fn the_parent_takes_the_straight_way_by_these_rules() {
+    let scene = include_str!("../runtime/local_scene.rs");
+    assert_eq!(scene.matches("#[skyline::hook(").count(), 3, "no new code hook");
+    let message = part(scene, "unsafe extern \"C\" fn message(", "\n}\n");
+    assert!(message.contains("DIRECT.takes(") && message.contains("MODE.kept.keeps_place()"));
+    let frame = part(scene, "unsafe extern \"C\" fn frame(", "\n}\n");
+    for (step, does) in [("Wait", "return"), ("Leave", "{ end_visit(); EXITING.store(0,Release); return; }"), ("Enter", "{ begin_visit(); return; }"), ("Rooms", "unsafe { go_to(machine, NETWORK_STATE) }")] {
+        assert!(frame.contains(&format!("Step::{step} => {does}")), "{step}");
+    }
+    assert!(part(scene, "unsafe extern \"C\" fn enter(", "\n}\n").contains("begin_visit();"));
+    assert!(part(scene, "unsafe extern \"C\" fn exit(", "\n}\n").contains("end_visit();"));
+    assert!(!message.contains("lock") && !frame.contains("lock"));
 }

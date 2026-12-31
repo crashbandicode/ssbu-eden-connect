@@ -1062,18 +1062,32 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     }
 }
 
-/// "Searching for room" was up on the last frame that drew the game's black screen.
+/// The words of a black screen that SSC holds, by their group in the layout.
+const WORDS: [&CStr; 3] = [c"ssc_search", c"ssc_host", c"ssc_rooms"];
+/// "Searching for room", or the way straight back from a lost lobby: "Becoming host" for the
+/// room's host, "Loading Rooms List" for everybody else and while that is not decided.
+fn black_words() -> Option<usize> {
+    use super::local_scene::{DIRECT, MODE};
+    if super::editor::searching(MODE.visit()) { return Some(0); }
+    DIRECT.words().then(|| if super::parked::hosts() { 1 } else { 2 })
+}
+/// Words were up on the last frame that drew the game's black screen.
 static SEARCH_SHOWN: AtomicBool = AtomicBool::new(false);
 const SEARCH_DOTS: [&CStr; crate::dashboard_layout::search::DOTS] = [c"ssc_search_dot0", c"ssc_search_dot1", c"ssc_search_dot2"];
 
-/// The words on the game's black screen, up only while a join by code searches. Atomics and pane
+/// The words on the game's black screen, one line of them or none. Atomics and pane
 /// flags only. Without SSC's panes in the layout nothing is drawn.
-unsafe fn draw_search(root: *mut Pane, search: bool) {
-    let Some(group) = find(root, c"ssc_search") else { return; };
-    show(group, search);
-    if search && !SEARCH_SHOWN.load(Ordering::Relaxed) { (*group).flags |= 1 << 4; }
-    SEARCH_SHOWN.store(search, Ordering::Relaxed);
-    if !search { return; }
+unsafe fn draw_search(root: *mut Pane, words: Option<usize>) {
+    let mut up_now = None;
+    for (i, name) in WORDS.into_iter().enumerate() {
+        let Some(group) = find(root, name) else { return; };
+        let up = words == Some(i);
+        if up && (*group).flags & 1 == 0 { (*group).flags |= 1 << 4; }
+        show(group, up);
+        if up { up_now = Some(group); }
+    }
+    SEARCH_SHOWN.store(words.is_some(), Ordering::Relaxed);
+    let Some(group) = up_now else { return; };
     let up = crate::dashboard_layout::search::dots(super::mode_provider::now_ms());
     for (i, name) in SEARCH_DOTS.into_iter().enumerate() {
         if let Some(dot) = find(group, name) { show(dot, i < up); }
@@ -1083,11 +1097,11 @@ unsafe fn draw_search(root: *mut Pane, search: bool) {
 #[skyline::hook(offset=0x375ef58,inline)]
 unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     // The black screen outlives the main menu and comes before the visit: asked first.
-    let search=super::editor::searching(super::local_scene::MODE.visit());
-    if search || SEARCH_SHOWN.load(Ordering::Relaxed) {
+    let words=black_words();
+    if words.is_some() || SEARCH_SHOWN.load(Ordering::Relaxed) {
         let layout=((ctx.registers[23].x() as usize+0x458) as *const *const Layout).read();
         if !layout.is_null() && !(*layout).layout_name.is_null() && CStr::from_ptr((*layout).layout_name).to_bytes()==b"fade" {
-            draw_search((*layout).root_pane,search);
+            draw_search((*layout).root_pane,words);
             return;
         }
     }
@@ -1109,7 +1123,7 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     }
     let Some(visit)=super::local_scene::MODE.visit() else{return;};
     let safe=match name {
-        b"local_top"=>true,
+        b"local_top"=>{super::local_scene::DIRECT.landed();true},
         b"info_waiting"=>{
             // A safe waiting-room draw can hold WAITING, but cannot continue a scan.
             forget_scan();
