@@ -87,9 +87,12 @@ pub(super) fn leave_page() {
     close();
 }
 
-pub(super) fn close() {
+pub(super) fn close() { close_form(false); }
+pub(super) fn switched() { close_form(true); }
+fn close_form(keep_page: bool) {
     super::quickplay::revoke();
-    VISIT.fetch_add(1, Ordering::AcqRel);
+    if keep_page { REQUEST.switch_form(&VISIT); }
+    else { VISIT.fetch_add(1, Ordering::AcqRel); }
     AWAIT_DECISION.store(0, Ordering::Release);
     release_native();
     SUBMITTED.store(0, Ordering::Release);

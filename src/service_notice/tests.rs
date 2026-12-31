@@ -223,6 +223,19 @@ fn words_already_read_or_no_longer_wanted_stay_away() {
     assert!(popup.take_new(|_| true).is_some());
 }
 
+#[test]
+fn review_kept_a_failed_job_cannot_retract_an_unread_refusal() {
+    use crate::https::pando::{live::Outcome, Barred, Refusal};
+    let popup = Popup::new();
+    let refusal = Refusal { class: Barred::Other, passes: true, notice: Notice::outside(TOO_NEW.as_bytes()).unwrap() };
+    popup.refused(refusal.class as u8);
+    let mut current = Outcome::Barred(Box::new(refusal)).notice_update().unwrap();
+    if let Some(new) = Outcome::Failed.notice_update() { current = new; }
+    assert_eq!(popup.take_new(|_| !current.is_empty()), Some(Service::Pando));
+    assert_eq!(current.as_str(), TOO_NEW);
+    assert!(Outcome::SignedOut.notice_update().unwrap().is_empty());
+}
+
 /// The runtime's side (Switch-only sources).
 #[test]
 fn the_runtime_says_what_it_knows_and_waits_for_a_free_main_menu() {

@@ -560,6 +560,7 @@ fn run(
     let scope = || super::live(visit).filter(|_| valid(serial)).map(|v| (v, generation));
     let started = storage.started;
     let launch = a.launcher_url();
+    let resuming = storage.initial.is_some();
     let exchange = |stage: &str, q: &Scratch| {
         let renewal = stage == "refresh";
         let result = request(visit, serial, q, deadline, renewal);
@@ -568,12 +569,11 @@ fn run(
                 .saved
                 .lock()
                 .unwrap()
-                .answered(Path::new(STORE), storage.generation, &result)?;
+                .initial_answer(Path::new(STORE), storage.generation, resuming, &result)?;
         }
         if let Some(said) = official::said(&result) { crate::service_notice::set(crate::menu_model::Service::OpenSmash, said); }
         result
     };
-    let resuming = storage.initial.is_some();
     let token = if let Some(token) = storage.initial.take() {
         token
     } else if storage.file {

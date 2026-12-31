@@ -477,14 +477,14 @@ impl Change {
             if !super::park::activate(super::BoundService { service: self.target, generation }) {
                 return Err(CLOSED);
             }
-            editor::close();
+            editor::switched();
             PRIVATE_ROUTE.store(self.target as u8, Release);
             s.phase = Phase::Idle;
         } else {
             if !s.commit(self.id, Step::Open, super::super::dashboard::tick(), &CLOCK) {
                 return Err(CLOSED);
             }
-            editor::close();
+            editor::switched();
             let generation = editor::form_generation();
             OPENING.store(generation, Release);
             // The routes carried by a Pando selection stay for the open, which takes them once.

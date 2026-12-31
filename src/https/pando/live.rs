@@ -26,6 +26,12 @@ pub(crate) enum Outcome {
     Failed,
 }
 
+impl Outcome {
+    pub(crate) fn notice_update(&self) -> Option<super::Notice> {
+        Some(match self { Self::Barred(refusal) => refusal.notice, _ => Default::default() })
+    }
+}
+
 pub(crate) struct Fresh {
     /// The account number from `/api/me` (the native login's account id; never logged).
     pub account: u64,

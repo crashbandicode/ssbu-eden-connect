@@ -357,6 +357,14 @@ impl<K: Kind> Store<K> {
     }
 }
 
+#[cfg(any(target_os = "switch", test))]
+impl Store<OpenSmash> {
+    pub(crate) fn initial_answer(&mut self, root: &Path, generation: u64, _resuming: bool,
+        answer: &io::Result<super::Response>) -> io::Result<()> {
+        self.answered(root, generation, answer)
+    }
+}
+
 /// A sign-in job owns the saved record from the moment it starts until it has
 /// run its answer through `rotated` or `refused`. No second renewal starts
 /// from the same record meanwhile. `ticket_renewal` is the lobby-ticket
@@ -752,6 +760,53 @@ mod tests {
             assert!(!root.join("session.bin").exists());
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn review_kept_a_rejected_new_exchange_cannot_erase_an_unopened_account() {
+        use std::process::Command;
+        const PHASE: &str = "SSC_STORE_REVIEW_PHASE";
+        const PARENT: &str = "SSC_STORE_REVIEW_PARENT";
+        if let Some(step) = std::env::var_os(PHASE) {
+            let parent = std::env::var(PARENT).unwrap().parse::<u32>().unwrap();
+            let root = std::env::temp_dir().join(format!("ssc-reason-first-exchange-{parent}"));
+            let rejected = |status| super::super::response(format!(
+                "HTTP/1.1 {status} fixture\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes());
+            let mut store = Store::default();
+            if step == "save" {
+                store.rotated(&root, 0, b"synthetic-preserved").unwrap();
+            } else if step == "other" {
+                store.binding = Binding::Unavailable;
+                assert!(store.load(&root).unwrap().is_none());
+                for status in [400, 401] {
+                    let answer = rejected(status);
+                    assert_eq!(answer.as_ref().unwrap().status, status);
+                    store.initial_answer(&root, store.generation(), false, &answer).unwrap();
+                }
+            } else {
+                assert_eq!(step, "restore");
+                assert_eq!(store.load(&root).unwrap().expect("lost the older record").bytes(), b"synthetic-preserved");
+                store.initial_answer(&root, store.generation(), true, &rejected(401)).unwrap();
+                assert!(store.load(&root).unwrap().is_none(), "its own rejection must still clear it");
+            }
+            return;
+        }
+        let root = root("first-exchange");
+        let test = format!("{}::review_kept_a_rejected_new_exchange_cannot_erase_an_unopened_account",
+            module_path!().split_once("::").unwrap().1);
+        let run = |phase| {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test]).env(PHASE, phase).env(PARENT, std::process::id().to_string()).output().unwrap();
+            assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"), "{phase}");
+        };
+        run("save");
+        let path = root.join("session.bin");
+        let original = fs::read(&path).unwrap();
+        run("other");
+        assert!(fs::read(&path).is_ok_and(|record| record == original), "new sign-in erased the unopened account");
+        run("restore");
+        assert!(!path.exists());
+        fs::remove_dir(root).unwrap();
     }
 
     /// A record of another build of SSC, or a damaged one, is not this build's to erase. A new

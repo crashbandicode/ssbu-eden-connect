@@ -50,7 +50,7 @@ fn keep_name(username: Option<&Scratch>) {
 fn hear(outcome: &pando::live::Outcome) {
     use crate::service_notice::POPUP;
     use pando::live::Outcome;
-    let notice = match outcome { Outcome::Barred(refusal) => refusal.notice, _ => Default::default() };
+    let Some(notice) = outcome.notice_update() else { return };
     crate::service_notice::set(crate::menu_model::Service::Pando, notice);
     match outcome {
         Outcome::Barred(refusal) => POPUP.refused(refusal.class as u8),

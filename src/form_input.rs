@@ -3,7 +3,7 @@
 pub(crate) mod main_online;
 pub(crate) mod lobby_keys;
 
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 
 /// Where the side panel is. The menu pages are `menu_model::Page`'s; the rest are the panel's
 /// own states around them.
@@ -52,6 +52,10 @@ impl FormRequests {
 
     pub(crate) fn post(&self, visit: u32, action: Action) -> bool {
         self.put(visit, action as u8, action.opens_keyboard())
+    }
+
+    pub(crate) fn switch_form(&self, form: &AtomicU32) {
+        form.fetch_add(1, AcqRel);
     }
 
     /// A request that was taken and had to wait: posted once more, for the form of now.
@@ -294,6 +298,23 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn review_kept_an_accepted_sign_out_survives_the_park_of_an_open_page() {
+        let q = FormRequests::new();
+        let form = AtomicU32::new(8);
+        assert!(q.post(8, Action::SignOut));
+        assert_eq!(q.take_next(true, false, true), None, "save is returning");
+        q.switch_form(&form);
+        assert_eq!(form.load(Acquire), 9);
+        assert_eq!(q.take_next(false, false, true), Some((9, Action::SignOut as u8)));
+        assert_eq!(q.take(), None, "exactly once");
+        for (old, action) in [(8, Action::SignOut), (10, Action::NextService)] {
+            assert!(q.post(old, action));
+            q.switch_form(&form);
+            assert_eq!(q.take(), Some((old, action as u8)), "no revival after Back or retagging an L3 request");
         }
     }
 
