@@ -23,8 +23,10 @@ pub(super) fn closing_window(visit: NonZeroU64) -> bool {
 /// The departing visit's Eden room only: its socket's terminal commands (`Closing::terminal`).
 pub(super) fn room_window(visit: NonZeroU64) -> bool {
     let now=unsafe { skyline::nn::os::GetSystemTick() } as u64;
-    ROOM_DEPARTURE.open(visit.get(),RELEASE_TICK.load(Acquire),now)
+    ROOM_DEPARTURE.open(MODE.current(visit).get(),RELEASE_TICK.load(Acquire),now)
 }
+/// The visit ended and the game still goes to, or is at, the main menu.
+pub(super) fn room_pending() -> bool { ROOM_DEPARTURE.pending() }
 pub(super) fn take_official_departure(epoch: u64) -> bool {
     let now = unsafe { skyline::nn::os::GetSystemTick() } as u64;
     OFFICIAL_DEPARTURE.take(epoch, RELEASE_TICK.load(Acquire), now)
@@ -68,7 +70,17 @@ unsafe extern "C" fn enter(scene: usize, context: usize) {
         OWNER.store(scene,Release);
         super::dashboard::forget_scan();
         MODE.enter();
-        if let Some(visit) = MODE.visit() { super::editor::entered_local(visit); }
+        if let Some(visit) = MODE.visit() {
+            // A kept room goes on in a visit the player opened without asking for another room.
+            // The parent waits for it, as for a new room, so the game's LDN starts on the room.
+            let other = super::editor::pending_transition();
+            super::editor::entered_local(visit);
+            if other { MODE.kept.cut(); }
+            else if MODE.kept.held() {
+                super::editor::hold_native(visit);
+                if !MODE.kept.enter(visit.get()) { super::editor::release_native(); }
+            }
+        }
     }
     unsafe{original(scene, context)}
 }
@@ -103,12 +115,14 @@ unsafe fn eden_connect_parent_entry(ctx:&skyline::hooks::InlineCtx) {
     let pending = super::editor::pending_transition();
     let departing = OFFICIAL_DEPARTURE.departing();
     let room = ROOM_DEPARTURE.pending();
-    if !pending && !departing && !room {return;}
+    if !pending && !departing && !room && !MODE.kept.held() {return;}
     let scene=ctx.registers[20].x() as usize;
     let base=BASE.load(Acquire);
     let table=unsafe{(scene as *const usize).read()};
     if departing && table != base + MAIN_TABLE { OFFICIAL_DEPARTURE.revoke(); }
     ROOM_DEPARTURE.next_parent(table == base + MAIN_TABLE);
+    // Any other scene, Online first of all, opens without the kept room.
+    if table != base + MAIN_TABLE && table != base + TABLE { MODE.kept.cut(); }
     if pending && table!=base+MAIN_TABLE && table!=base+TABLE {
         super::editor::close();
     }

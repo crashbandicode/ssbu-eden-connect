@@ -9,6 +9,7 @@ mod keyboard;
 mod editor;
 mod menu_view;
 mod local_scene;
+mod parked;
 mod room_status;
 /// The Bridge's take exports (take.rs, Ruling 1328).
 mod take_exports;
@@ -1443,6 +1444,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut actions=game::actions::prepare();
     let mut native_exit=crate::local_mode::NativeExit::default();
     let mut retired: Option<Box<Retired>> = None;
+    // 0.3.4: a room whose lobby was lost, while the player passes the main menu.
+    let mut kept: Option<Box<parked::Kept>> = None;
+    let mut lobby = crate::kept_room::Lobby::default();
     // Before the hook can see the outbox: the hook wakes the worker through it.
     let (wake, watching) = crate::wake::horizon::install(udp_received);
     if OUTBOX.set(writer).is_err() { return; }
@@ -1508,17 +1512,22 @@ extern "C" fn worker(_: *mut libc::c_void) {
         // Include a suspend across the transition from the live to the retired room.
         let last = std::mem::replace(&mut previous_pass, mode_provider::now_ms());
         // As the last pass left them: a room that ended there writes its routing snapshot now.
-        routing_end(&mut routing, session.is_some() || attempt.is_some() || retired.is_some());
+        routing_end(&mut routing, session.is_some() || attempt.is_some() || retired.is_some() || kept.is_some());
         if session.is_some() && !local_scene::active() {
             crate::p2p::cancel::CANCEL.disarm();
-            // A creator's room whose hand-over runs is kept for it; every other room ends.
+            // A room whose lobby was lost waits for the next visit. A creator's room whose
+            // hand-over runs is kept for it; every other room ends.
+            if !parked::keep(&mut kept, &mut lobby, last, &mut session, &mut attempt) {
             if !retire(&mut retired, last, &mut session, &mut attempt) {
                 end_attempt(&mut attempt, &mut session, &mut routing);
                 session.take().unwrap().end_visit();
                 socket_error_summary();
             }
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
+            }
         }
+        // Back in Local Wireless: admitted below under a new epoch, as a room just joined.
+        if parked::turn(&mut kept, &nick, &mut bootstrap, &mut routing, &mut keys, &mut session, &mut attempt) { new_host = true; }
         retired_turn(&mut retired, session.is_some() || attempt.is_some() || editor::command_pending(), &mut routing);
         // A guest's search has no room yet: it ends with its visit.
         if session.is_none() && attempt.as_ref().is_some_and(|search| !local_scene::MODE.permits(Some(search.visit()))) {
@@ -1545,7 +1554,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         // keeps that route's lease, on every full pass's refresh opportunity (Ruling 1289 C3).
         if full { if let Some(Session::Guest(client, _)) = &mut session { renew_lease(client); seat_path_turn(client); } }
         // A room by code: the search runs on this worker until it ends or hands the socket on.
-        let p2p_failure = if full { search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing, &mut keys) } else { None };
+        let p2p_failure = if full && kept.is_none() { search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing, &mut keys) } else { None };
         if full {
         flush_socket_errors();
         if let Some(line) = title_version::noted() { event(line); }
@@ -1864,6 +1873,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
         }
         if full {
+        lobby.observe(session.is_some() && in_network(), dashboard::tick(), dashboard::list_tick());
         let official = matches!(&session, Some(Session::Private(p)) if p.room.is_official());
         // The epoch is the last admitted room's until the next room is admitted, so a room
         // that is not in yet must not be asked with it.
@@ -1897,7 +1907,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         wake.rx.finished(room_fd(&mut session), full);
         // Without an event this waits exactly as long as the sleep it replaces.
-        let period = Duration::from_millis(crate::wake::period_ms(behind, session.is_some() || attempt.is_some(), editor.forwarding()));
+        let period = Duration::from_millis(crate::wake::period_ms(behind, session.is_some() || attempt.is_some() || kept.is_some(), editor.forwarding()));
         let now = Instant::now();
         if full { next_full = now + period; } else if behind { next_full = next_full.min(now + period); }
         light_next = wake.wait(next_full, not_before) == crate::wake::Woken::Event;

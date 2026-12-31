@@ -49,6 +49,8 @@ const PICK_PANEL: u8 = 2;
 /// A service's own words in the picker's panes, over the main menu's tiles; A or B closes them.
 const PICK_NOTICE: u8 = 3;
 /// Whose words: a `menu_model::Service`.
+/// `NOTICE_OF`: SSC's own words about the kept room.
+const ROOM_NOTICE: u8 = u8::MAX;
 static NOTICE_OF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The row that closes them.
 const NOTICE_CLOSE: &str = "OK";
@@ -60,6 +62,7 @@ static PICK_PENDING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 
 /// Opens the picker; its cursor goes on the selected service on the first frame with a view.
 fn open_picker(from: u8) {
+    super::parked::ask();
     PICK_CURSOR.store(UNSET, Ordering::Relaxed);
     PICK_PENDING.store(0, Ordering::Relaxed);
     PICK.store(from, Ordering::Release);
@@ -593,10 +596,12 @@ unsafe fn draw_picker(root:*mut Pane) {
 unsafe fn draw_notice(root:*mut Pane) {
     use crate::dashboard_layout::{notice_layout, NOTICE_FONT, NOTICE_LINE, ROW_FONT, ROW_HEIGHT, ROW_TEXT_WIDTH};
     use crate::relay::quickplay::service::ServiceId;
-    let (service, title) = if NOTICE_OF.load(Ordering::Relaxed) == model::Service::Pando as u8 { (model::Service::Pando, ServiceId::Pando.banner()) }
+    let room = NOTICE_OF.load(Ordering::Relaxed) == ROOM_NOTICE;
+    let (service, title) = if room { (model::Service::OpenSmash, "Smash Switch Connect") } else if NOTICE_OF.load(Ordering::Relaxed) == model::Service::Pando as u8 { (model::Service::Pando, ServiceId::Pando.banner()) }
         else { (model::Service::OpenSmash, ServiceId::OpenSmash.banner()) };
     // A frame that finds a plugin thread writing it keeps its last picture.
-    let Some(notice) = crate::service_notice::peek(service) else { return };
+    let notice = if room { Some(crate::service_notice::Notice::own(crate::kept_room::TEXT)) } else { crate::service_notice::peek(service) };
+    let Some(notice) = notice else { return };
     PICK_SHOWN.store(true, Ordering::Release);
     let mut wrapped = [0; 2 * model::MESSAGE_UNITS];
     let (text, _) = crate::signin_page::wrap(notice.as_str(), crate::service_notice::PANEL_EM, &mut wrapped);
@@ -658,7 +663,8 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
             let held = pad.unwrap_or(0);
             SERVICE_BUTTON.consume(held);
             let closed = if pick == PICK_NOTICE {
-                let close = crate::service_notice::Popup::close_pressed(&PICK_HELD, pad, takeover);
+                let close = crate::service_notice::Popup::close_pressed(&PICK_HELD, pad, takeover)
+                    || NOTICE_OF.load(Ordering::Relaxed) == ROOM_NOTICE && !super::parked::held();
                 if close { PICK.store(0, Ordering::Release); }
                 close
             } else { picker_input(held & !PICK_HELD.swap(held, Ordering::Relaxed)) };
@@ -675,6 +681,9 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
         original!()(selector,input);
         // No other tile opens while the title still has a service's save.
         let decision = *((selector+0x25c) as *const i32);
+        // Any tile ends a kept room; its members are still told.
+        if decision >= 0 && super::local_scene::main_menu() && super::parked::held()
+            && main_owner::top_selector(getRegionAddress(Region::Text) as usize, selector) { super::parked::ask(); }
         if super::local_scene::main_menu() && decision != ONLINE_TILE {
             let base = getRegionAddress(Region::Text) as usize;
             if decision >= 0 && super::quickplay::save_view::owns_image() && main_owner::top_selector(base, selector) {
@@ -735,7 +744,11 @@ unsafe fn main_service_button(lua: usize) {
         PICK_HELD.store(buttons(), Ordering::Relaxed);
         open_picker(PICK_TILES);
     } else if let Some(top) = top_input().filter(|top| top.settled_main(settled)) {
-        if let Some(service) = notice_due() {
+        if super::parked::news() {
+            PICK_HELD.store(connected_buttons().unwrap_or(A | B), Ordering::Relaxed);
+            NOTICE_OF.store(ROOM_NOTICE, Ordering::Relaxed);
+            PICK.store(PICK_NOTICE, Ordering::Release);
+        } else if let Some(service) = notice_due() {
             // The service said why the player cannot go online: on any tile.
             PICK_HELD.store(connected_buttons().unwrap_or(A | B), Ordering::Relaxed);
             NOTICE_OF.store(service as u8, Ordering::Relaxed);

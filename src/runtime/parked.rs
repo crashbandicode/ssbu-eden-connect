@@ -1,1 +1,146 @@
-//! A room by code while its player passes the main menu: not kept yet.
+//! A room by code while its player passes the main menu: the rules are in `kept_room.rs`.
+//! Everything here runs on the room worker, except `ask`, `held` and `news` (atomics).
+use super::*;
+use crate::kept_room::{self, Phase};
+use std::sync::atomic::AtomicBool;
+
+/// The main menu has not told the player yet.
+static NEWS: AtomicBool = AtomicBool::new(false);
+
+/// The player chose something else at the main menu.
+pub(super) fn ask() { local_scene::MODE.kept.ask(); }
+pub(super) fn held() -> bool { local_scene::MODE.kept.held() }
+/// Once per kept room, for the panel over the main menu.
+pub(super) fn news() -> bool { local_scene::MODE.kept.phase() == Phase::Kept && NEWS.swap(false, Relaxed) }
+
+/// The room, out of the worker's session: nothing of the game is read or written for it.
+pub(super) struct Kept {
+    session: Option<Session>,
+    attempt: Option<Box<p2p::Attempt>>,
+    since: u64,
+    /// Its last pass.
+    last: u64,
+}
+
+/// The visit of a room ended. True when its lobby was lost and the room is kept.
+#[inline(never)]
+pub(super) fn keep(kept: &mut Option<Box<Kept>>, lobby: &mut kept_room::Lobby, last: u64, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>) -> bool {
+    let lost = lobby.lost();
+    let now = mode_provider::now_ms();
+    let Some(room) = session.as_mut().filter(|_| lost && normal_io() && now.saturating_sub(last) <= kept_room::GAP_MS) else { return false };
+    let stays = matches!(room.state(), State::Joined(_)) || matches!(room, Session::Guest(client, _) if client.returning_address().is_some());
+    // A creator whose own hand-over runs leaves by it (`retire`).
+    let leaves = attempt.as_deref().is_some_and(|search| crate::p2p::handover::retires(search.handing().0));
+    if !stays || leaves || !room.by_code() { return false; }
+    local_scene::MODE.kept.keep(room.socket().1.get());
+    if !local_scene::room_pending() {
+        if local_scene::MODE.kept.free() { editor::release_native(); }
+        return false;
+    }
+    if let Session::Host(server, _) = room { server.hold_game(true); }
+    let role = if matches!(room, Session::Host(..)) { "host" } else { "guest" };
+    *kept = Some(Box::new(Kept { session: session.take(), attempt: attempt.take(), since: now, last: now }));
+    game::actions::terminate();
+    local_scene::clear();
+    game::retire();
+    NEWS.store(true, Relaxed);
+    event(&format!("p2p room kept=1 role={role}"));
+    true
+}
+
+/// One pass of the kept room, or its end. True when it is the session again, in the Local
+/// Wireless visit that waits for it: the worker then admits it like a room just joined.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn turn(kept: &mut Option<Box<Kept>>, nick: &str, bootstrap: &mut p2p::Resolver, routing: &mut Routing, keys: &mut p2p::Keys, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>) -> bool {
+    let Some(room) = kept.as_deref_mut() else { return false };
+    let other_room = session.is_some() || attempt.is_some() || editor::command_pending();
+    let now = mode_provider::now_ms();
+    let phase = local_scene::MODE.kept.phase();
+    let last = std::mem::replace(&mut room.last, now);
+    let visit = local_scene::MODE.visit().filter(|_| phase == Phase::Bound);
+    // The visit that took the room is over again before the worker saw it.
+    let gone = (phase == Phase::Bound && visit.is_none()).then_some("menu");
+    if let Some(why) = gone.or_else(|| kept_room::ended(phase, room.since, last, now, other_room, normal_io())) {
+        close(kept, why, routing);
+        if !other_room { room_status::publish(Status::Left); }
+        return false;
+    }
+    if let Some(why) = room.service(nick, bootstrap, routing, keys) {
+        close(kept, why, routing);
+        room_error(why);
+        return false;
+    }
+    let Some(visit) = visit else { return false };
+    // A member on its way to the new host has its seat again first; the parent waits.
+    if !room.session.as_ref().is_some_and(|room| matches!(room.state(), State::Joined(_))) { return false; }
+    let Some(room) = kept.take() else { return false };
+    let since = room.since;
+    (*session, *attempt) = (room.session, room.attempt);
+    if let Some(Session::Host(server, _)) = session { server.hold_game(false); }
+    CONTROL_FAILED.store(false, Relaxed);
+    local_scene::bind(visit);
+    event(&format!("p2p room kept=0 cause=back ms={}", now.saturating_sub(since)));
+    true
+}
+
+impl Kept {
+    /// Room control for one pass, as the worker's own pass does it, without the game. Some: the
+    /// room ended by itself.
+    #[inline(never)]
+    fn service(&mut self, nick: &str, bootstrap: &mut p2p::Resolver, routing: &mut Routing, keys: &mut p2p::Keys) -> Option<&'static str> {
+        match &mut self.session {
+            Some(Session::Guest(client, _)) => {
+                client.socket_mut().5.refill();
+                renew_lease(client);
+                seat_path_turn(client);
+            }
+            Some(Session::Host(server, _)) => server.socket_mut().5.refill(),
+            _ => return Some("room_closed"),
+        }
+        if let Some(why) = search_room(&mut self.attempt, &mut self.session, nick, bootstrap, routing, keys) { return Some(why); }
+        let session = self.session.as_mut()?;
+        match session {
+            Session::Guest(client, _) => {
+                client.tick_room(normal_io, |_, _| None);
+                if matches!(client.state, State::Joined(_)) {
+                    if let Some(tunnel) = client.socket_mut().6.as_deref_mut() { tunnel.joined(mode_provider::now_ms()); }
+                }
+                if let State::End(why) = client.state { return Some(why); }
+            }
+            // As in the worker's pass: not while the old connection's report owns the socket.
+            Session::Host(server, _) => if !matches!(server.socket_mut().4, p2p::Gate::Rendezvous) {
+                let mut none = ();
+                let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match self.attempt.as_deref_mut() { Some(search) => search, None => &mut none };
+                let served = server.tick(normal_io, |_: &[u8], _: &mut [u8]| None, |_| (), seats);
+                if let Some(search) = self.attempt.as_deref_mut() {
+                    search.own_flush(server);
+                    room_turn(search, server);
+                }
+                if served.is_err() { return Some("socket_error"); }
+            },
+            _ => (),
+        }
+        handed_over(session, nick, &mut self.attempt);
+        match session {
+            Session::Guest(client, _) => client.recover(normal_io()),
+            // Also a room this console took over just now.
+            Session::Host(server, _) => server.hold_game(true),
+            _ => (),
+        }
+        None
+    }
+}
+
+/// The room ends as by Leave: its members are told, unless another scene already opened.
+#[inline(never)]
+fn close(kept: &mut Option<Box<Kept>>, why: &str, routing: &mut Routing) {
+    let Some(room) = kept.take() else { return };
+    let Kept { mut session, mut attempt, since, .. } = *room;
+    end_attempt(&mut attempt, &mut session, routing);
+    finish_creator_before_release(&mut session);
+    leave_room(&mut session);
+    // Only now may a service open; a visit that waited for the room goes on without it.
+    if local_scene::MODE.kept.free() { editor::release_native(); }
+    event(&format!("p2p room kept=0 cause={why} ms={}", mode_provider::now_ms().saturating_sub(since)));
+}

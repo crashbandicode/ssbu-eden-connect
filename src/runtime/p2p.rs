@@ -1608,14 +1608,16 @@ impl Attempt {
         let Some(room) = self.room.as_mut().filter(|_| self.host) else { return false };
         let word = Scene::observation();
         let tick = Scene::now();
+        // A kept room admits in the visit it is in now (`kept_room`).
+        let visit = local_scene::MODE.current(self.visit).get();
         // A real waiting-scene exit or worker discontinuity cancels the private
         // freeze before dispatch, even though admission is already disabled.
         if self.hub.private_pending() && (!local_scene::MODE.permits(Some(self.visit))
-            || !self.permit.same_scene(word, self.visit.get(), tick)) {
+            || !self.permit.same_scene(word, visit, tick)) {
             room.suspend_authority(now_ms());
             self.hub.abandon();
         }
-        let observed = self.permit.sample(word, self.visit.get(), tick);
+        let observed = self.permit.sample(word, visit, tick);
         let wanted = observed && self.leaving.is_none() && !self.hub.restored() && !self.stopped;
         if wanted == self.eligible { return wanted; }
         let now = now_ms();

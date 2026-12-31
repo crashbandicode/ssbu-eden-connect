@@ -63,6 +63,9 @@ pub(super) fn searching(visit: Option<std::num::NonZeroU64>) -> bool {
         DEPARTING.load(Ordering::Acquire), visit.is_some_and(awaiting_admission), super::local_scene::main_menu())
 }
 
+/// A visit that takes a kept room waits for it (`parked`).
+pub(super) fn hold_native(visit: std::num::NonZeroU64) { ADMITTING.store(visit.get(), Ordering::Release); }
+
 pub(super) fn release_native() {
     // The held parent goes on: a search by code can no longer be cancelled from it.
     crate::p2p::cancel::CANCEL.disarm();

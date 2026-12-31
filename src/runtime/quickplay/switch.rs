@@ -196,6 +196,8 @@ fn start() -> bool {
         || !local_scene::main_menu()
         || editor::pending_transition()
         || !teardown::switchable_at_main()
+        // A kept room ends first: at the press of Online or the picker (`parked::ask`).
+        || super::super::parked::held()
     {
         return false;
     }

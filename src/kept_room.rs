@@ -40,6 +40,7 @@ impl Lease {
     pub fn keep(&self, room: u64) {
         self.word.store(0, SeqCst);
         self.room.store(room, SeqCst);
+        self.word.store(KEPT, SeqCst);
         fence(SeqCst);
     }
     /// Scene hook: Local Wireless `visit` begins. Whether it takes the kept room.
@@ -70,18 +71,34 @@ impl Lease {
 pub struct Lobby(u64);
 impl Lobby {
     /// Every full worker pass. `list`: the tick of the last Rooms List frame.
-    pub fn observe(&mut self, _in_lobby: bool, _now: u64, _list: u64) {}
+    pub fn observe(&mut self, in_lobby: bool, now: u64, list: u64) {
+        if in_lobby { self.0 = now; } else if list > self.0 { self.0 = 0; }
+    }
     /// The visit ended. Whether it ended out of a lobby.
     pub fn lost(&mut self) -> bool { std::mem::take(&mut self.0) != 0 }
 }
 
 /// Why a kept room ends now. `other_room`: this console has, looks for or asks for another room.
-pub fn ended(_: Phase, _: u64, _: u64, _: u64, _: bool, _: bool) -> Option<&'static str> { None }
+pub fn ended(phase: Phase, since: u64, last: u64, now: u64, other_room: bool, io: bool) -> Option<&'static str> {
+    match phase {
+        Phase::Asked | Phase::Cut => return Some("menu"),
+        Phase::Free => return Some("freed"),
+        Phase::Kept | Phase::Bound => (),
+    }
+    if other_room { return Some("new_room"); }
+    if !io { return Some("io"); }
+    if now < last || now - last > GAP_MS { return Some("sleep"); }
+    (now.saturating_sub(since) >= KEPT_MS).then_some("timeout")
+}
 
 /// Whether a room message is the game's: a game packet, a Local Wireless message, or a game
 /// packet between two members. A kept room's host drops these and hands on everything else.
 pub fn game(message: &[u8]) -> bool {
-    message.first() == Some(&PAIR_MESSAGE) && message.get(1 + MEMBER_ID + 5) == Some(&(PairKind::Stream as u8))
+    match message.first() {
+        Some(5 | 6) => true,
+        Some(&PAIR_MESSAGE) => message.get(1 + MEMBER_ID + 5) == Some(&(PairKind::Stream as u8)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

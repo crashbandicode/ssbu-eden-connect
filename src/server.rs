@@ -299,6 +299,8 @@ pub struct Server<S: Socket> {
     quarantine: Vec<(Ip, u32)>,
     /// The creator left Local Wireless while it hands this room over: see `retire`.
     retiring: bool,
+    /// The game's messages are dropped unread: see `hold_game`.
+    held: bool,
     /// Frames between two members that a retiring room did not forward.
     unforwarded: u64,
     /// 0.3.2 admission (Ruling 1333 C): asked for each game packet (kind 5) to a member whose room
@@ -518,7 +520,9 @@ impl<S: Socket> Server<S> {
         quiet(&mut self.host);
     }
     /// A kept room (`kept_room`): its host is at the main menu and the room carries no game.
-    pub fn hold_game(&mut self, _on: bool) {}
+    pub fn hold_game(&mut self, on: bool) {
+        self.held = on;
+    }
     /// Whether the room passes over a message of this kind on this ENet channel unread,
     /// from a member, or from a connection still `admitting`. Admission stays on channel 0
     /// in its own order (Ruling 732): there a returning member's note comes before its Join.
@@ -575,6 +579,7 @@ impl<S: Socket> Server<S> {
             cursor: pool_index(HOST_IP, HOST_IP).unwrap_or(0),
             quarantine: Vec::new(),
             retiring: false,
+            held: false,
             unforwarded: 0,
             game_gate: None,
             #[cfg(target_os = "switch")]
@@ -1190,6 +1195,7 @@ impl<S: Socket> Server<S> {
                     match kind {
                         // A retiring room hears the hand-over only.
                         _ if { let admitting = self.pending.iter().any(|(p,_)|*p==id); self.passed_over(channel_id, kind, admitting) } => (),
+                        _ if self.held && crate::kept_room::game(packet.data()) => (),
                         1 if self.pending.iter().any(|(p,_)|*p==id) => {
                             self.standing.retain(|p| *p != id);
                             match self.admit_with_report(id,from.as_ref(),body,seats) {
