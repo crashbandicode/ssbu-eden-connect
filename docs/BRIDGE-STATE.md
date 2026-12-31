@@ -25,7 +25,9 @@ pane, and that pass is the observation.
 - `observation.active`: `yes` while the last paint is fresh, else `no`.
 - `mode`: `nintendo`, `private`, `pending`, `switch_failed`, `restart` or
   `recovery_closed` (`unknown` when stale). A failure named by its cause is
-  `switch_failed`.
+  `switch_failed`. `private` names the service Online uses; `visit=admitted` in
+  `ssc.net/1` says that it is in charge. Since 0.3.4 `private` is also shown
+  while the chosen service waits for Online to be highlighted, which admits it.
 - `service`: the token of the service shown (`nintendo` for stock), `none` for
   a mode that is no service, `unknown` when stale.
 - `label`: the exact banner text in quotes. On a relay service whose counts

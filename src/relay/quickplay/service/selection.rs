@@ -142,6 +142,24 @@ pub(crate) fn after_stock_login(result: u32) -> Option<Status> {
     matches!(result, 2 | 3).then_some(Status::SignedOut)
 }
 
+/// The chosen private service is not in charge, no switch runs and none was refused: whether it
+/// only waits for its take-up. `asked`: a take-up was asked for. `on_nintendo`: the route stands on
+/// Nintendo's closed row. `cause`: why it is not in charge is known and shown.
+pub(crate) fn waits(asked: bool, on_nintendo: bool, cause: bool) -> bool {
+    !cause && (asked || on_nintendo)
+}
+
+/// What the Online tile says while the chosen service `waits`: nothing runs then.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn waiting_banner(id: ServiceId, status: Status) -> crate::dashboard_layout::BannerMode {
+    use crate::{dashboard_layout::BannerMode, relay::quickplay::service::switching::Cause};
+    match (id, status) {
+        (ServiceId::OpenSmash, Status::SignedOut) => Cause::NoAccount.banner(None),
+        (ServiceId::Pando, Status::SignedOut) => Cause::PandoNoAccount.banner(None),
+        _ => BannerMode::Private(id.banner()),
+    }
+}
+
 /// The choice, the offered rows and the statuses. One static instance in the runtime.
 pub(crate) struct Selection {
     choice: AtomicU8,
@@ -290,23 +308,29 @@ impl Selection {
     /// True once per request: the caller posts the switch now, or requests again.
     pub(crate) fn take_up_due(&self) -> bool { self.take_up.swap(false, AcqRel) }
 
+    /// A take-up is asked for and not yet begun. Only reads.
+    pub(crate) fn take_up_wanted(&self) -> bool { self.take_up.load(Acquire) }
+
     /// The editor pass of an account with a sign-in: `running` while its sign-in job runs. The
-    /// first pass and the pass after a job read the store once (`has_session`).
-    pub(crate) fn account_pass(&self, id: ServiceId, running: bool, has_session: impl FnOnce() -> bool) {
+    /// first pass and the pass after a job read the store once (`has_session`). True when the chosen
+    /// service has a sign-in now: an earlier "no account" is over.
+    pub(crate) fn account_pass(&self, id: ServiceId, running: bool, has_session: impl FnOnce() -> bool) -> bool {
         if running {
             self.set_status(id, Status::Checking);
         } else if self.status(id) == Status::Checking {
             let signed_in = has_session();
             self.set_status(id, if signed_in { Status::SignedIn } else { Status::SignedOut });
             // A sign-in of the chosen service takes it up again.
-            if signed_in && self.selected() == id { self.request_take_up(); }
+            if signed_in && self.selected() == id { self.request_take_up(); return true; }
         }
+        false
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::quickplay::service::switching::{Cause, Deadline, Request};
     use ServiceId::*;
 
     fn enabled(text: &str) -> EnabledServices { EnabledServices::read(text.as_bytes()) }
@@ -457,7 +481,77 @@ mod tests {
         assert!(!revoke.contains("PRIVATE_BOOT"), "the fence is not touched by a disarm");
         let switch = include_str!("../../../runtime/quickplay/switch.rs");
         let auto = &switch[switch.find("pub(in crate::runtime) fn auto_request()").unwrap()..];
-        assert!(auto[..auto.find("\n}\n").unwrap()].contains("if !SELECTION.take_up_due() { return false; }"));
+        assert!(auto[..auto.find("\n}\n").unwrap()].contains("SELECTION.take_up_due()"));
+    }
+
+    /// Eden and Switch, 2026-12-31: after Online, Back and a changed region the park of Online
+    /// Settings ends on Nintendo's closed row. It clears the selection itself, so nothing asks for
+    /// the take-up: the state alone says that the chosen service waits.
+    #[test]
+    fn a_choice_parked_by_online_settings_waits_for_its_take_up() {
+        for (way, asked, on_nintendo, cause, expected) in [
+            ("Region, Room or Room Code after Back", false, true, false, true),
+            ("the same without a visit before", true, false, false, true),
+            ("Sign Out: the tile says that there is no account", false, true, true, false),
+            ("a sign-in after it", true, true, false, true),
+            ("an open that failed", false, true, true, false),
+            ("a visit that ended by itself on its own route", false, false, false, false),
+        ] {
+            assert_eq!(waits(asked, on_nintendo, cause), expected, "{way}");
+        }
+        // Every row of Online Settings that uses that park.
+        use crate::form_input::{after, route, Action, After, Hold, Route};
+        for action in [Action::RegionNext, Action::RegionPrev, Action::RoomPrivacy, Action::LobbyCode, Action::SignOut, Action::SignIn] {
+            assert_eq!(route(action as u8, Hold::Back, true), Route::Later, "{action:?}");
+            assert_eq!((after(action as u8, Hold::Back), after(action as u8, Hold::Free)), (After::Park, After::Act), "{action:?}");
+        }
+    }
+
+    /// Nothing runs while the choice waits, so the tile does not say "Parking and switching...".
+    #[test]
+    fn a_waiting_choice_is_named_and_never_pending() {
+        for id in [OpenSmash, Pando, File1] {
+            for status in [Status::SignedIn, Status::Checking, Status::Unknown] {
+                assert_eq!(waiting_banner(id, status).label(), id.banner());
+            }
+        }
+        assert_eq!(waiting_banner(OpenSmash, Status::SignedOut).label(), Cause::NoAccount.label());
+        assert_eq!(waiting_banner(Pando, Status::SignedOut).label(), Cause::PandoNoAccount.label());
+    }
+
+    /// The sign-in of the chosen service ends "No OpenSmash account" at once; another one does not.
+    #[test]
+    fn a_sign_in_ends_the_old_no_account_text() {
+        let selection = Selection::new();
+        selection.publish_offered(EnabledServices::default());
+        selection.choose(OpenSmash);
+        assert!(!selection.account_pass(OpenSmash, false, || false));
+        assert!(!selection.account_pass(OpenSmash, true, || unreachable!()));
+        assert!(selection.account_pass(OpenSmash, false, || true));
+        assert!(!selection.account_pass(OpenSmash, false, || unreachable!()));
+        assert!(!selection.account_pass(Pando, false, || true));
+        let (clock, mut s) = (Deadline::new(), Request::new());
+        let id = s.start(1, 10, &clock).unwrap();
+        assert!(s.claim(id, 1) && s.refuse(id, &clock) && s.settle(&clock) && clock.banner(11).is_none());
+    }
+
+    /// The runtime's side (Switch-only sources): one reading starts the take-up and words the tile.
+    #[test]
+    fn the_runtime_takes_up_what_waits_and_paints_it() {
+        fn body<'a>(source: &'a str, from: &str) -> &'a str {
+            let rest = &source[source.find(from).unwrap_or_else(|| panic!("{from}"))..];
+            &rest[..rest.find("\n}\n").unwrap()]
+        }
+        let auto = body(include_str!("../../../runtime/quickplay/switch.rs"), "pub(in crate::runtime) fn auto_request()");
+        assert!(auto.contains("let waits = super::selection::waits();") && auto.contains("if !asked && !waits { return false; }"));
+        let calls = include_str!("../../../runtime/quickplay/selection.rs");
+        let waits = body(calls, "pub(super) fn waits()");
+        assert!(waits.contains("needs_take_up()") && waits.contains("super::switch::banner().is_none()"));
+        assert!(waits.contains("rules::waits(SELECTION.take_up_wanted(), super::destination() == Some(ServiceId::Nintendo), super::switch::cause().is_some())"));
+        assert!(body(calls, "pub(in crate::runtime) fn account_pass(").contains("{ super::switch::settle(); }"));
+        let banner = body(include_str!("../../../runtime/quickplay.rs"), "fn banner_mode()");
+        assert!(banner.contains("selection::waits()") && banner.contains("waiting_banner(id, selection::status(id))"));
+        assert!(!banner.contains("BannerMode::Pending"), "pending is only a running switch's own");
     }
 
     /// Ruling 1330 C, in the Switch-only sources: at start only "hooks not ready" reads Nintendo;
@@ -536,7 +630,8 @@ mod tests {
         selection.adopt(OpenSmash);
         assert_eq!(selection.selected(), OpenSmash);
         assert!(!selection.take_dirty(), "the file is not written back");
-        assert!(selection.take_up_due() && !selection.take_up_due());
+        assert!(selection.take_up_wanted() && selection.take_up_wanted(), "reading it begins nothing");
+        assert!(selection.take_up_due() && !selection.take_up_due() && !selection.take_up_wanted());
         // A stored Nintendo needs no take-up.
         let nintendo = Selection::new();
         nintendo.adopt(Nintendo);

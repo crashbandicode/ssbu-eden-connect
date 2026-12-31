@@ -86,7 +86,15 @@ pub(super) fn stock_login(result: u32) {
 
 /// The editor pass of an account with a sign-in (OpenSmash, Pando). Plugin threads only.
 pub(in crate::runtime) fn account_pass(id: ServiceId, running: bool, has_session: impl FnOnce() -> bool) {
-    SELECTION.account_pass(id, running, has_session);
+    // The text that said there is no account ends here, not with the next highlight of Online.
+    if SELECTION.account_pass(id, running, has_session) { super::switch::settle(); }
+}
+
+/// The chosen private service is not in charge, nothing runs and nothing was refused: it waits for
+/// Online to be highlighted. UI pass; atomics and try_lock.
+pub(super) fn waits() -> bool {
+    !SELECTION.nintendo_selected() && needs_take_up() && super::switch::banner().is_none()
+        && rules::waits(SELECTION.take_up_wanted(), super::destination() == Some(ServiceId::Nintendo), super::switch::cause().is_some())
 }
 
 /// After a sign-out on the account page. Plugin threads only.
