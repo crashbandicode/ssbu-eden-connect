@@ -120,14 +120,15 @@ fn offline_save_admission_does_not_lend_the_players_image() {
     let seed = image(11, 0);
     f.put_seed(&seed);
     let mut resident = f.prepare(&intent).unwrap();
-    let mut work = image(22, 0);
+    let mut working = image(22, 0x300);
+    let work = &mut working[..IMAGE_SIZE];
     let mut stage = image(33, 0);
     let mut phase = save_phase::PREPARED;
     let system = c"save:/save_data/system_data.bin".to_bytes_with_nul();
     let owner = b.service.key();
     for decision in [0, owner + 1, owner] {
         if save_phase::wants_attach(phase, owner, decision) {
-            resident.attach(Some(b), true, &mut work, &mut stage).unwrap();
+            resident.attach(Some(b), true, work, &mut stage).unwrap();
             phase = save_phase::ATTACHED;
         }
         if decision == owner { break; }
@@ -141,7 +142,7 @@ fn offline_save_admission_does_not_lend_the_players_image() {
     assert_eq!((work[143], stage[143]), (11, 11));
     assert!(save_writer_abi::route(8, system, save_phase::owns_image_in(phase), false)
         == save_writer_abi::Route::Refuse);
-    resident.restore(Some(b), true, &mut work, &mut stage).unwrap();
+    resident.restore(Some(b), true, work, &mut stage).unwrap();
     assert_eq!((work[143], stage[143]), (77, 77));
     resident.retire(b).unwrap();
 }
