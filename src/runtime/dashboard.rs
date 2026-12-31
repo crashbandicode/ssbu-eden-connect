@@ -30,11 +30,14 @@ use crate::menu_model::{self as model, Row};
 /// The panel: its page, the cursor (index and the row it is on, for `model::follow`), and for
 /// the picker over Online Settings the Settings cursor to go back to.
 #[derive(Clone,Copy,Default)]
-struct Navigation {page:Page,index:usize,row:Option<Row>,under:usize,opener:Option<Row>,asked:Option<Asked>,held:u64,controller:usize,visible:bool}
+struct Navigation {page:Page,index:usize,row:Option<Row>,under:usize,opener:Option<Row>,asked:Option<Asked>,from:Origin,held:u64,controller:usize,visible:bool}
+/// Where the last press for a room came from: the panel opens there again if it came to nothing.
+#[derive(Clone,Copy,Default)]
+struct Origin {page:Page,index:usize,row:Option<Row>,opener:Option<Row>}
 /// A page the player opened and the editor has not answered for yet: the panel stays where it is.
 #[derive(Clone,Copy)]
 struct Asked {form:u32,action:editor::Action,next:model::Page,row:Row}
-static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,row:None,under:0,opener:None,asked:None,held:0,controller:0,visible:false});
+static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,row:None,under:0,opener:None,asked:None,from:Origin{page:Page::Native,index:0,row:None,opener:None},held:0,controller:0,visible:false});
 
 /// The service picker (Ruling 1319): 0 closed, 1 opened by L3 on the main menu's tiles, 2 over
 /// Online Settings. Its cursor, and the input it last saw on the tiles. Atomics only: the
@@ -791,6 +794,28 @@ unsafe fn move_native_cursor(selector:usize,index:i32) {
     change(selector,index,0);
 }
 
+static PANEL_KNOWN: AtomicBool = AtomicBool::new(true);
+/// The closed panel's own frame function, with the panel opened by itself when a room it asked
+/// for came to nothing (`turn_back`). The function reads "ZR pressed" from its layout's input
+/// (0x1afd868) and puts the open command in the panel's queue; the bit is set for this call only.
+unsafe fn open_by_itself(ctx:usize, selector:usize, native:impl FnOnce()) {
+    let byte=|at:usize| (at as *const u8).read();
+    let half=|at:usize| (at as *const u32).read();
+    let input=ptr(ctx,0x128).and_then(|at|ptr(at,0)).and_then(|at|ptr(at,0)).and_then(|at|ptr(at,0x600));
+    // Closed, the game lets the player open it, nothing chosen or queued, no window of SSC's.
+    let may=PANEL_KNOWN.load(Ordering::Acquire) && half(ctx+0xe8)==2 && byte(ctx+0x1f1)==1 && byte(ctx+0x1f3)==0 && ((ctx+0x120) as *const usize).read()==0
+        && byte(selector+0x280)==0 && half(selector+0x25c)==u32::MAX && PICK.load(Ordering::Acquire)==0
+        && input.is_some_and(|input|byte(input+0x4aa)!=0);
+    let now=super::mode_provider::now_ms();
+    let Some(input)=input.filter(|_|editor::BACK.wants_open(may,now)) else { return native(); };
+    let zr=(input+0x1b0) as *mut u8;
+    let was=zr.read()&2;
+    zr.write(zr.read()|2);
+    native();
+    zr.write(zr.read()&!2|was);
+    if ((ctx+0x120) as *const usize).read()!=0 { editor::BACK.opening(now); }
+}
+
 #[skyline::hook(offset=FRAME)]
 unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     let base=getRegionAddress(Region::Text) as usize;
@@ -832,7 +857,9 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
             drop(nav);return original!()(ctx);
         }
         if nav.page!=Page::Departing && nav.page!=Page::Native {editor::leave_page();}
-        nav.asked=None;nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
+        nav.asked=None;nav.page=Page::Native;nav.controller=0;drop(nav);
+        if super::local_scene::main_menu() && ptr(selector,0)==Some(base+0x523d7f8) { return open_by_itself(ctx,selector,||original!()(ctx)); }
+        return original!()(ctx);
     }
     let Some(root)=root(ctx,selector) else {
         drop(nav);
@@ -851,6 +878,14 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     if nav.page==Page::Native && editor::command_pending() {
         if local_row && (edge&A!=0 || decided.read()==3) {editor::deliberate_stock_entry();}
         else if edge&(A|B)!=0 || decided.read()>=0 {editor::close();}
+    }
+    // Back from a room that came to nothing: the page the player came from, as if he had gone there.
+    if nav.page==Page::Native && super::local_scene::main_menu() && editor::BACK.land() {
+        let from=std::mem::take(&mut nav.from);
+        if from.page.menu().is_some() && find(root,NAMES[0]).is_some() {
+            CAPTURED_SELECTOR.store(selector,Ordering::Release);move_native_cursor(selector,-1);decided.write(-1);
+            nav.page=from.page;nav.index=from.index;nav.row=from.row;nav.opener=from.opener;
+        }
     }
     let mut stock=true;
     if nav.page==Page::Native {
@@ -935,7 +970,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         decided.write(-1);
     }
     if nav.page.menu().is_some() && nav.page != Page::Picker {
-        if editor::take_native_entry() {move_native_cursor(selector,3);((selector+0x280) as *mut u16).write(0);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.asked=None;nav.page=Page::Departing;decided.write(3);stock=true;}
+        if editor::take_native_entry() {move_native_cursor(selector,3);((selector+0x280) as *mut u16).write(0);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.asked=None;nav.from=Origin{page:nav.page,index:nav.index,row:nav.row,opener:nav.opener};nav.page=Page::Departing;decided.write(3);stock=true;}
     }
     MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
     // Ruling 1322: a sign-in page ends when the panel shows another page, not by elapsed time.
@@ -1169,6 +1204,10 @@ pub(super) fn install() {
         bytes.iter().fold(2166136261u32,|a,b|(a^u32::from(*b)).wrapping_mul(16777619))==expected
     };
     if guard(0x376bce0,0xc61c6866) && guard(0x376d990,0xf9e15f83) && guard(0x37a2270,0xba88e612) && guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
+        // The panel opens by itself only where its answer to ZR and its open command are the known ones.
+        if !(guard(0x1afd868,0x7f0620ca) && guard(0x1afd8a8,0x4604757e) && guard(0x1afdbc4,0x39438cfe) && guard(0x1af9978,0x9279aeed)) {
+            PANEL_KNOWN.store(false,Ordering::Release);
+        }
         skyline::install_hooks!(eden_connect_selector_input,eden_connect_dashboard_frame);
         // Two branches enter the interior measurement window at 3361f20.
         // Replace only the registered getter's validated, linear function entry.

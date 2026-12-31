@@ -60,7 +60,8 @@ pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
     let title=field.title();
     let password = matches!(field, Field::Password | Field::AccountPassword);
     let sensitive = password || matches!(field, Field::Email | Field::Code);
-    let initial = if sensitive { "" } else { initial };
+    // A room code comes back only to the player who typed it, after a join that came to nothing.
+    let initial = if sensitive && field != Field::Code { "" } else { initial };
     let Ok(header) = utf16_z(title) else {
         return KeyboardResult::Failed(PREPARATION_FAILURE);
     };

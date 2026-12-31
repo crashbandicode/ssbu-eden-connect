@@ -448,6 +448,18 @@ PLAN-034, packages D and F. This supersedes the entry of 2026-12-27 where it say
 - Volunteer packets now reach the networking core while a player is seated and while the creator is in a match. So a player whose volunteer disappears can go on through a second one. Networking core 75be94b.
 - Not yet tested: a live game, an emulator or a console.
 
+### 2026-12-31 · A join that is cancelled or fails goes back to the panel
+
+Operator's order for 0.3.4: "when the user cancels joining the room code it should go back to smash connect not enter an empty wireless room". This replaces the end of the R592 entry (B returned to the Rooms List with "Cancelled").
+
+- **The way.** The Local Wireless parent still waits at its first step while the worker searches. When the attempt is over, SSC writes state 2 as its wanted state: the main menu. The game goes there from its first state too (0x232b360 > 0x232c700), so no local network and no Rooms List was started. The worker says so only after the search, the session and their sockets are closed.
+- **The panel.** The panel's own frame function answers ZR at 0x1afd868 with an open command in the panel's queue. SSC sets that one input bit for one call of the function, when the panel is closed, the game allows it to open and no SSC window is up. The page, its row and the reason are those of the press.
+- **Which entries.** Every entry of the panel that ends before its room is there: by code, by address, Create Room when it cannot start, Browse Rooms. B ends only a search by code, as before.
+- **Not changed.** A room that came about and is lost later, a kept room, and Local Wireless opened by the player.
+- **The code.** It stays in memory for the next **Join Room** keyboard, until a room came about, the page is left or the main menu is left another way. It is never written or logged.
+- **Limits.** The panel is opened once. After 10 s of a main menu that does not allow it, 2 s after the command, or when the player opens another scene, it is left closed. If a guard does not match, the Rooms List opens as before.
+- No new hook: the parent's frame and the panel's frame were hooked already.
+
 ### 2026-12-31 · A room by code is kept while its player passes the main menu
 
 When a lobby is lost, Smash shows its error and goes to the main menu. SSC ended the room there, so a hand-over that had worked still lost every Switch (operator's order for 0.3.4, PLAN-034 package C).

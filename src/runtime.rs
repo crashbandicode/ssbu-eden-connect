@@ -585,7 +585,7 @@ fn leave_room(session: &mut Option<Session>) {
 
 // UI and command-file entry both dispatch only on the room worker.
 fn room_error(reason: &'static str) {
-    editor::release_native();
+    editor::refuse_native();
     room_status::publish(Status::Failed(reason));
     event(reason);
 }
@@ -1862,7 +1862,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     room_status::relaying_event(status);
                 }
             }
-            if let Some(reason)=failure { editor::release_native(); room_status::publish(Status::Failed(reason)); }
+            if let Some(reason)=failure { editor::refuse_native(); room_status::publish(Status::Failed(reason)); }
             if failure.is_some() || matches!(state, State::End(_)) {
                 let pending_destroy = matches!(c, Session::Host(server, _) if server.has_unsent_destroy());
                 let closed = pending_destroy && close_creator(c);
@@ -1875,6 +1875,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 socket_error_summary();
             }
         }
+        // The attempt is over and its sockets are closed: only now does the parent leave.
+        if session.is_none() && attempt.is_none() && editor.turn_back() { event("room entry ended back=panel"); }
         if full {
         let official = matches!(&session, Some(Session::Private(p)) if p.room.is_official());
         // The epoch is the last admitted room's until the next room is admitted, so a room
