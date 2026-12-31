@@ -467,6 +467,7 @@ Until now only a lobby exit started the hand-over. A creator that went from the 
 
 - When Local Wireless ends for a creator of a room by code with a member in it, the room is kept as `Phase::Leaving` and the hand-over begins on its first pass there (`kept_room::keeps`, `Kept::service`). The 20 seconds, who takes over and the clean-up are the same.
 - With nobody in the room, and for a room that was itself taken over, it closes at once, as before.
+- When the new host has reported, the creator goes without closing the room (`Server::handed_on`). It used to send its good-bye in that same pass, and a third player that had not yet moved to the new host read **Room closed** (seen live with three seats, build a0fd0285, at the Rooms List; the main menu used the same close). That player leaves the old connection when it moves. A hand-over that failed still tells everyone.
 - After a lost lobby the creator still keeps its place for 60 seconds instead: it did not choose to leave. A guest that backs out leaves the room, as before. Rooms by address are unchanged.
 
 ### 2026-12-31 · What the first live run in Eden changed

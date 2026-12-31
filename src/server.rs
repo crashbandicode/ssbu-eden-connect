@@ -1364,6 +1364,9 @@ impl<S: Socket> Server<S> {
     // the creator calls `resend_now()` on that member's ENet peer (`members[..].peer`), as
     // `Client::resend_now` does for the guest. Waits for the seat-keyed API of row 2.
     pub fn close(&mut self) {
+        // CloseRoom would end the room for a member that has not moved to its new host yet. It
+        // lets this connection go when it moves, or by its timeout.
+        if self.handed { return self.host.flush(); }
         let pkt = rusty_enet::Packet::reliable(&[12u8][..]);
         for id in self.members.iter().filter_map(|m| m.peer) {
             let peer = self.host.peer_mut(id);
