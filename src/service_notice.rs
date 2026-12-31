@@ -124,37 +124,44 @@ pub(crate) fn service_of(id: ServiceId) -> Option<Service> {
 
 /// The panel over the main menu: only for a player who asked for Online (a press of the tile, or
 /// a pick), never for the take-up at a start. Atomics only; hooks may call it.
-pub(crate) struct Popup { asked: AtomicU8, due: AtomicU8 }
+pub(crate) struct Popup(AtomicU8);
 #[cfg(target_os = "switch")]
 pub(crate) static POPUP: Popup = Popup::new();
 
 impl Popup {
-    pub(crate) fn close_pressed(last: &AtomicU64, pad: Option<u64>, _takeover: bool) -> bool {
-        let held = pad.unwrap_or(0);
+    /// A missing pad must release A and B on return. A native dialog consumes its own edge.
+    pub(crate) fn close_pressed(last: &AtomicU64, pad: Option<u64>, takeover: bool) -> bool {
+        const A_OR_B: u64 = 1 | 2;
+        let held = pad.unwrap_or(A_OR_B);
         let edge = held & !last.swap(held, Relaxed);
-        edge & 3 != 0
+        !takeover && edge & A_OR_B != 0
     }
 
-    pub(crate) const fn new() -> Self { Self { asked: AtomicU8::new(0), due: AtomicU8::new(0) } }
+    // A single transition from asked to due, so leaving Main cannot race a second publication.
+    const DUE: u8 = 0x80;
+    pub(crate) const fn new() -> Self { Self(AtomicU8::new(0)) }
 
     fn code(service: Option<Service>) -> u8 { service.map_or(0, |service| service as u8 + 1) }
 
     /// The player asked for `service`; None: nothing is asked any more (it opened).
-    pub(crate) fn ask(&self, service: Option<Service>) { self.asked.store(Self::code(service), Release); self.due.store(0, Release); }
+    pub(crate) fn ask(&self, service: Option<Service>) { self.0.store(Self::code(service), Release); }
 
     /// The opening of `service` ended without it. `said`: the service gave its words for it.
     pub(crate) fn ended(&self, service: Service, said: bool) {
         let code = Self::code(Some(service));
-        if self.asked.compare_exchange(code, 0, AcqRel, Acquire).is_ok() && said { self.due.store(code, Release); }
+        let next = if said { code | Self::DUE } else { 0 };
+        let _ = self.0.compare_exchange(code, next, AcqRel, Acquire);
     }
 
     /// The main menu is gone: a panel not shown yet is not shown later.
-    pub(crate) fn left_main(&self) { if self.due.load(Acquire) != 0 { self.due.store(0, Release); } }
+    pub(crate) fn left_main(&self) { self.ask(None); }
 
     /// The panel to show now, once.
     pub(crate) fn take(&self) -> Option<Service> {
-        if self.due.load(Acquire) == 0 { return None; }
-        match self.due.swap(0, AcqRel) { 1 => Some(Service::OpenSmash), 2 => Some(Service::Pando), _ => None }
+        let state = self.0.load(Acquire);
+        if state & Self::DUE == 0 { return None; }
+        self.0.compare_exchange(state, 0, AcqRel, Acquire).ok()?;
+        match state & !Self::DUE { 1 => Some(Service::OpenSmash), 2 => Some(Service::Pando), _ => None }
     }
 }
 

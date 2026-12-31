@@ -18,6 +18,8 @@ pub(crate) trait Kind {
     /// The service word that starts this store's log lines.
     const NAME: &'static str;
     fn check(value: &[u8]) -> io::Result<()>;
+    #[cfg(any(target_os = "switch", test))]
+    fn rejected(r: &super::Response) -> bool { matches!(r.status, 400 | 401) }
     /// Set once this kind's first device-key resolution of the boot has been reported.
     fn resolved() -> &'static AtomicBool;
 }
@@ -28,6 +30,8 @@ pub(crate) struct OpenSmash;
 impl Kind for OpenSmash {
     const LABEL: &'static [u8] = protection::OPENSMASH_LABEL;
     const NAME: &'static str = "opensmash";
+    #[cfg(any(target_os = "switch", test))]
+    fn rejected(r: &super::Response) -> bool { super::official::rejected_credential(r) }
     fn check(value: &[u8]) -> io::Result<()> { token(value) }
     fn resolved() -> &'static AtomicBool { static ONCE: AtomicBool = AtomicBool::new(false); &ONCE }
 }
@@ -316,11 +320,10 @@ impl<K: Kind> Store<K> {
         Ok(())
     }
 
-    /// The answer to a refresh request that has left. Only a 400 or 401 answer
-    /// clears the saved record. A transport error or any other status keeps it.
+    /// Only a rejected credential clears the saved record, not a refusal to play.
     #[cfg(any(target_os = "switch", test))]
     pub(crate) fn answered(&mut self, root: &Path, generation: u64, answer: &io::Result<super::Response>) -> io::Result<()> {
-        if answer.as_ref().is_ok_and(|r| matches!(r.status, 400 | 401)) {
+        if answer.as_ref().is_ok_and(K::rejected) {
             self.refused(root, generation)?;
         }
         Ok(())

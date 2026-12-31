@@ -645,9 +645,8 @@ fn run(
         |step, q| exchange(step.name(), q),
         |_, _| Ok(()),
     );
-    // A new sign-in the service turned down (400 or 401) is not kept, here or at OpenSmash. One it
-    // has words for is: they may pass, and the player reads them.
-    if !resuming && crate::service_notice::get(crate::menu_model::Service::OpenSmash).is_empty() && checked.as_ref().is_err_and(ending::service_said_no) {
+    // The response, not the displayed words, decides whether this sign-in was rejected.
+    if !resuming && checked.as_ref().is_err_and(ending::service_said_no) {
         // An erase that failed is finished by the store's next load.
         let _ = ending::turned_down(&mut storage.saved.lock().unwrap(), Path::new(STORE), storage.generation, &storage.ends);
     }

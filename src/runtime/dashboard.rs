@@ -109,7 +109,11 @@ static CAPTURED_SELECTOR:AtomicUsize=AtomicUsize::new(0);
 static MAIN_ROW:AtomicBool=AtomicBool::new(false);
 static SERVICE_BUTTON: ServiceButton = ServiceButton::new();
 
-pub(super) fn retire_service_button() { SERVICE_BUTTON.retire(); }
+pub(super) fn retire_service_button() {
+    SERVICE_BUTTON.retire();
+    crate::service_notice::POPUP.left_main();
+    let _ = PICK.compare_exchange(PICK_NOTICE, 0, Ordering::AcqRel, Ordering::Acquire);
+}
 
 pub(super) fn clear_main_row() { MAIN_ROW.store(false,Ordering::Release); CAPTURED_SELECTOR.store(0,Ordering::Release); }
 pub(super) fn main_entry_selected() -> bool {
@@ -707,8 +711,10 @@ unsafe fn main_service_button(lua: usize) {
         open_picker(PICK_TILES);
     } else if top_input().is_some_and(|top| top.accepts_switch(settled)) {
         if let Some(service) = crate::service_notice::POPUP.take() {
+            if super::menu_view::selected().and_then(crate::service_notice::service_of) != Some(service)
+                || crate::service_notice::peek(service).is_some_and(|notice| notice.is_empty()) { return; }
             // The player asked for Online and the service said why not.
-            PICK_HELD.store(buttons(), Ordering::Relaxed);
+            PICK_HELD.store(connected_buttons().unwrap_or(A | B), Ordering::Relaxed);
             NOTICE_OF.store(service as u8, Ordering::Relaxed);
             PICK.store(PICK_NOTICE, Ordering::Release);
         } else {
@@ -1009,7 +1015,6 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
             return;
         }
     }
-    if !super::local_scene::main_menu() { crate::service_notice::POPUP.left_main(); }
     if !super::local_scene::main_menu() && super::local_scene::MODE.visit().is_none(){return;}
     // Same layout the stock pass loads from the holder before calculate.
     let layout=((ctx.registers[23].x() as usize+0x458) as *const *const Layout).read();
