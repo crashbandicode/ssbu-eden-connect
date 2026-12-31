@@ -145,6 +145,9 @@ impl Gate {
             // §12: a volunteer lane's sealed tunnel datagram for a seat that resumed there.
             Self::Hub { carried: Some(carried), .. } if carried.lane_data(datagram) => false,
             Self::Hub { ingress, paused: false, .. } => ingress.ingest(from, datagram) != Ingress::NotMine,
+            // Core b949ac1: a paused creator (a match is on) still serves its volunteer lanes, so a
+            // held seat's switch to its spare reaches the core; volunteer datagrams only.
+            Self::Hub { ingress, paused: true, .. } if crate::p2p::admission::reaches_core_while_paused(datagram) => ingress.ingest(from, datagram) != Ingress::NotMine,
             _ => false,
         }
     }
@@ -285,7 +288,7 @@ fn block_direct(mut pairs: Pairs) -> Pairs {
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, (tunneled, creator_room): (bool, [Option<SocketAddrV4>; 4]), kept: Option<(KeptWorker, DhtGate)>) -> Box<dyn crate::client::Links> {
+pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, (tunneled, creator_room): (bool, [Option<SocketAddrV4>; 4]), kept: Option<(KeptWorker, DhtGate)>, seat_gate: Option<DhtGate>) -> Box<dyn crate::client::Links> {
     let mut pairs = Pairs::new(control);
     // Ruling 1250 Goal A: a link to the creator uses this room connection's address only.
     // 0.3.2 (R1260 A): through a carrier that address is the carrier's, never a candidate.
@@ -302,7 +305,8 @@ pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: N
     let pairs = block_direct(pairs);
     gate.link(pairs.inbox());
     // R1270 A3: DHT datagrams from unknown nodes reach the kept worker only through its gate.
-    if let Some((_, queue)) = &kept { pairs.inbox().keep_dht(queue.clone(), mainline::is_krpc_datagram); }
+    // Ruling 1407 (R1407b): every seat with a join handle hands it its own lookups' replies too.
+    if let Some(queue) = kept.as_ref().map(|(_, queue)| queue.clone()).or(seat_gate) { pairs.inbox().keep_dht(queue, mainline::is_krpc_datagram); }
     let dht = kept.map(|(worker, queue)| MemberDht::new(worker, queue));
     Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0), unrouted: 0, admission: Default::default(), dht, lost: [0; 5] })
 }
@@ -873,6 +877,11 @@ impl crate::p2p::member_dht::Worker for KeptWorker {
 /// §4a: the join's rendezvous as the seat's room path keeps it for the volunteer lane: ticked on
 /// that lane's passes, fed by the room socket's gate (its queue, `DhtGate`).
 pub(super) struct JoinRoom { room: JoinShared, gate: DhtGate, utc: Utc }
+
+impl JoinRoom {
+    /// Ruling 1407 (R1407b): the seat handle's gate, for the room socket's links to fill.
+    pub(super) fn gate(&self) -> DhtGate { self.gate.clone() }
+}
 
 impl crate::p2p::tunnel::JoinWorker for JoinRoom {
     #[inline(never)]
@@ -2082,7 +2091,9 @@ impl Attempt {
             // here its socket reads only its queue (`DhtGate`), which the room socket's gate fills.
             // R1270 A1: a direct guest whose control agreed member admission also publishes on it.
             let room: Option<JoinShared> = self.room.take().map(|room| Arc::new(std::sync::Mutex::new(room)));
-            if room.is_some() { self.dht.keep(); }
+            // Ruling 1407 (R1407b): the seat looks up its own volunteer and spare on this handle on
+            // every pass, so its DHT replies and a volunteer's Knock reach it without a nomination.
+            if room.is_some() { self.dht.keep(); self.dht.seat(); }
             let kept = room.clone().filter(|_| tunnel.is_none() && seat.member_admission()).map(|room| (KeptWorker { room }, self.dht.clone()));
             let join = room.map(|room| JoinRoom { room, gate: self.dht.clone(), utc: Utc::default() });
             connected(peer);
