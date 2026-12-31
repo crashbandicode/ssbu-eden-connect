@@ -228,6 +228,33 @@ mod tests {
     }
 
     /// The runtime's side (Switch-only sources).
+    fn dashboard_hook(start: &str) -> &'static str {
+        include_str!("../../dashboard.rs").split_once(start).unwrap().1.split_once("\n}\n").unwrap().0
+    }
+
+    #[test]
+    fn online_menu_choices_belong_to_native_not_to_main() {
+        // On the four Online tiles, Smash (260) and Main's Online (4) share a selector layout.
+        let hook = dashboard_hook("unsafe fn eden_connect_selector_input(");
+        let before_hold = hook.split_once("save_view::entry_pending()").unwrap().0;
+        assert!(before_hold.contains("if super::quickplay::save_view::private_online_menu()")
+            && before_hold.contains("return original!()(selector,input);"),
+            "the native decision reaches Main's offline veto even inside private Online");
+        let getter = dashboard_hook("unsafe fn main_service_button(");
+        let before_main = getter.split_once("save_view::at_top(").unwrap().0;
+        assert!(before_main.contains("save_view::private_online_menu()") && before_main.contains("SERVICE_BUTTON.consume("),
+            "an Online button edge must not open the Main picker or count as a return");
+    }
+
+    #[test]
+    fn online_menu_does_not_offer_an_offline_panel_with_the_services_save() {
+        let panel = dashboard_hook("unsafe fn eden_connect_dashboard_frame(");
+        let before_panel = panel.split_once("save_view::panel_up();").unwrap().0;
+        assert!(before_panel.contains("if super::quickplay::save_view::private_online_menu() { return; }"),
+            "ZR reached Options with both service buffers still lent, before any return to Main");
+    }
+
+    /// The runtime's side (Switch-only sources).
     #[test]
     fn no_offline_mode_starts_with_the_services_image() {
         let part = |source: &'static str, from: &str, to: &str| {
