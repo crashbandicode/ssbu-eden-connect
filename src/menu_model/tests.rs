@@ -587,6 +587,28 @@ fn status_dots_are_clear_and_readable_on_both_backgrounds() {
     }
 }
 
+/// Which service's own words stand in the message box: Pando's wherever its short text is up, else
+/// the ones of the service the page shows; none for SSC's own texts.
+#[test]
+fn the_message_box_knows_whose_words_it_shows() {
+    use crate::{relay::quickplay::pando::text, service_notice::Notice};
+    let notice = Notice::outside(b"Your linked Discord account is too new to play online.").unwrap();
+    for service in [Service::OpenSmash, Service::Pando] {
+        for page in [Page::Main, Page::Settings] {
+            let mut view = View { service, signed_in: true, notice, message: "Signed in", ..View::default() };
+            let shown = message(page, None, &view);
+            assert_eq!(words_of(shown, &view), (page == Page::Settings).then_some(service));
+            view.message = text::NOT_ALLOWED;
+            assert_eq!(words_of(message(page, None, &view), &view), Some(Service::Pando));
+            view.message = "Sign-in busy";
+            assert_eq!(words_of(message(page, None, &view), &view), None);
+            view.notice = Notice::NONE;
+            view.message = "";
+            assert_eq!(words_of(message(page, None, &view), &view), None);
+        }
+    }
+}
+
 /// The runtime's side of `form_input::{Hold, route, after}` (Switch-only sources). The live fault
 /// of 2026-12-30: OpenSmash admitted at Main, Settings requests dropped without a word, and the
 /// panel on a page the editor had never opened.

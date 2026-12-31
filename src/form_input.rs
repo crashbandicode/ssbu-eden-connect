@@ -278,6 +278,8 @@ mod tests {
         // Disarmed, the save on its way back.
         assert_eq!(Hold::of(Facts { armed: false, ..ADMITTED }), Hold::Armed);
         assert_eq!(Hold::of(Facts { switching: true, ..ADMITTED }), Hold::Opening);
+        // Its park: the old visit still owns native, and its entry has ended.
+        assert_eq!(Hold::of(Facts { switching: true, entered: true, armed: false, ..ADMITTED }), Hold::Opening);
         // Back from Online, the visit whole.
         assert_eq!(Hold::of(Facts { entered: true, back: true, ..ADMITTED }), Hold::Back);
         assert_eq!(Hold::of(Facts::default()), Hold::Free);
