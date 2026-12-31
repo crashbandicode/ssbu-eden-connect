@@ -16,7 +16,11 @@ Pando and OpenSmash are community online services. Each needs its own account. Y
 
 ## Sign in
 
-The steps are the same for Pando and OpenSmash.
+The steps are the same for Pando and OpenSmash. The Switch is on the left, the phone on the right. The QR code in the clips is only a picture: scan the one on your own screen.
+
+| Pando | OpenSmash |
+| --- | --- |
+| <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/2e4f0b02525b34ddb326963ecb8e2494977ca5af" autoplay muted loop playsinline controls></video><br>[Open clip](media/ssc-032-sign-in-pando-steps.mp4) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/97a1544724e0975321cbcd14118627067bc1fc44" autoplay muted loop playsinline controls></video><br>[Open clip](media/ssc-032-sign-in-opensmash-steps.mp4) |
 
 | Step | What to do |
 | --- | --- |
