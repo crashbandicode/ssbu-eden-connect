@@ -32,13 +32,22 @@ impl NewCode {
 
     /// One frame of either screen at `now`: the buttons held and whether the pad is a GameCube
     /// controller, and whether the line drawn names the button.
-    pub fn sample(&self, _held: u64, _gamecube: bool, _offered: bool, _now: u64) {}
+    pub fn sample(&self, held: u64, gamecube: bool, offered: bool, now: u64) {
+        self.gamecube.store(gamecube, Relaxed);
+        let returned = now.saturating_sub(self.last.swap(now, Relaxed)) > GAP_MS;
+        if returned || !offered { return self.button.consume(held); }
+        // Alone: a click with the stick pushed is the fighter's, and other plugins have chords.
+        if self.button.pressed(held, true, || held == L3 || held == X_Y) { self.asked.store(now.max(1), Relaxed); }
+    }
 
     /// The button as the line names it for the pad in use.
-    pub fn name(&self) -> &'static str { "" }
+    pub fn name(&self) -> &'static str { if self.gamecube.load(Relaxed) { "Hold X+Y" } else { "L3" } }
 
     /// The room worker, once per pass at `now`: whether the host pressed the button just now.
-    pub fn take(&self, _now: u64) -> bool { false }
+    pub fn take(&self, now: u64) -> bool {
+        let asked = self.asked.swap(0, Relaxed);
+        asked != 0 && now.saturating_sub(asked) <= TAKE_MS
+    }
 }
 
 impl Default for NewCode {

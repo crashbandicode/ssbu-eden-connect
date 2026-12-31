@@ -35,7 +35,9 @@ pub(super) enum Status {
     Relaying(u8, Occupancy),
 }
 
-static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96], 0));
+/// The state, its line, the visit it belongs to, and the line with the host's button for the
+/// game's own screens: empty while there is no code to replace.
+static LINE: Mutex<(Status, [u8; 96], u64, [u8; 96])> = Mutex::new((Status::Idle, [0; 96], 0, [0; 96]));
 
 pub(super) fn prepare_line() { drop(LINE.lock().unwrap()); }
 pub(super) fn publish(value: Status) {
@@ -60,9 +62,16 @@ pub(super) fn store(value: Status) -> Option<String> {
     if guard.0 == value && guard.2==visit { return None; }
     let text = text(value);
     let fixed = fixed_part(value, &text);
-    let mut line = [0; 96];
-    if text.len() < line.len() { line[..text.len()].copy_from_slice(text.as_bytes()); }
-    *guard = (value, line,visit);
+    let button = match value {
+        Status::ByCode(Some(shown), n, true) => shown.button_line(n, crate::game_integration::smash::new_code_input::NEW_CODE.name()),
+        _ => None,
+    };
+    let bytes = |text: &str| {
+        let mut line = [0; 96];
+        if text.len() < line.len() { line[..text.len()].copy_from_slice(text.as_bytes()); }
+        line
+    };
+    *guard = (value, bytes(&text), visit, bytes(button.as_deref().unwrap_or("")));
     // The card write must not hold the lock the frame reads with try_lock.
     drop(guard);
     Some(fixed)
@@ -199,11 +208,18 @@ pub(super) fn lan_signin_line(visit: crate::https::Visit, serial: u64, marker: &
     guard.1.fill(0);
     guard.1[..text.len()].copy_from_slice(text.as_bytes());
     guard.2 = visit.scene.get();
+    guard.3.fill(0);
 }
 
 pub(super) fn line() -> Option<[u8; 96]> {
     let visit=super::local_scene::MODE.visit()?;
     LINE.try_lock().ok().filter(|guard|guard.2==visit.get()).map(|guard| guard.1)
+}
+
+/// The line on the Rooms List and in the waiting room, and whether it names the host's button.
+pub(super) fn screen_line() -> Option<([u8; 96], bool)> {
+    let visit=super::local_scene::MODE.visit()?;
+    LINE.try_lock().ok().filter(|guard|guard.2==visit.get()).map(|guard| if guard.3[0] != 0 { (guard.3, true) } else { (guard.1, false) })
 }
 
 unsafe extern "C" {

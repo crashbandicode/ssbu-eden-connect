@@ -427,7 +427,10 @@ impl Shown {
 
     /// The line on the game's own two screens, where `button` makes a new code: there the count
     /// says in short whether somebody is in the room. None while there is no code to replace.
-    pub fn button_line(&self, _room: Occupancy, _button: &str) -> Option<String> { None }
+    pub fn button_line(&self, room: Occupancy, button: &str) -> Option<String> {
+        let Shown::Code(code, true, Some(seconds)) = *self else { return None };
+        Some(format!("Room code: {} · {}:{:02} · {room} · {button}: New code", super::code::shown(&code), seconds / 60, seconds % 60))
+    }
 
     /// The part of the line that may reach `events.log`: no digit, no seconds.
     pub fn fixed(&self) -> &'static str {

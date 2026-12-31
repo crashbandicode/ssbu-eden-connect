@@ -316,7 +316,7 @@ const LOCAL_NEW:usize=LOCAL_ARCHIVE.next_multiple_of(16);
 const LOCAL_TEXT:usize=168+192;
 /// The room's status line on the Rooms List and in the waiting room: width and font x size.
 pub(crate) const LIST_LINE:(f32,f32)=(860.0,26.0);
-pub(crate) const WAITING_LINE:(f32,f32)=(745.0,28.0);
+pub(crate) const WAITING_LINE:(f32,f32)=(910.0,28.0);
 // A solid Picture can cover one horizontal run. Version 3 has at most
 // fifteen disjoint runs per row. Hidden children belong to one native parent.
 pub(crate) const QR_RUNS: usize = 29 * 15;
@@ -550,7 +550,7 @@ fn insert_status(archive: &mut [u8], edit: waiting::Edit, banner: Option<(f32, f
     if banner.is_some() { pane[10] = 255; }
     pane[12..36].fill(0);
     pane[12..23].copy_from_slice(b"eden_status");
-    let (x, y) = banner.unwrap_or((560.0, 425.0));
+    let (x, y) = banner.unwrap_or((480.0, 425.0));
     pane[44..48].copy_from_slice(&x.to_le_bytes());
     pane[48..52].copy_from_slice(&y.to_le_bytes());
     pane[68..72].copy_from_slice(&1f32.to_le_bytes());
