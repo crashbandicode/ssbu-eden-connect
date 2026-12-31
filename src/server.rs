@@ -301,6 +301,8 @@ pub struct Server<S: Socket> {
     retiring: bool,
     /// The game's messages are dropped unread: see `hold_game`.
     held: bool,
+    /// Another member has the room: see `handed_on`.
+    handed: bool,
     /// Frames between two members that a retiring room did not forward.
     unforwarded: u64,
     /// 0.3.2 admission (Ruling 1333 C): asked for each game packet (kind 5) to a member whose room
@@ -519,6 +521,9 @@ impl<S: Socket> Server<S> {
         self.retiring = true;
         quiet(&mut self.host);
     }
+    /// A member that stayed has the room now, and this creator goes. The others may still be on
+    /// their way to it, on the word of the new host.
+    pub fn handed_on(&mut self) { self.handed = true; }
     /// A kept room (`kept_room`): its host is at the main menu and the room carries no game.
     pub fn hold_game(&mut self, on: bool) {
         self.held = on;
@@ -580,6 +585,7 @@ impl<S: Socket> Server<S> {
             quarantine: Vec::new(),
             retiring: false,
             held: false,
+            handed: false,
             unforwarded: 0,
             game_gate: None,
             #[cfg(target_os = "switch")]
@@ -1744,6 +1750,26 @@ mod tests {
         // A member with no vote sends nothing and does not wait.
         let (_, mut client, _) = voting(Some(true), false);
         assert_eq!(client.linger(Duration::from_secs(5), &mut |_| true), crate::client::Lingered { end: "none", ..Default::default() });
+    }
+
+    /// Live 2026-12-31: the creator closed its room in the pass in which the new host reported,
+    /// and a member that had not moved yet read 'Room closed' and lost the room that went on.
+    #[test]
+    fn a_creator_whose_room_was_taken_goes_without_ending_it_for_a_member_still_on_its_way() {
+        use crate::client::State;
+        for handed in [true, false] {
+            let (mut server, mut client, _held) = voting(None, false);
+            if handed { server.handed_on(); }
+            let start = Instant::now();
+            server.close_ordered(|_| { client.tick_room(|| true, |_, _| None); start.elapsed() < Duration::from_millis(500) });
+            drop(server);
+            for _ in 0..40 { client.tick_room(|| true, |_, _| None); std::thread::sleep(Duration::from_millis(5)); }
+            if handed { assert!(matches!(client.state, State::Joined(_)), "{:?}", client.state); } else { assert_eq!(client.state, State::End("room_closed")); }
+        }
+        // Every end of the creator's room asks this server, at the Rooms List and at the main menu.
+        let worker = include_str!("runtime.rs");
+        let turn = &worker[worker.find("fn room_turn(").unwrap()..];
+        assert!(turn[..turn.find("\n}\n").unwrap()].contains("if search.transfer(server) == Some(crate::p2p::pairs::Handover::Done) { server.handed_on(); }"));
     }
 
     #[test]
