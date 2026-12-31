@@ -48,15 +48,45 @@ impl Notice {
     }
 
     /// SSC's own text for a class the service gave no usable words for.
-    pub(crate) fn own(text: &'static str) -> Self { let _ = text; Self::NONE }
+    pub(crate) fn own(text: &'static str) -> Self { Self::of(text).unwrap_or(Self::NONE) }
 
     /// A service's text. Any blank becomes one space, typographic quotes, dashes and dots their
     /// plain forms; other signs and every control or format character go. None when nothing
     /// readable is left, or when it has letters the font may not have: a text with holes in it
     /// says something else than the service did.
     pub(crate) fn outside(raw: &[u8]) -> Option<Self> {
-        let _ = (raw, Self::of);
-        None // 0.3.2: the service's words are dropped.
+        let raw = std::str::from_utf8(raw).ok()?.trim();
+        let mut text = String::with_capacity(BYTES);
+        let mut cut = false;
+        for c in raw.chars() {
+            let mut plain = [0; 4];
+            let part = match c {
+                c if c.is_whitespace() => if text.ends_with(' ') { "" } else { " " },
+                '!'..='~' => &*c.encode_utf8(&mut plain),
+                '\u{2018}' | '\u{2019}' => "'",
+                '\u{201c}' | '\u{201d}' => "\"",
+                '\u{2010}'..='\u{2015}' => "-",
+                '\u{2026}' => "...",
+                c if c.is_alphanumeric() => return None,
+                _ => "",
+            };
+            if text.len() + part.len() > LIMIT {
+                cut = true;
+                // Not in the middle of a word.
+                if !part.starts_with(' ') { text.truncate(text.rfind(' ')?); }
+                break;
+            }
+            text.push_str(part);
+        }
+        if !text.bytes().any(|b| b.is_ascii_alphanumeric()) { return None; }
+        loop {
+            text.truncate(text.trim_end().len());
+            let whole = if cut { format!("{}...", text.trim_end_matches('.')) } else { text.clone() };
+            if let Some(notice) = Self::of(whole.trim_start()) { return Some(notice); }
+            // Wider than the lines there are: one word less.
+            text.truncate(text.rfind(' ')?);
+            cut = true;
+        }
     }
 
     pub(crate) fn as_str(&self) -> &str { std::str::from_utf8(&self.text[..usize::from(self.len)]).unwrap_or("") }
@@ -109,7 +139,7 @@ impl Popup {
     /// The opening of `service` ended without it. `said`: the service gave its words for it.
     pub(crate) fn ended(&self, service: Service, said: bool) {
         let code = Self::code(Some(service));
-        if self.asked.compare_exchange(code, 0, AcqRel, Acquire).is_ok() && said && code == 0 { self.due.store(code, Release); }
+        if self.asked.compare_exchange(code, 0, AcqRel, Acquire).is_ok() && said { self.due.store(code, Release); }
     }
 
     /// The main menu is gone: a panel not shown yet is not shown later.

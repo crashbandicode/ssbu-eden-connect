@@ -370,7 +370,7 @@ impl Refusal {
             .and_then(|text| Notice::outside(text.bytes()));
         Box::new(Self {
             class,
-            passes: ends && false, // 0.3.2: every new sign-in that is refused ends.
+            passes: ends || !matches!(class, Barred::Disabled | Barred::Banned | Barred::Suspended),
             notice: said.unwrap_or_else(|| Notice::own(class.text())),
         })
     }

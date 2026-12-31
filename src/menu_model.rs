@@ -425,7 +425,7 @@ pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &str {
         "Signed in", "Signed in for this boot", "Sign-in ended", "OpenSmash Online closed"];
     if page == Page::Main && focus == Some(Row::Volunteering) { return crate::p2p::volunteer::SETTING_TEXT; }
     let yields = v.message == NOT_ALLOWED || page == Page::Settings && YIELD.contains(&v.message);
-    if false && yields && !v.notice.is_empty() && fits_under(page, v.notice.as_str(), v) { return v.notice.as_str(); }
+    if yields && !v.notice.is_empty() && fits_under(page, v.notice.as_str(), v) { return v.notice.as_str(); }
     v.message
 }
 

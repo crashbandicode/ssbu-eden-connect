@@ -347,3 +347,13 @@ Smash opens nnSdk's socket library on the way into a network mode and closes it 
 ### 2026-12-30 · A sign-in page without a network says so
 
 When the sign-in page cannot open because the network is down (errno 100) or the console has no address, Pando and OpenSmash show "No network. Turn off Airplane or Offline mode." instead of "Pando sign-in ended" and "Sign-in ended". The wording is provisional. The event line stays. A network that goes away later in a sign-in keeps the text of before.
+
+### 2026-12-30 · A service's own words when it does not let an account play
+
+Operator order of 2026-12-30: when Pando does not let an account play online, SSC shows Pando's message in full. Before, the player read "Pando sign-in ended" or "Pando unreachable".
+
+- The message of a refusal (`allow` false on `online-status`, or a 403 with an `error` code on any account request) is kept for a sign-in and for a visit with a saved session. It stands under the rows of Online Settings. When the player pressed Online or picked Pando, it also comes up over the main menu in the picker's panes; A or B closes it. At a start that takes the choice up by itself only the tile's short text shows: "Pando: can't play".
+- It is text from outside: at most 300 characters, printable ASCII only (typographic quotes, dashes and dots become plain; control and format characters and signs go), on one line, checked to fit both places whole. A text with letters the game's fonts may not have is not used. It is never logged and not published to the Bridge; the log has the class (`disabled`, `banned`, `suspended`, `email`, `discord_too_new`, `discord`, `maintenance`, `other`). Without usable words the player reads SSC's own text for the class.
+- A refusal never signs out a saved session. This changes one point of the entry before: a new sign-in is now kept when the refusal can pass (Discord, email, maintenance, an unknown reason, or anything with an end date), so the player need not sign in again. Only a ban, a disabled account and a suspension without an end date still end it. Either way the console holds one sign-in: a new one ends the one it replaces.
+- OpenSmash has no such status. SSC shows what it has for the player: a message raised by the accounts server's own function (code P0001), a banned account's message, and the lobby's 64-byte text for a reason SSC has no text of its own for. Technical answers keep SSC's texts.
+- The message box has eight lines (five before). No new hook, address or file.
