@@ -378,6 +378,15 @@ A chosen private service is admitted at the main menu by itself, and its save vi
 - The side panel turns its page only when SSC's worker has opened it.
 - No room, Browse Rooms included, leaves for Local Wireless while the title still has the private save.
 
+### 2026-12-31 · The tile after a change in Online Settings
+
+Seen in Eden and on the Switch with 0.3.3: after Online, Back and a changed region the tile stayed on "Parking and switching..." until the service was chosen again. After a new sign-in it said "No OpenSmash account" until Online was highlighted.
+
+- A take-up was asked for only when an admitted service was disarmed. The park after a visit clears the selection itself, so nothing asked. A private choice on Nintendo's closed row with no switch running and no cause known is now taken up when Online is highlighted, without being asked for.
+- The tile says "Parking and switching..." only while a switch runs. While the choice waits it has the service's name, or "No ... account" when it is signed out.
+- A sign-in of the chosen service ends the earlier "no account" text at once.
+- The take-up still waits for Online to be highlighted, as after B. It asks the service no more often than that.
+
 ### 2026-12-30 · Only the player or the service ends a saved sign-in
 
 A saved sign-in is erased by Sign Out, by a new sign-in that takes its place, or when the service no longer takes the credential. Four other ways are gone:

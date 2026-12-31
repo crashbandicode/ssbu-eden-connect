@@ -235,12 +235,13 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
         if matches!(mode, BannerMode::Refused) { return refused(); }
         return mode;
     }
-    // R1321: a private choice not in charge yet. Nintendo's row is closed by the choice, not by
-    // the check: the switch's own banner ("Parking and switching...") until a cause is known,
-    // then that cause.
-    if destination() == Some(ServiceId::Nintendo) && !selection::nintendo_selected() {
-        return if switch::cause().is_none() { BannerMode::Pending } else { refused() };
+    // R1321: a private choice not in charge. A running switch has its own banner above; here
+    // nothing runs, and the tile names the service that a highlight of Online takes up.
+    if let Some(id) = selection::selected().filter(|_| selection::waits() && !private_owner_present()) {
+        return crate::relay::quickplay::service::selection::waiting_banner(id, selection::status(id));
     }
+    // Nintendo's row is closed by the choice, not by the check: the cause says why.
+    if destination() == Some(ServiceId::Nintendo) && !selection::nintendo_selected() { return refused(); }
     // Nintendo's row while no private visit owns it: a seen redirect, or a check without a
     // definite answer (`Cause::nintendo_check_banner`).
     if destination() == Some(ServiceId::Nintendo) && !private_owner_present() {

@@ -137,12 +137,15 @@ pub(in crate::runtime) fn request() -> bool {
 /// A switch is queued, working or opening (or the state is busy this instant). try_lock only.
 pub(in crate::runtime) fn running() -> bool { ui_state().is_none_or(|s| !s.idle()) }
 
-/// UI pass at Main: the take-up of the choice, when one is due (the stored choice at start, a
-/// private route parked for a re-arm, a sign-in of the chosen service). A request that cannot
-/// be posted now stays due. try_lock only; never waits.
+/// UI pass at Main: the take-up of the choice, when one is asked for (the stored choice at start, a
+/// service disarmed at Main, a sign-in of the chosen service) or the state says that the choice
+/// waits (`selection::waits`): the park of Online Settings asks for nothing. A request that
+/// cannot be posted now stays due. try_lock only; never waits.
 pub(in crate::runtime) fn auto_request() -> bool {
     use super::selection::SELECTION;
-    if !SELECTION.take_up_due() { return false; }
+    let waits = super::selection::waits();
+    let asked = SELECTION.take_up_due();
+    if !asked && !waits { return false; }
     if !super::selection::needs_take_up() { return false; }
     let posted = start();
     if !posted { SELECTION.request_take_up(); }
@@ -184,6 +187,9 @@ pub(in crate::runtime) fn select(id: ServiceId) -> bool {
     SELECTION.restore(previous, id);
     false
 }
+
+/// Ends a latched refusal and its cause; a running switch is not touched. Editor thread only.
+pub(super) fn settle() { if worker().settle(&CLOCK) { clear_cause(); } }
 
 fn start() -> bool {
     if super::interrupted_boot()

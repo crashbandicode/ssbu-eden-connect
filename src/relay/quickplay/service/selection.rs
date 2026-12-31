@@ -146,15 +146,18 @@ pub(crate) fn after_stock_login(result: u32) -> Option<Status> {
 /// only waits for its take-up. `asked`: a take-up was asked for. `on_nintendo`: the route stands on
 /// Nintendo's closed row. `cause`: why it is not in charge is known and shown.
 pub(crate) fn waits(asked: bool, on_nintendo: bool, cause: bool) -> bool {
-    let _ = (on_nintendo, cause);
-    asked
+    !cause && (asked || on_nintendo)
 }
 
 /// What the Online tile says while the chosen service `waits`: nothing runs then.
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) fn waiting_banner(id: ServiceId, status: Status) -> crate::dashboard_layout::BannerMode {
-    let _ = (id, status);
-    crate::dashboard_layout::BannerMode::Pending
+    use crate::{dashboard_layout::BannerMode, relay::quickplay::service::switching::Cause};
+    match (id, status) {
+        (ServiceId::OpenSmash, Status::SignedOut) => Cause::NoAccount.banner(None),
+        (ServiceId::Pando, Status::SignedOut) => Cause::PandoNoAccount.banner(None),
+        _ => BannerMode::Private(id.banner()),
+    }
 }
 
 /// The choice, the offered rows and the statuses. One static instance in the runtime.
@@ -309,7 +312,8 @@ impl Selection {
     pub(crate) fn take_up_wanted(&self) -> bool { self.take_up.load(Acquire) }
 
     /// The editor pass of an account with a sign-in: `running` while its sign-in job runs. The
-    /// first pass and the pass after a job read the store once (`has_session`).
+    /// first pass and the pass after a job read the store once (`has_session`). True when the chosen
+    /// service has a sign-in now: an earlier "no account" is over.
     pub(crate) fn account_pass(&self, id: ServiceId, running: bool, has_session: impl FnOnce() -> bool) -> bool {
         if running {
             self.set_status(id, Status::Checking);
@@ -317,7 +321,7 @@ impl Selection {
             let signed_in = has_session();
             self.set_status(id, if signed_in { Status::SignedIn } else { Status::SignedOut });
             // A sign-in of the chosen service takes it up again.
-            if signed_in && self.selected() == id { self.request_take_up(); }
+            if signed_in && self.selected() == id { self.request_take_up(); return true; }
         }
         false
     }
