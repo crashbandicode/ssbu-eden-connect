@@ -127,9 +127,15 @@ pub(crate) fn turned_down<K: Ends>(store: &mut Store<K>, root: &Path, generation
 /// one when it is not kept. A storage error keeps it in RAM (`Store::rotated`).
 pub(crate) fn keep(store: &mut Store<store::Pando>, root: &Path, generation: u64, value: &[u8], live: io::Result<()>,
     queue: &Queue) -> io::Result<u64> {
-    let before = store.load(root).ok().flatten().filter(|before| before.bytes() != value);
+    let before = store.load(root).ok().flatten();
+    let same = before.as_ref().is_some_and(|held| held.bytes() == value);
+    let previous = store.generation();
     let saved = live.and_then(|()| store.rotated(root, generation, value));
-    let dropped = if saved.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) {
+    // A Pando save advances the generation even if the card rejected the write. A page
+    // timeout or Back before that point leaves the old session in place.
+    let dropped = if same {
+        None
+    } else if store.generation() == previous {
         Some(Scratch::concat(&[value]))
     } else { before };
     if let Some(value) = dropped { queue.push(store::Pando::ending(value)); }
@@ -146,7 +152,12 @@ impl Unsaved {
 
     /// `Store::rotated`, remembering `value` when a sign-out came first.
     pub(crate) fn rotated(&mut self, store: &mut Store, root: &Path, generation: u64, value: &[u8],
-        _live: io::Result<()>) -> io::Result<()> {
+        live: io::Result<()>) -> io::Result<()> {
+        // Back cancels a new browser sign-in. A saved session, on the other hand, must
+        // follow its rotation even after leaving the page.
+        if self.0.is_some() {
+            live.inspect_err(|_| self.0 = Some(Scratch::concat(&[value])))?;
+        }
         let saved = store.rotated(root, generation, value);
         let late = saved.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted);
         self.0 = late.then(|| Scratch::concat(&[value]));

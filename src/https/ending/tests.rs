@@ -204,6 +204,11 @@ fn expired_pando_page_ends_the_late_answer_not_the_saved_one() {
         assert_eq!(values(&queue), [late.bytes()]);
         queue.lock().clear();
         assert_eq!(store.load(&root).unwrap().as_ref().map(Scratch::bytes), previous.then_some(pando(BEARER_A).bytes()));
+        if previous {
+            let same = pando(BEARER_A);
+            keep(&mut store, &root, generation, same.bytes(), Err(io::ErrorKind::TimedOut.into()), &queue).unwrap_err();
+            assert!(values(&queue).is_empty(), "do not end the still-saved sign-in");
+        }
     }
     let _ = fs::remove_dir_all(root);
 }
@@ -228,6 +233,13 @@ fn back_during_first_renewal_does_not_sign_the_player_in() {
     unsaved.ended(&error, &queue);
     assert!(store.load(&root).unwrap().is_none(), "Back left a new account signed in");
     assert_eq!(values(&queue), [b"fixture-next"]);
+    queue.lock().clear();
+    store.rotated(&root, 0, b"fixture-existing").unwrap();
+    let mut renewal = Unsaved::default();
+    renewal.rotated(&mut store, &root, 0, b"fixture-renewed", Err(io::ErrorKind::Interrupted.into())).unwrap();
+    renewal.ended(&error, &queue);
+    assert_eq!(store.load(&root).unwrap().unwrap().bytes(), b"fixture-renewed");
+    assert!(values(&queue).is_empty());
     let _ = fs::remove_dir_all(root);
 }
 

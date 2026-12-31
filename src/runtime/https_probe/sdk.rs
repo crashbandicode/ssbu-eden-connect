@@ -180,17 +180,14 @@ pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> 
     let deadline = a.deadline;
     let serial = a.trial_serial;
     let answer = DNS.resolve(ending, || a.check(), move || {
-            let live = if ending { Some(visit) } else {
-                super::live(visit).filter(|_|serial.is_none_or(super::trial::valid))
-            };
-            visit
-                .check(live, deadline)
-                .and_then(|_| {
-                    let owner = park::account_owner(visit)?;
-                    let _permit = owner.map(park::permit).transpose()?;
-                    lookup(name)
-                })
-        }, || thread::sleep(SLICE));
+        let live = if ending { Some(visit) } else {
+            super::live(visit).filter(|_|serial.is_none_or(super::trial::valid))
+        };
+        visit.check(live, deadline)?;
+        let owner = park::account_owner(visit)?;
+        let _permit = owner.map(park::permit).transpose()?;
+        lookup(name)
+    }, || thread::sleep(SLICE));
     if answer.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrNotAvailable) {
         failed(fail::Code::Lookup(LOOKUP_CODE.load(std::sync::atomic::Ordering::Relaxed)));
     }

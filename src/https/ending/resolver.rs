@@ -1,6 +1,6 @@
 //! One persistent SDK lookup worker for both accounts.
 use crate::helper::Runner;
-use std::{io, net::Ipv4Addr, sync::{Mutex, PoisonError, atomic::{AtomicBool, Ordering::Relaxed}}};
+use std::{io, net::Ipv4Addr, sync::{Mutex, TryLockError, atomic::{AtomicBool, Ordering::Relaxed}}};
 
 pub(crate) struct Resolver {
     dns: Mutex<Runner<io::Result<Ipv4Addr>>>,
@@ -14,11 +14,16 @@ impl Resolver {
 
     pub(crate) fn resolve(&self, ending: bool, check: impl Fn() -> io::Result<()>,
         lookup: impl FnOnce() -> io::Result<Ipv4Addr> + Send + 'static, wait: impl Fn()) -> io::Result<Ipv4Addr> {
+        // Keep the caller's claim through collection. Only once it has returned can a
+        // completed job still in the slot be an abandoned lookup. Never wait past check().
         let mut dns = loop {
             check()?;
-            let mut dns = self.dns.lock().unwrap_or_else(PoisonError::into_inner);
-            if dns.is_none() { break dns; }
-            if dns.is_finished() { let _ = dns.join(); break dns; }
+            let mut dns = match self.dns.try_lock() {
+                Ok(dns) => dns,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => { wait(); continue; }
+            };
+            if dns.discard_finished() { break dns; }
             if !ending && !self.ending.load(Relaxed) { return Err(io::ErrorKind::WouldBlock.into()); }
             drop(dns);
             wait();
@@ -27,12 +32,9 @@ impl Resolver {
         if !dns.start("ssc-https-dns", Some(32 * 1024), lookup) {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
-        drop(dns);
         loop {
             check()?;
-            let mut dns = self.dns.lock().unwrap_or_else(PoisonError::into_inner);
             if dns.is_finished() { return dns.join().ok_or(io::ErrorKind::BrokenPipe)?; }
-            drop(dns);
             wait();
         }
     }
