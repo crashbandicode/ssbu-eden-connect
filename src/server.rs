@@ -1764,9 +1764,9 @@ mod tests {
             let (mut server, mut client, _held) = voting(None, false);
             if handed { server.handed_on(); }
             let start = Instant::now();
-            server.close_ordered(|_| { client.tick_room(|| true, |_, _| None); start.elapsed() < Duration::from_millis(500) });
-            drop(server);
-            for _ in 0..40 { client.tick_room(|| true, |_, _| None); std::thread::sleep(Duration::from_millis(5)); }
+            let mut turn = || { if matches!(client.state, State::Joined(_)) { client.tick_room(|| true, |_, _| None); } start.elapsed() < Duration::from_millis(500) };
+            server.close_ordered(|_| turn());
+            while turn() { std::thread::sleep(Duration::from_millis(5)); }
             if handed { assert!(matches!(client.state, State::Joined(_)), "{:?}", client.state); } else { assert_eq!(client.state, State::End("room_closed")); }
         }
         // Every end of the creator's room asks this server, at the Rooms List and at the main menu.
