@@ -138,3 +138,141 @@ fn a_lane_whose_visit_is_over_is_given_up() {
     });
     assert!(gone.is_some(), "the lane stays registered with its volunteer after its visit is over");
 }
+
+/// 0.3.4 fault 3: a carried player's spare is no place. In a room of four, two players come through volunteers and
+/// each keeps a spare (four lanes, more than the room's three other seats); a third player still comes in through a
+/// volunteer of its own.
+#[test]
+fn two_carried_players_with_spares_leave_the_last_place_for_a_third() {
+    const GUEST3: usize = SEATED_ACTORS;
+    const V3: usize = SEATED_MEMBER;
+    const V4: usize = SEATED_ACTORS + 1;
+    const V5: usize = SEATED_ACTORS + 2;
+    // Each player, the volunteers it reaches (the first is there when it joins, the second becomes its spare).
+    const PLAYERS: [(usize, &[usize], u8); 3] = [(GUEST, &[VOLUNTEER, V3], 81), (GUEST2, &[VOLUNTEER2, V4], 91), (GUEST3, &[V5], 101)];
+    const VOLUNTEERS: [(usize, u8); 5] = [(VOLUNTEER, 151), (VOLUNTEER2, 171), (V3, 191), (V4, 211), (V5, 231)];
+    let began = Instant::now();
+    let _restore = RestoreClock;
+    let fabric = new_fabric(false, false);
+    {
+        let mut wire = fabric.lock().unwrap();
+        wire.second_pair = true;
+        wire.more_guests.insert(GUEST3);
+        wire.more_volunteers.extend([V3, V4, V5]);
+        for (player, _, _) in PLAYERS {
+            for (volunteer, _) in VOLUNTEERS {
+                wire.pair_blocked.insert((player, volunteer));
+            }
+        }
+        for (player, reaches, _) in PLAYERS {
+            wire.pair_blocked.remove(&(player, reaches[0]));
+        }
+    }
+    advance(&fabric, began, 0);
+    let activity = VolunteerActivity { opted_in: true, allow_new: true, ..VolunteerActivity::default() };
+    let mut volunteers = VOLUNTEERS.map(|(seat, seed)| {
+        let mut rng = entropy(seed);
+        (seat, worker(&fabric, seat, 0, &mut rng), rng)
+    });
+    let mut volunteers_turn = |now: u64| {
+        for (_, volunteer, rng) in &mut volunteers {
+            volunteer.volunteer_service(now, activity, rng).unwrap();
+            turn(volunteer, now, rng);
+        }
+    };
+    let host_start = (0..6_000)
+        .step_by(STEP as usize)
+        .find(|&now| {
+            advance(&fabric, began, now);
+            volunteers_turn(now);
+            let wire = fabric.lock().unwrap();
+            VOLUNTEERS.iter().all(|&(seat, _)| {
+                (0..CANDIDATES as u8)
+                    .any(|ordinal| wire.record_exists(super::super::volunteer_discovery::directory(ordinal), seat))
+            })
+        })
+        .expect("every volunteer publishes a directory entry");
+    let mut host_rng = entropy(11);
+    let mut host = worker(&fabric, HOST, host_start, &mut host_rng);
+    assert!(host.enable_session_paths(true));
+
+    type Rng = Box<dyn FnMut(&mut [u8]) -> io::Result<()>>;
+    struct Seated {
+        worker: Box<SecureRendezvous>,
+        rng: Rng,
+        session: Box<crate::secure::SeatSession>,
+        endpoint: Box<crate::secure::AdmissionEndpoint>,
+        control: Box<crate::secure::member_control::MemberControl>,
+    }
+    let mut seated: Vec<Seated> = Vec::new();
+    let mut now = host_start;
+    for (index, (player, reaches, seed)) in PLAYERS.into_iter().enumerate() {
+        now += STEP;
+        advance(&fabric, began, now);
+        let mut source = entropy(seed);
+        let mut rng: Rng = Box::new(move |out: &mut [u8]| source.fill(out));
+        let mut guest = worker(&fabric, player, now, &mut rng);
+        assert!(guest.enable_session_paths(true));
+        let start = now;
+        let mut admitted = loop {
+            now += STEP;
+            advance(&fabric, began, now);
+            turn(&mut host, now, &mut host_rng);
+            volunteers_turn(now);
+            for seat in &mut seated {
+                turn(&mut seat.worker, now, &mut seat.rng);
+                let grant = seat.control.grant();
+                let step = seat.worker.volunteer_resume(
+                    &mut seat.session, Some(&mut seat.endpoint), seat.control.resume_lanes(),
+                    (grant.room, grant.coordinator_generation, host.roster_generation().unwrap()), now, &mut seat.rng,
+                ).unwrap();
+                assert!(matches!(step, ResumeStep::Waiting));
+            }
+            turn(&mut guest, now, &mut rng);
+            if let Some(handoff) = guest.take_handoff() {
+                break handoff.authenticated;
+            }
+            assert!(
+                now - start < JOIN_WINDOW_MS + VOLUNTEER_STAGE_MS,
+                "player {} never got in; the creator holds {} lanes; {}", index + 1, host.outside_lanes(), guest.outside_view()
+            );
+        };
+        let attach = host.next_outside_attachment(now).expect("its outside attachment");
+        let proof = admitted.attach_proof(&ATTACH_CHALLENGE, ATTACH_FIELDS).unwrap();
+        assert!(host.verify_outside_attach(attach.seat, now, (&ATTACH_CHALLENGE, ATTACH_FIELDS, &proof)));
+        assert!(host.commit_outside(attach.seat, now));
+        let mut endpoint = admitted.take_admission_endpoint().expect("the seat's lane endpoint");
+        endpoint.attached(now);
+        seated.push(Seated {
+            worker: guest,
+            rng,
+            session: admitted.take_seat_session().unwrap(),
+            endpoint,
+            control: admitted.take_member_control().unwrap(),
+        });
+        if let Some(&spare) = reaches.get(1) {
+            fabric.lock().unwrap().pair_blocked.remove(&(player, spare));
+        }
+        // Before the third player comes, both carried ones have their spare.
+        if index == 1 {
+            let until = now + 8_000;
+            while now < until && !seated.iter().all(|seat| seat.worker.spare_ready()) {
+                now += STEP;
+                advance(&fabric, began, now);
+                turn(&mut host, now, &mut host_rng);
+                volunteers_turn(now);
+                for seat in &mut seated {
+                    turn(&mut seat.worker, now, &mut seat.rng);
+                    let grant = seat.control.grant();
+                    seat.worker.volunteer_resume(
+                        &mut seat.session, Some(&mut seat.endpoint), seat.control.resume_lanes(),
+                        (grant.room, grant.coordinator_generation, host.roster_generation().unwrap()), now, &mut seat.rng,
+                    ).unwrap();
+                }
+            }
+            assert!(seated.iter().all(|seat| seat.worker.spare_ready()), "both carried players keep a spare");
+            assert_eq!(host.outside_lanes(), 4, "two lanes that carry and two spares");
+        }
+    }
+    assert_eq!(host.occupancy(now).unwrap().members, 4, "the room is full");
+}

@@ -231,3 +231,36 @@ fn first_proof_expiry_during_selection_cannot_make_a_never_direct_pair_eligible(
     room.pass();
     assert_eq!(room.members[1].got, [packet]);
 }
+
+/// 0.3.4, PLAN-034 decision 2, as Eden's HandOverPasses: an Eden player that said it can host
+/// eight comes first, then a Switch while at most four stay. The mask that found the successor
+/// is the one the plan is sealed with. Nobody of a kind that may take it: cancelled at once.
+#[test]
+fn eden_takes_the_room_before_a_switch_and_a_switch_only_while_at_most_four_stay() {
+    // (who stays, in roster order: which can host eight, who reaches nobody directly) -> who takes it.
+    for (guests, eights, apart, takes) in [
+        (3u8, vec![1usize], None, Some(1usize)),
+        (2, vec![], None, Some(0)),
+        (4, vec![], None, Some(0)),
+        (4, vec![2, 3], None, Some(2)),
+        (5, vec![], None, None),
+        (5, vec![3], None, Some(3)),
+        (5, vec![3], Some((3usize, 0usize)), None),
+        // The Eden player does not reach every other one: the Switch that does takes it.
+        (4, vec![3], Some((3, 0)), Some(1)),
+    ] {
+        let mut room = Room::planned_at(8, guests);
+        let order = in_roster_order(&room);
+        if let Some((a, b)) = apart { sever(&mut room, order[a], order[b]); }
+        let mut driver = Driver { hosts_eight: eights.iter().map(|&at| room.members[order[at]].id).collect(), ..Default::default() };
+        assert!(room.hand_over(&mut driver));
+        let Some(takes) = takes else {
+            cancelled_at_once(&mut room, &mut driver);
+            continue;
+        };
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Running), "{guests} stay, {eights:?}");
+        assert_eq!(driver.candidate, Some(room.members[order[takes]].id), "{guests} stay, {eights:?}");
+        let of_its_kind: Vec<usize> = (0..order.len()).filter(|at| eights.contains(at) == eights.contains(&takes) && !apart.is_some_and(|(a, b)| *at == a || *at == b)).map(|at| order[at]).collect();
+        assert_eq!(driver.graph.unwrap().1, mask(&room, &of_its_kind), "the sealed mask is the one of its pass");
+    }
+}

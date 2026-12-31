@@ -30,6 +30,11 @@ impl Target {
         dht.0
             .start_outside(self.id.into(), self.generation, publish)
     }
+    /// Ruling 1407: a seat's recovery work, ahead of admission in the room's scheduler.
+    pub(super) fn start_recovery(self, dht: &mut Rendezvous) -> bool {
+        dht.0.start_outside_class(self.id.into(), self.generation, false, crate::room::CLASS_RECOVERY)
+    }
+
     pub(super) fn stop(self, dht: &mut Rendezvous) {
         dht.0.stop_outside(self.id.into(), self.generation);
     }

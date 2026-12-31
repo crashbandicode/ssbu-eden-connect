@@ -544,6 +544,11 @@ impl super::Host {
         })
     }
 
+    /// Whether some seat's own proven path is at `source` already.
+    pub(in crate::secure) fn seat_path_on(&self, source: SocketAddrV4) -> bool {
+        self.seat_paths.iter().any(|path| path.tuple == Some(source))
+    }
+
     /// Reader's point (b): `seat` moved to its own path and its own room traffic has opened there,
     /// so the tunnel that carried it is closed at once (its helper gets its bytes back). Not at the
     /// echo itself: the seat's datagrams already on the tunnel still arrive until the seat switched.
@@ -587,6 +592,16 @@ impl super::Host {
             seats.carrier_of(seat).is_some_and(|carrier| !seats.active(carrier))
         });
         !carrier_left && self.seat_paths.iter().any(|path| path.seat == seat && path.last_heard.is_none())
+    }
+
+    /// Ruling 1407: the want id of the seat whose member id a volunteer lane carries (for that seat's spare).
+    pub(in crate::secure) fn member_want(&self, member: [u8; 16]) -> Option<[u8; 20]> {
+        self.seat_keys.iter().find(|(seat, _)| self.seat_member(*seat) == Some(member)).map(|(_, keys)| keys.want())
+    }
+
+    /// Ruling 1407: the want ids of the seats on hold, whose own volunteer pick the creator looks for.
+    pub(in crate::secure) fn held_wants(&self) -> Vec<[u8; 20]> {
+        self.seat_holds.iter().filter_map(|(seat, _)| self.seat_keys(*seat).map(|keys| keys.want())).collect()
     }
 
     /// DESIGN §4: whether `seat` is held at `now` (seated, no path, hold not over). A hold that is

@@ -48,9 +48,9 @@ const PICK_TILES: u8 = 1;
 const PICK_PANEL: u8 = 2;
 /// A service's own words in the picker's panes, over the main menu's tiles; A or B closes them.
 const PICK_NOTICE: u8 = 3;
-/// Whose words: a `menu_model::Service`.
 /// `NOTICE_OF`: SSC's own words about the kept room.
 const ROOM_NOTICE: u8 = u8::MAX;
+/// Whose words: a `menu_model::Service`, or `ROOM_NOTICE`.
 static NOTICE_OF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The row that closes them.
 const NOTICE_CLOSE: &str = "OK";
@@ -1122,7 +1122,7 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     if positive {WAITING.seen(visit.get(),now);} else {WAITING.revoked();}
     // The native waiting room: the creator's hold of the control that hands a room by code
     // over. The pad's state and atomics only; the room worker decides what a hold means.
-    if crate::p2p::handover::CREATOR_HANDS_OVER && name==b"info_waiting" {
+    if crate::p2p::handover::HOLD_HANDS_OVER && name==b"info_waiting" {
         crate::game_integration::smash::handover_input::HOLD.sample(safe && buttons() & crate::game_integration::smash::handover_input::BUTTON != 0, super::mode_provider::now_ms());
     }
     let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};

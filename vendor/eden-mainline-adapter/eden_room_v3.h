@@ -1515,6 +1515,13 @@ uint32_t eden_room_timing_config(uint32_t probe_interval_ms, uint32_t introducti
 #define EDEN_ROOM_M3C_LANE_WIRE_MAX 116u  /* the longest member-lane datagram (proof) */
 /* Row 1: offer session paths (creator and guest), before the first tick. NO_RESULT after it. */
 uint32_t eden_room_m3c_session_paths_enable(eden_room_v3_handle*, uint32_t enabled);
+/* 0.3.4, a joining player, before the first tick (NO_RESULT after it): say in the join that this player could hold a
+   room of eight as its host. Off by default. Older creators ignore it. */
+uint32_t eden_room_m3c_hosts_eight_enable(eden_room_v3_handle*, uint32_t enabled);
+/* 0.3.4, the creator: the members of the roster that said so, bit i = roster->members[i], the order of the
+   eligibility mask (collection_graph, direct_leave_qualifier, manifest_seal). A claim, not a proof. The creator's own
+   bit is never set; a member with an older version, or one taken over from an earlier host, has none. */
+uint32_t eden_room_m3c_hosts_eight_mask(eden_room_v3_handle*, const eden_room_m2_roster_info* roster, uint8_t* out);
 /* Row 3: the transport ended seat (not a Leave). OK: ended now; NO_RESULT: held, ends when its hold allows. */
 uint32_t eden_room_m3c_seat_transport_ended(eden_room_v3_handle*, uint64_t seat, uint64_t now);
 /* Row 8: drain each pass: a seat whose path came back (resend its pending reliable data at once). */
@@ -1548,7 +1555,10 @@ uint32_t eden_room_m3c_seat_pass(eden_room_m3c_seat*, uint64_t now, const uint64
 
 /* 4a/12 steps: 0 waiting, 1 proof out, 2 the given endpoint was rebound onto the new lane, 3 a direct seat's new
    endpoint in *new_endpoint (stop it with eden_room_m3b_admission_endpoint_stop), 4 send out to the member. */
-/* 4a: each pass while resume_due. Lanes, room and term from control; generation: the last roster's. */
+/* 4a: on EVERY pass while seated, also before resume_due: a seat carried by a volunteer keeps its spare ready that way
+   (step 0, nothing moves). While nothing comes through, the endpoint changes lanes by itself: step 2 comes for
+   the first such move, and once more when the creator is heard after further ones. So a product may restart its
+   timeout clock at step 2; always send to the address the endpoint's seal returns. End it with volunteer_resume_end only when the seat ends. Lanes, room and term from control; generation: the last roster's. */
 uint32_t eden_room_m3c_volunteer_resume(eden_room_v3_handle*, eden_room_m3c_seat*,
     eden_room_m3b_admission_endpoint* endpoint, const eden_room_m2_control*, uint64_t generation, uint64_t now,
     uint32_t* step, eden_room_m3b_admission_endpoint** new_endpoint);

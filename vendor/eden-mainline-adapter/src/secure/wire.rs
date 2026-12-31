@@ -21,7 +21,11 @@ pub(super) const LOCAL_ENDPOINT_REPORT: u32 = 1;
 pub(super) const ROOM_ROUTING: u32 = 1 << 2;
 pub(super) const CREATOR_LINKS: u32 = 1 << 3;
 pub(super) const MEMBER_ADMISSION: u32 = 1 << 4;
-pub(super) const OPTIONAL_OFFER: u32 = LOCAL_ENDPOINT_REPORT | ROOM_ROUTING | CREATOR_LINKS | MEMBER_ADMISSION;
+/// 0.3.4: this player could hold a room of eight as its host. A claim for the creator's choice of a successor; the
+/// creator does not answer it, and one that does not know the bit ignores it.
+pub(super) const HOSTS_EIGHT: u32 = 1 << 5;
+pub(super) const OPTIONAL_OFFER: u32 =
+    LOCAL_ENDPOINT_REPORT | ROOM_ROUTING | CREATOR_LINKS | MEMBER_ADMISSION | HOSTS_EIGHT;
 
 impl Context {
     pub fn room_routing(self) -> bool {
@@ -34,6 +38,10 @@ impl Context {
 
     pub fn member_admission(self) -> bool {
         self.guest_offer & self.host_offer & MEMBER_ADMISSION != 0
+    }
+
+    pub fn hosts_eight(self) -> bool {
+        self.guest_offer & HOSTS_EIGHT != 0
     }
 
     pub fn local_endpoint_report(self) -> bool {

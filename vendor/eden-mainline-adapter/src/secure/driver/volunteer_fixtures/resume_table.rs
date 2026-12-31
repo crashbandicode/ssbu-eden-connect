@@ -492,8 +492,25 @@ fn resume_step(room: &mut Room, seat: &mut Seat, end: Lane, member: &mut Option<
             }
             false
         }
-        // Ruling 1408: a seat never moves to another volunteer in 0.3.2 (its volunteer gone, it drops).
-        Lane::Volunteer => false,
+        Lane::Volunteer => {
+            // Ruling 1407: the creator looks for the seat's own pick while it holds the seat.
+            let _ = room.host.seat_held(seat.seat, now);
+            let (room_id, term) = (seat.control.grant().room, seat.control.grant().coordinator_generation);
+            let generation = room.host.roster_generation().unwrap();
+            let step = seat
+                .worker
+                .volunteer_resume(&mut seat.session, seat.endpoint.as_deref_mut(), seat.control.resume_lanes(), (room_id, term, generation), now, &mut seat.rng)
+                .unwrap();
+            let told = matches!(step, ResumeStep::Switched(_));
+            if let ResumeStep::Switched(Some(new)) = step {
+                seat.endpoint = Some(new);
+            }
+            // As in the products: the lane is where the endpoint's next datagram goes, told or not.
+            if let Some(to) = seat.endpoint.as_deref().and_then(AdmissionEndpoint::volunteer_carrier) {
+                seat.path = Path::Volunteer(if to == actor(VOLUNTEER2) { VOLUNTEER2 } else { VOLUNTEER });
+            }
+            told
+        }
     }
 }
 
@@ -503,8 +520,7 @@ fn every_start_to_every_end_in_a_full_room() {
     let _restore = RestoreClock;
     let mut report = Vec::new();
     for start in [Lane::Direct, Lane::Member, Lane::Volunteer] {
-        // Ruling 1408: no end through another volunteer.
-        for end in [Lane::Direct, Lane::Member] {
+        for end in [Lane::Direct, Lane::Member, Lane::Volunteer] {
             let (mut room, at) = open_room();
             let (mut seat, ready) = join(&mut room, start, at);
             let id = seat.seat;
@@ -515,7 +531,7 @@ fn every_start_to_every_end_in_a_full_room() {
             if start != Lane::Direct {
                 assert!(creator_to_seat(&mut room, &mut seat, last, b"room before"), "{start:?} → {end:?}: room before");
             }
-            // The loss: the old path delivers nothing more. A volunteer start loses V1.
+            // The loss: the old path delivers nothing more. A volunteer start loses V1, so the end is V2.
             let lost = last + STEP;
             if let Path::Volunteer(volunteer) = seat.path {
                 room.fabric.lock().unwrap().silent.insert(volunteer);
@@ -548,11 +564,11 @@ fn every_start_to_every_end_in_a_full_room() {
             report.push(format!("{start:?} → {end:?}: {} ms", now - last));
         }
     }
-    assert_eq!(report.len(), 6, "{report:?}");
+    assert_eq!(report.len(), 9, "{report:?}");
 }
 
-/// One renewal from `side` (the seat, or the creator for `seat`) through V1, its acks delivered to both ends.
-fn renew_through_v1(room: &mut Room, seat: &mut Seat, creator_side: bool, now: u64, opportunity: bool) {
+/// One renewal from `side` (the seat, or the creator for `seat`) through `volunteer`, its acks delivered to both ends.
+fn renew_through(volunteer: usize, room: &mut Room, seat: &mut Seat, creator_side: bool, now: u64, opportunity: bool) {
     let mut wire = [0; ADMISSION_WIRE_MAX];
     let sealed = if creator_side {
         room.host.seal_outside_renewal(seat.seat, now, opportunity, &mut wire)
@@ -560,18 +576,18 @@ fn renew_through_v1(room: &mut Room, seat: &mut Seat, creator_side: bool, now: u
         seat.endpoint.as_mut().expect("the seat's lane end").seal_volunteer_renewal(now, opportunity, &mut wire)
     };
     let Some((to, len)) = sealed else { return };
-    assert_eq!(to, actor(VOLUNTEER));
+    assert_eq!(to, actor(volunteer));
     let from = if creator_side { actor(HOST) } else { actor(GUEST) };
     let (mut egress, mut acks) = ([0; ADMISSION_WIRE_MAX], Vec::new());
-    room.volunteers[0].volunteer_forward(&mut room.relay, now, (from, &wire[..len]), &mut egress, |target, bytes| {
+    room.volunteers[usize::from(volunteer == VOLUNTEER2)].volunteer_forward(&mut room.relay, now, (from, &wire[..len]), &mut egress, |target, bytes| {
         acks.push((target, bytes.to_vec()));
         true
     });
     for (target, ack) in acks {
         if target == actor(HOST) {
-            room.host.open_outside_renewal(actor(VOLUNTEER), now, &ack);
+            room.host.open_outside_renewal(actor(volunteer), now, &ack);
         } else if target == actor(GUEST) {
-            seat.endpoint.as_mut().unwrap().open_volunteer_renewal(now, actor(VOLUNTEER), &ack);
+            seat.endpoint.as_mut().unwrap().open_volunteer_renewal(now, actor(volunteer), &ack);
         }
     }
 }
@@ -597,8 +613,8 @@ fn a_volunteer_lane_carries_its_seat_over_four_leases_while_the_creator_is_pause
         turn(&mut seat.worker, now, &mut seat.rng);
         // The product's refresh opportunity, once a second; retries on every other pass.
         let opportunity = (now - ready) % 1_000 == 0;
-        renew_through_v1(&mut room, &mut seat, false, now, opportunity);
-        renew_through_v1(&mut room, &mut seat, true, now, opportunity);
+        renew_through(VOLUNTEER, &mut room, &mut seat, false, now, opportunity);
+        renew_through(VOLUNTEER, &mut room, &mut seat, true, now, opportunity);
         if (now - ready) % 1_000 == 0 {
             let at = now - ready;
             assert_eq!(seat_to_creator(&mut room, &mut seat, now, b"game up"), Some(id), "seat → creator {at} ms into the pause");
@@ -652,4 +668,358 @@ fn a_seat_whose_volunteer_is_gone_ends_after_its_hold_and_the_room_takes_a_new_j
     // `join` asserts the room is full again (4 of 4) with the new seat.
     let (fresh, seated) = join(&mut room, Lane::Direct, now + STEP);
     assert!(room.host.seat_live(fresh.seat, seated));
+}
+
+/// 0.3.4 package A, as a room made by a Switch runs a match: its creator has no waiting visit (`set_waiting_eligible`
+/// false) and is paused. The spare picked in the waiting room lasts two and a half minutes of the match; V1 goes in
+/// the middle of it, the seat carries on through V2 within two seconds of the last delivery, and V2's lane then lasts
+/// past its first lease in the same match.
+#[test]
+fn a_spare_outlasts_a_match_and_takes_over_while_the_creator_admits_nobody() {
+    const PASS: u64 = 50;
+    const MATCH_MS: u64 = 150_000;
+    let _restore = RestoreClock;
+    let (mut room, at) = open_room();
+    let (mut seat, ready) = join(&mut room, Lane::Volunteer, at);
+    let id = seat.seat;
+    // One product pass: the ticks, the refresh opportunity once a second, and both ends' renewals through `volunteer`.
+    let pass = |room: &mut Room, seat: &mut Seat, volunteer: usize, now: u64| {
+        let opportunity = now % 1_000 < PASS;
+        let activity = VolunteerActivity { refresh: opportunity, ..VolunteerActivity::default() };
+        room.host.volunteer_service(now, activity, &mut room.host_rng).unwrap();
+        room.tick(now);
+        turn(&mut seat.worker, now, &mut seat.rng);
+        renew_through(volunteer, room, seat, false, now, opportunity);
+        renew_through(volunteer, room, seat, true, now, opportunity);
+    };
+    let game = |room: &mut Room, seat: &mut Seat, now: u64| {
+        creator_to_seat(room, seat, now, b"game down") && seat_to_creator(room, seat, now, b"game up") == Some(id)
+    };
+    let started = ready + 8_000;
+    let lost = started + MATCH_MS;
+    let mut last = 0;
+    for now in (ready..lost).step_by(PASS as usize) {
+        if now == started {
+            assert!(seat.worker.spare_ready(), "V2 is the spare before the match; (passed, stage) {:?}", seat.worker.resume_view());
+            assert!(room.host.set_waiting_eligible(false, now));
+            assert!(room.host.pause_admission(now).is_some());
+        }
+        pass(&mut room, &mut seat, VOLUNTEER, now);
+        assert!(!resume_step(&mut room, &mut seat, Lane::Volunteer, &mut None, now), "V1 still carries the seat");
+        assert!(game(&mut room, &mut seat, now), "play through V1 {} ms after the join", now - ready);
+        last = now;
+    }
+    room.fabric.lock().unwrap().silent.insert(VOLUNTEER);
+    seat.session.transport_unacked(Some(lost));
+    let mut moved = false;
+    let back = (lost..lost + 4_000).step_by(STEP as usize).find(|&now| {
+        room.tick(now);
+        turn(&mut seat.worker, now, &mut seat.rng);
+        moved = moved || seat.session.resume_due(now) && resume_step(&mut room, &mut seat, Lane::Volunteer, &mut None, now);
+        moved && game(&mut room, &mut seat, now)
+    });
+    let back = back.unwrap_or_else(|| {
+        panic!("no play after V1 went (moved {moved}; (passed, stage) {:?})", seat.worker.resume_view())
+    });
+    assert_eq!(seat.path, Path::Volunteer(VOLUNTEER2));
+    eprintln!("spare in a match: {} ms without play", back - last);
+    assert!(back - last <= 2_000, "{} ms without play", back - last);
+    seat.session.transport_unacked(None);
+    let next = back.next_multiple_of(PASS);
+    for now in (next..next + 90_000).step_by(PASS as usize) {
+        pass(&mut room, &mut seat, VOLUNTEER2, now);
+        assert!(game(&mut room, &mut seat, now), "play through V2 {} ms after the move", now - back);
+    }
+    assert!(room.host.seat_live(id, next + 90_000));
+    assert_eq!(room.host.occupancy(next + 90_000).unwrap().members, 4, "the same seat, the room full");
+}
+
+/// 0.3.4 package B: "I can host eight" reaches the creator over every way into the room (direct, through a member,
+/// through a volunteer), stays with the seat, and the C call gives the same mask. A join without the bit (an older
+/// version) comes in the same way and has none.
+#[test]
+fn the_creator_knows_which_members_can_host_eight_whatever_way_they_came() {
+    use crate::secure_ffi::{multi_authority::{eden_room_m3c_hosts_eight_enable, eden_room_m3c_hosts_eight_mask}, multi_pair::RosterInfo, test_handle};
+    let _restore = RestoreClock;
+    for start in [Lane::Direct, Lane::Member, Lane::Volunteer] {
+        for able in [true, false] {
+            let (mut room, at) = open_room();
+            if able {
+                room.fabric.lock().unwrap().hosts_eight.insert(GUEST);
+            }
+            let (seat, _) = join(&mut room, start, at);
+            let player = seat.at_creator.grant().member;
+            let mut ids = [[0; 16]; MAX_ROOM_MEMBERS];
+            ids[0] = [1; 16];
+            ids[1] = player;
+            ids[2] = room.carriers[0].at_creator.grant().member;
+            ids[3] = room.carriers[1].at_creator.grant().member;
+            ids[..4].sort_unstable();
+            let roster = Roster::new(room.host.roster_generation().unwrap(), [1; 16], ids).unwrap();
+            let expected = if able { 1 << ids.iter().position(|id| *id == player).unwrap() } else { 0 };
+            assert_eq!(room.host.hosts_eight_mask(&roster), expected, "{start:?}, able {able}");
+            // Without the player on it, the same roster has nobody who can.
+            let mut others = [[0; 16]; MAX_ROOM_MEMBERS];
+            others[..3].copy_from_slice(&ids.iter().copied().filter(|id| *id != player).take(3).collect::<Vec<_>>());
+            let others = Roster::new(room.host.roster_generation().unwrap(), [1; 16], others).unwrap();
+            assert_eq!(room.host.hosts_eight_mask(&others), 0);
+            let id = seat.seat;
+            let handle = test_handle::wrap(room.host, None);
+            let (info, mut mask) = (RosterInfo::from(roster), 0xFF);
+            unsafe {
+                assert_eq!(eden_room_m3c_hosts_eight_mask(handle, &info, &mut mask), 0);
+                assert_eq!(mask, expected, "{start:?}, able {able}: the C call");
+                assert_eq!(eden_room_m3c_hosts_eight_mask(handle, std::ptr::null(), &mut mask), 1);
+                assert_eq!(mask, 0);
+                assert_eq!(eden_room_m3c_hosts_eight_mask(handle, &info, std::ptr::null_mut()), 1);
+                assert_eq!(eden_room_m3c_hosts_eight_enable(handle, 2), 1);
+                assert_eq!(eden_room_m3c_hosts_eight_enable(handle, 1), 6, "only before the first tick");
+            }
+            let host = test_handle::room(handle);
+            assert!(host.release(id), "the player leaves");
+            assert_eq!(host.hosts_eight_mask(&roster), 0, "its claim goes with its seat");
+            test_handle::free(handle);
+        }
+    }
+}
+
+/// A planned Leave of the creator in the full room, as a product runs it: every member votes and reports the prepared
+/// state installed, then the creator signs its retirement. The successor is the member that carries J over
+/// `Lane::Member`. The room still admits nobody when it returns; the receipt has yet to reach the members.
+fn retire_to_a_member(room: &mut Room, seat: &mut Seat, now: u64) -> crate::secure::planned_handover::Retirement {
+    use crate::secure::{
+        authority::{AuthorityRoster, Voter},
+        member_control::RosterAddresses,
+        planned_handover::{PlannedHandover, Preparation, Retirement},
+    };
+    const MANIFEST: [u8; 32] = [40; 32];
+    let scope = seat.control.grant().room;
+    let generation = room.host.roster_generation().unwrap();
+    let candidate = room.carriers[0].at_creator.grant().member;
+    let mut chair = Voter::new(scope, [1; 16], &mut entropy(2)).unwrap();
+    let Room { host, carriers, .. } = room;
+    let mut members = carriers.iter_mut().map(|carrier| (&mut carrier.at_creator, &mut carrier.own)).collect::<Vec<_>>();
+    members.push((&mut seat.at_creator, &mut seat.control));
+    let mut voters = members.iter().zip(3..)
+        .map(|((at, _), seed)| Voter::new(scope, at.grant().member, &mut entropy(seed)).unwrap())
+        .collect::<Vec<_>>();
+    let mut keys = voters.iter().map(Voter::identity).chain([chair.identity()]).collect::<Vec<_>>();
+    keys.sort_by_key(|key| key.member);
+    let live = AuthorityRoster::new(scope, generation, &keys).unwrap();
+    keys.retain(|key| key.member != chair.identity().member);
+    let next = AuthorityRoster::new(scope, generation + 1, &keys).unwrap();
+    let plan = PlannedHandover { predecessor: &live, survivors: &next, candidate, manifest: MANIFEST };
+
+    let mut wire = [0; 544];
+    let mut addresses = [Ipv4Addr::UNSPECIFIED; MAX_ROOM_MEMBERS];
+    for (slot, last) in addresses[..=members.len()].iter_mut().zip(1..) {
+        *slot = Ipv4Addr::new(10, 0, 0, last);
+    }
+    for ((at, own), voter) in members.iter_mut().zip(&voters) {
+        let len = at.seal_addresses(RosterAddresses { generation, addresses }, &mut wire).unwrap();
+        assert!(own.open_addresses(&wire[..len]).is_some());
+        let len = own.seal_voter_key(voter, &mut wire).unwrap();
+        assert!(at.open_voter_key(&wire[..len]).is_some());
+    }
+    assert!(host.freeze_planned(MANIFEST, now));
+    assert!(chair.register_planned(&live));
+    for ((at, own), voter) in members.iter_mut().zip(&mut voters) {
+        let len = host.seal_planned_voter_roster(at, &live, &chair, now, &mut wire).unwrap();
+        assert!(own.open_voter_roster(voter, &wire[..len]).is_some());
+        assert!(voter.register_planned(&live));
+    }
+    // The first snapshot closes the roster of voters.
+    for (at, own) in &mut members {
+        let len = host.seal_live_migration(at, UTC * 1_000 + now, now, &mut wire).unwrap();
+        assert!(own.open_migration(&wire[..len]).is_some());
+    }
+    let prepared = Preparation::from_bytes(*host.prepare_planned(&plan, &chair, now).unwrap().as_bytes());
+    let mut installed = host.planned_survivors(&plan, &chair, now).unwrap();
+    let boundary = prepared.as_bytes()[32..64].try_into().unwrap();
+    for (at, own) in &mut members {
+        let mut report = [0; 72];
+        let len = crate::secure::shadow_control::installed_report(boundary, boundary, &mut report).unwrap();
+        let len = own.seal_authority_message(&report[..len], &mut wire).unwrap();
+        assert!(at.accept_installed_survivor(&wire[..len], &mut installed, &mut [0; 72]));
+    }
+    Retirement::from_bytes(*host.retire_planned_ready(&plan, &chair, now, &installed).unwrap().as_bytes())
+}
+
+/// 0.3.4: the creator's signed retirement is made after its authority is gone, and a carried seat can get it only
+/// through its tunnel. The tunnel lasts until the hand-over's own deadline, on the worker's clock, and no longer;
+/// the retired room takes no new path meanwhile and admits nobody.
+fn a_carried_seat_hears_the_retirement(start: Lane) {
+    use super::super::PLANNED_TRANSFER_MS;
+    for finished_early in [false, true] {
+        let _restore = RestoreClock;
+        let (mut room, at) = open_room();
+        let (mut seat, now) = join(&mut room, start, at);
+        let id = seat.seat;
+        room.tick(now);
+        assert_eq!(seat_to_creator(&mut room, &mut seat, now, b"before"), Some(id), "{start:?}");
+        let retirement = retire_to_a_member(&mut room, &mut seat, now);
+        let receipt = retirement.as_bytes();
+        let until = now + PLANNED_TRANSFER_MS;
+        assert_eq!(room.host.retired_control_until(), Some(until));
+        for at in [now + STEP, now + 5_000, until - STEP] {
+            room.tick(at);
+            assert!(creator_to_seat(&mut room, &mut seat, at, receipt), "{start:?}: the retirement at {} ms", at - now);
+            assert_eq!(seat_to_creator(&mut room, &mut seat, at, b"its ack"), Some(id), "{start:?}: at {} ms", at - now);
+            assert!(!room.host.admission_dispatch_allowed(at) && !room.host.set_waiting_eligible(true, at));
+            assert!(room.host.next_carried_attachment(at).is_none() && room.host.next_outside_attachment(at).is_none());
+        }
+        // A new path of the seat: the retired creator does not answer it.
+        let (mut wire, mut scratch, mut plain) = ([0; ADMISSION_WIRE_MAX], [0; INNER_MAX], [0; ADMISSION_DATAGRAM_MAX]);
+        let answers = |room: &Room| room.fabric.lock().unwrap().delivered.get(&(HOST, MOVED)).copied().unwrap_or(0);
+        let before = answers(&room);
+        let len = seat.session.start_direct_proof(actor(HOST), until - STEP, &mut wire).unwrap();
+        assert!(room.host.open_carried(actor(MOVED), until - STEP, &wire[..len], &mut scratch, &mut plain).is_none());
+        assert_eq!(answers(&room), before, "{start:?}: a new path after the retirement was answered");
+        // The end: the deadline, or the product's word that every member is over.
+        let mut end = until;
+        if finished_early {
+            room.host.finish_retired_control();
+            end = until - 1;
+        }
+        room.host.clock.fixed = Some(end);
+        // Also for a caller whose time is behind the worker's clock.
+        for at in [until - STEP, end] {
+            assert!(!creator_to_seat(&mut room, &mut seat, at, receipt), "{start:?}: closed, asked with {at} at {end}");
+            assert_eq!(seat_to_creator(&mut room, &mut seat, at, b"late"), None, "{start:?}: closed, asked with {at} at {end}");
+        }
+        room.tick(end);
+        assert_eq!(room.host.outside_lanes(), 0, "{start:?}: no volunteer is held after the end");
+    }
+}
+
+#[test]
+fn a_seat_carried_by_a_member_hears_the_retirement_and_nothing_after_the_deadline() {
+    a_carried_seat_hears_the_retirement(Lane::Member);
+}
+
+#[test]
+fn a_seat_carried_by_a_volunteer_hears_the_retirement_and_nothing_after_the_deadline() {
+    a_carried_seat_hears_the_retirement(Lane::Volunteer);
+}
+
+/// Review of 0.3.4. V1 stalls for a moment and comes back, as a home router or a phone does. The seat is in reach of its
+/// spare V2, which answers every cookie but passes nothing on to the creator (a volunteer is anybody who opted in). The
+/// seat must come back through V1, whose lane the creator never left: a volunteer through which the creator said
+/// nothing may not take a seat from one that works. Both with a transport that keeps its clock over a switch and with
+/// one that starts it again (the products' ENet resends at a switch).
+#[test]
+fn a_spare_that_swallows_the_proof_never_costs_a_seat_whose_volunteer_only_stalled() {
+    let _restore = RestoreClock;
+    for (stall, clock_restarts) in [(1_000, false), (1_000, true), (3_000, false), (3_000, true)] {
+        let (mut room, at) = open_room();
+        let (mut seat, ready) = join(&mut room, Lane::Volunteer, at);
+        let id = seat.seat;
+        let lost = ready + 8_000;
+        for now in (ready..lost).step_by(STEP as usize) {
+            room.tick(now);
+            turn(&mut seat.worker, now, &mut seat.rng);
+            assert!(!resume_step(&mut room, &mut seat, Lane::Volunteer, &mut None, now), "V1 carries the seat");
+            assert_eq!(seat_to_creator(&mut room, &mut seat, now, b"game up"), Some(id));
+        }
+        assert!(seat.worker.spare_ready(), "V2 is the spare");
+        room.fabric.lock().unwrap().pair_blocked.insert((HOST, VOLUNTEER2));
+        seat.session.transport_unacked(Some(lost));
+        let mut moves = Vec::new();
+        let back = (lost..lost + 9_000).step_by(STEP as usize).find(|&now| {
+            room.tick(now);
+            turn(&mut seat.worker, now, &mut seat.rng);
+            if resume_step(&mut room, &mut seat, Lane::Volunteer, &mut None, now) {
+                moves.push((now - lost, seat.path));
+                if clock_restarts {
+                    seat.session.transport_unacked(Some(now));
+                }
+            }
+            // V1 passes nothing during the stall; V2 never does.
+            now >= lost + stall
+                && creator_to_seat(&mut room, &mut seat, now, b"game down")
+                && seat_to_creator(&mut room, &mut seat, now, b"game up") == Some(id)
+        });
+        let Some(back) = back else {
+            panic!("stall {stall} ms, clock restarts {clock_restarts}: the seat never came back through V1; moves {moves:?}");
+        };
+        eprintln!("stall {stall} ms, clock restarts {clock_restarts}: back {} ms after V1 was, moves {moves:?}", back - lost - stall);
+        assert_eq!(seat.path, Path::Volunteer(VOLUNTEER));
+        assert!(back - lost - stall <= 1_000, "{} ms after V1 was back; moves {moves:?}", back - lost - stall);
+        seat.session.transport_unacked(None);
+        for now in (back + STEP..back + 20_000).step_by(STEP as usize) {
+            room.tick(now);
+            turn(&mut seat.worker, now, &mut seat.rng);
+            let told = resume_step(&mut room, &mut seat, Lane::Volunteer, &mut None, now);
+            assert!(!told || now == back + STEP, "V1 carries the seat again; told {} ms later", now - back);
+            assert!(creator_to_seat(&mut room, &mut seat, now, b"game down"), "{} ms later", now - back);
+            assert_eq!(seat_to_creator(&mut room, &mut seat, now, b"game up"), Some(id), "{} ms later", now - back);
+        }
+        assert_eq!(room.host.occupancy(back + 20_000).unwrap().members, 4, "the same seat, the room full");
+    }
+}
+
+/// Review of 0.3.4. The spare sits behind an address-restricted router, as most volunteers at home do. The creator's
+/// registration gets in only after that volunteer sent to the creator first (Ruling 1407: its Knock), so the seat's
+/// Selector has to name the creator.
+#[test]
+fn a_spare_behind_a_restricted_router_is_registered() {
+    let _restore = RestoreClock;
+    let (mut room, at) = open_room();
+    let (mut seat, ready) = join(&mut room, Lane::Volunteer, at);
+    let id = seat.seat;
+    {
+        let mut wire = room.fabric.lock().unwrap();
+        wire.restricted.insert(VOLUNTEER2);
+        wire.opened.retain(|(from, _)| *from != VOLUNTEER2);
+    }
+    let found = (ready..ready + 20_000).step_by(STEP as usize).find(|&now| {
+        room.tick(now);
+        turn(&mut seat.worker, now, &mut seat.rng);
+        assert!(!resume_step(&mut room, &mut seat, Lane::Volunteer, &mut None, now), "V1 carries the seat");
+        assert_eq!(seat_to_creator(&mut room, &mut seat, now, b"game up"), Some(id));
+        seat.worker.spare_ready()
+    });
+    let wire = room.fabric.lock().unwrap();
+    assert!(
+        found.is_some(),
+        "V2 never became the spare; (passed, stage) {:?}, its router dropped {:?}, V2 to the creator {:?}",
+        seat.worker.resume_view(), wire.restricted_drops.get(&VOLUNTEER2), wire.delivered.get(&(VOLUNTEER2, HOST)),
+    );
+}
+
+/// 0.3.4, second reading: the creator is gone (a crash). A product sends its pending data again at a move it is told of,
+/// and Eden's transport then starts its timeout clock again. While the lanes take turns with nobody behind either, it
+/// hears of the first move only, so the connection still ends in the transport's own 10 to 30 s.
+#[test]
+fn a_seat_whose_creator_is_gone_hears_of_one_move_only() {
+    let _restore = RestoreClock;
+    let (mut room, at) = open_room();
+    let (mut seat, ready) = join(&mut room, Lane::Volunteer, at);
+    let lost = ready + 8_000;
+    for now in (ready..lost).step_by(STEP as usize) {
+        room.tick(now);
+        turn(&mut seat.worker, now, &mut seat.rng);
+        assert!(!resume_step(&mut room, &mut seat, Lane::Volunteer, &mut None, now), "V1 carries the seat");
+        assert!(seat_to_creator(&mut room, &mut seat, now, b"game up").is_some());
+        assert!(creator_to_seat(&mut room, &mut seat, now, b"game down"));
+    }
+    assert!(seat.worker.spare_ready(), "V2 is the spare");
+    room.fabric.lock().unwrap().silent.insert(HOST);
+    seat.session.transport_unacked(Some(lost));
+    let (mut told, mut lanes) = (Vec::new(), 0);
+    for now in (lost..lost + 60_000).step_by(STEP as usize) {
+        advance(&room.fabric, room.began, now);
+        for (volunteer, rng) in room.volunteers.iter_mut().zip(&mut room.volunteer_rng) {
+            turn(volunteer, now, rng);
+        }
+        turn(&mut seat.worker, now, &mut seat.rng);
+        let before = seat.path;
+        if resume_step(&mut room, &mut seat, Lane::Volunteer, &mut None, now) {
+            told.push(now - lost);
+            seat.session.transport_unacked(Some(now));
+        }
+        lanes += usize::from(seat.path != before);
+    }
+    assert!(lanes > 2, "the lanes take turns");
+    assert_eq!(told.len(), 1, "told of moves at {told:?} ms");
 }

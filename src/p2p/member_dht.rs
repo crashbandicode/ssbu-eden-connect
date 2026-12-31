@@ -40,7 +40,14 @@ struct Held {
     /// The worker's socket reads only from this queue (after the member's join).
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     kept: bool,
+    /// Ruling 1407 (R1407b, as Eden 0bb8e964e0): the handle is a seat's, which looks up its own
+    /// volunteer and spare on every pass. Its DHT replies and a volunteer's Knock (EDVT) are
+    /// kept with or without a nomination, and a shut gate does not drop them.
+    seat: bool,
 }
+
+/// A volunteer-datagram header (EDVT): a volunteer's Knock for a seat that looked it up.
+const VOLUNTEER_DATAGRAM: &[u8; 4] = b"EDVT";
 
 /// The gate's side of the kept worker: shared by the room socket's gate (`offer`) and the
 /// worker's socket (`take`), both on the room worker.
@@ -53,7 +60,10 @@ impl DhtGate {
     pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8], dht: impl Fn(&[u8]) -> bool) -> bool {
         // Only the room worker uses the queue; a lock it cannot take keeps nothing.
         let Ok(mut held) = self.0.try_lock() else { return false };
-        if !held.open || datagram.len() > DHT_BYTES || !dht(datagram) { return false; }
+        // A seat's handle takes its DHT replies and a volunteer's Knock with or without a
+        // nomination; nothing else (a pair's gameplay datagram never reaches this call).
+        let taken = if held.seat { dht(datagram) || datagram.starts_with(VOLUNTEER_DATAGRAM) } else { held.open && dht(datagram) };
+        if !taken || datagram.len() > DHT_BYTES { return false; }
         if held.queue.len() >= DHT_HELD {
             held.full = held.full.saturating_add(1);
             return false;
@@ -99,12 +109,19 @@ impl DhtGate {
     /// DHT datagrams left out for a full queue so far.
     pub(crate) fn full(&self) -> u32 { self.0.try_lock().map_or(0, |held| held.full) }
 
-    /// Open while a nomination is published; shut drops what was queued.
+    /// Open while a nomination is published; shut drops what was queued (not a seat's).
     fn set(&self, open: bool) {
         // The worker alone locks this; a poisoned lock still shuts the gate.
         let mut held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         held.open = open;
-        if !open { held.queue.clear(); }
+        if !open && !held.seat { held.queue.clear(); }
+    }
+
+    /// Ruling 1407 (R1407b): the handle behind this gate is a seated player's (the join's kept
+    /// rendezvous), which looks up its own volunteer and spare on every pass.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn seat(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seat = true;
     }
 }
 
@@ -166,6 +183,28 @@ mod tests {
     fn member() -> (MemberDht<Counting>, DhtGate) {
         let gate = DhtGate::default();
         (MemberDht::new(Counting::default(), gate.clone()), gate)
+    }
+
+    /// Ruling 1407 (R1407b, as Eden 0bb8e964e0): a seated player's handle looks up its own
+    /// volunteer and spare on every pass, nominated or not. Its gate keeps the DHT replies and a
+    /// volunteer's Knock (EDVT) without a nomination, a shut gate does not drop them, and nothing
+    /// else (a pair's frame) is taken.
+    #[test]
+    fn a_seats_gate_keeps_its_dht_replies_and_a_knock_without_a_nomination() {
+        let (mut member, gate) = member();
+        assert!(!gate.offer(NODE, KRPC, dht), "not a seat yet: shut");
+        gate.seat();
+        assert!(gate.offer(NODE, KRPC, dht), "a DHT reply for the seat's own lookup");
+        let mut knock = [0u8; 64];
+        knock[..6].copy_from_slice(&[b'E', b'D', b'V', b'T', 1, 28]);
+        assert!(gate.offer(NODE, &knock, dht), "a volunteer's Knock");
+        assert!(!gate.offer(NODE, b"EDMT\x02 pair frame", dht), "never a pair's frame");
+        // No nomination: the turn shuts the gate, and the seat's datagrams stay for the worker.
+        assert!(!member.turn(|_| (), 1, 16));
+        let mut out = [0u8; DHT_BYTES];
+        assert_eq!(gate.take(&mut out), Some((NODE, KRPC.len())));
+        assert_eq!(gate.take(&mut out).map(|(_, n)| n), Some(64));
+        assert!(gate.take(&mut out).is_none());
     }
 
     /// R1270 A5 row 1: without a nomination the kept worker sends nothing after the join: it is

@@ -145,6 +145,9 @@ impl Gate {
             // §12: a volunteer lane's sealed tunnel datagram for a seat that resumed there.
             Self::Hub { carried: Some(carried), .. } if carried.lane_data(datagram) => false,
             Self::Hub { ingress, paused: false, .. } => ingress.ingest(from, datagram) != Ingress::NotMine,
+            // Core b949ac1: a paused creator (a match is on) still serves its volunteer lanes, so a
+            // held seat's switch to its spare reaches the core; volunteer datagrams only.
+            Self::Hub { ingress, paused: true, .. } if crate::p2p::admission::reaches_core_while_paused(datagram) => ingress.ingest(from, datagram) != Ingress::NotMine,
             _ => false,
         }
     }
@@ -285,7 +288,7 @@ fn block_direct(mut pairs: Pairs) -> Pairs {
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, (tunneled, creator_room): (bool, [Option<SocketAddrV4>; 4]), kept: Option<(KeptWorker, DhtGate)>) -> Box<dyn crate::client::Links> {
+pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>, host: SocketAddrV4, (tunneled, creator_room): (bool, [Option<SocketAddrV4>; 4]), kept: Option<(KeptWorker, DhtGate)>, seat_gate: Option<DhtGate>) -> Box<dyn crate::client::Links> {
     let mut pairs = Pairs::new(control);
     // Ruling 1250 Goal A: a link to the creator uses this room connection's address only.
     // 0.3.2 (R1260 A): through a carrier that address is the carrier's, never a candidate.
@@ -302,7 +305,8 @@ pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: N
     let pairs = block_direct(pairs);
     gate.link(pairs.inbox());
     // R1270 A3: DHT datagrams from unknown nodes reach the kept worker only through its gate.
-    if let Some((_, queue)) = &kept { pairs.inbox().keep_dht(queue.clone(), mainline::is_krpc_datagram); }
+    // Ruling 1407 (R1407b): every seat with a join handle hands it its own lookups' replies too.
+    if let Some(queue) = kept.as_ref().map(|(_, queue)| queue.clone()).or(seat_gate) { pairs.inbox().keep_dht(queue, mainline::is_krpc_datagram); }
     let dht = kept.map(|(worker, queue)| MemberDht::new(worker, queue));
     Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0), unrouted: 0, admission: Default::default(), dht, lost: [0; 5] })
 }
@@ -733,6 +737,8 @@ impl Chair for Leaving<'_> {
         self.room.seal_live_migration(control, self.utc_ms, now, out)
     }
 
+    fn hosts_eight(&self, roster: &Roster) -> u8 { self.room.hosts_eight_mask(roster) }
+
     fn reach_ask(&mut self, control: &mut MemberControl, collection: Collection, now: u64, out: &mut [u8]) -> Option<usize> {
         self.room.seal_handover_reachability(control, collection, now, out)
     }
@@ -873,6 +879,11 @@ impl crate::p2p::member_dht::Worker for KeptWorker {
 /// §4a: the join's rendezvous as the seat's room path keeps it for the volunteer lane: ticked on
 /// that lane's passes, fed by the room socket's gate (its queue, `DhtGate`).
 pub(super) struct JoinRoom { room: JoinShared, gate: DhtGate, utc: Utc }
+
+impl JoinRoom {
+    /// Ruling 1407 (R1407b): the seat handle's gate, for the room socket's links to fill.
+    pub(super) fn gate(&self) -> DhtGate { self.gate.clone() }
+}
 
 impl crate::p2p::tunnel::JoinWorker for JoinRoom {
     #[inline(never)]
@@ -1200,6 +1211,7 @@ impl Attempt {
         let RestoredHost { driver: mut room, seats } = SecureRendezvous::new_successor(dht, *successor, lan, (now, utc_ms), &mut fill).map_err(|_| "restore")?;
         room.enable_room_routing();
         let capacity = room.occupancy(now).and_then(|s| crate::model::RoomSeats::new(s.capacity)).ok_or("capacity")?;
+        let capacity = crate::p2p::handover::taken_seats(capacity, seats.iter().flatten().count());
         let (mut hub, mut held) = (Hub::taken(member, proof, chair, now), [None; MAX]);
         let mut installed = Vec::with_capacity(MAX);
         for (slot, seat) in held.iter_mut().zip(seats.into_iter().flatten()) {
@@ -1236,7 +1248,7 @@ impl Attempt {
         }))
     }
 
-    /// The creator's original capacity.
+    /// The room's seats: four, also in a room taken over from a larger one (`taken_seats`).
     pub(super) fn capacity(&self) -> crate::model::RoomSeats { self.capacity }
 
     #[inline(never)]
@@ -1450,7 +1462,7 @@ impl Attempt {
     ///
     #[inline(never)]
     fn hand_over(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
-        if !crate::p2p::handover::CREATOR_HANDS_OVER || !self.host || self.stopped || self.leaving.is_some() || self.hub.restored() { return false; }
+        if !crate::p2p::handover::CREATOR_HANDS_OVER || !self.host || self.stopped || self.leaving.is_some() || self.hub.taken_over() { return false; }
         let now = now_ms();
         let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
         let Some(room) = self.room.as_mut() else { return false };
@@ -1483,8 +1495,8 @@ impl Attempt {
     /// A room that is being handed over, was handed over or was taken over does nothing
     /// with it. A room that cannot be handed over right now says so for a moment.
     pub(super) fn requested(&mut self, has_guest: bool) -> bool {
-        // A press is taken and dropped while the creator starts no hand-over.
-        let eligible = crate::p2p::handover::CREATOR_HANDS_OVER && has_guest && !self.frozen();
+        // A press is taken and dropped: only leaving starts a hand-over.
+        let eligible = crate::p2p::handover::HOLD_HANDS_OVER && has_guest && !self.frozen();
         crate::game_integration::smash::handover_input::HOLD.request(eligible, &mut self.eligible_since, now_ms())
     }
 
@@ -1510,7 +1522,7 @@ impl Attempt {
     #[inline(never)]
     pub(super) fn exit(&mut self, left: bool, guests: bool, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> Option<&'static str> {
         use crate::p2p::handover::{exit, Exit};
-        let eligible = guests && self.host && !self.stopped && !self.hub.restored();
+        let eligible = guests && self.host && !self.stopped && !self.hub.taken_over();
         match exit(left, eligible, self.exit, self.leaving, self.began, now_ms()) {
             Exit::Stay => None,
             Exit::Begin if self.leaving.is_some() => {
@@ -1601,8 +1613,9 @@ impl Attempt {
     /// The coordinator's permit to admit, sampled now and given to the adapter whenever it
     /// changes: before each tick, when a helper job is taken and at each attach dispatch.
     /// Only the frame hook's positive observation of this visit's safe waiting room or stable
-    /// Rooms List grants it (`p2p::admission`); a room that is handed over, taken over or
-    /// stopped has none. Existing members' traffic never depends on it.
+    /// Rooms List grants it (`p2p::admission`); a room that is handed over or stopped has none,
+    /// nor has one taken over from a larger room once four are in it. Existing members' traffic
+    /// never depends on it.
     #[inline(never)]
     fn may_admit(&mut self) -> bool {
         let Some(room) = self.room.as_mut().filter(|_| self.host) else { return false };
@@ -1618,7 +1631,8 @@ impl Attempt {
             self.hub.abandon();
         }
         let observed = self.permit.sample(word, visit, tick);
-        let wanted = observed && self.leaving.is_none() && !self.hub.restored() && !self.stopped;
+        let wanted = observed && self.leaving.is_none() && !self.hub.restored() && !self.stopped
+            && !room.occupancy(now_ms()).is_some_and(|seats| crate::p2p::handover::taken_full((seats.members, seats.capacity), self.capacity));
         if wanted == self.eligible { return wanted; }
         let now = now_ms();
         let eligible = room.set_waiting_eligible(wanted, now) && wanted;
@@ -2084,7 +2098,9 @@ impl Attempt {
             // here its socket reads only its queue (`DhtGate`), which the room socket's gate fills.
             // R1270 A1: a direct guest whose control agreed member admission also publishes on it.
             let room: Option<JoinShared> = self.room.take().map(|room| Arc::new(std::sync::Mutex::new(room)));
-            if room.is_some() { self.dht.keep(); }
+            // Ruling 1407 (R1407b): the seat looks up its own volunteer and spare on this handle on
+            // every pass, so its DHT replies and a volunteer's Knock reach it without a nomination.
+            if room.is_some() { self.dht.keep(); self.dht.seat(); }
             let kept = room.clone().filter(|_| tunnel.is_none() && seat.member_admission()).map(|room| (KeptWorker { room }, self.dht.clone()));
             let join = room.map(|room| JoinRoom { room, gate: self.dht.clone(), utc: Utc::default() });
             connected(peer);

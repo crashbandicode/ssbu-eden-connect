@@ -37,6 +37,9 @@ pub(crate) fn seat_path_frame(datagram: &[u8]) -> bool {
 
 /// An EDRA tunnel datagram's kind byte (offset 5) for sealed room traffic.
 const SEALED_KIND: u8 = 5;
+/// A volunteer's Cookie for a seat's resume: EDRA kind 2, header and tail only (a Cookie's 64 B).
+const VOLUNTEER_COOKIE_KIND: u8 = 2;
+const VOLUNTEER_COOKIE_LEN: usize = 64;
 
 /// The largest seat-path frame: header 36, kind 1, payload up to 1,080, tag 16.
 const SEAT_WIRE: usize = 36 + 1 + 1_080 + 16;
@@ -208,12 +211,11 @@ impl GuestTunnel {
         if datagram.starts_with(b"EDRA") && self.resume.as_ref().is_some_and(|lane| lane.member() == from) {
             if let Some(read) = self.lane(now, from, datagram, write) { return read; }
         }
-        // §4a: while a volunteer resume is under way (not once it switched), a volunteer lane's own
-        // resume datagrams (its cookie) go to the join's rendezvous, never to ENet. Sealed room
-        // traffic (EDRA kind 5) never does: the lane the seat rides may be in the list too, and its
-        // traffic is ENet's however long the resume stays due.
-        if self.volunteering && !self.switched && datagram.starts_with(b"EDRA") && datagram.get(5) != Some(&SEALED_KIND)
-            && self.context.is_some_and(|(.., lanes)| lanes.iter().any(|lane| lane.volunteer == from)) {
+        // §4a: a volunteer's own resume datagram (its Cookie) goes to the join's rendezvous, never
+        // to ENet. Sealed room traffic (EDRA kind 5) never does. Ruling 1407 (R1407b, as Eden 0bb8e964e0): the seat looks up its own volunteer and keeps a
+        // spare warm on every pass, so a volunteer's Cookie (EDRA kind 2, 64 B), from whichever
+        // volunteer the core picked, goes to the rendezvous whenever the seat is seated.
+        if self.session.is_some() && datagram.len() == VOLUNTEER_COOKIE_LEN && datagram.starts_with(b"EDRA") && datagram.get(5) == Some(&VOLUNTEER_COOKIE_KIND) {
             if let Some(worker) = self.worker.as_deref_mut() {
                 worker.offer(from, datagram);
                 return TunnelRead::Skip;
@@ -878,6 +880,33 @@ mod tests {
         // The seat ends: only now the volunteer resume goes.
         guest.before_closing_window();
         assert!(!guest.volunteering());
+    }
+
+    /// Ruling 1407 (R1407b, as Eden 0bb8e964e0): a seated player's spare volunteer is looked up on
+    /// the join's rendezvous on every pass, not only during a resume, and that volunteer is one
+    /// the creator never listed. Its Cookie (EDRA kind 2, 64 B) must reach the rendezvous while the
+    /// seat is simply seated: no stall, no resume due, any volunteer address.
+    #[test]
+    fn a_seated_players_volunteer_cookie_reaches_its_rendezvous_without_a_resume() {
+        let mut join = carried_join();
+        join.roster();
+        let session = join.guest_session.take();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new((0, Writes::new())));
+        let room = std::mem::replace(&mut join.guest, carried_join().guest);
+        let mut guest = tunnel(&mut join).with_session(session).with_worker(Some(Box::new(Kept { room, seen: seen.clone() })));
+        let volunteer = SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 77), 40_077);
+        let now = join.joined_at + 10_000;
+        assert!(!guest.detect(None, now), "seated, nothing unacknowledged: no resume");
+        let mut cookie = vec![0u8; 64];
+        cookie[..8].copy_from_slice(b"EDRA\x01\x02\x00\x00");
+        let mut enet = [0; 1_400];
+        assert_eq!(guest.receive(now + 10, volunteer, &cookie, &mut enet, &mut |_, _| panic!("nothing answers it here")), TunnelRead::Skip);
+        assert_eq!(seen.borrow().1.iter().map(|(from, _)| *from).collect::<Vec<_>>(), [volunteer], "the cookie went to the rendezvous");
+        // Sealed room traffic (kind 5) is never the rendezvous's.
+        let mut sealed = cookie.clone();
+        sealed[5] = SEALED_KIND;
+        assert_ne!(guest.receive(now + 20, volunteer, &sealed, &mut enet, &mut |_, _| true), TunnelRead::Skip);
+        assert_eq!(seen.borrow().1.len(), 1);
     }
 
     /// §4a fault (reader's check): the lane the room connection rides is also in the creator's

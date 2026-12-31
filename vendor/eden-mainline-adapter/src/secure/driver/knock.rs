@@ -151,6 +151,9 @@ impl SecureRendezvous {
         if self.admission_visit.as_mut().is_some_and(|visit| visit.knocked(&mut self.dht, now, source)) {
             return true;
         }
+        if self.seat_resume.as_mut().is_some_and(|resume| resume.knocked(source)) {
+            return true;
+        }
         self.outside_guest.as_mut().is_some_and(|outside| outside.knocked(&mut self.dht, now, source))
     }
 
