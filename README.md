@@ -8,7 +8,7 @@ Watch: a PC creates a room, a Switch joins by code, then four players fight in a
 
 **[Download Smash Switch Connect 0.3.4](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/tag/v0.3.4)**
 
-New in 0.3.4: offline play always uses your own save, also while an online service is connected. Please update from every earlier version.
+New in 0.3.4: when a room's creator leaves, another player takes the room over; when a volunteer drops, a second one steps in; and offline play always uses your own save. Please update from every earlier version.
 
 New in 0.3.2: join a room through another player or a volunteer when a direct join is blocked, a simpler menu, and a list to pick your online service.
 

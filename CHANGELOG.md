@@ -4,6 +4,10 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 
 ## v0.3.4
 
+- **A new host takes over.** When the creator of a room by code leaves, another player becomes the host and the others keep the room. The creator does not have to wait: the hand-over finishes in the background, also at the main menu. A running match still ends when its host leaves.
+- **Back at the main menu, a Switch keeps its place for 60 seconds.** Open **Local Wireless** again to return to the room.
+- The room closes for everyone if five or more players stay and only Switches could take it over. A room can be handed over once.
+- **A second volunteer steps in** when the one that carries your connection drops, also during a match.
 - **Offline play always uses your own save.** While OpenSmash or Pando was connected at the main menu, or after you came back from it, the game used that service's save. What it saved in an offline mode then went there and was missing from your own save. SSC now lends the service's save only while you are in that service's **Online**.
 - Your own save was not damaged. What went to a service's save before this version stays there; it is not moved back.
 - The Online tile no longer stays on **Parking and switching...** after you leave **Online** and change a setting.

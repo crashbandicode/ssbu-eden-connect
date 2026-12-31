@@ -2,16 +2,16 @@
 
 ## v0.3.4
 
-**The file to download** is `libsmash_switch_connect.nro`, 2,150,400 bytes, SHA-256 `e3f01cc60f4e049af083c6390d53ca253d37f5bc05fbd4c04a8d5a87e5c3ea43`, built from `c09410ec` with networking core `875226c5`. Its automated tests: 1,708 passed, 0 failed, 1 skipped.
+**The file to download** is `libsmash_switch_connect.nro`, {BYTES} bytes, SHA-256 `{SHA256}`, built from `{COMMIT8}` with networking core `75be94b`. Its automated tests: {TESTS} passed, 0 failed, 1 skipped.
 
 | Check | Result |
 | --- | --- |
-| On a Nintendo Switch, with this file | Passed. A sound option changed while OpenSmash was connected, and again right after coming back from **Online**, was in the player's own save after a restart. After a region change in **Online Settings** the service was connected again in about 4 seconds. A room by code with Eden, leaving Local Wireless, and staying signed in after a restart also worked. No crash report. Only this one option was checked; no match was played. |
-| In Eden, with the same code as test build `24015787`: change an option while a service is connected at the main menu, without entering **Online** | Passed. The change was in the player's own save after a restart; the service's save did not change. v0.3.3 wrote it to the service's save. |
-| The same after **Online** and back | Passed, same result. The next press of **Online** opened with the service's own save. |
-| The same after choosing Nintendo with **L3** | Passed, as in v0.3.3. |
-
-These Eden runs used a test service without an account. Matches were not played again for this version.
+| On a Nintendo Switch, with this file | Not run yet. <!-- OPEN: Switch run --> |
+| In Eden: the creator leaves after Results and goes straight to the main menu; another player takes over, new lobby, match to Results | <!-- OPEN: SSC seats passed on 23cfb02d; Eden survivor --> |
+| In Eden: the host leaves during a match, an SSC player takes over, comes back through the main menu, a new player joins with the new code, match to Results | <!-- OPEN: passed on 23cfb02d, code of this file --> |
+| In Eden: a kept place ends after 60 seconds, and when **Online** is pressed | <!-- OPEN: passed on 23cfb02d --> |
+| A lost volunteer | On a simulated network, with Eden players: the game went on after at most 0.9 seconds. <!-- OPEN: live --> |
+| On a Nintendo Switch and in Eden, with an earlier test build: an option changed offline while a service was connected, and again after **Online** and back | Passed. The change was in the player's own save after a restart. |
 
 ## v0.3.3
 
