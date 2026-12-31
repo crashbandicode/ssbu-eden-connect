@@ -469,6 +469,7 @@ Until now only a lobby exit started the hand-over. A creator that went from the 
 - With nobody in the room, and for a room that was itself taken over, it closes at once, as before.
 - When the new host has reported, the creator goes without closing the room (`Server::handed_on`). It used to send its good-bye in that same pass, and a third player that had not yet moved to the new host read **Room closed** (seen live with three seats, build a0fd0285, at the Rooms List; the main menu used the same close). That player leaves the old connection when it moves. A hand-over that failed still tells everyone.
 - After a lost lobby the creator still keeps its place for 60 seconds instead: it did not choose to leave. A guest that backs out leaves the room, as before. Rooms by address are unchanged.
+- Live in Eden with three SSC seats, build c5aedeeb: from the Rooms List with two guests (new host after about one second, the old creator back in with the new code, match to Results); after a match by way of the lobby and the Rooms List (both survivors back within their 60 seconds, in a new lobby); alone in the room (closed at once, new room made).
 
 ### 2026-12-31 · What the first live run in Eden changed
 
