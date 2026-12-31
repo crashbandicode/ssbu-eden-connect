@@ -160,14 +160,17 @@ fn trace(room: &mut Room, member: usize) -> Vec<String> {
 fn the_last_counts_of_a_link_are_written_when_its_room_or_its_player_goes() {
     let mut room = Room::of(3);
     room.settle();
-    for member in 0..3 { trace(&mut room, member); }
-    room.now += 10_000;
-    for to in [1, 2] {
-        let packet = room.packet(0, to, b"late");
-        assert!(room.send(0, &packet));
-    }
-    room.settle();
-    assert!(trace(&mut room, 0).is_empty(), "nothing got worse and the minute is not over");
+    let talk = |room: &mut Room| {
+        for to in [1, 2] {
+            let packet = room.packet(0, to, b"late");
+            assert!(room.send(0, &packet));
+        }
+        room.settle();
+    };
+    talk(&mut room);
+    assert_eq!(trace(&mut room, 0).len(), 2, "the first line of each link comes at once");
+    talk(&mut room);
+    assert_eq!(trace(&mut room, 0), [""; 0], "nothing got worse and the minute is not over");
     // The player of link 1 leaves: its counts, once, on the next turn.
     let gone = room.members[0].pairs.links.iter().position(|link| link.member == room.members[2].id).unwrap();
     room.leave(2);
