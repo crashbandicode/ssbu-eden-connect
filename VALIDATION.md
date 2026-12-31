@@ -6,7 +6,7 @@
 
 | Check | Result |
 | --- | --- |
-| On a Nintendo Switch, with this file | Not run yet. <!-- OPEN: Switch run --> |
+| On a Nintendo Switch, with this file | Passed. A sound option changed while OpenSmash was connected, and again right after coming back from **Online**, was in the player's own save after a restart. After a region change in **Online Settings** the service was connected again in about 4 seconds. A room by code with Eden, leaving Local Wireless, and staying signed in after a restart also worked. No crash report. Only this one option was checked; no match was played. |
 | In Eden, with the same code as test build `24015787`: change an option while a service is connected at the main menu, without entering **Online** | Passed. The change was in the player's own save after a restart; the service's save did not change. v0.3.3 wrote it to the service's save. |
 | The same after **Online** and back | Passed, same result. The next press of **Online** opened with the service's own save. |
 | The same after choosing Nintendo with **L3** | Passed, as in v0.3.3. |
