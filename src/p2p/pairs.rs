@@ -5363,6 +5363,8 @@ mod tests {
         tunnels: Vec<tunnel_limits::Tunnel>,
         /// co11: direct datagrams to a socket no member or creator holds: who sent them, where to.
         strays: Vec<(SocketAddrV4, SocketAddrV4)>,
+        /// Some: what a member sent is kept here and not carried, for a test's own network.
+        captured: Option<Vec<(usize, Vec<Wire>)>>,
     }
 
     /// The host as the sender of what `carry` carries (its own links' frames and datagrams).
@@ -5401,7 +5403,7 @@ mod tests {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
                 topology: None, tunnels: Vec::new(), recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0, host_got: Vec::new(), lag: 0, jitter: 0, loss: 0, late: Vec::new(), dice: 0x2545_f491,
-                host_socket: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 200), 4_000), strays: Vec::new(),
+                host_socket: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 200), 4_000), strays: Vec::new(), captured: None,
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == capacity));
@@ -5605,6 +5607,7 @@ mod tests {
 
         /// Carries what `from` sent, and everything sent in answer.
         fn deliver(&mut self, from: usize, sent: Vec<Wire>) {
+            if let Some(captured) = self.captured.as_mut() { captured.push((from, sent)); return; }
             // In the order sent: the host's channel is an ordered one.
             let mut work = VecDeque::from([(from, sent)]);
             while let Some((from, sent)) = work.pop_front() { work.extend(self.carry(from, sent)); }
@@ -7091,6 +7094,9 @@ mod tests {
     /// N9 (Ruling 1077 B): a guest that follows the member that took the room, through the
     /// real hand-over and the new host's roster and map.
     mod handover_follower;
+
+    /// 0.3.4, console take B2: the new host's invitation against the retired creator's roster.
+    mod handover_order;
 
     /// Rulings 1003 B and 1004 A/B: loss and delay keep a healthy direct path.
     mod loss_rules;
