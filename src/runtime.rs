@@ -350,12 +350,12 @@ impl Socket for Udp {
     type Address = SocketAddrV4;
     type Error = io::Error;
     fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
-        if matches!(self.4, p2p::Gate::Retiring { .. }) { return self.send_retiring(to, bytes); }
         // 0.3.2 admission: a creator's carried seat is reached by its local address, through the
         // room worker's queue to its carrier; nothing is written to that address.
         // b4: a direct seat's datagrams too (sealed by the core where its path moved, plain
         // otherwise), except in the closing window, whose terminal goes plain below as before.
         if let Some(n) = crate::p2p::carried::Carried::route_enet(self.4.carried(), self.2.is_some(), to, bytes) { return Ok(n); }
+        if matches!(self.4, p2p::Gate::Retiring { .. }) { return self.send_retiring(to, bytes); }
         // 0.3.2 admission: the room connection through a carrier is sealed for the tunnel; §12: so
         // is a seat whose path moved (a direct seat on its clear path sends as before).
         if let Some(tunnel) = self.6.as_deref_mut().filter(|tunnel| tunnel.carries()) {

@@ -257,8 +257,9 @@ impl Carried {
 
     /// Bytes taken on the host queue (zero if dropped); None goes to the socket.
     pub(crate) fn route_enet(queue: Option<&Self>, closing: bool, to: SocketAddrV4, bytes: &[u8]) -> Option<usize> {
-        let carried = queue.filter(|carried| (!closing || Self::local(to)) && carried.routes(to))?;
-        Some(if carried.send_from_enet(to, bytes) { bytes.len() } else { 0 })
+        // A carried seat has no UDP fallback, even after discovery stopped.
+        if !Self::local(to) && (closing || !queue.is_some_and(|q| q.routes(to))) { return None; }
+        Some(if queue.is_some_and(|q| q.send_from_enet(to, bytes)) { bytes.len() } else { 0 })
     }
 
     /// Whether a seat of any kind is held (carried or direct).
