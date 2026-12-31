@@ -305,7 +305,7 @@ fn the_runtime_keeps_the_room_by_these_rules() {
 
 /// What the parent sees while everything goes well: the lobby closes, the room is kept and
 /// ready, the worker admits it.
-fn sight(room: Phase) -> Sight { Sight { quiet: true, called: false, room, ready: true, held: false, admitted: true } }
+fn sight(room: Phase) -> Sight { Sight { gone: true, quiet: true, called: false, room, ready: true, held: false, admitted: true } }
 
 #[test]
 fn a_lost_lobby_goes_straight_back_to_the_rooms_list() {
@@ -386,6 +386,12 @@ fn the_black_screen_always_ends() {
     assert_eq!(way.step(waits(0), 91_000), Step::Wait);
     assert_eq!((way.step(sight(Phase::Free), 92_000), way.step(sight(Phase::Free), 92_016)), (Step::Leave, Step::Main));
     assert_eq!(way.told(), Some((false, 2_016)));
+    // At Results the lobby's own pages stay until the player has seen them: no black screen yet.
+    let way = after(0);
+    let pages = Sight { gone: false, quiet: false, ..sight(Phase::Free) };
+    for now in (1_100..60_000).step_by(100) { assert_eq!(way.step(pages, now), Step::Wait); }
+    assert_eq!(way.step(waits(0), 60_100), Step::Wait);
+    assert_eq!((way.step(sight(Phase::Free), 60_200), way.told()), (Step::Leave, None));
     let way = after(1);
     way.cancel();
     assert!(!way.active() && !way.words());

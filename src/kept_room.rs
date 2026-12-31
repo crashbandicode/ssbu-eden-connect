@@ -123,7 +123,9 @@ pub enum Step {
 /// What a frame of the parent sees.
 #[derive(Clone, Copy, Debug)]
 pub struct Sight {
-    /// The lobby's scenes, session and local network are gone, by the game's own tests.
+    /// The lobby's scenes are gone: the screen is black.
+    pub gone: bool,
+    /// So are its session and local network, by the game's own tests.
     pub quiet: bool,
     /// The game itself asked for another scene meanwhile.
     pub called: bool,

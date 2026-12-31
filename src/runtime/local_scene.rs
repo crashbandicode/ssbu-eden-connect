@@ -144,14 +144,19 @@ unsafe fn go_to(machine: usize, state: u32) {
         ((machine + DEPTH) as *mut u32).write(0);
     }
 }
-/// The tests of the game's own way out (state 2, 0x232c72c): no scene of the lobby runs or
-/// waits, the network manager is idle and its session gone. Then its reset is done as well
-/// (state 1, 0x232b5c4), and a local network that is still up is stopped as state 4 does.
-unsafe fn quiet(scene: usize) -> bool {
+/// The first tests of the game's own way out (state 2, 0x232c72c): no scene of the lobby runs
+/// or waits.
+unsafe fn scenes_gone(scene: usize) -> bool {
+    unsafe {
+        let (queue, scenes) = (word(scene + 0x70), word(scene + 0x78));
+        word(scenes + 0x60) == 0 && word(scenes + 0x30) == word(scenes + 0x38) && word(queue + 0x10) == 0
+    }
+}
+/// The other ones: the network manager is idle and its session gone. Then its reset is done as
+/// well (state 1, 0x232b5c4), and a local network that is still up is stopped as state 4 does.
+unsafe fn quiet() -> bool {
     unsafe {
         let base = BASE.load(Acquire);
-        let (queue, scenes) = (word(scene + 0x70), word(scene + 0x78));
-        if word(scenes + 0x60) != 0 || word(scenes + 0x30) != word(scenes + 0x38) || word(queue + 0x10) != 0 { return false; }
         let manager = word(word(base + NETWORK) + 8);
         let network = word(manager + 0x88);
         if word(network + 0x30) != 0 || half(network + 0x70) != 0 || word(network + 0x60) != 0 { return false; }
@@ -238,7 +243,8 @@ unsafe extern "C" fn frame(scene:usize, context:usize) {
         let visit = MODE.visit();
         let machine = unsafe { word(scene + 0xe8) };
         let sight = Sight {
-            quiet: unsafe { quiet(scene) },
+            gone: unsafe { scenes_gone(scene) },
+            quiet: unsafe { scenes_gone(scene) && quiet() },
             called: unsafe { matches!(wanted(machine), None | Some(MENU_STATE | LEAVE_STATE)) },
             room: MODE.kept.phase(),
             ready: super::parked::ready(),
