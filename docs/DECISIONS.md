@@ -478,3 +478,14 @@ Three seats in Eden, two of them with SSC, build c835944e: the kept room ended b
 - **The good-bye.** After its search ended, a creator's last messages waited in a queue nobody emptied. Its players read "Connection lost" many seconds later. They now go out directly. A carried seat's local slot is never a UDP destination: after its queue is gone, its messages are dropped without interrupting the other players' sends. That player still notices only by the lost connection.
 - **Still open, in Eden.** An Eden player cannot take over a room made with SSC: Eden asks its core for a room of eight, the room holds four, and the core refuses ("successor not restored rc=1", build 69f488853c). By then the creator has retired, so everyone loses the room. Eden 0.3.2 and 0.3.3 read the same way.
 - Diagnostic builds write the scene and selector calls to events.log (`scene ...`). A cancelled hand-over says `at=reports` when a player never answered, and `at=reachability` when nobody reaches everybody.
+
+### 2026-12-31 · From a lost lobby straight back to the Rooms List
+
+The operator wants the Rooms List of the same room after **OK** on the game's error, not the main menu. This replaces the way over the main menu above as the normal case; that way stays as the fallback.
+
+- **What the game does.** Local Wireless is one scene with a state machine. A player who closes a lobby goes to state 14 (close the session) and 5 (Rooms List). A lost host is a network error of level 3: the game stops its local network and the parent goes to state 4, then 2, the main menu.
+- **What SSC does.** While the worker has the room marked as kept, the level 3 message stays with SSC. The parent's frame waits until the game's own tests say that the lobby's scenes, the session and the network are gone. Then the visit ends and the next one begins with the kept room, by the functions the main menu's way uses. The parent goes on in state 3, the game's own way from "no network" to the Rooms List.
+- **When not.** No kept room, another level, or a parent that already leaves: the game's own way. After 15 seconds from **OK**, without the room, or when the game asks for another scene: state 4, the main menu.
+- **New hook.** One slot more of the table SSC already patches: `LocalSequenceScene` +0x70 (`main+0x50b7ee8`, handler `main+0x2330ea0`). Guarded with the 64-byte windows of everything it relies on. If a guard fails, only this way is off.
+- **Words.** "Becoming host" and "Loading Rooms List" stand on the game's black picture, as "Searching for room" does. No new code hook.
+- The Smash lobby is not carried over. The new host chooses **Create a Room**.

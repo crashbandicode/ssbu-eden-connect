@@ -114,8 +114,8 @@ When the creator leaves, the room goes to another player. This takes about one t
 | --- | --- |
 | Who becomes the host? | A player with a direct connection to everyone who stays. Players on Eden come first, then a Switch. |
 | What do I see? | The new host reads **You host this room now**, the others **Room has a new host**. |
-| What about the lobby and the match? | They are not carried over. If the creator also made the Smash lobby, you get the game's error. **OK** goes to the main menu. |
-| Does my Switch stay in the room at the main menu? | Yes, for 60 seconds. It says **You are still in the room. Open Local Wireless.** Do that in time, and someone chooses **Create a Room** in Smash. |
+| What about the lobby and the match? | They are not carried over. If the creator also made the Smash lobby, you get the game's error. **OK** goes straight back to the Rooms List of the same room. |
+| And if the main menu opens instead? | That happens when the way back takes more than 15 seconds. Your Switch stays in the room for 60 seconds and says **You are still in the room. Open Local Wireless.** Do that in time, and someone chooses **Create a Room** in Smash. |
 | What ends that early? | Choosing anything else at the main menu, another room, or sleep. |
 | May the creator go to the main menu at once? | Yes. **Online** there opens only when the room has been handed over. |
 | How many fit afterwards? | Four if a Switch is the host, even if the room held eight before. |
