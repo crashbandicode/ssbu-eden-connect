@@ -251,10 +251,23 @@ mod tests {
             for (owner, native) in [(0, 0), (owner, 0), (owner, 8)] {
                 assert!(!online(ATTACHED, owner, native, true));
             }
-            for phase in [IDLE, PREPARED, SUSPENDED, RETURNING, RELEASING, UNCERTAIN] {
+            for phase in [IDLE, PREPARED, SUSPENDED, RELEASING, UNCERTAIN] {
                 assert!(!online(phase, owner, native, true));
             }
         }
+    }
+
+    /// The service can go while the player is still in Online. The image is due back then, but
+    /// only at Main: until Back the tiles are Online's, whose own error says what happened, and
+    /// ZR would start Options or Local Wireless on the service's save.
+    #[test]
+    fn online_menu_stays_the_games_when_its_service_was_lost_until_back() {
+        use crate::relay::quickplay::service::ServiceId;
+        let visit = BoundService { service: ServiceId::OpenSmash, generation: std::num::NonZeroU32::new(7).unwrap() };
+        let online = |active| private_online_menu_in(retired_in(ATTACHED).unwrap(), visit.key(), 7, Some(visit), active);
+        assert!(online(true), "tiles dead without a word, and the panel opens over the service's save");
+        assert!(!online(false), "Main waits for the own save as before");
+        assert_eq!(given_back_in(retired_in(ATTACHED).unwrap()), Some(RELEASING));
     }
 
     /// The runtime's side (Switch-only sources).

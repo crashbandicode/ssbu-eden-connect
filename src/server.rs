@@ -1775,6 +1775,44 @@ mod tests {
         assert!(turn[..turn.find("\n}\n").unwrap()].contains("if search.transfer(server) == Some(crate::p2p::pairs::Handover::Done) { server.handed_on(); }"));
     }
 
+    /// The creator goes in the pass in which the new host reports. What another member needs to
+    /// follow (the retirement and its certificate) went out just before and may be lost on the way.
+    #[test]
+    fn a_creator_whose_room_was_taken_goes_once_its_last_word_has_arrived() {
+        use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc};
+        struct Hears(Arc<AtomicBool>);
+        impl crate::client::Links for Hears {
+            fn capacity(&self) -> u8 { RoomSeats::BY_CODE.get() }
+            fn control(&mut self, _: std::net::Ipv4Addr, frame: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> { self.0.fetch_or(frame == [9], Relaxed); Ok(()) }
+            fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+            fn route(&mut self, _: &[u8], _: &dyn Fn(usize, usize) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+            fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
+            fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+        }
+        let (mut server, mut client, _held) = voting(None, false);
+        let heard = Arc::new(AtomicBool::new(false));
+        client.links = Some(Box::new(Hears(heard.clone())));
+        assert!(server.send_member(&VOTER, Some(&[CONTROL_MESSAGE, 9])));
+        server.flush();
+        // The network loses it.
+        std::thread::sleep(Duration::from_millis(20));
+        let (mut lost, mut datagrams) = ([0; 2048], 0);
+        while client.socket_mut().recv_from(&mut lost).is_ok() { datagrams += 1; }
+        assert!(datagrams > 0 && !heard.load(Relaxed));
+        server.handed_on();
+        let start = Instant::now();
+        let bound = Duration::from_secs(5);
+        server.close_ordered(|_| { client.tick_room(|| true, |_, _| None); start.elapsed() < bound });
+        assert!(heard.load(Relaxed), "the member never learns that the room moved");
+        // Still in the room, not told that it closed; and the creator waited no longer than that.
+        assert!(matches!(client.state, crate::client::State::Joined(_)) && start.elapsed() < bound, "{:?}", client.state);
+        // A member that is gone holds the creator only as long as it may wait.
+        assert!(server.send_member(&VOTER, Some(&[CONTROL_MESSAGE, 9])));
+        let mut passes = 0;
+        server.close_ordered(|_| { passes += 1; passes < 5 });
+        assert_eq!(passes, 5);
+    }
+
     #[test]
     fn the_host_lets_a_leaving_members_link_go_at_its_deadline_and_hears_a_notice_from_members_only() {
         let (mut server, mut client, mut held) = voting(Some(true), true);
