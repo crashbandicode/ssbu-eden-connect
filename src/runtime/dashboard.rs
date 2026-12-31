@@ -30,8 +30,11 @@ use crate::menu_model::{self as model, Row};
 /// The panel: its page, the cursor (index and the row it is on, for `model::follow`), and for
 /// the picker over Online Settings the Settings cursor to go back to.
 #[derive(Clone,Copy,Default)]
-struct Navigation {page:Page,index:usize,row:Option<Row>,under:usize,opener:Option<Row>,held:u64,controller:usize,visible:bool}
-static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,row:None,under:0,opener:None,held:0,controller:0,visible:false});
+struct Navigation {page:Page,index:usize,row:Option<Row>,under:usize,opener:Option<Row>,asked:Option<Asked>,held:u64,controller:usize,visible:bool}
+/// A page the player opened and the editor has not answered for yet: the panel stays where it is.
+#[derive(Clone,Copy)]
+struct Asked {form:u32,action:editor::Action,next:model::Page,row:Row}
+static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,row:None,under:0,opener:None,asked:None,held:0,controller:0,visible:false});
 
 /// The service picker (Ruling 1319): 0 closed, 1 opened by L3 on the main menu's tiles, 2 over
 /// Online Settings. Its cursor, and the input it last saw on the tiles. Atomics only: the
@@ -762,14 +765,14 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
             drop(nav);return original!()(ctx);
         }
         if nav.page!=Page::Departing && nav.page!=Page::Native {editor::leave_page();}
-        nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
+        nav.asked=None;nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
     }
     let Some(root)=root(ctx,selector) else {
         drop(nav);
         if crate::local_mode::native_input_on_miss(captured,Some(selector)) {clear_main_row();original!()(ctx);}
         return;
     };
-    if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.page=Page::Native;}
+    if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.asked=None;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
     if editor::REQUEST.keyboard_owns_input(held) && nav.page.has_keyboard() {
         return;
@@ -811,7 +814,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         }
     } else if nav.page.menu().is_some() && edge&B!=0 {
         // B: one screen back (`menu_model::back`); Main goes back to the button.
-        editor::leave_page();
+        editor::leave_page(); nav.asked=None;
         let back = nav.page.menu().and_then(|page| model::back(page, None));
         nav.page = back.map_or(Page::Button, Page::of);
         // "Preserve cursor position": back on the row that opened the page (`follow` finds it).
@@ -830,19 +833,32 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     } else if let (Some(page), Some(labels)) = (nav.page.menu(), editor::labels()) {
         stock=false;
         decided.write(-1);
-        // The model's rows for what the editor last published; the cursor follows its row.
-        let rows = model::rows(page, &labels.view);
-        nav.index = model::follow(rows.as_slice(), nav.row, nav.index);
-        if edge&UP!=0 { nav.index=nav.index.saturating_sub(1); }
-        if edge&DOWN!=0 { nav.index=(nav.index+1).min(rows.len().saturating_sub(1)); }
-        nav.row = rows.get(nav.index);
-        let key = if edge&A!=0 { Some(model::Key::A) } else if edge&LEFT!=0 { Some(model::Key::Left) } else if edge&RIGHT!=0 { Some(model::Key::Right) } else { None };
-        if let (Some(key), Some(row)) = (key, nav.row) {
-            match model::press(page, row, key, &labels.view) {
-                model::Act::None | model::Act::Choose(_) => (),
-                model::Act::Post(action) => { editor::request(action); }
-                model::Act::Open(next, action) => if editor::request(action) { nav.opener = Some(row); nav.page = Page::of(next); nav.index = 0; nav.row = None; },
-                model::Act::Picker => { nav.under = nav.index; open_picker(PICK_PANEL); nav.page = Page::Picker; }
+        if let Some(asked) = nav.asked {
+            // The page turns on the editor's answer, so it is never one the editor does not serve.
+            use crate::form_input::Answer;
+            match editor::page_answer(asked.form) {
+                Answer::Waiting => (),
+                Answer::Opened => { nav.asked = None; nav.opener = Some(asked.row); nav.page = Page::of(asked.next); nav.index = 0; nav.row = None; },
+                // The editor says why under the rows.
+                Answer::Refused => nav.asked = None,
+                // A switch renewed the form: ask again.
+                Answer::Stale => if let Some(form) = editor::ask_page(asked.action) { nav.asked = Some(Asked { form, ..asked }); },
+            }
+        } else {
+            // The model's rows for what the editor last published; the cursor follows its row.
+            let rows = model::rows(page, &labels.view);
+            nav.index = model::follow(rows.as_slice(), nav.row, nav.index);
+            if edge&UP!=0 { nav.index=nav.index.saturating_sub(1); }
+            if edge&DOWN!=0 { nav.index=(nav.index+1).min(rows.len().saturating_sub(1)); }
+            nav.row = rows.get(nav.index);
+            let key = if edge&A!=0 { Some(model::Key::A) } else if edge&LEFT!=0 { Some(model::Key::Left) } else if edge&RIGHT!=0 { Some(model::Key::Right) } else { None };
+            if let (Some(key), Some(row)) = (key, nav.row) {
+                match model::press(page, row, key, &labels.view) {
+                    model::Act::None | model::Act::Choose(_) => (),
+                    model::Act::Post(action) => { editor::request(action); }
+                    model::Act::Open(next, action) => nav.asked = editor::ask_page(action).map(|form| Asked { form, action, next, row }),
+                    model::Act::Picker => { nav.under = nav.index; open_picker(PICK_PANEL); nav.page = Page::Picker; }
+                }
             }
         }
     } else {
@@ -850,7 +866,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         stock=false;
         decided.write(-1);
     }
-    if nav.page.menu().is_some() && nav.page != Page::Picker {        if editor::take_native_entry() {move_native_cursor(selector,3);((selector+0x280) as *mut u16).write(0);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.page=Page::Departing;decided.write(3);stock=true;}
+    if nav.page.menu().is_some() && nav.page != Page::Picker {
+        if editor::take_native_entry() {move_native_cursor(selector,3);((selector+0x280) as *mut u16).write(0);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.asked=None;nav.page=Page::Departing;decided.write(3);stock=true;}
     }
     MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
     // Ruling 1322: a sign-in page ends when the panel shows another page, not by elapsed time.

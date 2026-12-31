@@ -366,6 +366,33 @@ impl Change {
         Ok(None)
     }
 
+    /// Online Settings ends the visit of the service in charge before a change to its account:
+    /// the park of any switch, with its limit, its witnesses and its restore of the save, back to
+    /// Nintendo's closed row. The choice stays. Editor thread only.
+    #[inline(never)]
+    pub(in crate::runtime) fn park() -> Result<Self, &'static str> {
+        if !local_scene::main_menu() || editor::pending_transition() { return Err("Online menu changed"); }
+        if !teardown::switchable_at_main() { return Err("Previous Online visit is still open"); }
+        let from = destination().filter(|service| *service != ServiceId::Nintendo)
+            .ok_or("Previous private save has not retired")?;
+        let old = super::park::owner().filter(|old| old.service == from)
+            .ok_or("Online transport ownership unknown")?;
+        let mut s = worker();
+        let (form, tick) = (editor::form_generation(), super::super::dashboard::tick());
+        let id = s.start(form, tick, &CLOCK).ok_or(CLOSED)?;
+        clear_cause();
+        let armed = if s.claim(id, form) {
+            s.arm(id, tick, &CLOCK, ServiceId::Nintendo, &PRIVATE_BOOT, || teardown::request_park(id))
+        } else { Err(CLOSED) };
+        if armed.is_ok() && s.commit(id, Step::Park, tick, &CLOCK) {
+            crate::net_state::TAPS.visit(crate::net_state::Visit::Requested);
+            return Ok(Self { id, target: ServiceId::Nintendo, old, retired: false });
+        }
+        teardown::abandon_park(id);
+        s.refuse(id, &CLOCK);
+        Err(armed.err().unwrap_or(CLOSED))
+    }
+
     /// The open of `generation` failed after the route moved to a private
     /// service. Start the return to Nintendo: the same park as a switch from
     /// that service, with the target fixed. The private service is drained as

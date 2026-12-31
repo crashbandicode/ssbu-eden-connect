@@ -32,7 +32,7 @@ struct View {
     rating_visit: u64,
 }
 
-pub(super) fn busy() -> bool {
+pub(in crate::runtime) fn busy() -> bool {
     PHASE.load(Acquire) != IDLE
 }
 

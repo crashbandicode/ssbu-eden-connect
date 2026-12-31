@@ -40,9 +40,8 @@ pub(crate) enum Action {
 
 impl Action {
     /// The actions that open a keyboard: the request stays until the applet returns.
-    pub(crate) const fn opens_keyboard(self) -> bool {
-        matches!(self, Self::Address | Self::Port | Self::Password | Self::Email | Self::AccountPassword | Self::LobbyCode | Self::CodeJoin)
-    }
+    pub(crate) fn opens_keyboard(self) -> bool { Self::KEYBOARD.contains(&self) }
+    const KEYBOARD: [Self; 7] = [Self::Address, Self::Port, Self::Password, Self::Email, Self::AccountPassword, Self::LobbyCode, Self::CodeJoin];
 }
 const APPLET: u64 = 1 << 8;
 const RELEASE: u64 = 1 << 9;
@@ -52,7 +51,16 @@ impl FormRequests {
     pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
 
     pub(crate) fn post(&self, visit: u32, action: Action) -> bool {
-        let word = (u64::from(visit) << 32) | if action.opens_keyboard() { APPLET } else { 0 } | action as u64;
+        self.put(visit, action as u8, action.opens_keyboard())
+    }
+
+    /// A request that was taken and had to wait: posted once more, for the form of now.
+    pub(crate) fn post_again(&self, visit: u32, action: u8) -> bool {
+        self.put(visit, action, Action::KEYBOARD.iter().any(|a| *a as u8 == action))
+    }
+
+    fn put(&self, visit: u32, action: u8, keyboard: bool) -> bool {
+        let word = (u64::from(visit) << 32) | if keyboard { APPLET } else { 0 } | u64::from(action);
         self.0.compare_exchange(0, word, AcqRel, Relaxed).is_ok()
     }
 
@@ -134,8 +142,11 @@ pub(crate) struct Facts {
 
 impl Hold {
     pub(crate) const fn of(f: Facts) -> Self {
-        let _ = (f.back, f.switching);
-        if f.interrupted || f.retiring || f.entered || f.save_view { return Self::Visit; }
+        if f.interrupted || f.retiring { return Self::Visit; }
+        // A switch starts at Main only and Online stays closed until it ends. Its park still
+        // holds the old visit for a while.
+        if f.switching { return Self::Opening; }
+        if f.entered { return if f.back { Self::Back } else { Self::Visit }; }
         if f.armed || f.save_view { Self::Armed } else { Self::Free }
     }
 }
@@ -161,7 +172,8 @@ pub(crate) fn route(action: u8, hold: Hold, shows_selected: bool) -> Route {
         Hold::Visit => Route::Refused,
         _ if !disarms(action, shows_selected) => Route::Act,
         Hold::Free => Route::Act,
-        _ => Route::Disarm,
+        Hold::Armed if action != Action::SignOut as u8 => Route::Disarm,
+        _ => Route::Later,
     }
 }
 
@@ -186,7 +198,7 @@ pub(crate) fn after(action: u8, hold: Hold) -> After {
 /// Local Wireless, which must find the player's own save), and sign-in, sign-out, region, room
 /// and its code when the page shows the selected service's own settings. The rest acts at once.
 pub(crate) fn disarms(action: u8, shows_selected: bool) -> bool {
-    const ROOMS: [Action; 5] = [Action::CodeCreate, Action::CodeJoin, Action::IpCreate, Action::IpJoin, Action::Submit];
+    const ROOMS: [Action; 6] = [Action::CodeCreate, Action::CodeJoin, Action::IpCreate, Action::IpJoin, Action::Submit, Action::Browse];
     const OWN: [Action; 6] = [Action::SignIn, Action::SignOut, Action::RegionNext, Action::RegionPrev, Action::RoomPrivacy, Action::LobbyCode];
     ROOMS.iter().any(|a| *a as u8 == action) || (shows_selected && OWN.iter().any(|a| *a as u8 == action))
 }
@@ -212,8 +224,7 @@ impl PageAnswer {
     pub(crate) fn answer(&self, form: u32, answer: Answer) { self.0.store(u64::from(form) << 32 | answer as u64, Release); }
     /// The panel: the answer to the request it posted under `asked`; `form` is the form now.
     pub(crate) fn read(&self, asked: u32, form: u32) -> Answer {
-        let _ = self.0.load(Acquire);
-        let word = u64::from(asked) << 32 | Answer::Opened as u64;
+        let word = self.0.load(Acquire);
         if (word >> 32) as u32 == asked {
             for answer in [Answer::Opened, Answer::Refused, Answer::Stale] {
                 if word as u8 == answer as u8 { return answer; }
@@ -317,6 +328,18 @@ mod tests {
     #[test]
     fn browse_rooms_gives_the_save_back_first() {
         for shows in [false, true] { assert_eq!(route(Action::Browse as u8, Hold::Armed, shows), Route::Disarm); }
+    }
+
+    /// A request that waited keeps the page's input again, as it did when it was first posted.
+    #[test]
+    fn a_request_that_waited_is_posted_as_it_was() {
+        for action in KINDS {
+            let (first, again) = (FormRequests::new(), FormRequests::new());
+            assert!(first.post(8, action) && again.post_again(8, action as u8));
+            assert_eq!(again.keyboard_owns_input(1), first.keyboard_owns_input(1), "{action:?}");
+            assert!(!again.post_again(8, action as u8), "one at a time");
+            assert_eq!(again.take(), first.take());
+        }
     }
 
     /// The panel turns to a page only on the editor's answer to that very request.
