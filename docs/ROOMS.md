@@ -10,8 +10,8 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 
 | Step | What to do | Watch |
 | --- | --- | --- |
-| **Create** | **Connect by: Room Code** → **Create Room**. Read out the code. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/139288154ed0d1db2c36b17585e8efbbadf96658" autoplay muted loop playsinline controls></video><br>[Create](media/ssc-032-create-code.mp4) |
-| **Join** | **Join Room**, type the code. Then ask to enter the host's room in the Rooms List. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/8364c970bcf0261abe06e7a1bc1cffec0d00ed8c" autoplay muted loop playsinline controls></video><br>[Join](media/ssc-032-join-code.mp4) |
+| **Create** | **Connect by: Room Code** → **Create Room**. Read out the code. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/0009192f631cb33e76f1836acc51033577038912" autoplay muted loop playsinline controls></video><br>[Create](media/ssc-032-create-code-full.mp4) |
+| **Join** | **Join Room**, type the code. Then ask to enter the host's room in the Rooms List. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/0e91c175727d709bdbfbf77147fd2a1f906d0e14" autoplay muted loop playsinline controls></video><br>[Join](media/ssc-032-join-code-full.mp4) |
 | **Play** | When everyone is in, the host chooses **Create a Room** in Smash. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/abfff07f7f2f1d0f6886d537ae513ca33ff83cfd" autoplay muted loop playsinline controls></video><br>[A match](media/ssc-030-local-battle.mp4)<br>Watch: a match in a room. |
 
 ## The code

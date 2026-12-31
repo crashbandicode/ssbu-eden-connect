@@ -51,8 +51,8 @@ Quickplay then uses that service and its own save.
 
 | What | How | Watch |
 | --- | --- | --- |
-| **Quickplay** | Search, get matched, fight, see Results. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/de042d786757c56cedd09fbcfd6f1332bb5dca4c" autoplay muted loop playsinline controls></video><br>[Quickplay](media/v021-quickplay.mp4)<br>Watch: search, match, results. |
-| **Battle Arenas** | Pick a public arena, join, step into the ring, fight. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/935c3169a08235e66bbbda34c4007393c2e2f704" autoplay muted loop playsinline controls></video><br>[Battle Arenas](media/v021-arena.mp4)<br>Watch: join an arena and fight. |
+| **Quickplay** | Search, get matched, fight, see Results. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/720b9587e10e987143a5f245c63b9a0deb49dfa0" autoplay muted loop playsinline controls></video><br>[Quickplay](media/ssc-032-opensmash-quickplay.mp4)<br>Watch: L3, OpenSmash, search, match, results. |
+| **Battle Arenas** | Pick a public arena, join, step into the ring, fight. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/5346921d941aa2b409d4cb644ff62c0842ef66bb" autoplay muted loop playsinline controls></video><br>[Battle Arenas](media/ssc-032-opensmash-arenas.mp4)<br>Watch: create an arena, a friend joins, results. |
 
 *The Online button, Quickplay and Battle Arenas clips are from a Nintendo Switch on OpenSmash Online.*
 
