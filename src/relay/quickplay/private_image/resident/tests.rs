@@ -124,12 +124,13 @@ fn offline_save_admission_does_not_lend_the_players_image() {
     let mut stage = image(33, 0);
     let mut phase = save_phase::PREPARED;
     let system = c"save:/save_data/system_data.bin".to_bytes_with_nul();
-    for decision in [0, b.service().key() + 1, b.service().key()] {
-        if save_phase::wants_attach(phase, b.service().key(), decision) {
+    let owner = b.service.key();
+    for decision in [0, owner + 1, owner] {
+        if save_phase::wants_attach(phase, owner, decision) {
             resident.attach(Some(b), true, &mut work, &mut stage).unwrap();
             phase = save_phase::ATTACHED;
         }
-        if decision == b.service().key() { break; }
+        if decision == owner { break; }
         assert_eq!((work[80], stage[80]), (22, 33), "only service admission, no Online entry");
         assert!(save_writer_abi::route(8, system, save_phase::owns_image_in(phase), false)
             == save_writer_abi::Route::Ordinary);
