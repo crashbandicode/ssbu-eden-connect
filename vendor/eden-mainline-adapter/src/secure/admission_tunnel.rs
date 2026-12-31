@@ -31,6 +31,8 @@ const PROOF_CACHE_MS: u64 = RENEW_TIMEOUT_MS * RENEW_COPIES as u64;
 const RENEW_BODY: usize = 9;
 pub(crate) const RENEW_WIRE: usize = OUTER_HEADER + RENEW_BODY + TAG;
 const RENEW_PROOF: u8 = 1;
+/// How long one of two lanes is tried before the other one gets its turn: two copies of a resume proof.
+const TURN_MS: u64 = 2 * super::guest::UNANSWERED_AFTER_MS;
 const RENEW_ACK: u8 = 2;
 
 type Secret = Zeroizing<[u8; 32]>;
@@ -382,6 +384,38 @@ pub(super) struct Endpoint {
     lapsed: bool,
     keys: Option<EndpointKeys>,
     renewal: Option<EndpointRenewal>,
+    /// The lane not in use while the creator's word on the last move is missing (`rebind_unproven`): of the two, one
+    /// is where the creator was heard last, the other where the seat's proof went.
+    other: Option<Box<OtherLane>>,
+    /// The lane in use is the one where the creator was heard last (always, while there is no other).
+    heard_here: bool,
+    /// Since when the lane in use is, or when it last delivered.
+    turned: u64,
+    word: Word,
+}
+
+/// What the product knows of the moves made without the creator's word. It sends its pending data again at a move it is
+/// told of, and its transport may start its timeout clock again then: so it hears of the first move, and of the later
+/// ones only once the creator is heard. Otherwise a seat whose creator is gone would never time out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Word {
+    /// The creator was heard on the lane in use, and the product knows the lane.
+    Heard,
+    /// Moved once since, told.
+    Told,
+    /// Moved again since, not told.
+    Owed,
+    /// Heard after moves the product was not told of: tell it now.
+    Due,
+}
+
+struct OtherLane {
+    scope: Scope,
+    member: SocketAddrV4,
+    life: Lifetime,
+    lapsed: bool,
+    hop: Direction,
+    renewal: Option<EndpointRenewal>,
 }
 
 #[derive(Default)]
@@ -398,6 +432,11 @@ struct RenewalFlight {
 }
 
 impl Endpoint {
+    /// Ruling 1407: the volunteer carrying this end, if a volunteer lane carries it.
+    pub(super) fn volunteer_carrier(&self) -> Option<SocketAddrV4> {
+        self.scope.readiness.map(|_| self.member)
+    }
+
     pub(super) fn new(
         scope: Scope,
         role: EndpointRole,
@@ -419,6 +458,10 @@ impl Endpoint {
             lapsed: false,
             keys: Some(EndpointKeys { hop, inner }),
             renewal: scope.readiness.map(|_| EndpointRenewal::default()),
+            other: None,
+            heard_here: true,
+            turned: clocks.0,
+            word: Word::Heard,
         })
     }
 
@@ -445,8 +488,108 @@ impl Endpoint {
         self.life = life;
         self.lapsed = false;
         self.renewal = scope.readiness.map(|_| EndpointRenewal::default());
+        self.other = None;
+        self.heard_here = true;
+        self.turned = clocks.0;
+        self.word = Word::Heard;
         true
     }
+
+    /// A move without the creator's word, just made: whether the product is told of it.
+    fn moved(&mut self) -> bool {
+        let first = matches!(self.word, Word::Heard | Word::Due);
+        self.word = if first { Word::Told } else { Word::Owed };
+        first
+    }
+
+    /// Once, when the creator is heard after moves the product was not told of.
+    pub(super) fn take_word(&mut self) -> bool {
+        let due = self.word == Word::Due;
+        if due {
+            self.word = Word::Heard;
+        }
+        due
+    }
+
+    /// `rebind` for the seat's end when its proof has only gone out: a volunteer has no word of the creator to show,
+    /// and may be gone or pass nothing on. The lane where the creator was heard last is kept with its hop keys and
+    /// counters, so `turn` can go back to it. The inner keys, sequence and replay window are one for both lanes.
+    /// None: not possible. Else whether the product is told of the move.
+    pub(super) fn rebind_unproven(
+        &mut self, scope: Scope, hop_root: &[u8; 32], member: SocketAddrV4, clocks: (u64, u64), owner: Weak<()>,
+    ) -> Option<bool> {
+        if !valid_tuple(member) || scope.term == 0 {
+            return None;
+        }
+        let life = Lifetime::new(owner, clocks)?;
+        let keys = self.keys.as_mut()?;
+        let new = OtherLane {
+            scope,
+            member,
+            life,
+            lapsed: false,
+            hop: Direction::hop(scope, hop_root, self.role.hop_label(), (0, 1)),
+            renewal: scope.readiness.map(|_| EndpointRenewal::default()),
+        };
+        let left = Self::exchange(keys, (&mut self.scope, &mut self.member, &mut self.life, &mut self.lapsed, &mut self.renewal), new);
+        if self.heard_here {
+            self.other = Some(Box::new(left));
+        }
+        self.heard_here = false;
+        self.turned = clocks.0;
+        Some(self.moved())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn exchange(
+        keys: &mut EndpointKeys,
+        (scope, member, life, lapsed, renewal): (
+            &mut Scope, &mut SocketAddrV4, &mut Lifetime, &mut bool, &mut Option<EndpointRenewal>,
+        ),
+        new: OtherLane,
+    ) -> OtherLane {
+        use std::mem::replace;
+        OtherLane {
+            scope: replace(scope, new.scope),
+            member: replace(member, new.member),
+            life: replace(life, new.life),
+            lapsed: replace(lapsed, new.lapsed),
+            hop: replace(&mut keys.hop, new.hop),
+            renewal: replace(renewal, new.renewal),
+        }
+    }
+
+    /// While the seat still hears nothing: the other lane's turn, once this one had its time. The creator keeps one
+    /// lane for a seat, so whichever it is on delivers in its turn. None: nothing to turn to, or not yet. Else whether the
+    /// product is told of the move.
+    pub(super) fn turn(&mut self, now: u64) -> Option<bool> {
+        if now.saturating_sub(self.turned) < TURN_MS {
+            return None;
+        }
+        let mut other = self.other.take()?;
+        let keys = self.keys.as_mut()?;
+        if other.lapsed || !other.life.live(now) {
+            self.heard_here = true;
+            return None;
+        }
+        let left = Self::exchange(keys, (&mut self.scope, &mut self.member, &mut self.life, &mut self.lapsed, &mut self.renewal), *other);
+        self.other = Some(Box::new(left));
+        self.heard_here = !self.heard_here;
+        self.turned = now;
+        Some(self.moved())
+    }
+
+    /// The creator's data opened on the lane in use. On the new lane that is its word: the old one goes. On the old
+    /// one a late datagram proves nothing about where the creator is now, so the new one stays for its turn.
+    fn heard(&mut self, now: u64) {
+        self.turned = now;
+        self.word = if matches!(self.word, Word::Owed | Word::Due) { Word::Due } else { Word::Heard };
+        if !self.heard_here {
+            self.other = None;
+            self.heard_here = true;
+        }
+    }
+
     pub(super) fn live(&mut self, now: u64) -> bool {
         self.keys_at(now).is_some()
     }
@@ -614,6 +757,7 @@ impl Endpoint {
         }
         open(INNER_HEADER, &keys.inner.receive, sequence, inner, plain)?;
         keys.inner.rx.commit(sequence);
+        self.heard(now);
         Some(len)
     }
 }

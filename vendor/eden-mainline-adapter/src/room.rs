@@ -10,6 +10,7 @@ const MAX_TARGETS: usize = 16;
 /// Ruling 1407 (operator, 12-30): one scheduler for the sixteen places. A target that finds no place waits and gets
 /// the next free one; a higher class takes a lower one's place, which then waits. Highest first.
 pub(crate) const CLASS_ROOM: u8 = 3;
+pub(crate) const CLASS_RECOVERY: u8 = 2;
 pub(crate) const CLASS_ADMISSION: u8 = 1;
 /// Ruling 1409: a player's volunteer directory read before its volunteer stage, and its member knock: below every
 /// room lookup, above the LAN words' tries, so the one early read takes at most one of their places and never the
@@ -1990,8 +1991,7 @@ mod tests {
         assert!(room.waiting.iter().any(|wanted| wanted.id == background && wanted.skipped + 1 >= FAIR_EVERY));
         // A held seat's lookup arrives. Sixteen admission targets hold the places.
         let recovery = Id::from([0xDD; 20]);
-        // A class above admission (recovery in the 0.3.3 hand-over; Ruling 1408 keeps none in 0.3.2).
-        assert!(room.start_outside_class(recovery, 1, false, CLASS_ADMISSION + 1));
+        assert!(room.start_outside_class(recovery, 1, false, CLASS_RECOVERY));
         room.fill_places();
         assert!(
             room.targets.iter().any(|target| target.id == recovery),

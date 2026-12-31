@@ -39,6 +39,36 @@ impl AdmissionEndpoint {
         self.inner.attached(now)
     }
 
+    /// `rebind` before the creator said anything on the new lane (a volunteer's): the lane left stays usable, for `turn`.
+    /// None: not possible. Else whether the product is told of the move.
+    pub(super) fn rebind_unproven(
+        &mut self,
+        scope: super::admission_tunnel::Scope,
+        hop_root: &[u8; 32],
+        carrier: SocketAddrV4,
+        clocks: (u64, u64),
+    ) -> Option<bool> {
+        // One owner for both lanes: this end itself.
+        let owner = Arc::downgrade(self._guest_owner.get_or_insert_with(|| Arc::new(())));
+        let told = self.inner.rebind_unproven(scope, hop_root, carrier, clocks, owner)?;
+        self.inner.attached(clocks.0).then_some(told)
+    }
+
+    /// Nothing came through the lane in use for its time: the other lane's turn, if there is one. As above.
+    pub(in crate::secure) fn turn(&mut self, now: u64) -> Option<bool> {
+        self.inner.turn(now)
+    }
+
+    /// Once, when the creator is heard after moves the product was not told of.
+    pub(in crate::secure) fn take_word(&mut self) -> bool {
+        self.inner.take_word()
+    }
+
+    /// Ruling 1407: the volunteer carrying this seat, if a volunteer lane carries it.
+    pub(in crate::secure) fn volunteer_carrier(&self) -> Option<SocketAddrV4> {
+        self.inner.volunteer_carrier()
+    }
+
     pub fn seal(
         &mut self,
         now: u64,

@@ -1,5 +1,5 @@
 mod certification;
-mod multi_authority;
+pub(crate) mod multi_authority;
 mod multi_authority_control;
 
 #[cfg(test)]
@@ -1098,6 +1098,11 @@ pub(crate) mod test_handle {
             guest,
         }))
         .cast()
+    }
+
+    /// The handle's rendezvous, for the fixture's own ticking.
+    pub(crate) fn room<'a>(handle: *mut c_void) -> &'a mut Box<SecureRendezvous> {
+        unsafe { handle.cast::<Handle>().as_mut() }.and_then(|handle| handle.room.as_mut()).expect("a wrapped room")
     }
 
     pub(crate) fn free(handle: *mut c_void) {

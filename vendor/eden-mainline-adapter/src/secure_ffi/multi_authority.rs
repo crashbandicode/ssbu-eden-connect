@@ -942,6 +942,28 @@ pub unsafe extern "C" fn eden_room_m3b_waiting(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3c_hosts_eight_enable(guest: *mut c_void, enabled: u32) -> u32 {
+    if enabled > 1 { return INVALID; }
+    call(guest, |handle| {
+        if handle.room.as_mut().is_some_and(|room| room.enable_hosts_eight(enabled == 1)) { OK } else { NO_RESULT }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3c_hosts_eight_mask(
+    host: *mut c_void, roster: *const RosterInfo, out: *mut u8,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(0) };
+    let Some(roster) = (unsafe { roster.as_ref() }).and_then(RosterInfo::roster) else { return INVALID; };
+    call(host, |handle| {
+        let Some(room) = handle.room.as_ref() else { return NO_RESULT; };
+        unsafe { out.write(room.hosts_eight_mask(&roster)) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_reopen_due(host: *mut c_void, now_ms: u64) -> u32 {
     call(host, |handle| {
         if handle.room.as_mut().is_some_and(|room| room.automatic_reopen_due(now_ms)) {

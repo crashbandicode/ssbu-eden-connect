@@ -134,3 +134,54 @@ fn a_lapsed_lane_stays_unusable_until_a_rebind() {
     let _carrier = switch(&mut ends);
     assert!(ends.seat.live(NOW + 2), "the new lane has its own lifetime");
 }
+
+/// A move without the creator's word: the lane left keeps its keys and counters. Whichever lane the creator is on
+/// delivers in its turn, no sequence is used twice, and the word on the new lane ends the way back.
+#[test]
+fn an_unproven_lane_leaves_the_way_back_until_the_creator_is_heard_on_it() {
+    let mut ends = ends();
+    assert!(through(&mut ends.seat, &mut ends.carrier, &mut ends.creator, (SEAT, OLD_CARRIER), b"before", NOW).is_some());
+    let scope = Scope::new([1; 16], 2, 4, [9; 16], [4; 8]).unwrap();
+    let seat_root = scope.guest_hop_key(&[0x31; 32]);
+    let owner = Arc::downgrade(&ends.life);
+    assert!(ends.seat.turn(NOW + TURN_MS).is_none(), "nothing to turn to");
+    assert_eq!(ends.seat.rebind_unproven(scope, &seat_root, NEW_CARRIER, (NOW, UNTIL), owner.clone()), Some(true), "told");
+    let mut wire = [0; WIRE_MAX];
+    assert_eq!(ends.seat.seal(NOW, b"lost", &mut wire).unwrap().0, NEW_CARRIER);
+    assert!(ends.seat.turn(NOW + TURN_MS - 1).is_none(), "the new lane has its time first");
+    let back = NOW + TURN_MS;
+    assert_eq!(ends.seat.turn(back), Some(false), "a further move is not told");
+    assert!(!ends.seat.take_word(), "nor before the creator is heard");
+    // The creator never left the old lane: both ways open there, although the seat's inner sequence moved on meanwhile.
+    assert!(through(&mut ends.seat, &mut ends.carrier, &mut ends.creator, (SEAT, OLD_CARRIER), b"up", back).is_some());
+    assert!(through(&mut ends.creator, &mut ends.carrier, &mut ends.seat, (CREATOR, OLD_CARRIER), b"down", back).is_some());
+    assert!(ends.seat.take_word() && !ends.seat.take_word(), "told once, now that the creator is heard");
+
+    // The creator takes the proof late: the new lane gets its next turn and stays.
+    assert!(ends.creator.rebind(scope, &[0x32; 32], NEW_CARRIER, (back, UNTIL), owner));
+    let mut carrier = Carrier::new(scope, [SEAT, CREATOR], [&seat_root, &[0x32; 32]], (NOW, UNTIL), Arc::downgrade(&ends.life)).unwrap();
+    let there = back + TURN_MS;
+    assert!(ends.seat.turn(there).is_some());
+    assert!(through(&mut ends.creator, &mut carrier, &mut ends.seat, (CREATOR, NEW_CARRIER), b"down", there).is_some());
+    assert!(through(&mut ends.seat, &mut carrier, &mut ends.creator, (SEAT, NEW_CARRIER), b"up", there).is_some());
+    assert!(ends.seat.turn(there + 2 * TURN_MS).is_none(), "the creator's word on the new lane ends the old one");
+}
+
+/// Two volunteers in a row that pass nothing on: the way back stays the lane where the creator was heard, and a lane
+/// whose lifetime is over is no way back.
+#[test]
+fn the_way_back_is_the_lane_where_the_creator_was_heard() {
+    let mut ends = ends();
+    let to = |port: u16| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    for (ticket, port) in [(4, 2_010), (5, 2_011)] {
+        let scope = Scope::new([1; 16], 2, ticket, [ticket as u8; 16], [4; 8]).unwrap();
+        assert!(ends.seat.rebind_unproven(scope, &[0x31; 32], to(port), (NOW, UNTIL + 1_000), Arc::downgrade(&ends.life)).is_some());
+    }
+    let mut wire = [0; WIRE_MAX];
+    assert!(ends.seat.turn(NOW + TURN_MS).is_some());
+    assert_eq!(ends.seat.seal(NOW + TURN_MS, b"up", &mut wire).unwrap().0, OLD_CARRIER);
+    assert!(ends.seat.turn(NOW + 2 * TURN_MS).is_some());
+    assert_eq!(ends.seat.seal(NOW + 2 * TURN_MS, b"up", &mut wire).unwrap().0, to(2_011));
+    assert!(ends.seat.turn(UNTIL).is_none(), "the old lane's lifetime is over");
+    assert_eq!(ends.seat.seal(UNTIL, b"up", &mut wire).unwrap().0, to(2_011), "the seat stays where it is");
+}

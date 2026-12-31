@@ -440,6 +440,7 @@ pub struct SecureRendezvous {
     room_routing: bool,
     creator_links: bool,
     member_admission: bool,
+    hosts_eight: bool,
     /// Batch 2 capability bit (DESIGN-paths.md §6), set before the first tick like member admission.
     session_paths: bool,
     /// Nominated members from the member lookup before the visit: every distinct filtered value, at most the room's
@@ -448,6 +449,9 @@ pub struct SecureRendezvous {
     /// co11: the creator's room endpoints the current generation's room record gave, in its order
     /// (at most a pair's candidate count), for a carried seat's handoff. A new generation replaces them.
     creator_room: Option<(u64, Vec<SocketAddrV4>)>,
+    /// The first of them, kept when the join ends in a seat: the seat's own volunteer pick names the creator to the
+    /// volunteer it asks, as the join does, so a volunteer behind a restricted router can knock there (Ruling 1407).
+    seat_creator: Option<SocketAddrV4>,
     admission_visit: Option<Box<admission_guest::Visit>>,
     admission_creator: Option<Box<super::admission_creator::CreatorAdmission>>,
     admission_tried: bool,
@@ -457,6 +461,8 @@ pub struct SecureRendezvous {
     knocks: knock::Knocks,
     outside_guest: Option<Box<volunteer::OutsideJoin>>,
     outside_creator: Option<Box<volunteer::OutsideCreator>>,
+    /// DESIGN-paths §4a: a held seat's resume through a volunteer (the seat's side).
+    seat_resume: Option<Box<volunteer_resume::SeatResume>>,
     volunteering: Option<Box<volunteer_worker::Volunteering>>,
     volunteer_only: bool,
     volunteer_refresh: bool,
@@ -864,9 +870,11 @@ impl SecureRendezvous {
             room_routing: false,
             creator_links: false,
             member_admission: false,
+            hosts_eight: false,
             session_paths: false,
             admission_hints: Vec::new(),
             creator_room: None,
+            seat_creator: None,
             admission_visit: None,
             admission_creator: None,
             admission_tried: false,
@@ -875,6 +883,7 @@ impl SecureRendezvous {
             knocks: knock::Knocks::default(),
             outside_guest: None,
             outside_creator: None,
+            seat_resume: None,
             volunteering: None,
             volunteer_only: false,
             volunteer_refresh: false,
@@ -1882,12 +1891,27 @@ impl SecureRendezvous {
         true
     }
 
+    /// 0.3.4: say in this player's join that it could hold a room of eight as its host. Before the first tick; it
+    /// changes nothing on a creator's worker. Off by default.
+    pub fn enable_hosts_eight(&mut self, enabled: bool) -> bool {
+        if self.ticked { return false; }
+        self.hosts_eight = enabled;
+        true
+    }
+
+    /// 0.3.4, on the creator: the members of `roster` that said they can host eight, one bit per place in the
+    /// roster's order (the order of the eligibility mask). A claim, never a proof. Zero on any other worker.
+    pub fn hosts_eight_mask(&self, roster: &super::member_control::Roster) -> u8 {
+        self.host.as_ref().map_or(0, |host| host.hosts_eight_mask(roster))
+    }
+
     fn optional_offer(&self) -> u32 {
-        use super::wire::{CREATOR_LINKS, LOCAL_ENDPOINT_REPORT, MEMBER_ADMISSION, ROOM_ROUTING};
+        use super::wire::{CREATOR_LINKS, HOSTS_EIGHT, LOCAL_ENDPOINT_REPORT, MEMBER_ADMISSION, ROOM_ROUTING};
         (u32::from(self.local_endpoint_reports) * LOCAL_ENDPOINT_REPORT)
             | (u32::from(self.room_routing) * ROOM_ROUTING)
             | (u32::from(self.room_routing && self.creator_links) * CREATOR_LINKS)
             | (u32::from(self.member_admission) * MEMBER_ADMISSION)
+            | (u32::from(self.hosts_eight) * HOSTS_EIGHT)
     }
 
     /// Enable the optional attached-member report before the first tick.
@@ -2004,14 +2028,13 @@ impl SecureRendezvous {
             worker.knock_tick(&mut self.dht, now, own);
         }
         let epoch = EpochWindow::at(utc_seconds);
-        if !self.admission_dispatch_allowed(now) {
+        let admitting = self.admission_dispatch_allowed(now);
+        if !admitting || self.paused {
+            if admitting {
+                self.availability(now);
+            }
             self.outside_service(now, epoch, false, entropy)?;
-            return Ok(());
-        }
-        if self.paused {
-            self.availability(now);
-            self.outside_service(now, epoch, false, entropy)?;
-            return Ok(());
+            return self.serve_lanes(now, epoch, entropy);
         }
         self.update_admission(now);
         if self.advertised && self.host.is_some() {
@@ -2566,7 +2589,11 @@ impl SecureRendezvous {
         self.lan_solicit = None;
         self.admission_visit = None;
         self.admission_hints.clear();
-        self.creator_room = None;
+        if let Some((generation, endpoints)) = self.creator_room.take() {
+            if self.handoff.is_some() && generation == self.generation {
+                self.seat_creator = endpoints.first().copied();
+            }
+        }
         self.code = None;
         self.workspace = None;
         self.queued_derivation = None;

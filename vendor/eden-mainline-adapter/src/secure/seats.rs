@@ -51,6 +51,8 @@ struct Seat {
     phase: Phase,
     peer: Option<VisitPeer>,
     attempt: Option<JoinGroup>,
+    /// 0.3.4: its confirmed join said that it can host eight. Unknown (false) for a seat taken over from another host.
+    hosts_eight: bool,
 }
 
 pub(super) struct Seats {
@@ -99,7 +101,7 @@ impl Seats {
         }
         let id = SeatId::from_raw(self.latest_id.checked_add(1)?)?;
         self.latest_id = id.get();
-        self.guests.push(Seat { id, phase: Phase::Reserved { until }, peer: None, attempt: None });
+        self.guests.push(Seat { id, phase: Phase::Reserved { until }, peer: None, attempt: None, hosts_eight: false });
         Some(id)
     }
 
@@ -112,7 +114,7 @@ impl Seats {
         }
         let id = SeatId::from_raw(self.latest_id.checked_add(1)?)?;
         self.latest_id = id.get();
-        self.guests.push(Seat { id, phase: Phase::Active { carried_hint: None }, peer, attempt: None });
+        self.guests.push(Seat { id, phase: Phase::Active { carried_hint: None }, peer, attempt: None, hosts_eight: false });
         Some(id)
     }
 
@@ -161,6 +163,17 @@ impl Seats {
 
     pub(super) fn has_confirmed_attempt(&self, attempt: JoinGroup) -> bool {
         self.guests.iter().any(|seat| seat.attempt == Some(attempt))
+    }
+
+    pub(super) fn set_hosts_eight(&mut self, id: SeatId, able: bool) {
+        if let Some(seat) = self.guests.iter_mut().find(|seat| seat.id == id) {
+            seat.hosts_eight = able;
+        }
+    }
+
+    /// The active seats whose player said that it can host eight.
+    pub(super) fn hosting_eight(&self) -> impl Iterator<Item = SeatId> + '_ {
+        self.guests.iter().filter(|seat| seat.hosts_eight && matches!(seat.phase, Phase::Active { .. })).map(|seat| seat.id)
     }
 
     pub(super) fn active(&self, id: SeatId) -> bool {

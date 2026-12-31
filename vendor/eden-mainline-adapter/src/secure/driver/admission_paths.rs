@@ -120,6 +120,17 @@ impl SecureRendezvous {
         true
     }
 
+    /// A retired planned hand-over keeps the seats' existing transport until its transfer deadline: the retirement
+    /// itself, the removal and the successor's lease still have to reach a carried seat, whose transport is this
+    /// tunnel or a volunteer's (a direct seat's never asks the core). It admits nobody and signs nothing. The
+    /// deadline is the worker's, so the worker's clock counts, whatever time the caller gives.
+    pub(super) fn carried_transport_ended(&mut self, now: u64) -> bool {
+        self.authority_retired && {
+            let now = self.sample().max(now);
+            self.retired_control_until().is_none_or(|until| now >= until)
+        }
+    }
+
     pub fn seal_carried(
         &mut self,
         seat: SeatId,
@@ -127,7 +138,7 @@ impl SecureRendezvous {
         plain: &[u8],
         out: &mut [u8],
     ) -> Option<(SocketAddrV4, usize)> {
-        if self.authority_retired {
+        if self.carried_transport_ended(now) {
             return None;
         }
         // §12: a seat whose path moved to its own sealed path is sent there, whatever carried it in.
@@ -148,7 +159,7 @@ impl SecureRendezvous {
         scratch: &mut [u8],
         out: &mut [u8],
     ) -> Option<(SeatId, usize)> {
-        if self.authority_retired || scratch.len() < INNER_MAX {
+        if self.carried_transport_ended(now) || scratch.len() < INNER_MAX {
             return None;
         }
         let tunnel = self.admission_creator.as_mut().zip(self.host.as_mut())
@@ -165,6 +176,10 @@ impl SecureRendezvous {
         // core itself (cookie, then challenge, each no larger than what came in); only the sealed
         // echo moves the path; payload is delivered only on the seat's proven tuple.
         use super::session_paths::SeatDatagram;
+        // A retired creator keeps the paths there are and takes no new one.
+        if self.authority_retired && !self.host.as_ref()?.seat_path_on(source) {
+            return None;
+        }
         match self.host.as_mut()?.open_seat(source, now, wire, out)? {
             SeatDatagram::Opened { seat, len } => Some((seat, len)),
             SeatDatagram::Cookie { to, len } | SeatDatagram::Candidate { to, len, .. } => {
