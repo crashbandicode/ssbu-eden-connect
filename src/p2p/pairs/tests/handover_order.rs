@@ -9,7 +9,19 @@ use super::*;
 
 /// The candidate took the room of two and reported. What it sent, still on its way: the frames
 /// for the member that follows, and its note to the creator.
-struct Taken { room: Room, first: usize, driver: Driver, invitation: Vec<Wire>, note: Vec<Wire> }
+struct Taken { room: Room, first: usize, driver: Driver, host: Hub, invitation: Vec<Wire>, note: Vec<Wire> }
+
+/// The new host's side of the room `successor` restores, its one member still away.
+fn new_host(room: &mut Room, taker: usize, successor: Successor, note: Box<[u8]>, chair: Option<Box<Elector>>) -> Hub {
+    let (now, mut seed) = (room.now, room.seed);
+    let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
+    let restored = SecureRendezvous::new_successor(Rendezvous::new(Quiet, &[]).unwrap(), successor, None, (now, 0), &mut crypto).unwrap();
+    room.seed = seed;
+    let mut hub = Hub::taken(room.members[taker].id, note, chair, now);
+    for seat in restored.seats.into_iter().flatten() { hub.kept(seat.seat.get(), seat.route.endpoint, seat.route.member.virtual_ip, seat.route.control).unwrap(); }
+    assert_eq!(hub.seats.len(), 1);
+    hub
+}
 
 /// What an Eden creator does with the taker's note: the taker's seat goes, and the member that
 /// stays is told the roster without it, on its own control.
@@ -34,11 +46,13 @@ fn taken() -> Taken {
     room.run(&mut driver, |room| (0..2).any(|at| room.succession(at).lease.is_some()));
     let first = (0..2).find(|&at| room.succession(at).lease.is_some()).unwrap();
     let now = room.now;
-    assert!(matches!(room.members[first].pairs.succession(now, 1_000_000), Some(Role::Host { .. })));
+    let Some(Role::Host { successor, note, chair, .. }) = room.members[first].pairs.succession(now, 1_000_000) else { panic!("the candidate did not take the room") };
+    let mut host = new_host(&mut room, first, *successor, note, chair);
     let mut sent = Vec::new();
     assert!(room.members[first].pairs.report(&mut |path, frame| { sent.push(wire_of(path, frame)); true }));
+    host.invite(room.members[first].pairs.invited(), now);
     let (note, invitation) = sent.into_iter().partition(|wire| matches!(wire, Wire::Host(_)));
-    Taken { room, first, driver, invitation, note }
+    Taken { room, first, driver, host, invitation, note }
 }
 
 impl Taken {
@@ -71,6 +85,25 @@ fn an_invitation_lost_on_the_direct_route_still_reaches_the_member_through_the_c
     let relayed: Vec<Wire> = std::mem::take(&mut taken.invitation).into_iter().filter(|wire| matches!(wire, Wire::Hub(..))).collect();
     taken.room.deliver(taken.first, relayed);
     assert!(taken.follows(), "one lost datagram decided the hand-over");
+}
+
+/// An SSC creator that left Local Wireless forwards nothing between members.
+#[test]
+fn a_new_host_repeats_a_lost_invitation_until_the_member_is_back_and_ten_times_at_most() {
+    let mut taken = taken();
+    let (began, socket) = (taken.room.now, taken.room.members[taken.first].socket);
+    let mut sent = Vec::new();
+    for now in began..began + 5_000 { taken.host.invite_again(now, &mut |to, frame| sent.push((now - began, to, frame.to_vec()))); }
+    assert_eq!(sent.iter().map(|(at, ..)| *at).collect::<Vec<_>>(), (1..=10).map(|n| n * 100).collect::<Vec<_>>());
+    // Every one of them is the invitation itself: the member that heard none follows on the last.
+    let (_, to, frame) = sent.pop().unwrap();
+    taken.room.arrive(socket, to, &frame);
+    assert!(taken.follows());
+    // Once it is back nothing more goes.
+    let invited = vec![(taken.room.members[1 - taken.first].id, to, frame.into_boxed_slice())];
+    taken.host.invite(invited, began);
+    taken.host.seats[0].away = false;
+    taken.host.invite_again(began + 100, &mut |_, _| panic!("an invitation to a member that is back"));
 }
 
 // ---- The same hand-over on a simulated network, one millisecond a step.
@@ -163,7 +196,7 @@ fn hand_over_once(creator: Creator, loss: u32, pass: u64, dice: u32) -> Option<u
     assert!(room.hand_over(&mut driver));
     let (began, phase) = (room.now, [u64::from(net.roll(5)), u64::from(net.roll(pass as u32))]);
     let mut waiting: [Vec<Load>; 2] = [Vec::new(), Vec::new()];
-    let (mut stands, mut reported, mut goes) = (None, None, None);
+    let (mut stands, mut reported, mut goes, mut host) = (None, None, None, None::<Hub>);
     while room.now < began + HAND_OVER_MS + 1_000 {
         let now = room.now;
         for load in net.due(now) {
@@ -194,7 +227,7 @@ fn hand_over_once(creator: Creator, loss: u32, pass: u64, dice: u32) -> Option<u
             words.push((to, [&[CONTROL_MESSAGE][..], &frame[..]].concat()));
         }
         for (to, message) in words { net.reliable(now, (NOBODY, to, 1), Load::Word(to, message)); }
-        for at in 0..2 {
+        for at in [0, 1] {
             let taker = Some(room.members[at].id) == driver.candidate;
             let (period, phase) = if taker { (5, phase[0]) } else { (pass, phase[1]) };
             if now % period != phase { continue; }
@@ -204,8 +237,11 @@ fn hand_over_once(creator: Creator, loss: u32, pass: u64, dice: u32) -> Option<u
                     let mut sent = Vec::new();
                     assert!(room.members[at].pairs.report(&mut |path, frame| { sent.push(wire_of(path, frame)); true }));
                     room.deliver(at, sent);
+                    host.as_mut().unwrap().invite(room.members[at].pairs.invited(), now);
                     reported = Some(now);
                 }
+                let socket = room.members[at].socket;
+                host.as_mut().unwrap().invite_again(now, &mut |to, frame| net.cast(now, Load::Datagram(socket, to, frame.to_vec())));
                 waiting[at].clear();
                 dispatch(&mut room, &mut net);
                 continue;
@@ -247,7 +283,10 @@ fn hand_over_once(creator: Creator, loss: u32, pass: u64, dice: u32) -> Option<u
             for (to, frame) in frames { net.reliable(now, (id, to, 2), Load::Standby(id, to, frame)); }
             match room.members[at].pairs.succession(now, 1_000_000) {
                 // As long as the console took in the live takes.
-                Some(Role::Host { .. }) => stands = Some(now + 20 + u64::from(net.roll(30))),
+                Some(Role::Host { successor, note, chair, .. }) => {
+                    host = Some(new_host(&mut room, at, *successor, note, chair));
+                    stands = Some(now + 20 + u64::from(net.roll(30)));
+                }
                 Some(Role::Guest { host, .. }) => return (Some(host) == driver.candidate).then(|| now - reported.unwrap()),
                 None => if room.members[at].pairs.lapsed(now).is_some() { return None },
             }

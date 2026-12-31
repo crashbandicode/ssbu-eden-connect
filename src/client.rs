@@ -142,6 +142,9 @@ pub trait Links {
     /// A guest that took its room over and has installed it: its sealed note for the
     /// creator, on the channel it still has to it. Whether the host's queue took it; once.
     fn report(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }
+    /// After `report`: the invitations to the members that stay, for the new room to repeat.
+    #[cfg(any(test, target_os = "switch"))]
+    fn invited(&mut self) -> Vec<crate::p2p::pairs::Invitation> { Vec::new() }
     /// While this guest stages a hand-over with members that follow: the proved endpoints
     /// its standby host hears (stage 3b).
     fn staging(&self) -> Option<Vec<std::net::SocketAddrV4>> { None }

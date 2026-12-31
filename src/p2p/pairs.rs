@@ -502,11 +502,22 @@ pub(crate) struct Hub {
     participant: Option<Box<Participant>>,
     /// Ruling 1250 Goal A: the creator's own links to the members that agreed creator links.
     own: Option<Box<Own>>,
+    /// The invitations of this host to the members that stayed, when they last went and how
+    /// often they still go (`invite`).
+    invited: (Vec<Invitation>, u64, u8),
 }
+
+/// A new host's sealed lease certificate for one member that stayed, and its proved endpoint.
+pub(crate) type Invitation = (Id, SocketAddrV4, Box<[u8]>);
+
+/// A member misses the new host for good without its invitation, and one datagram can be lost:
+/// it goes again this often, this many times, until the member is back.
+const INVITE_EVERY_MS: u64 = 100;
+const INVITE_TIMES: u8 = 10;
 
 impl Hub {
     pub(crate) fn new() -> Self {
-        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, declined: None, majority_lost: 0, proof: None, taken: None, activated: false, departed: Vec::new(), participant: None, own: None }
+        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, declined: None, majority_lost: 0, proof: None, taken: None, activated: false, departed: Vec::new(), participant: None, own: None, invited: Default::default() }
     }
 
     /// Why the last hand-over that the members were ready for began nothing, and how many
@@ -528,6 +539,21 @@ impl Hub {
 
     /// The adapter activated the planned transfer this host took the room by.
     pub(crate) fn activated(&mut self) { self.activated = true; }
+
+    /// This host invited the members that stayed (`Pairs::report`) at `now`: `invite_again`
+    /// repeats the same sealed bytes to each that is not back yet.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn invite(&mut self, invited: Vec<Invitation>, now: u64) { self.invited = (invited, now, INVITE_TIMES); }
+
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn invite_again(&mut self, now: u64, send: &mut dyn FnMut(SocketAddrV4, &[u8])) {
+        let Self { invited: (invited, last, left), seats, .. } = self;
+        if invited.is_empty() || now.saturating_sub(*last) < INVITE_EVERY_MS { return; }
+        (*last, *left) = (now, left.saturating_sub(1));
+        invited.retain(|(member, ..)| seats.iter().any(|seat| seat.member == *member && seat.away && !seat.retired));
+        for (_, to, frame) in invited.iter() { send(*to, frame); }
+        if *left == 0 { invited.clear(); }
+    }
 
     /// The room can already be activated while the old client still owns the
     /// shared socket for its final report. Do not give both a read turn.
@@ -3372,6 +3398,11 @@ impl Pairs {
             self.admission_control(frame, now, entropy, send);
             return Ok(());
         }
+        // Once its Retire is verified the creator has no say in who is in the room. Eden tells a
+        // roster without the member that took it as soon as that one leaves, which can be read
+        // before that member's invitation: the pair the invitation comes on has to stay. The new
+        // host tells its own roster on the control that follows.
+        if frame.starts_with(ROSTER_HEADER) && self.succession.as_deref().is_some_and(|s| s.retired && !s.settled) { return Ok(()); }
         if let Some(roster) = self.control.open_roster(frame) {
             self.left(roster.members());
             self.links.retain(|link| roster.members().contains(&link.member));
@@ -4119,18 +4150,32 @@ impl Pairs {
     pub(crate) fn report(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         let Some(succession) = self.succession.as_mut().filter(|succession| succession.report) else { return false };
         // A follower that verifies the lease gives up its old connection.
-        // Only an installed server may invite it to do so. As for Link::say,
-        // offer the same sealed bytes via the old hub on a direct send error.
-        for (member, path, frame) in succession.invitations.drain(..) {
-            if !matches!(path, Transport::Direct(to) if self.links.iter().find(|link| link.member == member).is_some_and(|link| link.send_direct(to, &frame, send))) {
-                send(Path::Hub(&member), &frame);
+        // Only an installed server may invite it to do so. The same sealed bytes go straight and
+        // through the creator, ahead of the note that lets the creator end the old room (as
+        // Eden's successor does); the follower's pair opens them once. An SSC creator that left
+        // Local Wireless forwards nothing: see `Hub::invite`.
+        for (member, path, frame) in &succession.invitations {
+            if let Transport::Direct(to) = path {
+                if let Some(link) = self.links.iter().find(|link| link.member == *member) { link.send_direct(*to, frame, send); }
             }
+            send(Path::Hub(member), frame);
         }
         let sealed = succession.attached.as_deref().and_then(|note| self.control.seal_authority_message(note, &mut self.frame[..]));
         let Some(n) = sealed else { return false };
         // A sealed frame is used up: one the queue does not take is not offered again.
         succession.report = false;
         send(Path::Host, &self.frame[..n])
+    }
+
+    /// The invitations `report` sent straight, for the room this guest now hosts to repeat
+    /// (`Hub::invite`): each member, where it is reached, and the sealed bytes. Once.
+    pub(crate) fn invited(&mut self) -> Vec<Invitation> {
+        let Self { succession, links, .. } = self;
+        succession.as_deref_mut().filter(|succession| !succession.report).map(|succession| std::mem::take(&mut succession.invitations)).unwrap_or_default()
+            .into_iter().filter_map(|(member, path, frame)| match path {
+                Transport::Direct(to) if links.iter().any(|link| link.member == member && link.permits(to, false)) => Some((member, to, frame)),
+                _ => None,
+            }).collect()
     }
 
     /// While this guest stages a hand-over with members that follow (stage 3b): the proved
@@ -4155,8 +4200,9 @@ impl Pairs {
 
     /// A roster without some member this guest has a link to (stage 3b): that member left,
     /// and its pairs are revoked in the retained set of the last transfer and in a staged
-    /// one before its links go. (A creator tells no roster while it hands over, so in the
-    /// product this is the new host's roster after the retained set was committed.)
+    /// one before its links go. (An SSC creator tells no roster while it hands over, and a
+    /// retired creator's is not read, so in the product this is the new host's roster after the
+    /// retained set was committed, or an Eden creator's before it retires.)
     #[inline(never)]
     fn left(&mut self, members: &[Id]) {
         let Self { links, succession, retained, declined, .. } = self;

@@ -528,6 +528,10 @@ impl crate::client::Links for GuestLinks {
         pairs.report(&mut carry)
     }
 
+    fn invited(&mut self) -> Vec<crate::p2p::pairs::Invitation> {
+        self.pairs.invited()
+    }
+
     fn leave(&mut self) -> bool {
         // R1270 A5: nothing left published, the worker's gate shut.
         if let Some(dht) = self.dht.as_mut() { dht.leave(); }
@@ -1253,7 +1257,9 @@ impl Attempt {
 
     #[inline(never)]
     pub(super) fn report(&mut self, mut client: super::Client<super::Udp>, elapsed: u64) {
-        if client.part() {
+        let told = client.part();
+        if let Some(links) = client.links.as_mut() { self.hub.invite(links.invited(), now_ms()); }
+        if told {
             self.parting = Some(Box::new(Parting { client, until: now_ms() + 1_000, elapsed }));
         } else {
             event(&format!("p2p succession role=host told=0 ms={elapsed}"));
@@ -1796,6 +1802,8 @@ impl Attempt {
         }
         if !self.host || (code_screen && !self.frozen()) { self.bootstrap(resolver); }
         let now = now_ms();
+        let Self { hub, socket, visit, .. } = self;
+        hub.invite_again(now, &mut |to, frame| if normal_io() && local_scene::MODE.permits(Some(*visit)) { let _ = socket.write_unlogged(to, frame); });
         if self.room.is_none() {
             if let Err(end) = self.open(now) { return self.failed(end, now_ms(), routing); }
             let opened = now_ms();
