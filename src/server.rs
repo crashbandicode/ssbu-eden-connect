@@ -2957,6 +2957,32 @@ mod tests {
             (host, held, guest)
         }
 
+        #[test]
+        fn a_creators_goodbye_never_writes_a_carried_seat_to_udp() {
+            use crate::p2p::carried::{Carried, CarriedSeats};
+            let mut seats = CarriedSeats::default();
+            let local = seats.attach(7, None, true, true).unwrap();
+            assert_eq!(local, SocketAddrV4::new(Ipv4Addr::new(127, 77, 0, 1), 0));
+            for peer in [at(2), local] {
+                let [server, mut wire]: [Wire; 2] = wires(&[(at(1), &[peer]), (peer, &[at(1)])]).try_into().ok().unwrap();
+                let (mut host, _, _guest) = joined(server, wire.clone(), at(1), peer);
+                let mut bytes = [0; rusty_enet::MTU_MAX];
+                while wire.receive(&mut bytes).unwrap().is_some() {}
+                host.close_ordered(|_| false);
+                let Some((_, rusty_enet::PacketReceived::Complete(n))) = wire.receive(&mut bytes).unwrap() else { panic!("no goodbye") };
+                let goodbye = &bytes[..n];
+                if peer == local {
+                    assert_eq!(Carried::route_enet(Some(&seats.queues), false, peer, goodbye), Some(n));
+                    // stop_discovery removed the host queue before close_ordered.
+                    assert_eq!(Carried::route_enet(None, false, peer, goodbye), Some(0));
+                    seats.release(7);
+                    assert_eq!(Carried::route_enet(Some(&seats.queues), true, peer, goodbye), Some(0));
+                } else {
+                    assert_eq!(Carried::route_enet(None, false, peer, goodbye), None);
+                }
+            }
+        }
+
         /// A standby pair: the candidate's server on `candidate_wire` and the follower's
         /// client to it at `candidate_at`, connected.
         fn standing(candidate_wire: Wire, follower_wire: Wire, candidate_at: SocketAddrV4) -> (Server<Wire>, Client<Wire>) {

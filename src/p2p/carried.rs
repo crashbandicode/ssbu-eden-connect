@@ -255,6 +255,12 @@ impl Carried {
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn local(to: SocketAddrV4) -> bool { Self::slot_of(to).is_some() }
 
+    /// Bytes taken on the host queue (zero if dropped); None goes to the socket.
+    pub(crate) fn route_enet(queue: Option<&Self>, closing: bool, to: SocketAddrV4, bytes: &[u8]) -> Option<usize> {
+        let carried = queue.filter(|carried| (!closing || Self::local(to)) && carried.routes(to))?;
+        Some(if carried.send_from_enet(to, bytes) { bytes.len() } else { 0 })
+    }
+
     /// Whether a seat of any kind is held (carried or direct).
     fn any_seat(queues: &Queues) -> bool { queues.seats.iter().any(Option::is_some) || !queues.direct.is_empty() }
 

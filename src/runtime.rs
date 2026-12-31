@@ -355,9 +355,7 @@ impl Socket for Udp {
         // room worker's queue to its carrier; nothing is written to that address.
         // b4: a direct seat's datagrams too (sealed by the core where its path moved, plain
         // otherwise), except in the closing window, whose terminal goes plain below as before.
-        if let Some(carried) = self.4.carried().filter(|carried| (self.2.is_none() || crate::p2p::carried::Carried::local(to)) && carried.routes(to)) {
-            return Ok(if carried.send_from_enet(to, bytes) { bytes.len() } else { 0 });
-        }
+        if let Some(n) = crate::p2p::carried::Carried::route_enet(self.4.carried(), self.2.is_some(), to, bytes) { return Ok(n); }
         // 0.3.2 admission: the room connection through a carrier is sealed for the tunnel; §12: so
         // is a seat whose path moved (a direct seat on its clear path sends as before).
         if let Some(tunnel) = self.6.as_deref_mut().filter(|tunnel| tunnel.carries()) {
