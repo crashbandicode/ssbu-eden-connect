@@ -68,6 +68,7 @@ pub(super) fn arm(lobby: &mut kept_room::Lobby, session: &mut Option<Session>, a
         if let Ok(mut seen) = SEEN.try_lock() { trace::drain(&mut seen); }
     }
     if session.is_none() { *lobby = Default::default(); }
+    if let Some(room) = &session { HOSTS.store(matches!(room, Session::Host(..)), Relaxed); }
     if let Some((list, ms)) = local_scene::DIRECT.told() { event(&format!("p2p room direct={} ms={ms}", u8::from(list))); }
     lobby.observe(session.is_some() && in_network(), dashboard::tick(), dashboard::list_tick());
     let (running, waiting, heirs) = match (&*session, attempt.as_deref()) {

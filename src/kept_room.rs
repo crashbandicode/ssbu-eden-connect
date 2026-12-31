@@ -185,9 +185,9 @@ impl Direct {
         self.word.store(if next == 0 { 0 } else { since << 3 | next }, SeqCst);
         step
     }
-    /// Whether the words are up on the black screen: from the end of the lobby's scenes to the
-    /// first frame of the Rooms List.
-    pub fn words(&self) -> bool { matches!(self.word.load(SeqCst) & 7, AWAY | BACK | LANDING) }
+    /// Whether the words are up, with the game's black over the lobby (they are its children and
+    /// share its fade), to the first frame of the Rooms List.
+    pub fn words(&self) -> bool { self.word.load(SeqCst) & 7 != 0 }
     /// The Rooms List is drawn.
     pub fn landed(&self) { if self.word.load(SeqCst) & 7 == LANDING { self.word.store(0, SeqCst); } }
     /// The parent ends.

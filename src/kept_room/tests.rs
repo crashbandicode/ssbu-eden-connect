@@ -312,7 +312,7 @@ fn a_lost_lobby_goes_straight_back_to_the_rooms_list() {
     let way = Direct::new();
     assert_eq!(way.step(sight(Phase::Free), 0), Step::Stock);
     // The game is told to leave for the main menu, in a visit whose room is kept.
-    assert!(way.takes(3, false, true, 1_000) && way.active() && !way.words());
+    assert!(way.takes(3, false, true, 1_000) && way.active() && way.words());
     assert!(way.takes(3, false, false, 1_010), "the same error again");
     // Not before the lobby's scenes, session and network are gone.
     assert_eq!(way.step(Sight { quiet: false, ..sight(Phase::Free) }, 2_000), Step::Wait);
