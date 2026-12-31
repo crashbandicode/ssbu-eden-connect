@@ -198,6 +198,21 @@ mod tests {
         }
     }
 
+    /// Jadyx with its Offline mode on (2026-12-30): the sign-in page's listener fails with 100,
+    /// network down. Both services say what to do; the event line stays.
+    #[test]
+    fn a_sign_in_page_without_a_network_says_so_for_both_services() {
+        let note = Note { step: Step::Listen, code: Code::Errno(100) };
+        for (service, today) in [("pando", "Pando sign-in ended"), ("opensmash", "Sign-in ended")] {
+            for clock in [None, Some(CLOCK_FLOOR_UNIX - 1), Some(CLOCK_FLOOR_UNIX)] {
+                let error = classify(cause(note, clock), io::Error::from_raw_os_error(100));
+                assert_eq!(shown(today, &error), "No network. Turn off Airplane or Offline mode.");
+                assert!(line(service, note, &error).starts_with(&format!("{service} sign-in failed step=listen errno=100 kind=")));
+                assert!(!line(service, note, &error).contains("cause="));
+            }
+        }
+    }
+
     #[test]
     fn other_failures_keep_todays_text() {
         let today = "Pando unreachable";
