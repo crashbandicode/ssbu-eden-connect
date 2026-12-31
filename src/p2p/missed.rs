@@ -70,19 +70,73 @@ impl Missed {
     pub(crate) fn door(&mut self, door: Door) { self.door = door; }
 
     /// The room socket read `datagram`, which is for discovery.
-    pub(crate) fn heard(&mut self, _from: SocketAddrV4, _datagram: &[u8], _now: u64) {}
+    pub(crate) fn heard(&mut self, from: SocketAddrV4, datagram: &[u8], now: u64) {
+        let Some(kind @ (HELLO | GUEST_SHARE | GUEST_CONFIRM)) = kind(datagram) else { return };
+        let last = if self.door == Door::Open { Last::Heard } else { Last::Shut(self.door) };
+        match self.find(from) {
+            // Only a Hello starts a new try.
+            Some(seen) if seen.last == Last::Settled => if kind == HELLO { *seen = Seen { peer: from, since: now, last } },
+            Some(seen) => seen.last = last,
+            None => if kind == HELLO { self.add(Seen { peer: from, since: now, last }) },
+        }
+    }
 
     /// The host's search wrote `datagram`.
-    pub(crate) fn sent(&mut self, _to: SocketAddrV4, _datagram: &[u8], _now: u64) {}
+    pub(crate) fn sent(&mut self, to: SocketAddrV4, datagram: &[u8], now: u64) {
+        let Some(kind) = kind(datagram) else { return };
+        let seen = self.find(to);
+        match (kind, seen) {
+            // A Ready to the whole own network looks for nobody in particular.
+            (READY, None) if to.ip().octets()[3] != 255 => self.add(Seen { peer: to, since: now, last: Last::Probed }),
+            (CHALLENGE | HOST_SHARE, Some(seen)) if seen.last != Last::Settled => seen.last = Last::Answered,
+            // It proved the code: it has a seat, or `p2p room full` has its line.
+            (HOST_CONFIRM, Some(seen)) => seen.last = Last::Settled,
+            _ => (),
+        }
+    }
 
     /// A joiner has a seat, by whatever way it came.
-    pub(crate) fn seated(&mut self, _now: u64) {}
+    pub(crate) fn seated(&mut self, now: u64) { self.seated = Some(now); }
 
     /// The lines that are due.
-    pub(crate) fn service(&mut self, _now: u64, _line: &mut dyn FnMut(&str)) {}
+    pub(crate) fn service(&mut self, now: u64, line: &mut dyn FnMut(&str)) { self.lines(now, WAIT_MS, line); }
 
     /// The room is over: what is still open, then nothing of it is kept.
-    pub(crate) fn end(&mut self, _now: u64, _line: &mut dyn FnMut(&str)) {}
+    pub(crate) fn end(&mut self, now: u64, line: &mut dyn FnMut(&str)) {
+        self.lines(now, TRY_MS, line);
+        *self = Self::new();
+    }
+
+    fn lines(&mut self, now: u64, wait: u64, line: &mut dyn FnMut(&str)) {
+        for seen in self.seen.iter_mut().flatten() {
+            let age = now.saturating_sub(seen.since);
+            let reason = match seen.last {
+                Last::Settled => continue,
+                _ if age < wait => continue,
+                Last::Probed => "no_packet",
+                Last::Heard => "no_answer",
+                Last::Answered => "no_reply",
+                Last::Shut(Door::Handover) => "handover",
+                Last::Shut(_) => "screen",
+            };
+            seen.last = Last::Settled;
+            // Most likely the joiner that got in, by another address or through a carrier.
+            if self.seated.is_some_and(|at| seen.since <= at.saturating_add(SAME_MS)) { continue; }
+            line(&format!("p2p joiner missed reason={reason} seen_ms_ago={age}"));
+        }
+    }
+
+    fn find(&mut self, peer: SocketAddrV4) -> Option<&mut Seen> { self.seen.iter_mut().flatten().find(|seen| seen.peer == peer) }
+
+    /// In a free place, else in that of the oldest one that is settled. With none, a crowd is
+    /// at the door already: not counted.
+    fn add(&mut self, seen: Seen) {
+        let free = self.seen.iter().position(Option::is_none).or_else(|| {
+            let settled = self.seen.iter().enumerate().filter_map(|(at, seen)| seen.filter(|seen| seen.last == Last::Settled).map(|seen| (seen.since, at)));
+            settled.min().map(|(_, at)| at)
+        });
+        if let Some(at) = free { self.seen[at] = Some(seen); }
+    }
 }
 
 #[cfg(test)]

@@ -490,3 +490,12 @@ Three seats in Eden, two of them with SSC, build c835944e: the kept room ended b
 - **The good-bye.** After its search ended, a creator's last messages waited in a queue nobody emptied. Its players read "Connection lost" many seconds later. They now go out directly. A carried seat's local slot is never a UDP destination: after its queue is gone, its messages are dropped without interrupting the other players' sends. That player still notices only by the lost connection.
 - **Still open, in Eden.** An Eden player cannot take over a room made with SSC: Eden asks its core for a room of eight, the room holds four, and the core refuses ("successor not restored rc=1", build 69f488853c). By then the creator has retired, so everyone loses the room. Eden 0.3.2 and 0.3.3 read the same way.
 - Diagnostic builds write the scene and selector calls to events.log (`scene ...`). A cancelled hand-over says `at=reports` when a player never answered, and `at=reachability` when nobody reaches everybody.
+
+### 2026-12-31 · The log outlasts a long evening
+
+A player's `events.log` held the last 105 seconds of a match and not the failed join before it. The file started over from nothing at 256 KiB, and three counters lines every five seconds filled it in 44 minutes. This replaces two points of the entry of 2026-12-20 (Ruling 501): the file that starts over, and counters every 5 s for rooms and links.
+
+- A full file becomes `events.previous.log`, never more than two files. The card's rename does not replace a file, so the older one is removed first; without power in between, the full file is there under one of its names.
+- The counters are cumulative. They come once a minute, at once when a count of trouble rises, and at the end of the link or room. While trouble lasts, the wait doubles from 5 s to 60 s, so a bad connection cannot fill the log either.
+- A host names the players it missed, by reason only (`p2p joiner missed`). It reads the kind of the join frames on its own socket; the core is unchanged.
+- Not changed: the Quickplay lines (`net …`), which have their own pace.

@@ -12,6 +12,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - Your own save was not damaged. What went to a service's save before this version stays there; it is not moved back.
 - The Online tile no longer stays on **Parking and switching...** after you leave **Online** and change a setting.
 - After a new sign-in the tile no longer says that there is no account.
+- The log on the SD card now keeps a whole evening. When `events.log` is full it becomes `events.previous.log`; please send both if you report a problem.
 
 ## v0.3.3
 

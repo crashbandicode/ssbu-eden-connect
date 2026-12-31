@@ -3,7 +3,8 @@
 //! hedge then recovery, and a fallback; the gate's two drop counts; and the lines.
 
 use super::*;
-use super::super::ack_trace::{wait_line, AckCounts, AckWait, ACK_TRACE_MS};
+use super::super::ack_trace::{wait_line, AckCounts, AckWait};
+use crate::log_pace::WORSE_MS;
 
 fn counts(room: &Room, member: usize) -> AckCounts { room.members[member].pairs.links[0].trace.counts }
 
@@ -124,7 +125,7 @@ fn a_dead_route_hedges_then_falls_back_with_one_wait_line_each() {
     room.members[0].pairs.ack_trace(room.now, &mut |line| lines.push(line.to_owned()));
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0], wait_line(0, &fallback));
-    room.members[0].pairs.ack_trace(room.now + ACK_TRACE_MS, &mut |line| lines.push(line.to_owned()));
+    room.members[0].pairs.ack_trace(room.now + WORSE_MS, &mut |line| lines.push(line.to_owned()));
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines[1].starts_with("p2p links ack link=0 data_out="), "{}", lines[1]);
     assert!(lines[1].ends_with(&format!("hedges={} fallbacks={} window_streamed={} window_dropped={}", now.hedges, now.fallbacks, now.window_streamed, now.window_dropped)), "{}", lines[1]);

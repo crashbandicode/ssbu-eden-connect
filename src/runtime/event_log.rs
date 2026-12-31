@@ -1,6 +1,7 @@
 //! Appends SSC event lines to `sd:/ultimate/smash-switch-connect/events.log`, so a run leaves a
 //! record that Eden does not keep. Only the install entry and SSC's own threads may call
 //! `append`: it opens a file, so it never runs inside a game hook or on a game thread.
+use crate::log_pace::Pace;
 use std::{
     fs::OpenOptions,
     io::{self, Write},
@@ -8,8 +9,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-/// Maximum file length, including the next line.
+/// Maximum file length, including the next line. A full file is kept as `PREVIOUS`.
 pub(super) const CAP: u64 = 256 * 1024;
+const PREVIOUS: &str = "events.previous.log";
 
 /// A line that fits exactly stays in the file.
 pub(super) fn start_over(len: u64, incoming: u64) -> bool {
@@ -41,7 +43,10 @@ pub(super) fn format_line(buf: &mut [u8], ms: u64, msg: &str) -> usize {
     head + n + 1
 }
 
-/// Start over before writing a line that would cross the cap.
+/// Before a line that would cross the cap, the full file becomes `PREVIOUS` in place of the
+/// older one, and a new file starts: the last `CAP` bytes are always there, in two files at
+/// most. Without power in between, the full file is there under one of its two names, and the
+/// next line goes on from that. If the card refuses the change, the file starts over.
 /// The Switch handle grows only when opened with write (the std there adds append).
 pub(super) fn append_to(path: &Path, line: &[u8]) -> io::Result<()> {
     let incoming = line.len() as u64;
@@ -50,8 +55,12 @@ pub(super) fn append_to(path: &Path, line: &[u8]) -> io::Result<()> {
     }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     if start_over(file.metadata()?.len(), incoming) {
+        // The Switch renames neither an open file nor onto an existing one.
         drop(file);
-        file = OpenOptions::new().create(true).write(true).truncate(true).open(path)?;
+        let previous = path.with_file_name(PREVIOUS);
+        let _ = std::fs::remove_file(&previous);
+        let kept = std::fs::rename(path, &previous).is_ok();
+        file = OpenOptions::new().create(true).write(true).truncate(!kept).open(path)?;
     }
     file.write_all(line)
 }
@@ -187,8 +196,6 @@ impl SocketErrors {
     }
 }
 
-/// A counters line is written this often while a room's counts move, and once when it ends.
-pub(super) const ROOM_COUNTERS_MS: u64 = 5_000;
 /// Datagrams by direction and room kind: 5 is game UDP, 6 is the Local Wireless message.
 const KIND_NAMES: [&str; 4] = ["out kind=5", "in kind=5", "out kind=6", "in kind=6"];
 /// Why a received game datagram was not handed to the game, or a sent one not queued.
@@ -229,14 +236,14 @@ pub(super) struct RoomCounts {
 
 struct OpenRoom {
     since_ms: u64,
-    next_ms: u64,
+    pace: Pace,
     base: RoomCounts,
     last: RoomCounts,
     shown: RoomCounts,
 }
 
 /// `events.log` lines for a room: its start, each member change, the first datagram of each
-/// kind each way, counters while they move and at the end. Room worker only.
+/// kind each way, counters while they move (`log_pace`) and at the end. Room worker only.
 #[derive(Default)]
 pub(super) struct RoomLog {
     open: Option<OpenRoom>,
@@ -274,6 +281,13 @@ fn room_counters(word: &str, now: &RoomCounts, base: &RoomCounts, age_ms: u64) -
     text
 }
 
+/// Whether a loss or a failed delivery was counted since `then`. The two broadcast counts of
+/// the host are ordinary traffic.
+fn worse(now: &RoomCounts, then: &RoomCounts) -> bool {
+    now.loss != then.loss || HOST_NAMES.iter().zip(now.host).zip(then.host)
+        .any(|((name, now), then)| now != then && !name.ends_with("_broadcast"))
+}
+
 // ENet disconnect data is an arbitrary peer-controlled word.
 fn disconnect(value: Option<u32>) -> &'static str {
     match value {
@@ -299,7 +313,7 @@ impl RoomLog {
             };
             self.open = Some(OpenRoom {
                 since_ms: now_ms,
-                next_ms: now_ms + ROOM_COUNTERS_MS,
+                pace: Pace::since(now_ms),
                 base,
                 last: base,
                 shown: base,
@@ -334,8 +348,7 @@ impl RoomLog {
         }
         // A quiet room writes nothing between its start and its end.
         let moved = (now.kinds, now.loss, now.host) != (open.shown.kinds, open.shown.loss, open.shown.host);
-        if moved && now_ms >= open.next_ms {
-            open.next_ms = now_ms + ROOM_COUNTERS_MS;
+        if moved && open.pace.due(worse(now, &open.shown), now_ms) {
             open.shown = *now;
             line(&room_counters("live", now, &open.base, age_ms));
         }
@@ -399,6 +412,7 @@ mod card {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_pace::WORSE_MS;
     use std::{fs, path::PathBuf};
 
     fn temp(name: &str) -> PathBuf {
@@ -624,7 +638,7 @@ mod tests {
         let mut start = RoomCounts { role: "host", epoch: 1, members: 1, ..Default::default() };
         start.host[6] = 1;
         room_lines(&mut log, &start, 0);
-        let lines = room_lines(&mut log, &start, ROOM_COUNTERS_MS);
+        let lines = room_lines(&mut log, &start, WORSE_MS);
         assert!(lines.iter().any(|line| line.contains("unknown_dst=1")));
     }
 
@@ -647,8 +661,8 @@ mod tests {
         counts.host[0] += 1;
         assert_eq!(room_lines(&mut log, &counts, 3_000),
                    ["room first out kind=5 after_ms=2000", "room first in kind=5 after_ms=2000"]);
-        assert!(room_lines(&mut log, &counts, 1_000 + ROOM_COUNTERS_MS - 1).is_empty());
-        assert_eq!(room_lines(&mut log, &counts, 1_000 + ROOM_COUNTERS_MS), [
+        assert!(room_lines(&mut log, &counts, 1_000 + WORSE_MS - 1).is_empty());
+        assert_eq!(room_lines(&mut log, &counts, 1_000 + WORSE_MS), [
             "room link live s=5 out5=7 in5=5 out6=3 in6=2 loss[not_mine=2,ingress_full=1] host[failures=1]",
         ]);
         // Nothing while the counts stand still, however long.

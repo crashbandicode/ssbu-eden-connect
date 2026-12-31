@@ -3,10 +3,8 @@
 //! or fallback. Room worker only. Counts, sequence numbers and milliseconds: no address, port,
 //! member id or name. Nothing here is read by any decision; the link only writes to it.
 
+use crate::log_pace::Pace;
 use std::fmt::Write as _;
-
-/// A counts line is written at most this often per link while its counts move.
-pub(super) const ACK_TRACE_MS: u64 = 5_000;
 
 /// The plain-header kind of a pair data frame (`secure::wire_view::PairKind::Data`).
 const DATA: u8 = eden_mainline_adapter::secure::wire_view::PairKind::Data as u8;
@@ -50,6 +48,16 @@ pub(crate) struct AckCounts {
     pub(crate) window_dropped: u32,
 }
 
+impl AckCounts {
+    /// Whether a gap, a drop or an ACK wait was counted since `then`.
+    fn worse(&self, then: &Self) -> bool {
+        self.open_gap > then.open_gap || self.open_other > then.open_other
+            || self.inbox_busy > then.inbox_busy || self.inbox_full > then.inbox_full
+            || self.hedges > then.hedges || self.fallbacks > then.fallbacks
+            || self.window_dropped > then.window_dropped
+    }
+}
+
 /// Ruling 1002 C6: the game broadcast stream on one link (or, for `host`, the copies to the
 /// creator and to members without a link). Counts only; they stay in release.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -83,6 +91,14 @@ pub(crate) struct StreamCounts {
     pub(crate) via_budget: u32,
 }
 
+impl StreamCounts {
+    /// Whether a loss, a hold or a stall was counted since `then`.
+    fn worse(&self, then: &Self) -> bool {
+        self.missing > then.missing || self.stalls > then.stalls
+            || self.holds > then.holds || self.via_budget > then.via_budget
+    }
+}
+
 /// `p2p links stream link=<i|host> sent=.. received=.. missing=.. late=.. hub=.. single=..
 /// stalls=.. acks=.. holds=.. via_sent=.. via_received=.. via_budget=..`, cumulative. No address,
 /// identity or payload.
@@ -94,7 +110,7 @@ pub(crate) fn stream_line(link: Option<usize>, c: &StreamCounts) -> String {
     )
 }
 
-/// A stream counts line at most every ACK_TRACE_MS while the counts move.
+/// A stream counts line while the counts move, as `Pace` says.
 #[derive(Debug, Default)]
 pub(super) struct StreamTrace {
     pub(super) counts: StreamCounts,
@@ -103,7 +119,7 @@ pub(super) struct StreamTrace {
     /// The newest term a stream frame from the member opened in.
     term: u64,
     shown: StreamCounts,
-    next_ms: u64,
+    pace: Pace,
 }
 
 impl StreamTrace {
@@ -127,8 +143,13 @@ impl StreamTrace {
     }
 
     pub(super) fn line(&mut self, link: Option<usize>, now: u64, line: &mut dyn FnMut(&str)) {
-        if self.counts != self.shown && now >= self.next_ms {
-            (self.shown, self.next_ms) = (self.counts, now.saturating_add(ACK_TRACE_MS));
+        if self.counts != self.shown && self.pace.due(self.counts.worse(&self.shown), now) { self.last(link, line); }
+    }
+
+    /// The counts not written yet: the link or the room is over.
+    pub(super) fn last(&mut self, link: Option<usize>, line: &mut dyn FnMut(&str)) {
+        if self.counts != self.shown {
+            self.shown = self.counts;
             line(&stream_line(link, &self.counts));
         }
     }
@@ -165,7 +186,7 @@ pub(super) struct AckTrace {
     /// The wait that ended on this pass, for the next line.
     pub(super) wait: Option<AckWait>,
     shown: AckCounts,
-    next_ms: u64,
+    pace: Pace,
 }
 
 pub(super) fn bump(count: &mut u32) { *count = count.wrapping_add(1); }
@@ -223,14 +244,21 @@ impl AckTrace {
     }
 
     /// The lines due for this link (`index` in this guest's link list): its ACK-wait line,
-    /// and its counts when they moved, at least ACK_TRACE_MS after the last.
+    /// and its counts when they moved, as `Pace` says.
     pub(super) fn lines(&mut self, index: usize, inbox: (u32, u32), now: u64, line: &mut dyn FnMut(&str)) {
         let wait = self.wait.take();
         if let Some(wait) = &wait { line(&wait_line(index, wait)); }
-        let mut counts = self.counts;
-        (counts.inbox_busy, counts.inbox_full) = inbox;
-        if counts != self.shown && now >= self.next_ms {
-            (self.shown, self.next_ms) = (counts, now.saturating_add(ACK_TRACE_MS));
+        let counts = self.with(inbox);
+        if counts != self.shown && self.pace.due(counts.worse(&self.shown), now) { self.last(index, inbox, line); }
+    }
+
+    fn with(&self, (inbox_busy, inbox_full): (u32, u32)) -> AckCounts { AckCounts { inbox_busy, inbox_full, ..self.counts } }
+
+    /// The counts not written yet: the link or the room is over.
+    pub(super) fn last(&mut self, index: usize, inbox: (u32, u32), line: &mut dyn FnMut(&str)) {
+        let counts = self.with(inbox);
+        if counts != self.shown {
+            self.shown = counts;
             line(&counts_line(index, &counts));
         }
     }
