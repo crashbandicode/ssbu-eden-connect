@@ -5,8 +5,6 @@ use std::io;
 
 /// How many errors in a row one read passes over. Winsock queues one per refused datagram.
 pub const RIDDEN: usize = 8;
-/// A dead descriptor is replaced at most this often.
-pub const REPLACE_MS: u64 = 1_000;
 
 /// Whether the descriptor itself is gone: EBADF, or ENOTSOCK in the SDK's or a BSD's numbers.
 pub fn dead(error: &io::Error) -> bool { matches!(error.raw_os_error(), Some(9 | 38 | 88)) }
@@ -14,15 +12,23 @@ pub fn dead(error: &io::Error) -> bool { matches!(error.raw_os_error(), Some(9 |
 /// One read of the room socket. Errors without a number are the caller's own (the visit is
 /// over) and stay errors. `replace` gives a dead socket a new descriptor.
 pub fn read<T>(mut read: impl FnMut() -> io::Result<Option<T>>, replace: impl FnOnce()) -> io::Result<Option<T>> {
-    let _ = replace;
-    read()
+    for _ in 0..RIDDEN {
+        match read() {
+            Err(error) if dead(&error) => { replace(); break; }
+            Err(error) if error.raw_os_error().is_some() => (),
+            done => return done,
+        }
+    }
+    Ok(None)
 }
 
 /// One datagram of `len` bytes to the room socket. What the network did not take is lost, as
 /// any datagram may be; the sender's own repeats deal with it.
 pub fn sent(result: io::Result<usize>, len: usize) -> io::Result<usize> {
-    let _ = len;
-    result
+    match result {
+        Err(error) if error.raw_os_error().is_some() => Ok(len),
+        done => done,
+    }
 }
 
 #[cfg(test)]

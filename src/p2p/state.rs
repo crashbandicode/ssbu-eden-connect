@@ -23,6 +23,10 @@ pub const INTERVAL_MS: u64 = 250;
 /// search runs, after direct and members failed and the room was found.
 pub const LOOKING_FOR_VOLUNTEER: &str = "Looking for a volunteer…";
 
+/// The host's line while its code is of no use to anyone: the network is away, or the DHT does not
+/// answer or takes no record (`findable`).
+const NOT_FINDABLE: &str = "Players can't find the room. Reconnecting…";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State { Idle, Deriving, Dht, Waiting, Punching, Connected, Failed }
 const STATE_NAMES: [&str; 7] = ["idle", "deriving", "dht", "waiting", "punching", "connected", "failed"];
@@ -230,7 +234,7 @@ impl Marks {
     /// SSC's mark: a code that was not on the host's screen is now, at `elapsed` since SSC
     /// accepted Create or Join, sampled when the status line the frame draws was stored.
     pub fn shown(&mut self, shown: Shown, elapsed: u64) -> Option<String> {
-        let code = match shown { Shown::Code(code, _, _) => Some(code), Shown::Refreshing | Shown::Lost(_) => None };
+        let code = match shown { Shown::Code(code, _, _) => Some(code), Shown::Refreshing => None, Shown::Lost(_) => return None };
         let new = code.is_some() && code != self.code;
         self.code = code;
         new.then(|| format!("p2p code_shown ms={elapsed}"))
@@ -425,7 +429,9 @@ impl Shown {
                 }
             }
             Shown::Refreshing if joined => format!("Refreshing code… · {room}"),
-            Shown::Refreshing | Shown::Lost(_) => "Refreshing code…".into(),
+            Shown::Refreshing => "Refreshing code…".into(),
+            Shown::Lost(_) if joined => format!("{NOT_FINDABLE} · {room}"),
+            Shown::Lost(_) => NOT_FINDABLE.into(),
         }
     }
 
@@ -434,7 +440,9 @@ impl Shown {
         match self {
             Shown::Code(_, false, _) => "Room code, publishing",
             Shown::Code(_, true, _) => "Room code",
-            Shown::Refreshing | Shown::Lost(_) => "Refreshing code",
+            Shown::Refreshing => "Refreshing code",
+            Shown::Lost(Why::Silent) => "Room not findable, no answer",
+            Shown::Lost(Why::Unconfirmed) => "Room not findable, not confirmed",
         }
     }
 }

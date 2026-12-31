@@ -32,6 +32,7 @@ static MARKS: Marks = Marks::new();
 use crate::{
     client::{Client, State},
     model::{self, Command},
+    socket_loss,
     p2p::{pairs::standby::StandbyHost, routing_cache::Routing},
 };
 use rusty_enet::{PacketReceived, Socket, MTU_MAX};
@@ -105,7 +106,8 @@ pub(crate) fn room_queued(wire: &[u8]) {
     if wire.first() == Some(&6) { LDN_SENT.fetch_add(1,Relaxed); }
 }
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
-struct BoundUdp(i32, Option<crate::relay::park_transport::ManagedSocket<'static>>);
+/// `.0` the descriptor, -1 once it is given up; `.2` the port it is bound to.
+struct BoundUdp(std::sync::atomic::AtomicI32, Option<crate::relay::park_transport::ManagedSocket<'static>>, std::sync::atomic::AtomicU16);
 /// `.6`: 0.3.2 admission, a guest's room connection through a carrying member (its tunnel); §12,
 /// for a direct guest its room path (`GuestTunnel::plain`), which holds the seat's session.
 struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>, p2p::Gate, crate::p2p::gate::Budget, Option<Box<crate::p2p::tunnel::GuestTunnel>>);
@@ -146,19 +148,21 @@ fn socket_error_summary() {
 }
 impl Drop for BoundUdp {
     fn drop(&mut self) {
-        if self.0 >= 0 {
-            crate::wake::horizon::before_close(self.0);
-            let success = unsafe { close_udp(self.0) } == 0;
+        let fd = self.fd();
+        if fd >= 0 {
+            crate::wake::horizon::before_close(fd);
+            let success = unsafe { close_udp(fd) } == 0;
             if let Some(owner) = self.1.take() { owner.closed(success); }
             if !success { socket_failure("close", errno()); }
         }
     }
 }
 impl BoundUdp {
+    fn fd(&self) -> i32 { self.0.load(Relaxed) }
     fn bound_address(&self) -> io::Result<SocketAddrV4> {
         let mut addr = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut size = size_of_val(&addr) as _;
-        if unsafe { libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut size) } < 0 {
+        if unsafe { libc::getsockname(self.fd(), (&mut addr as *mut libc::sockaddr_in).cast(), &mut size) } < 0 {
             return Err(errno());
         }
         Ok(SocketAddrV4::new(Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()), u16::from_be(addr.sin_port)))
@@ -180,7 +184,7 @@ impl BoundUdp {
         let (fd, owner) = quickplay::park::open_socket(bound, || unsafe {
             libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0)
         }).map_err(|e| socket_failure("socket", e))?;
-        let sock = Self(fd, owner);
+        let sock = Self(fd.into(), owner, 0.into());
         let a = native(address);
         if unsafe {
             libc::bind(
@@ -192,6 +196,7 @@ impl BoundUdp {
         {
             return Err(socket_failure("bind", errno()));
         }
+        sock.2.store(sock.bound_address().map_or(address.port(), |bound| bound.port()), Relaxed);
         Ok(sock)
     }
 }
@@ -218,7 +223,7 @@ impl BoundUdp {
         let a = native(to);
         let n = unsafe {
             libc::sendto(
-                self.0,
+                self.fd(),
                 bytes.as_ptr().cast(),
                 bytes.len(),
                 NONBLOCK,
@@ -241,12 +246,39 @@ impl BoundUdp {
     fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         self.read_unlogged(wire).map_err(|error| socket_failure("recvfrom", error))
     }
+    /// One read of a room's socket by the rules of `socket_loss`: an error of the network costs a
+    /// datagram, never the room. Room worker only.
+    fn ride(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        socket_loss::read(|| self.read_unlogged(wire).inspect_err(|error| SOCKET_ERRORS.record("recvfrom", error.raw_os_error())), || self.replace())
+    }
+    /// The descriptor is no socket any more: a new one takes its place under the same port where
+    /// that is free. The room, its code and its members' connections know the port only. The old
+    /// number is not closed: it is nobody's, or somebody else's by now.
+    #[inline(never)]
+    fn replace(&self) {
+        /// At most this often.
+        const EVERY_MS: u64 = 1_000;
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = mode_provider::now_ms();
+        if self.1.is_some() || now.saturating_sub(LAST.load(Relaxed)) < EVERY_MS { return; }
+        LAST.store(now, Relaxed);
+        let port = self.2.load(Relaxed);
+        let old = self.0.swap(-1, Relaxed);
+        if old >= 0 { crate::wake::horizon::before_close(old); }
+        let new = Self::bind_socket(port).or_else(|_| Self::bind_socket(0));
+        if let Ok(new) = &new {
+            p2p::allow_broadcast(new);
+            self.2.store(new.2.load(Relaxed), Relaxed);
+            self.0.store(new.0.swap(-1, Relaxed), Relaxed);
+        }
+        event(&format!("room socket replaced ok={} same_port={}", u8::from(new.is_ok()), u8::from(self.2.load(Relaxed) == port)));
+    }
     fn read_unlogged(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut len = size_of::<libc::sockaddr_in>() as _;
         let n = unsafe {
             libc::recvfrom(
-                self.0,
+                self.fd(),
                 wire.as_mut_ptr().cast(),
                 wire.len(),
                 NONBLOCK,
@@ -273,10 +305,11 @@ impl Udp {
         Ok(Self(std::sync::Arc::new(BoundUdp::bind_socket(port)?), visit, None, None, p2p::Gate::Open, Default::default(), None))
     }
     fn local_endpoint(&self) -> SocketAddrV4 { self.0.local_endpoint() }
-    fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { self.0.write(to, bytes) }
+    /// By `socket_loss`: what the network does not take is a lost datagram.
+    fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { socket_loss::sent(self.0.write(to, bytes), bytes.len()) }
     fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4,usize)>> {
         if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::room_window(self.1) || self.retiring()) { return Err(io::ErrorKind::NotConnected.into()); }
-        self.0.read(wire)
+        self.0.ride(wire)
     }
     /// The socket of a creator's room that left Local Wireless while its hand-over runs,
     /// within that hand-over's time: `handover::RETIRING_TRAFFIC`.
@@ -485,7 +518,7 @@ impl Session {
                 // The descriptor is taken out (-1) before it is closed: `BoundUdp`'s drop closes
                 // only one still held, so it is closed once, here or by the last holder.
                 let closed=crate::closing::close_exclusive(&mut socket.0, |bound| {
-                    let fd=std::mem::replace(&mut bound.0,-1);
+                    let fd=bound.0.swap(-1,Relaxed);
                     crate::wake::horizon::before_close(fd);
                     unsafe {close_udp(fd)}
                 });
@@ -1436,7 +1469,7 @@ fn room_fd(session: &mut Option<Session>) -> i32 {
     if matches!(room, Session::OfficialEntry { .. } | Session::AccountVisit { .. }) || !matches!(room.state(), State::Joined(_)) { return -1; }
     let socket = room.socket();
     if socket.2.is_some() || matches!(socket.4, p2p::Gate::Rendezvous) { return -1; }
-    socket.0.0
+    socket.0.fd()
 }
 fn udp_received() -> u64 { UDP_RECEIVED.load(Relaxed) }
 extern "C" fn worker(_: *mut libc::c_void) {

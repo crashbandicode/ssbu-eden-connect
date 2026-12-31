@@ -12,6 +12,8 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - Your own save was not damaged. What went to a service's save before this version stays there; it is not moved back.
 - The Online tile no longer stays on **Parking and switching...** after you leave **Online** and change a setting.
 - After a new sign-in the tile no longer says that there is no account.
+- **The host sees a room code only while others can find the room.** If your network goes away, the line says **Players can't find the room. Reconnecting…** after about five seconds. The code comes back by itself.
+- A network error no longer closes a room. In Eden on Windows, one refused packet could do that.
 - In an emulator, the message **No network. Turn off Airplane or Offline mode.** now also says where Eden's **Airplane Mode** is, on a PC and on Android.
 
 ## v0.3.3

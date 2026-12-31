@@ -38,9 +38,33 @@ pub struct Findable {
 impl Findable {
     /// Why nobody can find the room now, or None: it can be found, or no code is current. A room
     /// that was lost is found again with the next confirmation of its record, or, after a short
-    /// silence, once the DHT talks again while a confirmation from before still counts.
+    /// silence, once the DHT talks again while a confirmation from before still counts. A moment
+    /// without a current code (the host's screens come and go) does not end a loss.
     pub fn pass(&mut self, now: u64, seen: Seen) -> Option<Why> {
-        let _ = (now, seen);
+        let before = self.last.replace((now, seen));
+        let confirmed = seen.acks != 0 && before.is_some_and(|(_, before)| seen.acks != before.acks);
+        if confirmed { (self.confirmed_at, self.lost) = (now, None); }
+        if !seen.current { return None; }
+        let Some((then, before)) = before.filter(|(_, before)| before.current) else {
+            (self.heard_at, self.talks_from, self.confirmed_at) = (now, now, now);
+            return self.lost;
+        };
+        let away = Some(now.saturating_sub(then)).filter(|gap| *gap > PAUSE_MS).unwrap_or(0);
+        self.heard_at += away;
+        self.confirmed_at += away;
+        if seen.heard != before.heard {
+            if now.saturating_sub(self.heard_at) >= PAUSE_MS { self.talks_from = now; }
+            self.heard_at = now;
+        }
+        let quiet = now.saturating_sub(self.heard_at);
+        let talks = quiet < PAUSE_MS && now.saturating_sub(self.talks_from) >= TALKS_MS;
+        self.lost = match self.lost {
+            Some(_) if talks && seen.fresh != 0 => None,
+            Some(why) => Some(why),
+            None if quiet >= SILENT_MS => Some(Why::Silent),
+            None if now.saturating_sub(self.confirmed_at) >= UNCONFIRMED_MS => Some(Why::Unconfirmed),
+            None => None,
+        };
         self.lost
     }
 }
@@ -150,8 +174,22 @@ mod tests {
         host.seen.current = true;
         assert_eq!(host.run(4_000, false, false), []);
         assert_eq!(host.run(2_000, false, false).len(), 1);
-        // And a loss ends with the code it was about.
+    }
+
+    /// The host's permit to admit comes and goes for a moment; the network is still away.
+    #[test]
+    fn a_loss_outlives_a_moment_without_a_code() {
+        let mut host = Host::new();
+        host.run(60_000, false, false);
         host.seen.current = false;
-        assert_eq!(host.run(50, false, false), [(50, None)]);
+        assert_eq!(host.state.pass(host.now + 50, host.seen), None, "no code, nothing to say about it");
+        host.seen.current = true;
+        assert_eq!(host.state.pass(host.now + 100, host.seen), Some(Why::Silent));
+        // A new code is current only with a confirmation of its own, perhaps seen a pass before.
+        host.seen.current = false;
+        host.seen.acks = 3;
+        assert_eq!(host.state.pass(host.now + 150, host.seen), None);
+        host.seen.current = true;
+        assert_eq!(host.state.pass(host.now + 200, host.seen), None);
     }
 }
