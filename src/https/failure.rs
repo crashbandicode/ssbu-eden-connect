@@ -69,6 +69,9 @@ pub(crate) const CONSOLE_DATE_TEXT: &str = "The console's date is wrong. Set it 
 /// The socket layer's errno for "network is down": the console, or an emulator, has its network
 /// turned off.
 const NETWORK_DOWN: i32 = 100;
+/// Eden's Airplane Mode refuses every new TCP socket with "not connected". Opening a listener gives
+/// it for no other reason.
+const NOT_CONNECTED: i32 = 107;
 /// Provisional text (2026-12-30, the operator approves the wording) for a sign-in page that could
 /// not open because there is no network, for Pando and OpenSmash.
 pub(crate) const NO_NETWORK_TEXT: &str = "No network. Turn off Airplane or Offline mode.";
@@ -90,7 +93,7 @@ pub(crate) enum Cause {
 /// before `CLOCK_FLOOR_UNIX` is the date; other TLS, lookup and network failures are not, nor
 /// is a handshake that the player closed or that ran out of time (no SDK result).
 pub(crate) fn cause(note: Note, clock: Option<i64>) -> Cause {
-    if note.step == Step::Listen && matches!(note.code, Code::Errno(NETWORK_DOWN) | Code::NoAddress) { return Cause::NoNetwork; }
+    if note.step == Step::Listen && matches!(note.code, Code::Errno(NETWORK_DOWN | NOT_CONNECTED) | Code::NoAddress) { return Cause::NoNetwork; }
     let failed_handshake = note.step == Step::Handshake && matches!(note.code, Code::Sdk(_));
     if failed_handshake && clock.is_some_and(|now| now < CLOCK_FLOOR_UNIX) { Cause::ConsoleDate } else { Cause::Other }
 }
@@ -256,6 +259,7 @@ mod tests {
             (Note { step: Step::Listen, code: Code::None }, Some(console_date)),
             (Note { step: Step::Listen, code: Code::Errno(98) }, Some(console_date)),
             (Note { step: Step::Connect, code: Code::Errno(NETWORK_DOWN) }, Some(console_date)),
+            (Note { step: Step::Exchange, code: Code::Errno(NOT_CONNECTED) }, Some(console_date)),
         ] {
             assert_eq!(cause(note, clock), Cause::Other, "{note:?} {clock:?}");
             let error = classify(cause(note, clock), io::Error::from(io::ErrorKind::NotConnected));

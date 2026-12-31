@@ -346,7 +346,7 @@ Smash opens nnSdk's socket library on the way into a network mode and closes it 
 
 ### 2026-12-30 · A sign-in page without a network says so
 
-When the sign-in page cannot open because the network is down (errno 100) or the console has no address, Pando and OpenSmash show "No network. Turn off Airplane or Offline mode." instead of "Pando sign-in ended" and "Sign-in ended". The operator approved the wording on 2026-12-30, about 21:10 EST. The event line stays. A network that goes away later in a sign-in keeps the text of before.
+When the sign-in page cannot open because the network is down (errno 100, or 107 under Eden's Airplane Mode) or the console has no address, Pando and OpenSmash show "No network. Turn off Airplane or Offline mode." instead of "Pando sign-in ended" and "Sign-in ended". The operator approved the wording on 2026-12-30, about 21:10 EST. The event line stays. A network that goes away later in a sign-in keeps the text of before.
 
 ### 2026-12-30 · A service's own words when it does not let an account play
 
