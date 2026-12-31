@@ -87,6 +87,35 @@ fn a_closing_room_is_neither_returnable_nor_free_for_online() {
     assert!(!mode.kept.free() && !mode.permits(room));
 }
 
+/// The scene calls as Eden logged them on 2026-12-31 (seat keep034-xp1a): Local Wireless ends, the
+/// main menu's parent, the main menu is up, and 45 ms later the parent 0x50b7a78, which follows
+/// every main menu, at boot too. It is no choice of the player's. Leaving starts with the main
+/// menu's own end.
+#[test]
+fn the_parent_that_follows_every_main_menu_does_not_end_a_kept_room() {
+    #[derive(Clone, Copy)]
+    enum Call { MainParent, MainUp, MainLeft, Companion, LocalParent, OtherParent }
+    use Call::*;
+    let play = |calls: &[Call]| {
+        let (mode, room) = kept();
+        let mut at_main = false;
+        for call in calls {
+            match call {
+                MainParent | LocalParent => mode.kept.parent(true, at_main),
+                Companion | OtherParent => mode.kept.parent(false, at_main),
+                MainUp => at_main = true,
+                MainLeft => at_main = false,
+            }
+        }
+        (mode.permits(room), mode.kept.phase())
+    };
+    assert_eq!(play(&[MainParent, MainUp, Companion]), (true, Phase::Kept));
+    assert_eq!(play(&[MainParent, MainUp, Companion, MainLeft, LocalParent]), (true, Phase::Kept));
+    assert_eq!(play(&[MainParent, MainUp, Companion, MainLeft, OtherParent]), (false, Phase::Cut));
+    // Another scene in the main menu's place.
+    assert_eq!(play(&[OtherParent]), (false, Phase::Cut));
+}
+
 #[test]
 fn every_rule_that_ends_a_kept_room() {
     let end = |phase, last, now, other, io| ended(phase, 1_000, last, now, other, io);
@@ -217,7 +246,7 @@ fn the_runtime_keeps_the_room_by_these_rules() {
     let enter = part(scene, "unsafe extern \"C\" fn enter(", "\n}\n");
     assert!(enter.find("hold_native(visit)").unwrap() < enter.find("MODE.kept.enter(").unwrap());
     let parent = part(scene, "unsafe fn eden_connect_parent_entry(", "\n}\n");
-    assert!(parent.contains("if table != base + MAIN_TABLE && table != base + TABLE { MODE.kept.cut(); }"));
+    assert!(parent.contains("MODE.kept.parent(table == base + MAIN_TABLE || table == base + TABLE, main_menu());"));
     let panel = include_str!("../runtime/dashboard.rs");
     assert!(part(panel, "unsafe fn eden_connect_selector_input(", "\n}\n").contains("super::parked::ask();"));
     assert!(part(panel, "fn open_picker(", "\n}\n").contains("super::parked::ask();"));

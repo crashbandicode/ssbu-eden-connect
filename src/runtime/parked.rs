@@ -15,6 +15,29 @@ pub(super) fn handing() -> bool { local_scene::MODE.kept.phase() == Phase::Leavi
 /// Once per kept room, for the panel over the main menu.
 pub(super) fn news() -> bool { local_scene::MODE.kept.phase() == Phase::Kept && NEWS.swap(false, Relaxed) }
 
+/// Diagnostic builds: the scene and selector calls in the game's own order, one line each.
+#[cfg(feature = "diag")]
+mod trace {
+    use super::*;
+    static STEPS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    pub(in crate::runtime) fn step(what: u8, value: u32) {
+        let at = NEXT.fetch_add(1, Relaxed) as usize % 64;
+        STEPS[at].store(u64::from(what) << 56 | (mode_provider::now_ms() & 0xff_ffff) << 32 | u64::from(value), Relaxed);
+    }
+    pub(super) fn drain(seen: &mut u64) {
+        while *seen < NEXT.load(Relaxed) {
+            let step = STEPS[*seen as usize % 64].load(Relaxed);
+            event(&format!("scene {} value={:#x} at={} lease={:?}", char::from((step >> 56) as u8), step as u32, step >> 32 & 0xff_ffff, local_scene::MODE.kept.phase()));
+            *seen += 1;
+        }
+    }
+}
+#[cfg(feature = "diag")]
+pub(super) use trace::step;
+#[cfg(not(feature = "diag"))]
+pub(super) fn step(_: u8, _: u32) {}
+
 /// The room, out of the worker's session: nothing of the game is read or written for it.
 pub(super) struct Kept {
     session: Option<Session>,
@@ -31,6 +54,11 @@ pub(super) struct Kept {
 /// room for that alone; one that began otherwise leaves by `retire`.
 #[inline(never)]
 pub(super) fn arm(lobby: &mut kept_room::Lobby, session: &mut Option<Session>, attempt: &Option<Box<p2p::Attempt>>) {
+    #[cfg(feature = "diag")]
+    {
+        static SEEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+        if let Ok(mut seen) = SEEN.try_lock() { trace::drain(&mut seen); }
+    }
     if session.is_none() { *lobby = Default::default(); }
     lobby.observe(session.is_some() && in_network(), dashboard::tick(), dashboard::list_tick());
     let leaves = attempt.as_deref().is_some_and(|search| crate::p2p::handover::retires(search.handing().0));

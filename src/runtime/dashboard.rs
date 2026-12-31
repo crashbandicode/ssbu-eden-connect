@@ -681,6 +681,11 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
         original!()(selector,input);
         // No other tile opens while the title still has a service's save.
         let decision = *((selector+0x25c) as *const i32);
+        #[cfg(feature = "diag")]
+        if decision >= 0 && super::local_scene::main_menu() {
+            let top = main_owner::top_selector(getRegionAddress(Region::Text) as usize, selector);
+            super::parked::step(if top { b'T' } else { b't' }, decision as u32);
+        }
         // Online waits for the end of a hand-over this creator left: 20 s at most.
         if decision == ONLINE_TILE && super::local_scene::main_menu() && super::parked::handing()
             && main_owner::top_selector(getRegionAddress(Region::Text) as usize, selector) { ((selector+0x25c) as *mut i32).write(-1); }

@@ -60,6 +60,7 @@ pub(super) fn clear() { ROOM.store(0,Release); }
 pub(super) fn active() -> bool { room_visit().is_some_and(|room| MODE.visit() == Some(room)) }
 
 unsafe extern "C" fn enter(scene: usize, context: usize) {
+    super::parked::step(b'E', 0);
     let base=BASE.load(Acquire);
     let original:unsafe extern "C" fn(usize, usize)=unsafe{std::mem::transmute(base+INITIALIZE)};
     if INSTALLED.load(Acquire) && scene!=0 && scene.is_multiple_of(8)
@@ -84,6 +85,7 @@ unsafe extern "C" fn enter(scene: usize, context: usize) {
     unsafe{original(scene, context)}
 }
 unsafe extern "C" fn exit(scene: usize) {
+    super::parked::step(b'X', 0);
     let base=BASE.load(Acquire);
     let owned=scene!=0 && OWNER.compare_exchange(scene,0,AcqRel,Acquire).is_ok();
     if owned {
@@ -112,6 +114,8 @@ pub(super) fn main_menu() -> bool { IN_MAIN.load(Acquire) }
 // the vtable. x20 is the parent and x19 is its native scene context.
 #[skyline::hook(offset=0x22def08,inline)]
 unsafe fn eden_connect_parent_entry(ctx:&skyline::hooks::InlineCtx) {
+    #[cfg(feature = "diag")]
+    super::parked::step(b'P', unsafe { (ctx.registers[20].x() as usize as *const usize).read() }.wrapping_sub(BASE.load(Acquire)) as u32);
     let pending = super::editor::pending_transition();
     let departing = OFFICIAL_DEPARTURE.departing();
     let room = ROOM_DEPARTURE.pending();
@@ -122,7 +126,7 @@ unsafe fn eden_connect_parent_entry(ctx:&skyline::hooks::InlineCtx) {
     if departing && table != base + MAIN_TABLE { OFFICIAL_DEPARTURE.revoke(); }
     ROOM_DEPARTURE.next_parent(table == base + MAIN_TABLE);
     // Any other scene, Online first of all, opens without the kept room.
-    if table != base + MAIN_TABLE && table != base + TABLE { MODE.kept.cut(); }
+    MODE.kept.parent(table == base + MAIN_TABLE || table == base + TABLE, main_menu());
     if pending && table!=base+MAIN_TABLE && table!=base+TABLE {
         super::editor::close();
     }
@@ -131,6 +135,7 @@ unsafe fn eden_connect_parent_entry(ctx:&skyline::hooks::InlineCtx) {
 #[skyline::hook(offset=0x2363750,inline)]
 unsafe fn eden_connect_main_enter(_: &skyline::hooks::InlineCtx) {
     let sequence = unsafe { ((BASE.load(Acquire) + 0x53050f0) as *const u32).read_volatile() };
+    super::parked::step(b'M', sequence);
     super::quickplay::main_transition(sequence);
     IN_MAIN.store(true,Release);
 }
@@ -140,6 +145,7 @@ unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
     OFFICIAL_DEPARTURE.revoke();
     ROOM_DEPARTURE.revoke();
     let sequence = unsafe { ((BASE.load(Acquire) + 0x53050f0) as *const u32).read_volatile() };
+    super::parked::step(b'm', sequence);
     // The tile already waits for a room that is kept or handed over; no other way opens over it.
     if sequence >> 24 == 7 { MODE.kept.silence(); }
     super::quickplay::main_transition(sequence);
