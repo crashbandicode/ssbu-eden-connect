@@ -201,6 +201,27 @@ mod tests {
         }
     }
 
+    fn on_lan(own: Ipv4Addr, mask: Ipv4Addr) -> Missed {
+        assert!(eden_mainline_adapter::secure::LanConfig::new(own, mask).is_some());
+        Missed::new()
+    }
+
+    #[test]
+    fn the_hosts_own_ready_broadcast_is_not_a_missed_joiner() {
+        let mut missed = on_lan(Ipv4Addr::new(192, 168, 7, 2), Ipv4Addr::new(255, 255, 255, 240));
+        for ip in [Ipv4Addr::BROADCAST, Ipv4Addr::new(192, 168, 7, 15)] {
+            missed.sent(SocketAddrV4::new(ip, 52_363), &frame(READY), 1_000);
+        }
+        assert_eq!(due(&mut missed, 61_000), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_ready_to_a_unicast_peer_ending_in_255_is_not_a_broadcast() {
+        let mut missed = on_lan(Ipv4Addr::new(10, 7, 3, 2), Ipv4Addr::new(255, 255, 0, 0));
+        missed.sent(SocketAddrV4::new(Ipv4Addr::new(10, 7, 3, 255), 52_363), &frame(READY), 1_000);
+        assert_eq!(due(&mut missed, 61_000), ["p2p joiner missed reason=no_packet seen_ms_ago=60000"]);
+    }
+
     #[test]
     fn an_answer_without_a_reply_and_a_packet_without_an_answer_are_told_apart() {
         let mut missed = Missed::new();
