@@ -336,6 +336,27 @@ fn unarmed_boundary(fault: PlannedFault) {
     assert!(!source.admission_dispatch_allowed(retirement_deadline));
 }
 
+/// A host asks for a new code, leaves, and the next host leaves within that minute too (Eden's four players, the fourth
+/// change): the code from before the first change must not hold the room back. The room's state has no place for it.
+#[test]
+fn a_code_from_before_the_last_change_does_not_stop_the_next_one() {
+    let _still = crate::secure::clock::StillTime::new();
+    let mut source = persistent();
+    let host = source.host.as_mut().unwrap();
+    host.restore(ROOM, [2; 16], GENERATION, 0, 400_000);
+    host.disarm_planned_successor(0, false);
+    let mut rotation = source.rotation.take().unwrap();
+    let mut arena = source.workspace.take().unwrap();
+    let code = RoomCode::parse([b'2'; 8]).unwrap();
+    let keys = arena.derive(&code, EpochWindow::at(UTC / 1_000).current).unwrap();
+    let primary = source.stage_epoch(&mut rotation, keys, true).unwrap();
+    source.workspace = Some(arena);
+    rotation.inherited_grace = Some(Box::new(Grace { code, serial: 2, until: 60_000, primary, edge: None }));
+    source.rotation = Some(rotation);
+    assert!(source.freeze_planned(MANIFEST, 10));
+    assert!(source.rotation.as_ref().unwrap().inherited_grace.is_none());
+}
+
 #[test]
 fn planned_two_to_one_is_single_use_and_no_longer_needs_a_lease() {
     let _still = crate::secure::clock::StillTime::new();

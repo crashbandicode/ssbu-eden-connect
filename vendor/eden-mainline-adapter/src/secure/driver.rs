@@ -1192,16 +1192,18 @@ impl SecureRendezvous {
         if manifest == [0; 32] || self.authority_retired
             || !matches!(self.planned_admission, PlannedAdmission::Serving)
             || host.requires_lease() || self.authority_lease.is_some()
-            || self.rotation.as_ref().is_some_and(|rotation| {
-                rotation.transferred_until.is_some()
-                    || rotation.inherited_grace.as_ref().is_some_and(|alias| now < alias.until)
-            })
+            || self.rotation.as_ref().is_some_and(|rotation| rotation.transferred_until.is_some())
         {
             return false;
         }
         let (Some(until), Some(revision)) = (now.checked_add(PLANNED_TRANSFER_MS),
             self.admission_revision.checked_add(1))
         else { return false; };
+        // The room's last state names the present code and one before it. The code before that one, which the host
+        // before this one had replaced, ends here: a room whose host changes again within its minute goes on.
+        if let Some(older) = self.rotation.as_mut().and_then(|rotation| rotation.inherited_grace.take()) {
+            self.drop_grace(*older);
+        }
         self.revoke_waiting(now, revision);
         self.planned_admission = PlannedAdmission::Frozen(Box::new(FrozenAdmission {
             manifest, attempt: manifest, until, snapshot: None,

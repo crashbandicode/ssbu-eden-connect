@@ -3089,6 +3089,7 @@ mod tests {
     #[test]
     fn the_address_at_home_does_not_wait_for_every_copy_of_the_codes_key() {
         let (mut room, _) = buffered_room();
+        room.home_credit = 0; // a room's first ones have their own; this is about the later ones
         let main = Id::from([1; 20]);
         let words = [0x20, 0x21, 0x22].map(|n| Id::from([n; 20]));
         assert!(room.start(main, 1, Some(None)));
