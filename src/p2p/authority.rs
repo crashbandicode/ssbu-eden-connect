@@ -403,6 +403,8 @@ impl Change {
 pub(crate) struct Candidacy {
     attempt: LeaseAttempt,
     votes: Vec<Ballot>,
+    /// Who answered: also those whose vote the certificate has no place for.
+    answered: Vec<Id>,
 }
 
 impl Candidacy {
@@ -415,7 +417,7 @@ impl Candidacy {
         let own = candidate.voter.vote(cohort, attempt.request(), now)?;
         candidate.asked = Some(attempt.request());
         let n = Message::encode(REQUEST, &attempt.request().encode(), message)?;
-        Some((Box::new(Self { attempt, votes: vec![own] }), n))
+        Some((Box::new(Self { attempt, votes: vec![own], answered: Vec::new() }), n))
     }
 
     /// A vote (kind 2) that `from` sent. Whether it is a new vote of its own for this request.
@@ -423,14 +425,17 @@ impl Candidacy {
         let Some(message) = Message::decode(message).filter(|message| message.kind() == LEASE_VOTE) else { return false };
         let (reference, ballot) = message.body().split_at(REFERENCE);
         let Some(ballot) = Ballot::decode(ballot) else { return false };
-        if reference != lease_reference(&self.attempt.request()) || ballot.member != *from
-            || self.votes.len() == CERTIFICATE_VOTES || self.votes.iter().any(|vote| vote.member == ballot.member)
-        {
+        if reference != lease_reference(&self.attempt.request()) || ballot.member != *from || self.votes.iter().any(|vote| vote.member == ballot.member) {
             return false;
         }
+        if !self.answered(from) { self.answered.push(*from); }
+        if self.votes.len() == CERTIFICATE_VOTES { return false; }
         self.votes.push(ballot);
         true
     }
+
+    /// Whether `member` answered this request. Only who did can follow: see `Elector::names`.
+    pub(crate) fn answered(&self, member: &Id) -> bool { self.answered.contains(member) }
 
     /// Whether enough members have answered for the votes to be worth checking. The answers
     /// are counted, not verified: only `close` says whether there is a lease, and nothing
@@ -451,7 +456,7 @@ impl Candidacy {
         for (slot, vote) in body[REFERENCE + 1..].as_chunks_mut::<BALLOT_BYTES>().0.iter_mut().zip(&self.votes) {
             slot.copy_from_slice(&vote.encode());
         }
-        let Self { attempt, votes } = *self;
+        let Self { attempt, votes, .. } = *self;
         let lease = attempt.finish(candidate.cohort.as_ref()?, &votes, now)?;
         let n = Message::encode(LEASE_CERTIFICATE, &body[..REFERENCE + 1 + votes.len() * BALLOT_BYTES], certificate)?;
         Some((lease, n))

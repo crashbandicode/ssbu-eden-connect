@@ -517,6 +517,10 @@ impl Chain {
 
     /// The host leaves, and somebody of those who stay hosts. Who.
     fn change(&mut self, moment: Moment) -> usize {
+        // A match starts once everybody is connected. (A packet that comes through the host before its introduction is
+        // dropped, which is an old fault of its own: the two are on different ENet channels.)
+        self.until(30_000, "every pair direct", |chain| chain.guests.iter().all(|guest| guest.member.pairs.links.len() == chain.guests.len() - 1
+            && guest.member.pairs.links.iter().all(|link| link.direct)));
         self.playing = true;
         self.until(30_000, "every pair direct and the room certified", |chain| chain.settled());
         if moment != Moment::InMatch {

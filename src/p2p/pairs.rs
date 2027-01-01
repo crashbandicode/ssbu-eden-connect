@@ -141,6 +141,11 @@ const STATE_FRAME: usize = SNAPSHOT_BYTES + CONTROL_OVERHEAD;
 const TURN_MS: u64 = 1_000;
 /// How long a member waits for the votes on its request before it asks again.
 const ASK_AGAIN_MS: u64 = 2 * TURN_MS;
+/// While the vote is open the same sealed request goes again this often to whoever did not
+/// answer, and a majority alone closes it only after `VOTE_WAIT_MS`. A member that never
+/// voted follows nobody: with three that stay, one lost datagram left the third behind.
+const REQUEST_AGAIN_MS: u64 = 100;
+const VOTE_WAIT_MS: u64 = 1_000;
 /// The authority messages of other members one pass keeps.
 const MAIL: usize = 16;
 
@@ -3128,6 +3133,8 @@ struct Succession {
     sequence: u64,
     /// This guest's open request for the room's lease, and when it asked.
     asking: Option<(Box<Candidacy>, u64)>,
+    /// That request as sealed for each member it went straight to, and when it last went.
+    requests: (Vec<Invitation>, u64),
     /// This guest's lease of the room: it is the one that takes it.
     lease: Option<Lease>,
     /// Sealed on the old term, released to followers only after local install.
@@ -4476,9 +4483,23 @@ impl Pairs {
             // Every other member gets the request on its link, and the certificate after it
             // on the same link: a link delivers in the order sealed. A member follows only
             // on a certificate for the very request it voted for.
-            for link in links.iter_mut().filter(|link| elector.votes_with(&link.member)) { link.say(&message[..n], &mut frame[..], send); }
+            succession.requests = (Vec::new(), now);
+            for link in links.iter_mut().filter(|link| elector.votes_with(&link.member)) {
+                let Some((path, n)) = link.session.seal_authority(&message[..n], &mut frame[..]) else { continue };
+                if let Transport::Direct(to) = path {
+                    succession.requests.0.push((link.member, to, frame[..n].into()));
+                    if link.send_direct(to, &frame[..n], send) { continue; }
+                }
+                send(Path::Hub(&link.member), &frame[..n]);
+            }
+        } else if let Some((asking, _)) = succession.asking.as_ref().filter(|_| now.saturating_sub(succession.requests.1) >= REQUEST_AGAIN_MS) {
+            succession.requests.1 = now;
+            for (member, to, sealed) in succession.requests.0.iter().filter(|(member, ..)| !asking.answered(member)) {
+                if let Some(link) = links.iter().find(|link| link.member == *member && link.permits(*to, false)) { link.send_direct(*to, sealed, send); }
+            }
         }
-        if succession.asking.as_ref().is_some_and(|(asking, _)| asking.decided(elector)) {
+        if succession.asking.as_ref().is_some_and(|(asking, asked)| asking.decided(elector)
+            && (elector.members().all(|member| member == own || asking.answered(&member)) || now.saturating_sub(*asked) >= VOTE_WAIT_MS)) {
             let Some((asking, _)) = succession.asking.take() else { return };
             // A vote that does not verify gives no lease: asked again on the next pass.
             let Some((lease, n)) = asking.close(elector, now, &mut message) else { return };
@@ -10706,6 +10727,42 @@ mod tests {
             assert_eq!(room.members[b].got.last(), Some(&packet));
         }
         assert!(driver.cancels.is_empty());
+    }
+
+    /// Live and in the chain of hosts: with three that stay, two votes are a majority. The third
+    /// must not be left behind because the one request to it was lost.
+    #[test]
+    fn a_request_for_the_room_that_was_lost_goes_again_and_everybody_follows() {
+        let (mut room, _) = Room::staged(3, true, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        let (mut lost, mut asked) = (None, None);
+        for _ in 0..250 {
+            room.lead(&mut driver, &[]);
+            for index in 0..3 {
+                let mut sent = room.succeed(index);
+                if lost.is_none() {
+                    if let Some(at) = sent.iter().position(|wire| matches!(wire, Wire::Direct(_, frame) if frame.starts_with(b"EDMT") && frame[5] == 6)) {
+                        let Wire::Direct(to, _) = sent.remove(at) else { unreachable!() };
+                        (lost, asked) = (room.members.iter().position(|member| member.socket == to), Some(room.now));
+                    }
+                }
+                room.deliver(index, sent);
+            }
+            room.standby_pass(None);
+            room.now += 100;
+            if (0..3).any(|index| room.succession(index).lease.is_some()) { break; }
+        }
+        let (lost, asked) = (lost.unwrap(), asked.unwrap());
+        assert!(room.now - asked < VOTE_WAIT_MS, "the vote waits for everybody, and not long");
+        let taker = (0..3).find(|&index| room.succession(index).lease.is_some()).unwrap();
+        assert_ne!(taker, lost);
+        assert!(room.takes(taker, true));
+        for index in (0..3).filter(|index| *index != taker) {
+            let sent = room.succeed(index);
+            room.deliver(index, sent);
+            assert!(room.succession(index).host.is_some(), "player {index} follows, {lost} was not asked at first");
+        }
     }
 
     #[test]
