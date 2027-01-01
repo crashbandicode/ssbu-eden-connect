@@ -107,6 +107,7 @@ Watch: the ping above each side (simulated network).
 | The creator closes the game, or the console crashes | The room closes for everyone. |
 | The player who carries you leaves | Another player takes over if one can reach you. Otherwise **Connection lost**. Join again. |
 | The volunteer who carries you leaves | A second volunteer takes over if one was found. Otherwise **Connection lost**. Join again. |
+| A Smash lobby or match ends with **A communication error has occurred.** and nobody left | The room stays, with everyone in it. **Close** goes to the Rooms List; choose or make a lobby again. |
 | The host leaves a local room | Communication error 2618-0006. **OK** returns to the main menu. |
 
 ### A new host

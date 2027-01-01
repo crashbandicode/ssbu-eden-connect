@@ -100,6 +100,8 @@ impl Lease {
 /// The game's error message to its scenes, by its level: this one sends Local Wireless to the
 /// main menu.
 const LEAVE_LEVEL: u8 = 3;
+/// This one ends the lobby and opens the Rooms List, where a player that leaves a lobby goes too.
+const LIST_LEVEL: u8 = 2;
 /// How long the screen may stay black on the way straight back to the Rooms List before the main menu opens instead.
 pub const DIRECT_MS: u64 = 15_000;
 
@@ -205,16 +207,32 @@ impl Direct {
     }
 }
 
+/// The tick at which the game ended a lobby by its own error and stayed in Local Wireless. Written
+/// by the game's message handler, read by the room worker.
+#[derive(Default)]
+pub struct Broken(AtomicU64);
+impl Broken {
+    pub const fn new() -> Self { Self(AtomicU64::new(0)) }
+    /// Scene hook: the game's error message to its scenes.
+    pub fn message(&self, level: u8, tick: u64) { if level == LIST_LEVEL { self.0.store(tick, SeqCst); } }
+    pub fn at(&self) -> u64 { self.0.load(SeqCst) }
+}
+
 /// Tells a lobby that was lost from one the player left: leaving goes by the Rooms List.
 #[derive(Default)]
-pub struct Lobby(u64);
+pub struct Lobby { last: u64, began: u64 }
 impl Lobby {
     /// Every full worker pass. `list`: the tick of the last Rooms List frame.
     pub fn observe(&mut self, in_lobby: bool, now: u64, list: u64) {
-        if in_lobby { self.0 = now; } else if list > self.0 { self.0 = 0; }
+        if in_lobby {
+            if self.last == 0 { self.began = now; }
+            self.last = now;
+        } else if list > self.last { self.last = 0; }
     }
+    /// Whether the game's own error ended the last lobby, `broken` being the tick of the last one.
+    pub fn broke(&self, broken: u64) -> bool { self.began != 0 && broken > self.began }
     /// Whether a visit that ends now ends out of a lobby.
-    pub fn lost(&self) -> bool { self.0 != 0 }
+    pub fn lost(&self) -> bool { self.last != 0 }
 }
 
 /// What becomes of a room by code whose visit ends now. None: it ends. `Some(false)`: it is kept

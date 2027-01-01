@@ -117,6 +117,8 @@ fn end_visit() {
 // is [scene+0xe8]: the wanted state of each depth, the depth and the state that runs. These are
 // the game's own states; SSC writes the next one only where the game itself stands between two.
 pub(super) static DIRECT: crate::kept_room::Direct = crate::kept_room::Direct::new();
+/// The game's own error ended a lobby and left the player in Local Wireless.
+pub(super) static BROKEN: crate::kept_room::Broken = crate::kept_room::Broken::new();
 /// Starts the local network, then opens the Rooms List; the main menu when it cannot.
 const NETWORK_STATE: u32 = 3;
 /// Stops the local network, then opens the main menu (`MENU_STATE`).
@@ -180,6 +182,7 @@ unsafe extern "C" fn message(scene: usize, context: usize, message: usize) -> us
         let machine = unsafe { word(scene + 0xe8) };
         if machine != 0 && unsafe { name(message) } == NETWORK_ERROR {
             let level = unsafe { ((message + 8) as *const u8).read() };
+            BROKEN.message(level, super::dashboard::tick());
             let leaving = unsafe { half(machine + RUNNING) == MENU_STATE || matches!(wanted(machine), None | Some(MENU_STATE | LEAVE_STATE)) };
             if DIRECT.takes(level, leaving, MODE.kept.keeps_place(), super::mode_provider::now_ms()) { return 0; }
         }

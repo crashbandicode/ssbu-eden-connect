@@ -15,6 +15,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - The Online tile no longer stays on **Parking and switching...** after you leave **Online** and change a setting.
 - After a new sign-in the tile no longer says that there is no account.
 - **The host sees a room code only while others can find the room.** If your network goes away, the line says **Players can't find the room. Reconnecting…** after about five seconds. The code comes back by itself.
+- **A match that fails to start no longer costs you the room.** After **A communication error has occurred.**, **Close** counted as leaving: a guest left the room by code, and a host that had taken the room over closed it for everyone. Now everybody stays in it.
 - A network error no longer closes a room. In Eden on Windows, one refused packet could do that.
 - If the chosen Online service goes away while you are in Online, choosing the same service again brings it back. Before, the tile stayed at **Closing** until you chose another service first.
 - After an OpenSmash update SSC looks up the new numbers by itself, so most updates need no new SSC. If the update can change how fights are computed, SSC tells you once at the main menu: you can play, but your matches may desync until SSC is updated. If OpenSmash changed more than that, the tile still says **Update required**. [How it works](docs/ONLINE-SERVICES.md#when-opensmash-updates)
