@@ -289,7 +289,7 @@ worker: present removed
 cause: none unknown no_account login_failed unreachable sign_in_busy account_storage sign_in_unavailable no_ticket not_set_up save_missing save_invalid open_failed save_restoring eden_nso records service_closed online_closing unavailable ownership busy left_main still_open timed_out park_timed_out open_timed_out resume mods_differ pando_not_set_up redirected pando_unreachable pando_open_failed pando_no_account update_needed pando_not_allowed
 kind: none other interrupted invalid_input invalid_data timed_out would_block write_zero connection_reset connection_aborted not_connected broken_pipe unexpected_eof permission_denied not_found connection_refused addr_not_available already_exists unsupported
 form.page: unknown none button main ip settings picker returning departing
-form.focus: none button connect_by room_type create_room join_room volunteering online_settings your_ip host_ip port password create join selected_service service sign_in_via sign_in email account_password account sign_out region room room_code browse_rooms entry_1 entry_2 entry_3 entry_4 entry_5 entry_6 entry_7 entry_8 entry_9
+form.focus: none button connect_by room_type create_room join_room volunteering online_settings your_ip host_ip port password create join selected_service service sign_in_via sign_in email account_password account sign_out region room room_code browse_rooms refresh_code_button entry_1 entry_2 entry_3 entry_4 entry_5 entry_6 entry_7 entry_8 entry_9
 form.state: idle pending connecting joined hosting online account left declined failed
 form.declined.class: none auth full version host name unreachable timeout closed scope other
 form.kbd.field: none host port password email account_password code

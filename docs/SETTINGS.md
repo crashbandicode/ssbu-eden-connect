@@ -34,6 +34,6 @@ Developer automation files are described in the [operating notes](OPERATING-NOTE
 | File | What is in it |
 | --- | --- |
 | `p2p-routing.bin` | Public network contacts that answered (address, port, node id; at most 1,696 bytes), so the next room starts faster. The SD card is not encrypted, so the file shows which contacts this console talked to. You can delete it. |
-| `last-host.txt` | The addresses, ports and menu choices you last used. |
+| `last-host.txt` | The addresses, ports and menu choices you last used. The line `refresh_code_button=` is the **Refresh code button** row: `l3` (default), `r3`, `l3+r3` or `off`. Read when the game starts. |
 | `pando/session.bin` | The sealed Pando sign-in. **Sign Out** in **Online Settings** removes it. |
 | `opensmash/` | OpenSmash's saved sign-in and data. **Sign Out** removes the sign-in. |

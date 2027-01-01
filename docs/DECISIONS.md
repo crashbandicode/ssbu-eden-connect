@@ -538,3 +538,11 @@ A player's `events.log` held the last 105 seconds of a match and not the failed 
 - The counters are cumulative. They come once a minute, at once when a count of trouble rises, and at the end of the link or room. While trouble lasts, the wait doubles from 5 s to 60 s, so a bad connection cannot fill the log either.
 - A host names the players it missed, by reason only (`p2p joiner missed`). It reads the kind of the join frames on its own socket; the core is unchanged. Its own LAN search is no joiner: ignore the limited and subnet broadcasts, not every address ending in 255.
 - Not changed: the Quickplay lines (`net …`), which have their own pace.
+
+### 2026-12-31 · Refresh code button: the player's choice
+
+- **The line** on the two screens is now two: `Room code: XXXX-XXXX · 4:12 · 2/4`, under it `Press L3 to refresh code` with the button that is set (GameCube: `Hold X+Y to refresh code`). Both are larger than before, and black in the waiting room too. This replaces the one line of the entry above.
+- **The row** `Refresh code button` under **Connect by: Room Code** steps through L3, R3, L3+R3 and Off; `refresh_code_button=` in `last-host.txt` keeps it. With Off the two screens show the code as before, without a button. An address room has no code and no such row.
+- **Why only these.** They must do nothing in the waiting room, where players fight, and on the Rooms List. Checked and left out: A, B, X, Y, L, R, ZL, ZR, the right stick and the D-pad (they act on the stage), Plus (the pause menu), and Minus, which no test here showed to be free. Any two of those act as well. TrainingRooms and Tile Cursor use a click only together with another button, and a click counts here only alone.
+- **GameCube controller:** every choice but Off is the X and Y hold, and the row shows **Hold X+Y** or **Off** while such a pad is in use. It has no button without a use in the waiting room, so there is no second hold to offer.
+- **The Online tile is apart.** Its L3 and its X and Y hold belong to the main menu and never read this choice; this button is read only while one of the two screens draws the host's code. A button held from one screen to the other is no press.

@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use crate::helper::{Helper, Poll};
 
 pub(super) use crate::form_input::Action;
+use crate::game_integration::smash::new_code_input::NEW_CODE;
 pub(super) static REQUEST: crate::form_input::FormRequests = crate::form_input::FormRequests::new();
 /// The editor's answers to the requests that open a page (`ask_page`).
 static PAGES: crate::form_input::PageAnswer = crate::form_input::PageAnswer::new();
@@ -135,7 +136,10 @@ pub(super) struct Labels {
 }
 static LABELS: Mutex<Option<Labels>> = Mutex::new(None);
 pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
-pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().and_then(|v| *v) }
+pub(super) fn labels() -> Option<Labels> {
+    // The pad can change under an open page: the row names the button of the one in use.
+    LABELS.try_lock().ok().and_then(|v| *v).map(|mut labels| { labels.view.gamecube = NEW_CODE.gamecube(); labels })
+}
 
 /// The page the editor serves (the panel's `Page` without its own states).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -270,6 +274,7 @@ impl Editor {
         };
         let mut view = View {
             connect: self.menu.connect, room_type: self.menu.room_type, volunteering: crate::p2p::volunteer::enabled(),
+            refresh: NEW_CODE.choice(), gamecube: NEW_CODE.gamecube(),
             form: self.menu.ip_form, port: self.port, has_password: !self.password.is_empty(),
             service: self.menu.service, signed_in, via: self.menu.via, account: if signed_in { account } else { Default::default() },
             email_set: !pando && !self.account.email.is_empty(), account_password_set: !pando && !self.account.password.is_empty(),
@@ -527,6 +532,7 @@ impl Editor {
         self.menu.service = last.settings_service;
         self.menu.via = last.sign_in_via;
         if last.volunteering { crate::p2p::volunteer::set(true); }
+        NEW_CODE.choose(last.refresh_button);
     }
 
     /// Saves the menu's values in the settings file. A failed write keeps today's behaviour
@@ -538,6 +544,7 @@ impl Editor {
             last.connect_by = menu.connect;
             last.room_type = menu.room_type;
             last.volunteering = volunteering;
+            last.refresh_button = NEW_CODE.choice();
             last.settings_service = menu.service;
             last.sign_in_via = menu.via;
             // Earlier releases read the room's players from these.
@@ -976,6 +983,12 @@ impl Editor {
             n if n == Action::Volunteer as u8 => {
                 // 0.3.2: one atomic store the room worker reads (Ruling 1283), then the file.
                 crate::p2p::volunteer::set(!crate::p2p::volunteer::enabled());
+                self.save_settings();
+                self.publish("");
+            }
+            n if n == Action::RefreshNext as u8 || n == Action::RefreshPrev as u8 => {
+                // One atomic store the two screens read, then the file.
+                NEW_CODE.choose(NEW_CODE.choice().step(n == Action::RefreshNext as u8, NEW_CODE.gamecube()));
                 self.save_settings();
                 self.publish("");
             }

@@ -3,6 +3,7 @@
 //! goes when the rows change, and every row's text. Pure: the frame hook draws and takes
 //! input from this one model, the editor acts on its actions, `form_state` names its rows.
 use crate::form_input::Action;
+use crate::game_integration::smash::new_code_input::{self, RefreshButton};
 
 /// The most rows under a page's title: Settings, OpenSmash signed in with a private room.
 pub(crate) const MAX_ROWS: usize = 8;
@@ -173,6 +174,9 @@ pub(crate) struct View {
     pub(crate) connect: ConnectBy,
     pub(crate) room_type: RoomType,
     pub(crate) volunteering: bool,
+    /// The host's button for a new room code, and whether the pad in use is a GameCube controller.
+    pub(crate) refresh: RefreshButton,
+    pub(crate) gamecube: bool,
     pub(crate) form: IpForm,
     /// The dotted address: the console's own on Create, the host's on Join; empty if none.
     pub(crate) address: [u8; 16],
@@ -210,11 +214,11 @@ pub(crate) enum Row {
     ConnectBy, RoomType, CreateRoom, JoinRoom, Volunteering, OnlineSettings,
     YourIp, HostIp, Port, Password, Create, Join,
     SelectedService, Service, SignInVia, SignIn, Email, AccountPassword, Account, SignOut,
-    Region, Room, RoomCode, BrowseRooms,
+    Region, Room, RoomCode, BrowseRooms, RefreshButton,
     Entry(u8),
 }
 
-const NAMED: [(Row, &str); 24] = [
+const NAMED: [(Row, &str); 25] = [
     (Row::ConnectBy, "connect_by"), (Row::RoomType, "room_type"), (Row::CreateRoom, "create_room"),
     (Row::JoinRoom, "join_room"), (Row::Volunteering, "volunteering"), (Row::OnlineSettings, "online_settings"),
     (Row::YourIp, "your_ip"), (Row::HostIp, "host_ip"), (Row::Port, "port"), (Row::Password, "password"),
@@ -222,11 +226,12 @@ const NAMED: [(Row, &str); 24] = [
     (Row::Service, "service"), (Row::SignInVia, "sign_in_via"), (Row::SignIn, "sign_in"), (Row::Email, "email"),
     (Row::AccountPassword, "account_password"), (Row::Account, "account"), (Row::SignOut, "sign_out"),
     (Row::Region, "region"), (Row::Room, "room"), (Row::RoomCode, "room_code"), (Row::BrowseRooms, "browse_rooms"),
+    (Row::RefreshButton, "refresh_code_button"),
 ];
 const ENTRY_NAMES: [&str; MAX_ENTRIES] = ["entry_1", "entry_2", "entry_3", "entry_4", "entry_5", "entry_6", "entry_7", "entry_8", "entry_9"];
 
 impl Row {
-    /// One byte for `form_state`: 1..=24 the rows, 32.. the picker's entries; 0 is none.
+    /// One byte for `form_state`: 1..=25 the rows, 32.. the picker's entries; 0 is none.
     pub(crate) fn code(self) -> u8 {
         match self {
             Self::Entry(i) => 32 + i.min(MAX_ENTRIES as u8 - 1),
@@ -236,7 +241,7 @@ impl Row {
     /// The row's name for the Bridge and the harness.
     pub(crate) fn name_of(code: u8) -> Option<&'static str> {
         match code {
-            1..=24 => Some(NAMED[usize::from(code) - 1].1),
+            1..=25 => Some(NAMED[usize::from(code) - 1].1),
             32..=40 => Some(ENTRY_NAMES[usize::from(code - 32)]),
             _ => None,
         }
@@ -269,7 +274,7 @@ pub(crate) fn rows(page: Page, v: &View) -> Rows {
     let (connect, service, via, room_type) = (Row::ConnectBy, Row::Service, Row::SignInVia, Row::RoomType);
     match page {
         Page::Main => match v.connect {
-            ConnectBy::Code => Rows::of(&[connect, CreateRoom, JoinRoom, Volunteering, OnlineSettings]),
+            ConnectBy::Code => Rows::of(&[connect, CreateRoom, JoinRoom, Volunteering, Row::RefreshButton, OnlineSettings]),
             ConnectBy::Ip => Rows::of(&[connect, room_type, CreateRoom, JoinRoom, OnlineSettings]),
         },
         Page::Ip => {
@@ -318,6 +323,7 @@ pub(crate) fn press(page: Page, row: Row, key: Key, v: &View) -> Act {
         R::ConnectBy => Act::Post(Action::ConnectBy),
         R::RoomType => value(Action::RoomTypeNext, Action::RoomTypePrev),
         R::Volunteering => Act::Post(Action::Volunteer),
+        R::RefreshButton => value(Action::RefreshNext, Action::RefreshPrev),
         R::Service => Act::Post(Action::Service),
         R::SignInVia => Act::Post(Action::SignInVia),
         R::Region => value(Action::RegionNext, Action::RegionPrev),
@@ -416,7 +422,8 @@ pub(crate) fn title(page: Page, v: &View) -> &'static str {
 }
 
 /// The message box under the rows: on the volunteering row what volunteering means, word for
-/// word (Ruling 1283; the coordinator's answer of 13:3xZ), else the editor's message. A service's
+/// word (Ruling 1283; the coordinator's answer of 13:3xZ), on the refresh button's what it does,
+/// else the editor's message. A service's
 /// own words (operator, 2026-12-30) stand in for the messages that only say "signed in" or
 /// "ended": on Online Settings for the service it shows, elsewhere while Pando's short text is up.
 pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &str {
@@ -424,6 +431,7 @@ pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &str {
     const YIELD: [&str; 8] = ["", STATUS_SIGNED_IN, STATUS_THIS_BOOT, SIGN_IN_ENDED,
         "Signed in", "Signed in for this boot", "Sign-in ended", "OpenSmash Online closed"];
     if page == Page::Main && focus == Some(Row::Volunteering) { return crate::p2p::volunteer::SETTING_TEXT; }
+    if page == Page::Main && focus == Some(Row::RefreshButton) { return new_code_input::SETTING_TEXT; }
     let yields = v.message == NOT_ALLOWED || page == Page::Settings && YIELD.contains(&v.message);
     if yields && !v.notice.is_empty() && fits_under(page, v.notice.as_str(), v) { return v.notice.as_str(); }
     v.message
@@ -501,6 +509,7 @@ pub(crate) fn text<'a>(row: Row, v: &View, g: Glyphs, buf: &'a mut [u8]) -> &'a 
         Row::CreateRoom => { line.push("Create Room"); }
         Row::JoinRoom => { line.push("Join Room"); }
         Row::Volunteering => { line.push(if v.volunteering { "Volunteering: On" } else { "Volunteering: Off" }); }
+        Row::RefreshButton => value(&mut line, "Refresh code button: ", v.refresh.label(v.gamecube)),
         Row::OnlineSettings => { line.push("Online Settings").push(g.more); }
         Row::YourIp => { line.push("Your IP: ").push(address(v).unwrap_or("LAN IP unknown")); }
         Row::HostIp => { line.push("Host IP: ").push(address(v).unwrap_or("not set")); }
