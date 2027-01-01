@@ -102,6 +102,12 @@ pub fn request(host: &str, target: &str, json_body: Option<&[u8]>) -> io::Result
     request_with_auth(host, target, json_body, None, None)
 }
 
+/// A plain GET under SSC's own name, for a public page that asks for one.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn plain_request(host: &str, target: &str) -> io::Result<Scratch> {
+    request_with_auth(host, target, None, None, Some(pando::USER_AGENT))
+}
+
 // Only the fixed-origin account builders supply these headers.
 type AuthHeaders<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 fn request_with_auth(

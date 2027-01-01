@@ -214,28 +214,31 @@ pub(crate) const INI_DEFAULT: &str =
 /// The longest file read; a longer one is unreadable, so auto.
 const INI_LIMIT: usize = 4096;
 
-/// `[pando] platform` from the file's text: a place, or None for auto. Anything unreadable or
-/// unknown is auto. Lines may end in CR; spaces around names and values do not count; `;` and
-/// `#` start a comment line; section and key names and the value are compared without case.
-pub(crate) fn platform_override(text: &[u8]) -> Option<Place> {
+/// The first value of `key` in `[section]`. Lines may end in CR; spaces around names and values do
+/// not count; `;` and `#` start a comment line; section and key names are compared without case.
+pub(crate) fn ini_value<'a>(text: &'a [u8], section: &str, wanted: &str) -> Option<&'a str> {
     let text = std::str::from_utf8(text).ok()?;
     // An editor's byte-order mark before the first line is not part of it.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut in_pando = false;
+    let mut inside = false;
     for line in text.split('\n') {
         let line = line.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') { continue; }
         if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-            in_pando = name.trim().eq_ignore_ascii_case("pando");
+            inside = name.trim().eq_ignore_ascii_case(section);
             continue;
         }
         let Some((key, value)) = line.split_once('=') else { continue };
-        if !in_pando || !key.trim().eq_ignore_ascii_case("platform") { continue; }
-        let value = value.trim();
-        return [Place::Switch, Place::EdenDesktop, Place::EdenAndroid].into_iter()
-            .find(|place| value.eq_ignore_ascii_case(place.word()));
+        if inside && key.trim().eq_ignore_ascii_case(wanted) { return Some(value.trim()); }
     }
     None
+}
+
+/// `[pando] platform` from the file's text: a place, or None for auto. Anything unreadable or
+/// unknown is auto; the value is compared without case.
+pub(crate) fn platform_override(text: &[u8]) -> Option<Place> {
+    let value = ini_value(text, "pando", "platform")?;
+    [Place::Switch, Place::EdenDesktop, Place::EdenAndroid].into_iter().find(|place| value.eq_ignore_ascii_case(place.word()))
 }
 
 /// The override in `root`'s `config.ini`, read when a visit starts (on the visit's helper). A
@@ -256,11 +259,15 @@ pub(crate) fn read_override(root: &Path) -> Option<Place> {
         }
         Err(_) => return None,
     }
-    let mut file = fs::File::open(&path).ok()?;
+    platform_override(&read_ini(root)?)
+}
+
+/// The text of `root`'s `config.ini`; None when it is missing, unreadable or too long.
+pub(crate) fn read_ini(root: &Path) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(root.join(INI)).ok()?;
     let mut text = Vec::with_capacity(INI_LIMIT + 1);
     io::Read::read_to_end(&mut io::Read::take(&mut file, INI_LIMIT as u64 + 1), &mut text).ok()?;
-    if text.len() > INI_LIMIT { return None; }
-    platform_override(&text)
+    (text.len() <= INI_LIMIT).then_some(text)
 }
 
 /// The place reported and whether the ini decided it, for the visit's helper: one atomic.

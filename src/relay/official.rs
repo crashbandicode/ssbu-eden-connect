@@ -205,7 +205,7 @@ impl Region {
         }
         let mut base = namespace_join(nonce, nick, code.as_bytes())?;
         let len = (ticket.len() as u16).to_be_bytes();
-        let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, &super::LEVEL]);
+        let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, &super::numbers::tail()]);
         crate::https::wipe(&mut base);
         Ok(RegionalJoin {
             region: self,
@@ -652,8 +652,10 @@ impl Connection {
         let AdmissionFrame::Regional(join) = &mut self.join else {
             return Err(io::ErrorKind::PermissionDenied.into());
         };
-        let prefix = &join.bytes.bytes()[..join.ticket_at];
-        join.bytes = Scratch::concat(&[prefix, &(ticket.len() as u16).to_be_bytes(), ticket, &super::LEVEL]);
+        let old = join.bytes.bytes();
+        // A renewal keeps the level this visit was admitted with.
+        let (prefix, level) = (&old[..join.ticket_at], &old[old.len() - 4..]);
+        join.bytes = Scratch::concat(&[prefix, &(ticket.len() as u16).to_be_bytes(), ticket, level]);
         self.ticket_until = now.saturating_add(remaining_ms);
         self.renew_at = now.saturating_add(refresh_delay(remaining_ms));
         Ok(())
