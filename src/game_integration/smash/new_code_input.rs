@@ -17,7 +17,7 @@ const GAP_MS: u64 = 250;
 const TAKE_MS: u64 = 500;
 
 /// What the menu says under the row.
-pub const SETTING_TEXT: &str = "As the host, press this button in the Rooms List or the waiting room to refresh the room code. The old code works for 60 more seconds. With Off, the code still refreshes every 5 minutes.";
+pub const SETTING_TEXT: &str = "As the host, press this button in the Rooms List or the waiting room to refresh the room code. The old code works for 60 more seconds, or until you refresh again. With Off, the code still refreshes every 5 minutes.";
 
 /// The player's choice. A GameCube controller has the one hold, for every choice but Off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

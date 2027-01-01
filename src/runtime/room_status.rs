@@ -225,10 +225,14 @@ pub(super) fn line() -> Option<[u8; 96]> {
     LINE.try_lock().ok().filter(|guard|guard.2==visit.get()).map(|guard| guard.1)
 }
 
-/// The line on the Rooms List and in the waiting room, and whether it names the host's button.
-pub(super) fn screen_line() -> Option<([u8; 96], bool)> {
+/// The line on the Rooms List and in the waiting room, whether it names the host's button, and
+/// whether it is the host's line of a room by code.
+pub(super) fn screen_line() -> Option<([u8; 96], bool, bool)> {
     let visit=super::local_scene::MODE.visit()?;
-    LINE.try_lock().ok().filter(|guard|guard.2==visit.get()).map(|guard| if guard.3[0] != 0 { (guard.3, true) } else { (guard.1, false) })
+    LINE.try_lock().ok().filter(|guard|guard.2==visit.get()).map(|guard| {
+        let code = matches!(guard.0, Status::ByCode(Some(_), _, true));
+        if guard.3[0] != 0 { (guard.3, true, code) } else { (guard.1, false, code) }
+    })
 }
 
 unsafe extern "C" {

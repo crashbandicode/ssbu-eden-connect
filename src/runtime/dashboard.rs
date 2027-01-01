@@ -1207,9 +1207,9 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     // The browser's line on the same reading as the permit, so the idle scan does not swap it
     // for the room's status line.
     let overlay = (name==b"local_top" && positive).then(super::v3_lobby::line).flatten();
-    let shown=overlay.map(|line|(line,false)).or_else(super::room_status::screen_line);
+    let shown=overlay.map(|line|(line,false,false)).or_else(super::room_status::screen_line);
     // A frame that could not read the line keeps the last one on screen: no press is lost to it.
-    let Some((line,offered))=shown else{return;};
+    let Some((line,offered,black))=shown else{return;};
     press(offered && positive);
     let n=line.iter().position(|b|*b==0).unwrap_or(line.len());
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
@@ -1217,7 +1217,7 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     show(pane,!text.is_empty());
     // The host's code in black in the waiting room too: the other lines' green is faint there.
     let list=name==b"local_top";
-    if !text.is_empty(){place_screen_line(pane,list,offered);paint_text(pane,text,list || offered);stamp_code_screen();}
+    if !text.is_empty(){place_screen_line(pane,list,offered);paint_text(pane,text,list || black);stamp_code_screen();}
 }
 
 pub(super) fn install() {
