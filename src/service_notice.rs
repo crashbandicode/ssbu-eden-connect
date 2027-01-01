@@ -1,7 +1,8 @@
 //! A service's own words for why it does not let an account play online ("Your linked Discord
 //! account is too new to play online. ..."), shown whole: in the message box of Online Settings,
 //! and in a panel over the main menu: when the player asked for Online and was turned away, and
-//! for Pando by itself as soon as the refusal is known.
+//! for Pando by itself as soon as the refusal is known. The same panel has SSC's own words about a
+//! simulation number of OpenSmash that SSC was not tested with (`Untested`).
 //!
 //! The words come from outside and are treated so: bounded, plain printable ASCII only (the
 //! characters every font set of the game draws), on one line, never a format code, never logged
@@ -11,7 +12,7 @@ use crate::{
     relay::quickplay::service::ServiceId,
     signin_page::{width, wrap},
 };
-use std::sync::{atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::{AcqRel, Acquire, Relaxed, Release}}, Mutex, PoisonError};
+use std::sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::{AcqRel, Acquire, Relaxed, Release}}, Mutex, PoisonError};
 
 /// The longest text kept whole. A longer one ends at a word, with "...".
 pub(crate) const LIMIT: usize = 300;
@@ -202,6 +203,48 @@ impl Popup {
             || !words(Service::Pando) { return None; }
         self.step(Self::told).then_some(Service::Pando)
     }
+}
+
+/// OpenSmash raised its simulation number and SSC follows it (operator, 2026-12-31: "give a notice
+/// when it changes and we have not tested it"). Provisional wording, the operator approves it.
+pub(crate) const UNTESTED_TEXT: &str = "This OpenSmash update is not tested with SSC yet. You can play, but your matches may desync until SSC is updated.";
+
+/// The panel about it: once for each number, before the first Online entry with it. Atomics only;
+/// the file keeps the number (`relay::releases`, `told`), which a plugin thread writes.
+pub(crate) struct Untested {
+    /// The number the player has not read about yet. 0: none.
+    due: AtomicU32,
+    told: AtomicU32,
+    unsaved: AtomicBool,
+}
+#[cfg(target_os = "switch")]
+pub(crate) static UNTESTED: Untested = Untested::new();
+
+impl Untested {
+    pub(crate) const fn new() -> Self { Self { due: AtomicU32::new(0), told: AtomicU32::new(0), unsaved: AtomicBool::new(false) } }
+
+    /// The next JOIN carries `simulation`; `tested` is this build's own, `told` the file's.
+    pub(crate) fn used(&self, simulation: u32, tested: u32, told: u32) {
+        let told = self.told.fetch_max(told, AcqRel).max(told);
+        self.due.store(if simulation > tested && simulation > told { simulation } else { 0 }, Release);
+    }
+
+    /// Online waits for the panel.
+    pub(crate) fn waits(&self) -> bool { self.due.load(Acquire) != 0 }
+
+    /// The main menu is free: whether the panel comes up now.
+    pub(crate) fn take(&self) -> bool {
+        let simulation = self.due.swap(0, AcqRel);
+        if simulation == 0 { return false; }
+        self.told.fetch_max(simulation, AcqRel);
+        self.unsaved.store(true, Release);
+        true
+    }
+
+    pub(crate) fn unsaved(&self) -> bool { self.unsaved.load(Acquire) }
+
+    /// The number the file does not have yet, once.
+    pub(crate) fn save(&self) -> Option<u32> { self.unsaved.swap(false, AcqRel).then(|| self.told.load(Acquire)) }
 }
 
 #[cfg(test)]

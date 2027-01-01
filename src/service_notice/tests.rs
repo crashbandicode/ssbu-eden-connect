@@ -266,6 +266,29 @@ fn the_runtime_says_what_it_knows_and_waits_for_a_free_main_menu() {
     assert!(body(SWITCH, "fn select(id: ServiceId)", "\n}\n").contains("POPUP.put_off();"));
 }
 
+/// The panel about an untested simulation number (Switch-only sources): over a free main menu with
+/// OpenSmash chosen, and no press of Online goes through before it.
+#[test]
+fn online_waits_for_the_panel_about_an_untested_number() {
+    const PANEL: &str = include_str!("../runtime/dashboard.rs");
+    const ENTRY: &str = include_str!("../runtime/quickplay.rs");
+    let body = |source: &'static str, from: &str, to: &str| {
+        let rest = &source[source.find(from).unwrap_or_else(|| panic!("{from}"))..];
+        &rest[..rest.find(to).unwrap()]
+    };
+    let waits = body(ENTRY, "fn untested_waits()", "\n}\n");
+    assert!(waits.contains("selection::selected() == Some(ServiceId::OpenSmash) && crate::service_notice::UNTESTED.waits()"));
+    let press = body(ENTRY, "pub(super) fn allow_online_decision(", "\n}\n");
+    assert!(press.find("if untested_waits() { return false; }").unwrap() < press.find("online_decision(owns_input)").unwrap());
+    let main = body(PANEL, "unsafe fn main_service_button(", "\n}\n");
+    let up = main.find("} else if super::quickplay::untested_waits() && crate::service_notice::UNTESTED.take() {").unwrap();
+    assert!(main.find("top.settled_main(settled)) {\n        if super::parked::news()").unwrap() < up && up < main.find("notice_due()").unwrap());
+    assert!(main[up..].contains("NOTICE_OF.store(UNTESTED_NOTICE, Ordering::Relaxed);"));
+    assert!(body(PANEL, "unsafe fn draw_notice(", "\n}\n").contains("of == UNTESTED_NOTICE { Some(crate::service_notice::UNTESTED_TEXT) }"));
+    // The whole text is on the panel.
+    assert_eq!(Notice::own(UNTESTED_TEXT).as_str(), UNTESTED_TEXT);
+}
+
 /// The one test that uses the shared state (tests run at once).
 #[test]
 fn each_service_keeps_its_own_words_until_they_are_taken_back() {

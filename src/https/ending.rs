@@ -186,8 +186,11 @@ impl<W> Default for Turns<W> {
 impl<W> Turns<W> {
     pub(crate) fn queue(&self) -> &Queue { &self.queue }
 
-    /// Whether the job that is out is an ending.
+    /// Whether the job that is out is an ending, or another one without a result to show.
     pub(crate) fn ending(&self) -> bool { self.running }
+
+    /// The free helper takes such another job: a sign-in asked for meanwhile waits for it too.
+    pub(crate) fn occupy(&mut self) { self.running = true; }
 
     /// Whether a sign-in waits for an ending.
     pub(crate) fn waiting(&self) -> bool { self.waiting.is_some() }

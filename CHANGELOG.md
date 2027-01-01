@@ -16,6 +16,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - After a new sign-in the tile no longer says that there is no account.
 - **The host sees a room code only while others can find the room.** If your network goes away, the line says **Players can't find the room. Reconnecting…** after about five seconds. The code comes back by itself.
 - A network error no longer closes a room. In Eden on Windows, one refused packet could do that.
+- After an OpenSmash update SSC looks up the new numbers by itself, so most updates need no new SSC. If the update can change how fights are computed, SSC tells you once at the main menu: you can play, but your matches may desync until SSC is updated. If OpenSmash changed more than that, the tile still says **Update required**. [How it works](docs/ONLINE-SERVICES.md#when-opensmash-updates)
 - In an emulator, the message **No network. Turn off Airplane or Offline mode.** now also says where Eden's **Airplane Mode** is, on a PC and on Android.
 - The log on the SD card now keeps a whole evening. When `events.log` is full it becomes `events.previous.log`; please send both if you report a problem.
 
