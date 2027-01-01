@@ -1613,6 +1613,12 @@ impl Room {
                 if preview != Some(target_index) && self.credit < reserve + CREDIT {
                     continue;
                 }
+                // The present code's address at home, its first nodes: renewals alone can use up every credit, and the
+                // other copies of the code's key take eight.
+                let home = target.lan_word && publication.port.is_some() && publication.spent < HOME_FIRST
+                    && self.main.is_some_and(|(_, main)| main == target.generation);
+                let first_home = home && publication.spent == 0
+                    && main.is_some_and(|index| self.targets[index].publish.as_ref().is_some_and(|main| main.close_ack));
                 if let Some(main_index) = main.filter(|index| *index != target_index) {
                     let main_target = &self.targets[main_index];
                     // Replies arrive in waves. Keep unsent early main credits for
@@ -1639,7 +1645,7 @@ impl Room {
                                     && request.address == candidate.address
                             })
                     }).count();
-                    if preview != Some(target_index) && self.credit < CREDIT * (owed as u32 + 1) {
+                    if preview != Some(target_index) && !first_home && self.credit < CREDIT * (owed as u32 + 1) {
                         continue;
                     }
                 }
@@ -1652,9 +1658,6 @@ impl Room {
                 if !guest_target && (early_limit || ready_peer_writes_only) {
                     continue;
                 }
-                // The present code's address at home, its first nodes: renewals alone can use up every credit.
-                let home = target.lan_word && publication.port.is_some() && publication.spent < HOME_FIRST
-                    && self.main.is_some_and(|(_, main)| main == target.generation);
                 for (rank, (index, c)) in target.live_ranked(now).enumerate() {
                     if rank >= REPLICAS && !guest_target { break; }
                     if c.cooldown.is_some_and(|t| t > now) || paced.contains(&(target.id, c.address)) { continue; }
@@ -1697,7 +1700,7 @@ impl Room {
                     // priority sends among auxiliaries before repeating any one
                     // of them. Pending sends count too, even before their ACKs.
                     let prefer = self.prefer_peer_issuers && c.peer_token.is_some() && !refresh;
-                    let base = (main.or(preview).is_some_and(|index| index != target_index),
+                    let base = (!first_home && main.or(preview).is_some_and(|index| index != target_index),
                         priority, publication.spent);
                     let placement = if yield_ranked { 2 } else { u8::from(direct_since.is_none()) };
                     let priority = (placement, direct_since, base, !prefer);
@@ -2961,6 +2964,32 @@ mod tests {
         assert!(room.pending.len() >= 7, "then the renewals go on");
     }
 
+    /// Once the code's key is at a node close to it, one announce of each word comes before its other copies: they take
+    /// eight seconds, and a player at home waited for them (public DHT, 2027-01-01).
+    #[test]
+    fn the_address_at_home_does_not_wait_for_every_copy_of_the_codes_key() {
+        let (mut room, _) = buffered_room();
+        let main = Id::from([1; 20]);
+        let words = [0x20, 0x21, 0x22].map(|n| Id::from([n; 20]));
+        assert!(room.start(main, 1, Some(None)));
+        for id in words { assert!(room.register_host_lan_word(id, 1, 5)); }
+        let now = Instant::now();
+        for target in &mut room.targets {
+            target.publish.as_mut().unwrap().traversal_completed = true;
+            for n in 1..=8 {
+                target.record(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 2), Id::from([n; 20]), Some(vec![1]), now, true);
+            }
+        }
+        let sent = |room: &Room, id| room.pending.values().filter(|pending| pending.target == id).count();
+        (room.credit, room.last_credit) = (CREDIT * 2, now);
+        room.publish();
+        assert_eq!((sent(&room, main), words.map(|id| sent(&room, id))), (2, [0; 3]), "nothing before the first close copy");
+        room.fixture_ack(main, 1);
+        (room.credit, room.last_credit) = (CREDIT * 4, Instant::now());
+        room.publish();
+        assert_eq!((sent(&room, main), words.map(|id| sent(&room, id))), (3, [1; 3]));
+    }
+
     #[test]
     fn stalled_preview_allows_grace_publication_at_full_credit_after_demotion() {
         let (mut room, _) = buffered_room();
@@ -3629,6 +3658,10 @@ mod tests {
         assert!((2_900..=3_000).contains(&searches), "{searches} searches");
         let holders = (0..100).filter(|n| wire.ask(30_000, node(3_000 + n), true)).count();
         assert_eq!(holders, 100);
+        // Questions and searches for the room leave the last ones to the announces.
+        let more = (0..1_000).filter(|n| wire.ask(30_000, node(3_100 + n), true)).count();
+        assert!(searches + holders + more < 3_600, "{}", searches + holders + more);
+        assert!(wire.rpc.announce(node(6_000), Id::from([1; 20]), None, Box::from([1u8])).is_ok());
     }
 
     /// A host uses up its searches in the first half minute. A new code then: its key and its address at home are looked

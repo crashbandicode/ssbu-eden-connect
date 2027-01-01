@@ -7,6 +7,8 @@ use std::{collections::HashMap, net::Ipv4Addr, time::{Duration, Instant}};
 pub const PER_MINUTE: u32 = 3_600;
 /// The last of them go only to announces and to questions to the nodes that hold a room's record.
 pub const KEPT_FOR_ROOMS: u32 = 600;
+/// And the last of those to announces alone: without them every search was for nothing.
+pub const KEPT_FOR_ANNOUNCES: u32 = 100;
 /// One node: this many at once, and after that one a second.
 pub const NODE_BURST: u32 = 30;
 const NODE_SPACING: Duration = Duration::from_secs(1);
@@ -18,6 +20,14 @@ const SILENCE_MAX: Duration = Duration::from_secs(64);
 const NODES: usize = 512;
 /// One bucket a second, and one more: sixty seconds that begin inside a bucket touch the next one too.
 const BUCKETS: usize = 61;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Announce,
+    /// A question to a node that holds a room's record, or the search for where a room is announced.
+    Room,
+    Search,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Refusal {
@@ -74,13 +84,18 @@ impl Limits {
         self.asked() >= PER_MINUTE - KEPT_FOR_ROOMS
     }
 
-    pub(super) fn check(&mut self, node: Ipv4Addr, now: Instant, for_room: bool) -> Result<(), Refusal> {
+    pub(super) fn check(&mut self, node: Ipv4Addr, now: Instant, kind: Kind) -> Result<(), Refusal> {
         self.turn(now);
         if let Some(node) = self.nodes.get(&node) {
             if node.unanswered >= SILENT_AFTER && now < node.quiet_until { return Err(Refusal::Silent); }
             if let Some(ready) = node.ready_at().filter(|ready| now < *ready) { return Err(Refusal::Until(ready)); }
         }
-        if self.asked() >= if for_room { PER_MINUTE } else { PER_MINUTE - KEPT_FOR_ROOMS } {
+        let limit = match kind {
+            Kind::Announce => PER_MINUTE,
+            Kind::Room => PER_MINUTE - KEPT_FOR_ANNOUNCES,
+            Kind::Search => PER_MINUTE - KEPT_FOR_ROOMS,
+        };
+        if self.asked() >= limit {
             return Err(Refusal::Until(now + Duration::from_secs(1)));
         }
         Ok(())

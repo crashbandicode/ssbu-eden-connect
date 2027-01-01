@@ -350,14 +350,16 @@ impl KrpcSocket {
         {
             return (tid, Err(std::io::Error::from(ErrorKind::WouldBlock)));
         }
-        // An announce, a question to a node that holds a room's record, or the search for where a room is announced.
-        // Everything else is a search.
         #[cfg(feature = "eden")]
-        let for_room = _fast || target.is_none_or(|target| self.room_search(target));
+        let kind = match target {
+            None => limits::Kind::Announce,
+            Some(target) if _fast || self.room_search(target) => limits::Kind::Room,
+            Some(_) => limits::Kind::Search,
+        };
         #[cfg(feature = "eden")]
         if self.eden {
             if self.inflight_requests.ran_out_at(&address) { self.cleanup(crate::eden_now()); }
-            match self.eden_limits.check(*address.ip(), crate::eden_now(), for_room) {
+            match self.eden_limits.check(*address.ip(), crate::eden_now(), kind) {
                 Ok(()) => {}
                 Err(limits::Refusal::Until(_)) => return (tid, Err(ErrorKind::WouldBlock.into())),
                 Err(limits::Refusal::Silent) => return (tid, Err(ErrorKind::HostUnreachable.into())),
