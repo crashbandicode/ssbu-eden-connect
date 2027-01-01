@@ -35,7 +35,7 @@ fn join(path: Path) -> (Option<u64>, Vec<(u64, u32)>) {
         wire.lock().unwrap().now = now;
         if now == path.stored_at { guest.dht.0.fixture_ack(guest.routes.main.into(), guest.generation); }
         if now % 2_000 == 10 { guest.offer(public[0], epoch, now); }
-        if now >= path.found_at && (now - path.found_at) % 2_000 == 0 { host.offer(public[1], epoch, now); }
+        if now >= path.found_at && (now - path.found_at).is_multiple_of(2_000) { host.offer(public[1], epoch, now); }
         guest.tick(UTC, now, &mut entropy).unwrap();
         host.tick(UTC, now, &mut entropy).unwrap();
         if guest.progress().handoff_ready { joined = Some(now); break; }
