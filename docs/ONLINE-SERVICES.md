@@ -67,6 +67,19 @@ In **Online Settings** with **Service: OpenSmash**.
 | See rooms | **Browse Rooms** opens the public list, or your private lobby. |
 | Mods | OpenSmash pairs only players whose mod lists match. Otherwise the button shows **Mods don't match**. |
 
+### An arena with friends on OpenSmash
+
+Searching by **Arena ID** does not work on OpenSmash: the game says that no arena was found. A shared **Room Code** does the same job.
+
+| Step | What to do |
+| --- | --- |
+| 1 | Everybody: **Online Settings** → **Service: OpenSmash** → **Room: Private**, and type the same **Room Code**. Capitals count. |
+| 2 | One player opens **Battle Arenas** and creates an arena. |
+| 3 | The others open **Battle Arenas** and pick it from the list. The list shows only arenas made with your code. |
+| 4 | To play with everybody again, set **Room** back to **Public**. |
+
+<!-- OPEN: to be confirmed by the arena film (film-runner/online/arena-034) -->
+
 ## When OpenSmash updates
 
 OpenSmash's lobby checks two numbers, not the version: the **online level** and the **simulation number**. Players with different simulation numbers never meet.

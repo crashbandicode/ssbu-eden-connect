@@ -8,7 +8,7 @@ With a room code, one player creates a room, the others type the code, and nobod
 
 | Your situation | Does it work? | What to do |
 | --- | --- | --- |
-| Same home network | Yes, in the tests below | Use a room code. |
+| Same home network | Yes, in the tests below | Use a room code. Since 0.3.4 this needs an internet connection and takes a few seconds. |
 | Different homes, ordinary routers | Usually | Use a room code. |
 | One player uses a VPN | It did in the tests below | Use a room code. |
 | One player is on mobile data | It did in the tests below, with one carrier | Use a room code. |
@@ -20,13 +20,13 @@ You do not need to know your router type. Try a room code first.
 
 ## How players connect
 
-- Players find each other on the public BitTorrent DHT, or directly on the same network, then open a direct path.
+- Players find each other on the public BitTorrent DHT, then open a direct path. Two players at home do this too: the host's address at home is in the room's entry, readable only with the code. Until 0.3.3, SSC also searched the home network itself.
 - Gameplay goes straight between two players who can connect directly.
 - Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. You cannot read or change what you carry.
 - Two players in the same house can connect directly, even when the room's creator is somewhere else.
 - When a direct path fails, gameplay can go through another member of the same room. The room creator can still carry traffic between guests who cannot connect directly.
 - A new player who cannot reach the creator can [join through a player](ROOMS.md#if-you-cannot-reach-the-creator) who is already in.
-- If the volunteer who carries you leaves, your connection ends. Join again with the room code.
+- If the volunteer who carries you leaves, a second one takes over, if one was found. This needs 0.3.4 on your side and on the creator's. Otherwise your connection ends; join again with the room code.
 
 ## Topologies covered
 
@@ -65,11 +65,22 @@ For 0.3.4, joins by code were **simulated** with one or two routers on each side
 | One player on the provider's box, the other behind their own router plugged into it | Only if the box sends packets back inside | The same |
 
 - Which of the two routers is the strict one makes no difference. One “symmetric” router anywhere on a side makes that side symmetric.
-- Joining takes longer than with 0.3.3 in some cases: about 1.7 s instead of 0.3 s when the host's router lets everybody in; 1.5 to 2.3 s instead of 0.1 s in the same home; 3.8 s instead of 1.8 s behind a provider that keeps your port number and is some routers away; 6.3 s instead of 1.8 s when the provider's NAT is the twelfth router from the joiner or later.
+- Joining takes longer than with 0.3.3 in some cases: about 1.7 s instead of 0.3 s when the host's router lets everybody in; a few seconds instead of 0.1 s in the same home; 3.8 s instead of 1.8 s behind a provider that keeps your port number and is some routers away; 6.3 s instead of 1.8 s when the provider's NAT is the twelfth router from the joiner or later.
 - **With help** (10 joins per case, test builds on the way to 0.3.4 with the room code of our Eden fork, without the game): where the routers allow no direct path, another player in the room carried the join each time, after 4 to 7 s, and a volunteer each time, after 10 to 14 s. Before a repair in 0.3.4 the volunteer failed every time (0 of 30) when the room's creator had the symmetric router and the volunteer's own router was not fully open. A player with a symmetric router got in neither way (0 of 10) when both the other player and the volunteer were behind strict routers.
 - Not simulated: a provider that runs out of ports, packet loss with two routers, the time limits of real providers other than 30 and 120 seconds.
 
 **On a real provider** there are only the joins with phones on mobile data in the tables on this page. What kind of NAT that provider uses, and whether it was one router or two, was not measured. Nobody has tried a home router behind a provider's shared address for real.
+
+**0.3.4** (December 31, 2026; on test builds of 0.3.4, rooms by code)
+
+| What was run | Result |
+| --- | --- |
+| An Eden host leaves during a match; a Nintendo Switch and a plugin player in Eden stay | Three of three: a new host within two seconds, twice the Switch. The room went on |
+| The same with only the Switch left | The Switch became the host; a player joined with its new code, match to Results |
+| A Nintendo Switch creates the room and leaves after a match; one player in Eden stays | That player became the host; another one joined with the new code, match to Results |
+| A Nintendo Switch creates the room and goes back out of the Rooms List with two players inside | One became the host, the other followed |
+| The host presses **L3** for a new code, in the Rooms List and in the waiting room | A new code after about four seconds; a player joined with it |
+| A volunteer disappears during play; a second one is ready (Eden players, **simulated** network) | The game went on after at most 0.9 seconds |
 
 **0.3.2** (December 30, 2026; the first row with the first released files, the others on earlier test builds)
 

@@ -24,6 +24,7 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 | How do I get a new code at once? | As the host, press **L3** on the Rooms List or in the waiting room, without moving the stick (GameCube controller: hold **X + Y**). The line under the code names the button. To change it, or to turn it off, use **Refresh code button** under **Connect by: Room Code**. The code it replaces works for 60 more seconds, or until you ask for another one. |
 | What is **Refreshing code…**? | The next code is not ready yet. |
 | What is **Players can't find the room. Reconnecting…**? | Your network is away, or the public network behind room codes does not answer. The code comes back by itself when it works again. Players already in the room stay. |
+| Does it work at home too? | Yes. Joining takes a few seconds. The code is looked up on the public network, so it needs an internet connection. Without one, use [a room by address](#rooms-by-address), or Local Wireless between Switch consoles. |
 | Can I stop a search? | Press **B** while it reads **Searching for room**. That lasts up to 18 seconds, or up to 46 seconds when it needs a volunteer. You are back in the plugin's menu. **Join Room** starts with the code you typed. |
 | What if the join fails? | You are back in the plugin's menu too, and it says why. |
 
@@ -84,7 +85,7 @@ Watch: eight join a room made in Eden, then a match starts.
 
 | You have | The room is | You see |
 | --- | --- | --- |
-| SSC 0.3.4, 0.3.3, 0.3.2, 0.3.1 or 0.3.0 | SSC or the Eden fork, 0.3.0 or newer | You can join directly and play together. |
+| SSC 0.3.4, 0.3.3, 0.3.2, 0.3.1 or 0.3.0 | SSC or the Eden fork, 0.3.0 or newer | You can join directly and play together. For a [new host](#a-new-host), everybody should have 0.3.4. |
 | SSC 0.3.x | Older | Usually **Update required**. |
 | SSC 0.2.8 | 0.3.x | **Could not connect. Check code, version and network.** |
 | Eden 2026.12.26 | Newer | Eden says the other player's Eden uses an incompatible direct-connection version. |
@@ -108,7 +109,7 @@ Watch: the ping above each side (simulated network).
 | The player who carries you leaves | Another player takes over if one can reach you. Otherwise **Connection lost**. Join again. |
 | The volunteer who carries you leaves | A second volunteer takes over if one was found. Otherwise **Connection lost**. Join again. |
 | A Smash lobby or match ends with **A communication error has occurred.** and nobody left | The room stays, with everyone in it. **Close** goes to the Rooms List; choose or make a lobby again. |
-| The host leaves a local room | Communication error 2618-0006. **OK** returns to the main menu. |
+| The host of a room by address leaves the local room | Communication error 2618-0006. **OK** returns to the main menu. In a room by code you go back to the Rooms List: see [a new host](#a-new-host). |
 
 ### A new host
 
@@ -125,6 +126,7 @@ When the creator leaves, the room goes to another player. This takes about one t
 | How many fit afterwards? | Four if a Switch is the host, even if the room held eight before. |
 | When does the room close instead? | If five or more stay and only Switches could take over, or if nobody reaches everyone else directly. |
 | How often does it work? | As often as you like, also back to an earlier host. From the second change on, everyone in the room needs 0.3.4, in Eden too. With an older version in it, the room closes when its second host leaves. |
+| What if somebody has an older version? | They can lose the room. SSC before 0.3.4 often misses the new host. An Eden before 0.3.4 cannot take over a room made here: if it is the one chosen, the room closes for everyone. Everybody should update. |
 
 ## Messages when joining
 
@@ -178,7 +180,7 @@ Rooms by address made on the console hold eight.
 
 **Unsupported**
 
-- Battle Arenas on OpenSmash: joining through the arena list is validated on the mock and on official OpenSmash, with a match to Results. Joining by Arena ID is not validated there.
+- Battle Arenas on OpenSmash: joining through the arena list is validated on the mock and on official OpenSmash, with a match to Results. Joining by Arena ID does not work there: the search answers that no arena was found, also between two PCs with OpenSmash. Use [the same Room Code](ONLINE-SERVICES.md#an-arena-with-friends-on-opensmash) instead.
 - Idle seats: the game disconnects a seat that sends no input for inactivity. CPU Pilot v0.2.8 can drive a PC (OpenSmash) seat as well as the Switch.
 - Rollback. Matches use delay-based play.
 - Current Eden and OpenSmash players in the same room.

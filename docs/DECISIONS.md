@@ -454,6 +454,13 @@ PLAN-034, packages D and F. This supersedes the entry of 2026-12-27 where it say
 - Volunteer packets now reach the networking core while a player is seated and while the creator is in a match. So a player whose volunteer disappears can go on through a second one. Networking core 75be94b.
 - Not yet tested: a live game, an emulator or a console.
 
+### 2027-01-01 · A join asks the host from other ports first
+
+- **Order.** The release integration of 0.3.4 (lead, 2027-01-01): SSC offers the core `send_aside`, `recv_aside` and `close_aside`, as Eden does, or a host whose router opens late stays hard to reach.
+- **What.** For at most 17 seconds of a join, up to four extra UDP sockets, one for each address, each connected to it (`src/runtime/p2p.rs`, `Shim`). An answer there says that the host's router lets everybody in; an unreachable port says that it takes unasked packets. Our room's own port stays unknown to the host's router meanwhile.
+- **Errors.** 61 (console) and 111 (Eden) are the unreachable port. A socket that cannot set the hop limit says so and the join goes as before.
+- **Not seen yet.** Whether a Switch reports the unreachable port. Without the report the join behaves as in the build before.
+
 ### 2027-01-01 · A room by code changes its host any number of times
 
 Operator's order for 0.3.4. It replaces "A room is handed over once" in the entry of 2026-12-31 and in the two entries after it. The networking core allowed later changes from the start; the limit was Eden's (ANSWER.md of the lane rehost-034), and SSC had followed it.

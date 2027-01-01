@@ -22,6 +22,8 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - **The same code still works at home after the host changes its network**, for example from Wi-Fi to cable. Before, a player in the same home often could not find the room any more. Players already in the room have to join again.
 - **Room codes connect through more home routers.** Some routers, for example with a console set as "exposed host" or "DMZ", let nobody join a room hosted behind them. The player who joins needs this version.
 - Two consoles or emulators at home no longer use the same network port for a room.
+- **Room codes at home need an internet connection now.** SSC no longer searches the home network by itself; it finds the other player by the code alone. This takes a few seconds instead of an instant.
+- **Everybody in a room should update.** A player on SSC 0.3.3 or older often loses the room when the host changes, and an Eden before 0.3.4 cannot take over a room made here.
 - In an emulator, the message **No network. Turn off Airplane or Offline mode.** now also says where Eden's **Airplane Mode** is, on a PC and on Android.
 - The log on the SD card now keeps a whole evening. When `events.log` is full it becomes `events.previous.log`; please send both if you report a problem.
 
