@@ -3073,9 +3073,12 @@ impl SecureRendezvous {
         {
             return;
         }
-        // One that never had its turn goes before those that did and stayed silent.
-        let first_tried = self.queued.iter().position(|(queued, _)| self.tried.contains(queued));
-        let fresh = !self.tried.contains(&route);
+        // One that never had its turn goes before those that did and stayed silent, and before the many addresses of
+        // our own that a router with a port for every DHT node leaves in the record.
+        let own = self.observed.filter(|_| self.symmetric).map(|own| *own.ip());
+        let later = |route: &Route| self.tried.contains(route) || own == Some(*route.endpoint.ip());
+        let first_tried = self.queued.iter().position(|(queued, _)| later(queued));
+        let fresh = !later(&route);
         if self.queued.len() >= QUEUED_HINTS {
             match first_tried {
                 Some(_) => { self.queued.pop_back(); }

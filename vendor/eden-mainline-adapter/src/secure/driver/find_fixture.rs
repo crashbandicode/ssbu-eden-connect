@@ -161,6 +161,31 @@ fn a_new_address_goes_before_the_ones_that_never_answered() {
     assert!(first.is_some_and(|at| at <= arrives + 10 + READY_MS), "first Ready to the new player at {first:?} ms");
 }
 
+/// A router that gives every DHT node a port of its own fills the room's record with hundreds of addresses of our own.
+/// The other player's comes once in a while and must not drown in them (find rig: one join in fifty failed).
+#[test]
+fn our_own_many_ports_do_not_hide_the_other_player() {
+    for side in [Side::Host, Side::Guest] {
+        let wire: Arc<Mutex<Wire>> = Arc::default();
+        let mut entropy = entropy();
+        let mut room = room(&wire, side, &mut entropy);
+        for issuer in 1..=4 { report(&mut room, issuer, 1_300 + u16::from(issuer)); }
+        assert!(room.symmetric);
+        let (epoch, other, arrives) = (room.current.epoch(), address(8, 4_000), 5_010);
+        for now in (10..arrives + 1_500).step_by(10) {
+            wire.lock().unwrap().now = now;
+            if now % 250 == 10 { for n in 0..30 { room.offer(address(9, 2_000 + ((now / 250 * 30 + n) % 600) as u16), epoch, now); } }
+            if now == arrives { room.offer(other, epoch, now); }
+            if now % 250 == 10 { for n in 0..30 { room.offer(address(9, 3_000 + ((now / 250 * 30 + n) % 600) as u16), epoch, now); } }
+            room.tick(UTC, now, &mut entropy).unwrap();
+        }
+        let first = wire.lock().unwrap().sent.iter().find(|(_, _, to, _)| *to == other).map(|sent| sent.0);
+        assert!(first.is_some_and(|at| at <= arrives + HELLO_TURN_MS + 10), "first datagram to the other player at {first:?} ms");
+        // A player behind the same address still gets its turns.
+        assert!(wire.lock().unwrap().sent.iter().any(|(_, _, to, _)| *to.ip() == *address(9, 1).ip()));
+    }
+}
+
 /// A room's record with many addresses: the joiner too goes on to one that waits, and comes back to the others.
 #[test]
 fn a_joiner_tries_every_address_of_the_room_in_turn() {
