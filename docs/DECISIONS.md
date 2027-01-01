@@ -450,9 +450,22 @@ PLAN-034, packages D and F. This supersedes the entry of 2026-12-27 where it say
 - A creator that leaves its Smash lobby with a guest inside starts the hand-over (`CREATOR_HANDS_OVER`). The Left Stick hold stays off (`HOLD_HANDS_OVER`). If nobody can take the room, it closes for everyone, as before.
 - Eden players come first, because Eden keeps the room open whatever the game shows. Then a Switch, but only while at most four stay. Eden says in its join that it can host eight; SSC does not, and an Eden before 0.3.4 cannot, so it counts as a Switch. The rule is the same as in Eden (`HandOverPasses`).
 - A Switch that took a room over holds four. From four on it admits nobody and shows n/4. If an older creator hands over more than four, everyone who stayed keeps the seat.
-- A room is handed over once. When the second host leaves, it closes.
+- A room is handed over once. When the second host leaves, it closes. Replaced on 2027-01-01, see "A room by code changes its host any number of times".
 - Volunteer packets now reach the networking core while a player is seated and while the creator is in a match. So a player whose volunteer disappears can go on through a second one. Networking core 75be94b.
 - Not yet tested: a live game, an emulator or a console.
+
+### 2027-01-01 · A room by code changes its host any number of times
+
+Operator's order for 0.3.4. It replaces "A room is handed over once" in the entry of 2026-12-31 and in the two entries after it. The networking core allowed later changes from the start; the limit was Eden's (ANSWER.md of the lane rehost-034), and SSC had followed it.
+
+- **Who can.** A player says in its join that it can move again: bit 6 of the optional bits, which 0.3.2 and 0.3.3 ignore. The core keeps what each player said with its seat (`Hub::hands_on` asks for it) and hands it on with the room's last state, but only when everybody who stays said it. Otherwise that state is byte for byte the old one, and a player on 0.3.3 reads it as before.
+- **Rule.** The first host hands the room on as until now. A host that took it over does so only while everybody in it can move again. If somebody cannot, the room closes at once when this host leaves: such a player would let the host retire and then never vote for the next one.
+- **Who was there counts.** When somebody on an older version stayed through a change, the next host does not know what the others said. Its room closes when it leaves, also when that player has gone. Players who join later say it again.
+- **Eight.** "I can host eight" goes over in the same way, so Eden comes first and a Switch only up to four at every change.
+- **A host that leaves at once.** Right after a change the others are not back yet. The leaving now tries to begin the hand-over for up to three seconds before the room closes (`READY_MS`, as Eden), also in the first host's room right after a join.
+- **Straight back to the Rooms List** and the 60 seconds at the main menu work for the same room again and again; a guest reads **Handing over** and **Room has a new host** at every change.
+- **Joining through a member or a volunteer** stays off after a change, as before.
+- The driver a host asks its core with moved unchanged from runtime/p2p.rs to p2p/chair.rs, so that the host tests run it. Tests: `src/p2p/pairs/tests/rehost.rs`.
 
 ### 2027-01-01 · A lobby that the game ends by an error is not left by its player
 
@@ -460,7 +473,7 @@ Seen on a Switch on December 31: a three-player match did not start, and the hos
 
 - **Cause.** The game answers an error of level 2 by closing the lobby and opening the Rooms List, the same way as after Leave. The worker takes an ended lobby followed by a Rooms List frame for a leaving (`NativeExit`). A guest then left the room. A creator handed it over, and a host that had itself taken the room over closed it, because a room is handed over once.
 - **Rule.** The parent's message handler (hooked already for the way straight back) notes the tick of a level 2 error. If that is later than the beginning of the lobby that ended, a room by code stays and the exit is forgotten. An error of level 3 still goes the kept room's way.
-- **Not changed.** Leave in the waiting room, rooms by address, and the one hand-over per room: a second host that really leaves still closes it.
+- **Not changed.** Leave in the waiting room, rooms by address, and the one hand-over per room: a second host that really leaves still closes it (replaced the same day, see the entry above).
 
 ### 2026-12-31 · A join that is cancelled or fails goes back to the panel
 
@@ -513,7 +526,7 @@ A creator of a room by code that leaves its lobby and then Local Wireless, befor
 Until now only a lobby exit started the hand-over. A creator that went from the Rooms List to the main menu closed the room for everyone, although the others wanted to go on. This extends the two entries above by the operator's report.
 
 - When Local Wireless ends for a creator of a room by code with a member in it, the room is kept as `Phase::Leaving` and the hand-over begins on its first pass there (`kept_room::keeps`, `Kept::service`). The 20 seconds, who takes over and the clean-up are the same.
-- With nobody in the room, and for a room that was itself taken over, it closes at once, as before.
+- With nobody in the room it closes at once, as before. So did a room that was itself taken over, until 2027-01-01.
 - When the new host has reported, the creator goes without closing the room (`Server::handed_on`). It used to send its good-bye in that same pass, and a third player that had not yet moved to the new host read **Room closed** (seen live with three seats, build a0fd0285, at the Rooms List; the main menu used the same close). That player leaves the old connection when it moves. The creator first waits, for the same second at most as with a good-bye, until its last messages arrived: a member needs the retirement and its certificate to follow (review, same day). A hand-over that failed still tells everyone.
 - After a lost lobby the creator still keeps its place for 60 seconds instead: it did not choose to leave. A guest that backs out leaves the room, as before. Rooms by address are unchanged.
 - Live in Eden with three SSC seats, build c5aedeeb: from the Rooms List with two guests (new host after about one second, the old creator back in with the new code, match to Results); after a match by way of the lobby and the Rooms List (both survivors back within their 60 seconds, in a new lobby); alone in the room (closed at once, new room made).

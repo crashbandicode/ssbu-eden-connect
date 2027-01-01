@@ -124,7 +124,7 @@ When the creator leaves, the room goes to another player. This takes about one t
 | May the creator go to the main menu at once? | Yes. **Online** there opens only when the room has been handed over. |
 | How many fit afterwards? | Four if a Switch is the host, even if the room held eight before. |
 | When does the room close instead? | If five or more stay and only Switches could take over, or if nobody reaches everyone else directly. |
-| How often does it work? | Once per room. When the second host leaves, the room closes. |
+| How often does it work? | As often as you like, also back to an earlier host. From the second change on, everyone in the room needs 0.3.4, in Eden too. With an older version in it, the room closes when its second host leaves. |
 
 ## Messages when joining
 
