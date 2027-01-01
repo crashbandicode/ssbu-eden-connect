@@ -49,10 +49,29 @@ impl DatagramSocket for GuestSocket {
 pub(super) const UTC: u64 = 24 * 3600 + 900;
 
 std::thread_local! {
+    /// The secure rooms of this test that are still there.
+    static ROOMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The machine stands still for this long in the next join, between two of its steps.
     static STALL: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
 }
 fn stall() { if let Some(time) = STALL.take() { std::thread::sleep(time); } }
+
+/// The time of a test with a secure room, for the worker's clock and its DHT: it moves with the test's
+/// own steps only. On the machine's clock the key work of a debug build, or a machine that stands still,
+/// used up the five seconds of an exchange, and the host gave no answer any more.
+pub(super) struct TestTime;
+
+impl TestTime {
+    pub(super) fn new() -> Self {
+        if ROOMS.replace(ROOMS.get() + 1) == 0 { mainline::eden_set_test_time(Some(std::time::Instant::now())); }
+        Self
+    }
+    fn pass(&self, ms: u64) { mainline::eden_set_test_time(Some(mainline::eden_now() + std::time::Duration::from_millis(ms))); }
+}
+
+impl Drop for TestTime {
+    fn drop(&mut self) { if ROOMS.replace(ROOMS.get() - 1) == 1 { mainline::eden_set_test_time(None); } }
+}
 
 /// A busy machine can leave a test for seconds between two steps of a join. The host ends an exchange
 /// after five seconds; those of the test must not run out meanwhile.
@@ -87,8 +106,10 @@ pub(super) struct CarriedDirect {
 pub(super) struct Secure {
     pub(super) worker: Box<SecureRendezvous>,
     pub(super) chair: Voter,
-    /// Taken before the worker was made: real time since then bounds the worker's own clock.
+    /// Taken before the worker was made: the time since then bounds the worker's own clock.
     pub(super) started: std::time::Instant,
+    /// The worker's clock and this thread's stand still while the room is there.
+    _time: TestTime,
     /// b4: each guest's seat, the tuple it joined from (the core's path tuple for a direct seat)
     /// and its seat session (a routing guest's; none for an old one).
     pub(super) sessions: Vec<(u64, SocketAddrV4, Option<Box<eden_mainline_adapter::secure::SeatSession>>)>,
@@ -115,25 +136,18 @@ impl Attempt {
 }
 
 impl Room {
-    /// The one clock of a test that asks the creator's worker for a nomination: `at_least`,
-    /// never before `self.now`, and never before the real time since the worker was made. It
-    /// becomes the room's clock too, so members and worker share it.
+    /// The one clock of a test that asks the creator's worker for a nomination: `at_least`, never
+    /// before `self.now`, and never before the time since the worker was made. It becomes the room's
+    /// clock too, so members and worker share it.
     ///
-    /// Why: the worker's own clock is the later of the time it is given and the real time since
-    /// it was made (core driver.rs:1967, clock.rs `observe`), and it stamps the code's display
-    /// deadline with that clock (driver.rs:2437, :2488); the invite lasts until that deadline
-    /// plus the grace (driver.rs:224-226). A nomination carries `until - now` for the `now` it
-    /// is asked at, and the core seals none above DISPLAY_MS + GRACE_MS (admission_wire.rs:85,
-    /// `Nomination::valid`). The room's own clock (`self.now`) is synthetic: when building the
-    /// room took longer in real time than it says (a loaded host), a nomination asked at
-    /// `self.now` exceeded the bound and none was sealed (XPS, 16 runs at once: 396 of 400
-    /// failed, `now` 1,004 ms against 6,000 to 6,900 ms real). Real time since `started` bounds
-    /// the worker's clock from above. The product gives the worker `now_ms()`, read after its
-    /// tick, from the same system tick its clock follows.
+    /// Why: the worker's own clock is the later of the time it is given and the time since it was made
+    /// (clock.rs `observe`), it stamps the code's deadlines with that clock, and the core seals no
+    /// nomination that lives longer than DISPLAY_MS + GRACE_MS from the `now` it is asked at
+    /// (`Nomination::valid`). Both times are the test's (`TestTime`), however long the room took to build.
     pub(super) fn worker_now(&mut self, at_least: u64) -> u64 {
         let started = self.secure.as_deref().expect("a room with a real creator worker").started;
-        let real = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.now = self.now.max(at_least).max(real);
+        let passed = u64::try_from(mainline::eden_now().duration_since(started).as_millis()).unwrap_or(u64::MAX);
+        self.now = self.now.max(at_least).max(passed);
         self.now
     }
 
@@ -183,7 +197,8 @@ impl Room {
     }
 
     fn secure_with_links(guests: u8, apart: &[(usize, usize)], routing: u8, creator: u8, tunneled: u8, admission: u8, direct: Option<CarriedDirect>) -> Self {
-        let started = std::time::Instant::now();
+        let time = TestTime::new();
+        let started = mainline::eden_now();
         let sent: Sent = Arc::default();
         let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
         let referral = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003);
@@ -237,6 +252,7 @@ impl Room {
             // Each guest joins from its own source.
             let peer = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 10 + number), 4_010 + u16::from(number));
             now += 20;
+            time.pass(20);
             let modern = routing & (1 << (number - 1)) != 0;
             let mut admitted = if modern {
                 let outbound: Sent = Arc::default();
@@ -279,6 +295,7 @@ impl Room {
                         break;
                     }
                     now += 20;
+                    time.pass(20);
                 }
                 complete.expect("a routing-capable guest finished the authenticated join")
             } else {
@@ -366,7 +383,7 @@ impl Room {
             if worker.current_certification().is_some_and(|live| live.voters().count() == usize::from(guests) + 1) { break; }
         }
         assert_eq!(worker.current_certification().map(|live| live.voters().count()), Some(usize::from(guests) + 1));
-        room.secure = Some(Box::new(Secure { worker, chair, started, sessions, sent }));
+        room.secure = Some(Box::new(Secure { worker, chair, started, _time: time, sessions, sent }));
         room
     }
 }

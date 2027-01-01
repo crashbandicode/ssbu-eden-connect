@@ -866,14 +866,14 @@ impl Editor {
         }
         let visit=VISIT.load(Ordering::Acquire);
         if self.visit!=visit {
-            erase(&mut self.password); erase(&mut self.tried); self.visit=visit; self.submitted=false; self.join_after_code = false;
+            erase(&mut self.password); self.visit=visit; self.submitted=false; self.join_after_code = false;
             // Ruling 1330 B: a switch renewed the generation under an open page: every page stays
             // and reads its rows again; only leaving it (B, the panel closing) forgets it.
             match self.form {
                 _ if LEAVE.swap(false, Ordering::AcqRel) => {
                     // A Sign Out the player asked for is still done.
                     self.waiting = self.waiting.filter(|waiting| waiting.action == Action::SignOut as u8);
-                    self.lobby_editor = None; self.form = Form::None; self.code = None; self.publish(""); }
+                    self.lobby_editor = None; self.form = Form::None; self.code = None; erase(&mut self.tried); self.publish(""); }
                 Form::Settings => self.open_settings(false),
                 Form::Ip => self.open_ip(self.menu.ip_form == crate::menu_model::IpForm::Create),
                 Form::Main | Form::None => { self.code = None; self.publish(""); }

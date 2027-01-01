@@ -9,6 +9,8 @@
 //! the join ends, on the same socket, with what is known and with new addresses first. Only a
 //! socket that takes no hop limit needs another port for it (`retry_due`).
 
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+
 /// The old search on the home network: the fixed ports and the broadcasts to them.
 pub const LAN_SEARCH: bool = false;
 
@@ -32,25 +34,36 @@ pub const RETRY_AFTER_MS: u64 = 12_500;
 /// router, and the guest's first one is answered.
 pub const SECOND_TURN_MS: u64 = 4_000;
 
-/// The hop limit of one socket. Only the thread that writes to the socket uses it.
+/// The hop limit of one socket: the usual one while it could not be set back, else 0. Left at a few
+/// hops, the socket would reach neither the DHT nor the other players.
 #[derive(Default)]
-pub struct HopLimit;
+pub struct HopLimit(AtomicI32);
 
 impl HopLimit {
     /// Before an ordinary datagram. False: it would still die on the way.
-    pub fn restore(&self, _set: impl Fn(i32) -> Result<(), i32>) -> bool { true }
+    pub fn restore(&self, set: impl Fn(i32) -> Result<(), i32>) -> bool {
+        let usual = self.0.load(Relaxed);
+        if usual == 0 { return true; }
+        let back = set(usual).is_ok();
+        if back { self.0.store(0, Relaxed); }
+        back
+    }
 
     /// Runs `send` while the socket's datagrams die after `hops` routers, or says why it cannot and
     /// runs nothing. The value is read back first, for an emulator that only pretends to take it.
     pub fn short(&self, hops: i32, get: impl Fn() -> Result<i32, i32>, set: impl Fn(i32) -> Result<(), i32>, send: impl FnOnce()) -> Result<(), Refused> {
+        if !self.restore(&set) { return Err(Refused::Stuck); }
         let usual = get().map_err(Refused::Get)?;
         // No number to go back to: leave the socket as it is.
         if usual <= hops { return Err(Refused::Value(usual)); }
         set(hops).map_err(Refused::Set)?;
         let taken = get() == Ok(hops);
         if taken { send(); }
-        // Left at a few hops the room would reach nobody: once more, then say so.
-        if set(usual).is_err() && set(usual).is_err() { return Err(Refused::Stuck); }
+        // Once more, then the next datagram does it.
+        if set(usual).is_err() {
+            self.0.store(usual, Relaxed);
+            if !self.restore(&set) { return Err(Refused::Stuck); }
+        }
         if taken { Ok(()) } else { Err(Refused::Ignored) }
     }
 }
@@ -71,7 +84,7 @@ pub enum Refused {
     Value(i32),
     /// Set without an error and read back unchanged: an emulator that passes it on to nobody.
     Ignored,
-    /// Set, and not set back.
+    /// Set, and not set back yet.
     Stuck,
 }
 

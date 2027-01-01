@@ -224,6 +224,7 @@ impl BoundUdp {
         let fd = self.fd();
         if fd < 0 { return Ok(0); }
         let Some(packet) = packet() else { return Ok(0) };
+        self.restore_hops();
         let bytes = packet.as_ref();
         let a = native(to);
         let n = unsafe {
@@ -257,6 +258,8 @@ impl BoundUdp {
         };
         self.3.short(hops as i32, get, |value| self.set_hops(value), send)
     }
+    /// One load, unless the hop limit could not be set back after a short datagram.
+    fn restore_hops(&self) { let _ = self.3.restore(|value| self.set_hops(value)); }
     fn set_hops(&self, value: i32) -> Result<(), i32> {
         let ok = unsafe { libc::setsockopt(self.fd(), LEVEL_IP, IP_TTL, (&value as *const i32).cast(), size_of::<i32>() as _) } == 0;
         if ok { Ok(()) } else { Err(errno().raw_os_error().unwrap_or(-1)) }

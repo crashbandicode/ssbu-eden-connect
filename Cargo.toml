@@ -36,6 +36,8 @@ zeroize = { version = "=1.9.0", default-features = false }
 # The fixture binds a room's last state as a running host's channel would: debug host
 # builds only, and the console build has no such call.
 eden-mainline-adapter = { path = "vendor/eden-mainline-adapter", features = ["host-test-fixtures"] }
+# A test moves the time of a room and its DHT itself (`secure_room::TestTime`).
+mainline = { version = "=8.0.1", path = "vendor/eden-mainline-adapter/vendor/mainline", default-features = false, features = ["eden-test-clock"] }
 # The adapter takes a pair's secret in this wrapper.
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 zeroize = { version = "=1.9.0", default-features = false }

@@ -8630,6 +8630,7 @@ mod tests {
 
         const PEER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4_001);
         const UTC: u64 = 24 * 3600 + 900;
+        let _time = secure_room::TestTime::new();
         let replies = Arc::new(Mutex::new(VecDeque::new()));
         let queries = Arc::new(Mutex::new(Vec::new()));
         let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
