@@ -58,8 +58,11 @@ mod private;
 mod ack_trace;
 /// Ruling 1250 Goal A: the creator's own pair links.
 mod own;
+/// 0.3.4: a pair's first packets, until its introduction is there.
+mod early;
 use ack_trace::{bump, AckTrace, StreamTrace};
 use own::Own;
+use early::Early;
 use private::Private;
 use retain::{Keep, Leg, Owner, Stage, BOUNDED};
 pub(crate) use retain::Carrier;
@@ -2842,6 +2845,8 @@ pub(crate) struct Pairs {
     /// The members' room addresses, as the host last told.
     map: Vec<(Id, Ipv4Addr)>,
     links: Vec<Link>,
+    /// What came through the host on a pair it has yet to introduce to this guest.
+    early: Early,
     /// This guest's vote in the room, made at the first roster.
     elector: Option<Box<Elector>>,
     /// This guest's part in the host's background certification (Ruling 754): the one
@@ -3284,7 +3289,7 @@ fn links_end(links: &mut [Link], inbox: &Inbox, last_counts: &mut Vec<String>, g
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), last_counts: Vec::new(), host: None, tunneled: false, creator_room: [None; PAIR_CANDIDATES_MAX], #[cfg(feature = "test-block-direct")] blocked: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), early: Early::default(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), last_counts: Vec::new(), host: None, tunneled: false, creator_room: [None; PAIR_CANDIDATES_MAX], #[cfg(feature = "test-block-direct")] blocked: None }
     }
 
     /// Ruling 1250 Goal A: where this guest's room connection reaches the creator.
@@ -3458,6 +3463,10 @@ impl Pairs {
         if frame.starts_with(ROSTER_HEADER) && self.succession.as_deref().is_some_and(|s| s.retired && !s.settled) { return Ok(()); }
         if let Some(roster) = self.control.open_roster(frame) {
             self.left(roster.members());
+            // Who is not in the roster yet may be in the next one, which is on its way.
+            if let Some(before) = &self.roster {
+                for gone in before.members().iter().filter(|member| !roster.members().contains(member)) { self.early.left(gone); }
+            }
             links_end(&mut self.links, &self.inbox, &mut self.last_counts, |link| !roster.members().contains(&link.member));
             self.links.retain(|link| roster.members().contains(&link.member));
             self.roster = Some(roster);
@@ -3786,6 +3795,7 @@ impl Pairs {
     pub(crate) fn leave(&mut self) -> bool {
         self.leaving = true;
         self.outbox.clear();
+        self.early.clear();
         // 0.3.2 admission: the place ends with forwarding below; nothing more is kept for it.
         self.inbox.admit(false);
         // Nothing more about consent (step S3); forwarding for others ends at once, whatever
@@ -4190,6 +4200,8 @@ impl Pairs {
         *self.certification = Default::default();
         self.map.clear();
         self.roster = None;
+        // Nothing of the old host's room is introduced any more.
+        self.early.clear();
         // The links its retained set adopted live on under the next term (Ruling 730).
         if !kept {
             links_end(links, inbox, last_counts, |_| true);
@@ -4537,7 +4549,13 @@ impl Pairs {
     pub(crate) fn relayed(&mut self, body: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
         let (member, sealed) = body.split_first_chunk::<MEMBER_ID>()?;
         let own = self.own();
-        let Self { links, frame, packet, mail, control, participant: party, .. } = self;
+        let Self { links, early, frame, packet, mail, control, participant: party, .. } = self;
+        // The introduction of this pair may still be on its way, on the other ENet channel: its
+        // packets wait for it, and no newer one passes those that wait (`direct` opens them).
+        if let Some(FrameView::Pair(view)) = wire_view::classify(sealed).filter(|view| matches!(view, FrameView::Pair(view) if view.kind == PairKind::Data)) {
+            let known = links.iter().any(|link| link.member == *member && link.session.identity().pair == *view.pair);
+            if (!known || early.holds(member, view.pair)) && early.keep(member, &view, sealed, now) { return None; }
+        }
         let link = links.iter_mut().find(|link| link.member == *member)?;
         if control.room_routing() && matches!(wire_view::classify(sealed),
             Some(FrameView::Pair(view)) if view.kind == PairKind::Stream)
@@ -4575,7 +4593,14 @@ impl Pairs {
         let (own, quiet) = (self.own(), self.recovery_held(now));
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
-        let Self { links, frame, inbox, packet, mail, participant: party, roster, succession, declined, control, host, .. } = self;
+        let Self { links, early, frame, inbox, packet, mail, participant: party, roster, succession, declined, control, host, .. } = self;
+        // What waited for its introduction goes first. The session judges it like a fresh frame.
+        while let Some((member, sealed)) = early.next(|member, pair| links.iter().any(|link| link.member == *member && link.session.identity().pair == *pair)) {
+            let Some(link) = links.iter_mut().find(|link| link.member == member) else { continue };
+            let Some(opened) = link.session.open(Transport::Hub, sealed, &mut packet[..]) else { continue };
+            link.trace.received(sealed);
+            if let Some(n) = link.opened(party.as_deref_mut(), opened, &packet[..], own, now, &mut frame[..], send) { return Some(&packet[..n]); }
+        }
         while let Some((from, datagram)) = inbox.take() {
             // 0.3.2 admission: a joiner's datagram, or the creator's for the joiner, for this
             // member's admission place; the core checks scope, source, window and replay.
@@ -4954,6 +4979,7 @@ impl Pairs {
     /// packets are acknowledged, and a link whose oldest direct packet waited too long
     /// goes back to the host.
     pub(crate) fn tick(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        self.early.expire(now);
         self.flush_control(true, send);
         // Stop carrying before this pass's feedback; the exact release can wait on control order.
         if let Some(party) = self.participant.as_deref_mut() {

@@ -723,3 +723,39 @@ fn what_comes_before_the_introduction_after_a_change_of_the_host_is_not_lost() {
         }
     }
 }
+
+#[test]
+fn an_invented_pair_number_delivers_nothing_and_who_leaves_takes_its_packets_along() {
+    let mut chain = Chain::open(SSC, 0, 7);
+    chain.playing = true;
+    chain.until(30_000, "every pair direct and the room certified", |chain| chain.settled());
+    let (two, now) = (chain.guests.iter().find(|guest| guest.person == 2).unwrap().member.id, chain.now);
+    let one = chain.guests.iter().position(|guest| guest.person == 1).unwrap();
+    let invented = |pair: u8, sequence: u64, size: usize| {
+        let mut frame = [&two[..], b"EDMT\x02\x01\x00\x00", &[pair; 16], &sequence.to_be_bytes(), &1u64.to_be_bytes()].concat();
+        frame.resize(MEMBER_ID + size, 0x5a);
+        frame
+    };
+    let pairs = &mut chain.guests[one].member.pairs;
+    for (pair, size) in [(1, 100), (2, 1_064), (3, 400)] {
+        for sequence in 1..5_000 {
+            assert!(pairs.relayed(&invented(pair, sequence, size), now, &mut |_, _| panic!("an answer")).is_none());
+        }
+        let (frames, bytes) = pairs.early.waiting();
+        assert!(frames > 100 && frames <= early::FRAMES && bytes <= early::BYTES + 16 * 1024, "{frames} packets, {bytes} bytes");
+    }
+    // The match is not disturbed by it, and what nobody introduces is not kept for long.
+    chain.run(early::KEEP_MS + 10);
+    assert!(chain.guests[one].member.pairs.early.is_empty());
+    chain.nothing_missing("with invented packets");
+    // The member leaves while something of it waits.
+    let now = chain.now;
+    assert!(chain.guests[one].member.pairs.relayed(&invented(4, 1, 100), now, &mut |_, _| panic!("an answer")).is_none());
+    assert!(!chain.guests[one].member.pairs.early.is_empty());
+    let seat = chain.host.hub.seats.iter().find(|seat| seat.member == two).unwrap().seat;
+    chain.guests.retain(|guest| guest.person != 2);
+    assert!(chain.host.worker.release(SeatId::from_raw(seat).unwrap()));
+    chain.host.hub.released(seat);
+    chain.run(500);
+    assert!(chain.guests.iter().all(|guest| guest.member.pairs.early.is_empty()));
+}
