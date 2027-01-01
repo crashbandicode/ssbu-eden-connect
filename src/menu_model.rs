@@ -196,6 +196,8 @@ pub(crate) struct View {
     /// Selected Service says so; never Nintendo.
     pub(crate) unnamed: bool,
     pub(crate) message: &'static str,
+    /// Why the last join came to nothing: over `message` while `turn_back` says so.
+    pub(crate) reason: &'static str,
     /// Why the service the page shows does not let the account play, in its own words.
     pub(crate) notice: crate::service_notice::Notice,
 }
@@ -427,6 +429,11 @@ pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &str {
     let yields = v.message == NOT_ALLOWED || page == Page::Settings && YIELD.contains(&v.message);
     if yields && !v.notice.is_empty() && fits_under(page, v.notice.as_str(), v) { return v.notice.as_str(); }
     v.message
+}
+
+/// What the message box says now: why the join came to nothing while that is up, else `message`.
+pub(crate) fn line<'a>(page: Page, focus: Option<Row>, v: &'a View, _back: &crate::turn_back::TurnBack, _now: u64) -> &'a str {
+    message(page, focus, v)
 }
 
 /// The service whose own words `message` gave for `v`, if it did.

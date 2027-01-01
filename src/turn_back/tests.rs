@@ -144,3 +144,34 @@ fn a_search_ended_by_the_take_export_lets_the_held_parent_go() {
     let back = take.find("if search && attempt.is_none() { editor::refuse_native(); }").expect("the parent goes back");
     assert!(take.find("take_op(op,").unwrap() < back);
 }
+
+/// The service's steps write the message under the reason; the panel's own frame ends the reason.
+#[test]
+fn the_runtime_keeps_the_reason_by_these_rules() {
+    let editor = include_str!("../runtime/editor.rs");
+    let turn = part(editor, "fn turn_back(", "\n    }\n");
+    assert!(turn.find("self.reason = room_status::failure();").unwrap() < turn.find("self.set_labels(").unwrap());
+    assert!(turn.contains("needs_player("), "an error the service reported meanwhile is kept");
+    assert_eq!(editor.matches("self.reason = ").count(), 1, "nothing of the service writes it");
+    assert!(part(editor, "fn set_labels(", "\n    }\n").contains("message, reason: self.reason,"));
+    assert!(part(editor, "fn leave_page(", "\n}\n").contains("BACK.page_left();"));
+
+    let panel = include_str!("../runtime/dashboard.rs");
+    assert!(part(panel, "unsafe fn paint_status(", "\n}\n").contains("model::line(page, rows.get(index), view, &editor::BACK, now)"));
+    let hook = part(panel, "unsafe fn eden_connect_dashboard_frame(", "\n}\n");
+    let press = hook.find("if edge&(A|B|UP|DOWN|LEFT|RIGHT)!=0 {editor::BACK.pressed();}").unwrap();
+    assert!(press < hook.find("editor::BACK.land()").unwrap());
+}
+
+/// Why a room ended stands on the Rooms List and in the waiting room, in the room worker's own line.
+#[test]
+fn a_rooms_end_reason_has_a_line_of_its_own() {
+    let room = include_str!("../runtime/room_status.rs");
+    assert!(part(room, "pub(super) fn screen_line(", "\n}\n").contains("LINE.try_lock()"));
+    assert_eq!(room.matches("*guard = ").count(), 1);
+    // The service's messages go to the panel's labels only.
+    let editor = include_str!("../runtime/editor.rs");
+    for writer in ["fn publish(", "fn set_labels(", "fn open_quickplay(", "fn open_failed("] {
+        assert!(!part(editor, writer, "\n    }\n").contains("room_status::"), "{writer}");
+    }
+}

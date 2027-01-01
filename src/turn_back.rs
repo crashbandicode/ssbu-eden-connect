@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 pub const GIVE_UP_MS: u64 = 10_000;
 /// How long the panel may take to open once it was told to.
 pub const OPENING_MS: u64 = 2_000;
+/// How long the reason is readable before a message that needs the player takes the line.
+pub const READ_MS: u64 = 10_000;
 
 #[derive(Default)]
 pub struct TurnBack { word: AtomicU64, since: AtomicU64, off: AtomicU64 }
@@ -69,6 +71,12 @@ impl TurnBack {
     pub fn land(&self) -> bool { self.change(&[LEAVING, OPENING], HOME) }
     /// Scene hook: the main menu is left.
     pub fn left_main(&self) { self.change(&[LEAVING, OPENING, HOME], 0); }
+    /// Panel hook, on a frame that draws the page: whether the reason is the line there.
+    pub fn says(&self, _now: u64, _needed: bool) -> bool { false }
+    /// Panel hook: the player pressed something there.
+    pub fn pressed(&self) {}
+    /// Panel hook: the page is left.
+    pub fn page_left(&self) {}
     /// No entry of the panel is under way or was turned back.
     pub fn idle(&self) -> bool { self.state() == 0 }
 }

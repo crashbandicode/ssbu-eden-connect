@@ -282,6 +282,9 @@ impl Cause {
         STATUS.iter().find(|(text, _)| *text == status).map(|(_, cause)| *cause)
     }
 
+    /// Only the player can change it: an account, an update, a file, a setting.
+    pub(crate) fn needs_player(self) -> bool { false }
+
     /// The sign-in job ended without a grant. A dropped connection or no
     /// answer is the server; everything else is the login.
     pub(crate) fn of_sign_in(error: Option<std::io::ErrorKind>) -> Self {

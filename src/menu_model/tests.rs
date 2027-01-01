@@ -741,7 +741,108 @@ fn the_reason_of_a_failed_room_fits_every_page_it_can_come_from() {
                 assert!(fits_under(page, text, &v), "{page:?} {text}");
             }
         }
-        v.message = text;
-        assert_eq!(message(Page::Main, Some(Row::JoinRoom), &v), text);
+        v.reason = text;
+        assert_eq!(line(Page::Main, Some(Row::JoinRoom), &v, &turned_back(), 1_000), text);
     }
+}
+
+/// A join came to nothing, and the panel is open on its page again.
+fn turned_back() -> crate::turn_back::TurnBack {
+    let back = crate::turn_back::TurnBack::new();
+    back.hold(7);
+    assert!(back.refuse());
+    back.settle();
+    assert!(back.take(7) && back.land());
+    back
+}
+
+/// What the chosen service writes while it connects again behind the panel, in its order.
+const CONNECTS: [&str; 5] = ["", "Preparing OpenSmash sign-in", "Opening private save", "OpenSmash Online", "OpenSmash Online closed"];
+
+#[test]
+fn the_reason_stays_while_the_service_connects_again() {
+    for reason in ["Cancelled", "Room not found. Check code and version.", "Could not connect. Check code, version and network.", "Host unreachable"] {
+        for (page, row) in [(Page::Main, Row::JoinRoom), (Page::Ip, Row::Join), (Page::Settings, Row::BrowseRooms)] {
+            let back = turned_back();
+            let mut v = view();
+            v.reason = reason;
+            for (i, message) in CONNECTS.into_iter().enumerate() {
+                v.message = message;
+                for now in [5_000 + 900 * i as u64, 60_000 * (i as u64 + 1)] {
+                    assert_eq!(line(page, Some(row), &v, &back, now), reason, "{page:?} {message} at {now}");
+                }
+            }
+            // The player presses something: the service's present status, as ever.
+            back.pressed();
+            for message in CONNECTS {
+                v.message = message;
+                assert_eq!(line(page, Some(row), &v, &back, 400_000), message);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_error_that_needs_the_player_shows_after_the_reason() {
+    use crate::{relay::{official::{MOD_MISMATCH, UPDATE_NEEDED}, quickplay::pando::text}, turn_back::READ_MS};
+    for error in [UPDATE_NEEDED, MOD_MISMATCH, text::OPENSMASH_SIGN_IN_FIRST, text::SIGN_IN_FIRST, text::NOT_ALLOWED, "Sign-in ended", "Private save not set up for this service",
+        crate::https::failure::NO_NETWORK_TEXT, crate::https::failure::NO_NETWORK_EMULATOR_TEXT] {
+        let back = turned_back();
+        let mut v = view();
+        v.reason = "Cancelled";
+        v.message = error;
+        let shown = |v: &View, now| line(Page::Main, Some(Row::JoinRoom), v, &back, now).to_owned();
+        // Ten seconds from the first frame that drew it, however long the way back took.
+        assert_eq!(shown(&v, 70_000), "Cancelled", "{error}");
+        assert_eq!(shown(&v, 69_999 + READ_MS), "Cancelled", "{error}");
+        assert_eq!(shown(&v, 70_000 + READ_MS), error);
+        assert_eq!(shown(&v, 70_001 + READ_MS), error, "the reason does not come back");
+        // A press shows it at once.
+        let back = turned_back();
+        assert_eq!(line(Page::Main, None, &v, &back, 70_000), "Cancelled");
+        back.pressed();
+        assert_eq!(line(Page::Main, None, &v, &back, 70_001), error);
+    }
+    assert_eq!(READ_MS, 10_000);
+}
+
+#[test]
+fn the_reason_ends_with_a_press_the_page_or_another_attempt() {
+    let mut v = view();
+    v.reason = "Cancelled";
+    let says = |back: &crate::turn_back::TurnBack| line(Page::Main, None, &v, back, 9_000) == "Cancelled";
+    // A press before the page was drawn is not an answer to it.
+    let back = turned_back();
+    back.pressed();
+    assert!(says(&back) && says(&back));
+    use crate::turn_back::TurnBack;
+    let ends: [fn(&TurnBack); 4] = [TurnBack::pressed, TurnBack::page_left, TurnBack::left_main, |back: &TurnBack| back.hold(8)];
+    for end in ends {
+        let back = turned_back();
+        assert!(says(&back));
+        end(&back);
+        assert!(!says(&back));
+    }
+    // No join came to nothing, or its room came about.
+    let back = crate::turn_back::TurnBack::new();
+    assert!(!says(&back));
+    back.hold(7);
+    back.release();
+    back.settle();
+    assert!(!says(&back));
+    // The form is gone and the parent goes on into Local Wireless: nothing is said later.
+    let back = TurnBack::new();
+    back.hold(7);
+    assert!(back.refuse());
+    back.settle();
+    back.release();
+    assert!(!says(&back));
+    // The panel did not open by itself: the reason waits for the player who opens it.
+    let back = crate::turn_back::TurnBack::new();
+    back.hold(7);
+    assert!(back.refuse());
+    back.settle();
+    assert!(back.take(7) && !back.wants_open(false, 1_000) && !back.wants_open(false, 1_000 + crate::turn_back::GIVE_UP_MS) && back.idle());
+    back.pressed();
+    assert!(says(&back));
 }
