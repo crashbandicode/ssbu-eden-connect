@@ -383,6 +383,34 @@ fn only_a_kept_rooms_way_to_the_main_menu_is_taken() {
     assert!(!mode.kept.keeps_place());
 }
 
+/// The same room through three changes of its host: each time the game loses its lobby, the room
+/// is kept and the player is straight back at the Rooms List.
+#[test]
+fn the_way_straight_back_works_after_every_change_of_the_host() {
+    let (mode, way) = (LocalMode::new(), Direct::new());
+    mode.enter();
+    let room = mode.visit();
+    for (round, heirs) in [(1u64, false), (2, true), (3, false)] {
+        let at = round * 100_000;
+        // A guest, or the host of a room it took over, in a lobby that is lost.
+        let leaving = keeps(true, false, false, heirs).unwrap();
+        mode.kept.arm(Some((room.unwrap().get(), leaving)));
+        assert!(mode.kept.keeps_place(), "{round}");
+        assert!(way.takes(3, false, mode.kept.keeps_place(), at));
+        assert_eq!(way.step(sight(Phase::Free), at + 100), Step::Leave);
+        mode.kept.exit();
+        mode.exit();
+        assert!(mode.permits(room) && mode.kept.phase() == Phase::Kept);
+        assert_eq!(way.step(sight(mode.kept.phase()), at + 200), Step::Enter);
+        mode.enter();
+        assert!(mode.kept.enter(mode.visit().unwrap().get()) && mode.permits(room));
+        assert_eq!(way.step(Sight { held: false, admitted: true, ..sight(Phase::Bound) }, at + 300), Step::Rooms);
+        way.landed();
+        assert_eq!(way.told().map(|(list, _)| list), Some(true), "{round}");
+        assert!(!way.active() && !way.words());
+    }
+}
+
 #[test]
 fn the_black_screen_always_ends() {
     let after = |stage: u8| {

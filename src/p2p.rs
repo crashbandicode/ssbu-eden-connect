@@ -4,6 +4,9 @@
 //! publish the code, the session key, the password, ids, nonces, addresses or ports.
 pub(crate) mod addressing;
 pub(crate) mod cancel;
+/// What a host asks of its adapter for a change of the host.
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub(crate) mod chair;
 pub(crate) mod code;
 pub(crate) mod findable;
 pub(crate) mod admission;

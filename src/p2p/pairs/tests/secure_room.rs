@@ -19,10 +19,10 @@ use eden_mainline_adapter::secure::{
     Side,
 };
 
-type Sent = Arc<Mutex<Vec<(SocketAddrV4, Vec<u8>)>>>;
+pub(super) type Sent = Arc<Mutex<Vec<(SocketAddrV4, Vec<u8>)>>>;
 
 #[derive(Debug)]
-struct Capture(Sent);
+pub(super) struct Capture(pub(super) Sent);
 
 impl DatagramSocket for Capture {
     fn local_addr(&self) -> io::Result<SocketAddrV4> { Quiet.local_addr() }
@@ -35,7 +35,7 @@ impl DatagramSocket for Capture {
 
 /// In-memory UDP for a guest that exercises negotiation through the real driver.
 #[derive(Debug)]
-struct GuestSocket(SocketAddrV4, Sent);
+pub(super) struct GuestSocket(pub(super) SocketAddrV4, pub(super) Sent);
 
 impl DatagramSocket for GuestSocket {
     fn local_addr(&self) -> io::Result<SocketAddrV4> { Ok(self.0) }
@@ -47,6 +47,39 @@ impl DatagramSocket for GuestSocket {
 }
 
 pub(super) const UTC: u64 = 24 * 3600 + 900;
+
+/// What a DHT node at `to` answers to `packet`: the seed node names one other node, or, for a player
+/// that looks for a room, the address `room`. None for a packet that is no question.
+pub(super) fn krpc(to: SocketAddrV4, packet: &[u8], room: Option<SocketAddrV4>) -> Option<Vec<u8>> {
+    let has = |what: &[u8]| packet.windows(what.len()).any(|at| at == what);
+    if packet.first() != Some(&b'd') || !has(b"1:y1:q") { return None; }
+    let at = packet.windows(5).rposition(|at| at == b"1:t4:")? + 5;
+    let (seed, other) = (to.ip().octets()[3] == 2, SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003));
+    let mut reply = b"d1:rd2:id20:".to_vec();
+    reply.extend([if seed { 2 } else { 3 }; 20]);
+    let place = |at: SocketAddrV4| [&at.ip().octets()[..], &at.port().to_be_bytes()[..]].concat();
+    if has(b"get_peers") {
+        match room {
+            Some(room) => {
+                reply.extend(b"5:token1:x6:valuesl6:");
+                reply.extend(place(room));
+                reply.push(b'e');
+            }
+            None => {
+                if seed {
+                    reply.extend(b"5:nodes26:");
+                    reply.extend([3; 20]);
+                    reply.extend(place(other));
+                } else { reply.extend(b"5:nodes0:"); }
+                reply.extend(b"5:token1:x");
+            }
+        }
+    }
+    reply.extend(b"e1:t4:");
+    reply.extend(&packet[at..at + 4]);
+    reply.extend(b"1:y1:re");
+    Some(reply)
+}
 
 std::thread_local! {
     /// The secure rooms of this test that are still there.
@@ -66,7 +99,7 @@ impl TestTime {
         if ROOMS.replace(ROOMS.get() + 1) == 0 { mainline::eden_set_test_time(Some(std::time::Instant::now())); }
         Self
     }
-    fn pass(&self, ms: u64) { mainline::eden_set_test_time(Some(mainline::eden_now() + std::time::Duration::from_millis(ms))); }
+    pub(super) fn pass(&self, ms: u64) { mainline::eden_set_test_time(Some(mainline::eden_now() + std::time::Duration::from_millis(ms))); }
 }
 
 impl Drop for TestTime {

@@ -533,9 +533,9 @@ impl Hub {
 
     pub(crate) fn restored(&self) -> bool { self.taken.is_some() && !self.activated }
 
-    /// This host took the room over from its creator: it is not handed over a second time.
-    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
-    pub(crate) fn taken_over(&self) -> bool { self.taken.is_some() }
+    /// Whether this host may hand its room to somebody who stays.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn hands_on(&self, _generation: Option<u64>, _moves_again: &dyn Fn(&Roster) -> u8) -> bool { self.taken.is_none() }
 
     /// The adapter activated the planned transfer this host took the room by.
     pub(crate) fn activated(&mut self) { self.activated = true; }
@@ -7170,6 +7170,9 @@ mod tests {
 
     /// 0.3.4, console take B2: the new host's invitation against the retired creator's roster.
     mod handover_order;
+
+    /// 0.3.4: the same four players through one change of the host after the other.
+    mod rehost;
 
     /// Rulings 1003 B and 1004 A/B: loss and delay keep a healthy direct path.
     mod loss_rules;
