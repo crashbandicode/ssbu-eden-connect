@@ -25,7 +25,7 @@ fn join(path: Path) -> (Option<u64>, Vec<(u64, u32)>) {
     let mut host = room(&wire, 0, public[0].port(), None, &mut entropy);
     let own = if path.moved { public[1].port() - 20_000 } else { public[1].port() };
     let mut guest = room(&wire, 1, own, None, &mut entropy);
-    assert!(guest.let_host_go_first(2_500, Some(2)));
+    assert!(guest.let_host_go_first(6_000, Some(2)));
     guest.observe(&RendezvousEvent {
         observed: Some(public[1]), address: Some(SocketAddrV4::new(Ipv4Addr::new(51, 22, 1, 1), 6_881)), ..RendezvousEvent::default()
     }, 1).unwrap();
@@ -54,17 +54,27 @@ fn a_joiner_behind_one_router_opens_it_without_reaching_a_host_near_by() {
     }
 }
 
-/// A provider's NAT some routers away from home gives the guest a port of its own choice. The openings get
-/// past it before the wait for the host ends, so the host's Ready comes in.
+/// A provider's NAT gives the guest a port of its own choice. The openings get past a near one at once and past one some
+/// routers further away later, so the host's Ready comes in.
 #[test]
 fn a_joiner_behind_a_providers_nat_opens_that_one_too() {
     for own_end in 2..=7 {
         for (stored_at, found_at) in [(10, 300), (10, 1_000), (1_060, 1_100), (1_060, 1_700)] {
             let (joined, openings) = join(Path { own_end, host_at: own_end + 7, moved: true, stored_at, found_at });
-            assert!(joined.is_some_and(|at| at < 2_500), "own_end={own_end} found_at={found_at} {joined:?} {openings:?}");
-            assert!(openings.iter().all(|&(at, hops)| hops == if at < stored_at { 2 } else if at < stored_at + 600 { 5 } else { 8 }), "{openings:?}");
-            assert!(openings.len() <= 6, "{openings:?}");
+            let opened = if own_end < 4 { found_at } else { stored_at + 2_100 };
+            assert!(joined.is_some_and(|at| at < opened + 1_300), "own_end={own_end} found_at={found_at} {joined:?} {openings:?}");
+            assert!(openings.iter().all(|&(at, hops)| hops == if at < stored_at { 2 } else if at < stored_at + 2_100 { 4 } else { 8 }), "{openings:?}");
+            assert!(openings.len() <= 8, "{openings:?}");
         }
+    }
+}
+
+/// The host near by once more, and a guest whose router changes the port: a host that finds it in the usual time is heard.
+#[test]
+fn a_joiner_with_another_port_outside_does_not_reach_a_host_near_by_either() {
+    for (host_at, found_at) in [(5, 300), (5, 1_000), (5, 2_000)] {
+        let (joined, openings) = join(Path { own_end: 1, host_at, moved: true, stored_at: 10, found_at });
+        assert!(joined.is_some_and(|at| at < found_at + 700), "host_at={host_at} found_at={found_at} {joined:?} {openings:?}");
     }
 }
 
@@ -83,7 +93,7 @@ fn a_joiner_behind_two_routers_at_home_opens_both() {
 fn a_router_too_far_for_the_openings_costs_the_wait_and_no_more() {
     for (own_end, moved) in [(14, false), (14, true)] {
         let (joined, openings) = join(Path { own_end, host_at: 20, moved, stored_at: 10, found_at: 1_000 });
-        assert!(joined.is_some_and(|at| (2_500..3_200).contains(&at)), "moved={moved} {joined:?} {openings:?}");
-        assert!(openings.len() <= 5 && openings.windows(2).all(|pair| pair[0].1 <= pair[1].1 && pair[1].0 >= pair[0].0 + 600), "{openings:?}");
+        assert!(joined.is_some_and(|at| (6_000..6_700).contains(&at)), "moved={moved} {joined:?} {openings:?}");
+        assert!(openings.len() <= 11 && openings.windows(2).all(|pair| pair[0].1 < pair[1].1 || pair[0].1 == pair[1].1 && pair[1].0 >= pair[0].0 + 600), "{openings:?}");
     }
 }

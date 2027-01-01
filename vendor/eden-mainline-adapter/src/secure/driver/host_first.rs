@@ -9,9 +9,10 @@ use std::io;
 /// a second one at home; a host may be as near as the third router, and an opening that reaches it is the fault this
 /// order avoids (CGNAT rig: four hops joined 0 of 50 there).
 const SECOND_AT_HOME: (u64, u32) = (2 * READY_MS, 1);
-/// Another port may be a provider's NAT, some routers away. Counted from when this side's own record is in the DHT: no
-/// host can speak before that.
-const PROVIDER: [(u64, u32); 2] = [(0, 3), (READY_MS, 6)];
+/// Another port may be a provider's NAT: one behind the home router or one router further on at once, a more distant one
+/// only when nineteen hosts in twenty would have spoken (rig). Counted from when this side's own record is in the DHT: no
+/// host can speak before that. Going far at once lost most joins to an open router near by (CGNAT rig: 3 to 5 of 50).
+const PROVIDER: [(u64, u32); 2] = [(0, 2), (2_100, 6)];
 
 #[derive(Default)]
 pub(super) struct HostFirst {
