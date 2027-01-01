@@ -262,6 +262,27 @@ mod tests {
         }
     }
 
+    /// The stick click is the first button of other plugins' chords (TrainingRooms: hold R3, press the
+    /// D-pad; its practice runs in the waiting room too), and a fighter's click is followed by the
+    /// stick or an attack. Such a click is not alone, so only one that comes up again alone asks.
+    #[test]
+    fn a_click_that_begins_a_chord_or_a_move_asks_nothing() {
+        for button in [RefreshButton::L3, RefreshButton::R3, RefreshButton::Both] {
+            let (code, mut now) = chosen(button);
+            for other in [1 << 12, 1 << 13, B, 1 << 9, STICK_LEFT, 1 << 20] {
+                let mut asks = frames(&code, &mut now, 0, true, 2);
+                for held in [button.clicks(), button.clicks() | other, button.clicks(), 0] {
+                    asks += frames(&code, &mut now, held, true, 20);
+                }
+                // The other button comes as the click goes.
+                asks += frames(&code, &mut now, button.clicks(), true, 5) + frames(&code, &mut now, other, true, 5);
+                assert_eq!(asks, 0, "{button:?} {other:#x}");
+            }
+            assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
+            assert_eq!(frames(&code, &mut now, button.clicks(), true, 5) + frames(&code, &mut now, 0, true, 2), 1, "{button:?} alone");
+        }
+    }
+
     #[test]
     fn two_clicks_need_not_land_on_one_frame_and_ask_once() {
         for first in [L3, R3] {
