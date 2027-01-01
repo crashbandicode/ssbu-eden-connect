@@ -19,10 +19,14 @@ fn exchange(
     seed: u8,
 ) -> Ticket {
     let (mut from_creator, mut from_volunteer) = ([0; WIRE_MAX], [0; WIRE_MAX]);
-    let (mut registration, probe) =
-        Registration::start(now, volunteer, &mut repeat(seed), &mut from_creator)
-            .unwrap()
-            .unwrap();
+    let mut registration = Registration::start(now, volunteer, &mut repeat(seed)).unwrap().unwrap();
+    let mut probe = 0;
+    assert!(registration.probe(now, |to, wire| {
+        assert_eq!(to, volunteer);
+        from_creator[..wire.len()].copy_from_slice(wire);
+        probe = wire.len();
+        true
+    }));
     let cookie = owner
         .register(
             now,
@@ -273,4 +277,42 @@ fn four_volunteer_tickets_can_visit_but_only_one_route_wins() {
     assert_eq!(carrier.live_route(46), Some(winner.0));
     carrier.release(winner.0);
     assert!(!carrier.receive(47, (loser.3, &loser.5), &mut owner, true, |_, _| panic!("losing cookie reopened a closed visit")));
+}
+
+/// What the creator takes for the volunteer's answer: this attempt's number, from another port of the address it asked at
+/// the most, once. A word from another port has every second Probe and no answer of its own.
+#[test]
+fn a_registration_moves_only_by_the_cookie_of_its_own_attempt() {
+    let (volunteer, creator) = (source(7, 4_200), source(8, 4_200));
+    let (moved, stranger) = (source(7, 4_301), source(9, 4_200));
+    let mut owner = VolunteerTickets::new(0, &mut repeat(71)).unwrap();
+    let mut out = [0; WIRE_MAX];
+    let probe = |registration: &mut Registration, now| {
+        let mut sent = None;
+        registration.probe(now, |to, wire| { sent = Some((to, wire.to_vec())); true });
+        sent
+    };
+    let mut answer = |wire: &[u8], out: &mut [u8]| {
+        let len = owner.register(5, creator, wire, true, &mut repeat(72), out).unwrap().unwrap();
+        out[..len].to_vec()
+    };
+    let mut old = Registration::start(0, volunteer, &mut repeat(1)).unwrap().unwrap();
+    let replayed = answer(&probe(&mut old, 0).unwrap().1, &mut out);
+    let mut registration = Registration::start(0, volunteer, &mut repeat(2)).unwrap().unwrap();
+    let (to, first) = probe(&mut registration, 0).unwrap();
+    assert_eq!(to, volunteer);
+    let cookie = answer(&first, &mut out);
+    assert!(!registration.word(stranger) && registration.word(moved));
+    assert!(probe(&mut registration, 599).is_none(), "a word brings nothing forward");
+    let sent: Vec<_> = (600..5_000).filter_map(|now| probe(&mut registration, now)).collect();
+    assert_eq!(sent.iter().map(|(to, _)| *to).collect::<Vec<_>>(), [moved, volunteer, moved], "four Probes in all");
+    assert!(sent.iter().all(|(_, wire)| *wire == first));
+    for (from, wire) in [(moved, &replayed), (stranger, &cookie)] {
+        assert!(matches!(registration.receive(10, from, wire, &mut repeat(3), &mut out).unwrap(), RegistrationEvent::Ignored));
+        assert!(registration.unanswered());
+    }
+    assert!(matches!(registration.receive(10, moved, &cookie, &mut repeat(3), &mut out).unwrap(), RegistrationEvent::Send(_)));
+    assert_eq!(registration.peer(), moved);
+    assert!(!registration.word(source(7, 4_302)));
+    assert!(matches!(registration.receive(11, volunteer, &cookie, &mut repeat(3), &mut out).unwrap(), RegistrationEvent::Ignored));
 }

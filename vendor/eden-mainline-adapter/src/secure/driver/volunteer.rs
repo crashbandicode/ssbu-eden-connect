@@ -10,6 +10,7 @@ use super::{
         admission::CONFIRM_MS,
         admission_tunnel::INNER_MAX,
         admission_wire::{Flight, FlightDirection},
+        traversal::Words,
         host::OutsideAttachment,
         relay::RelayForwarder,
         volunteer_creator::VolunteerCreator,
@@ -26,6 +27,9 @@ use crate::{Rendezvous, room::public};
 
 /// Every joiner and every volunteer uses the same four public keys: one round through them takes this long at least.
 const DIRECTORY_MS: u64 = 5_000;
+/// Volunteers asked beside the one that is visited until somebody answers: one first datagram each and its repeat. A
+/// volunteer that left stays in the directory for half an hour, and forty of those cost one join in two (find rig).
+const SCOUTS: usize = 3;
 
 #[derive(Default)]
 pub(super) struct OutsideJoin {
@@ -34,6 +38,11 @@ pub(super) struct OutsideJoin {
     issued: bool,
     hint: Option<(SocketAddrV4, [u8; 20], u64)>,
     visit: Option<Box<Visit>>,
+    /// The others asked at the same time. The first that answers becomes the visit, and the rest is forgotten.
+    scouts: Vec<Visit>,
+    /// Waiting names that were asked that way and stayed silent. They keep their place in the line: one behind a
+    /// restricted router can answer only after this player was announced to it.
+    scouted: Vec<SocketAddrV4>,
     /// R1366 row 6: volunteers this newcomer already visited without an answer; it does not ask them again.
     passed: Vec<SocketAddrV4>,
     /// Ruling 1385: the public volunteer directory, looked up beside the join, and the volunteers it named.
@@ -43,6 +52,8 @@ pub(super) struct OutsideJoin {
     /// When the round through the directory that runs now began.
     round_since: u64,
     own: Vec<SocketAddrV4>,
+    /// Volunteers that knocked from another port than the directory has: a visit asks there too.
+    words: Words,
     /// Ruling 1409: the names in `own` that failed this player (silent or busy, or no grant in their visit), oldest
     /// first. Unlike `passed` never cleared for a new turn, so a new name can always take a failed one's place. True: it
     /// answered, but the creator had not registered with it when the visit ended.
@@ -88,7 +99,50 @@ impl OutsideJoin {
             dht.0.stop_target(target.id.into(), target.generation);
         }
         self.visit = None;
+        self.scouts.clear();
         self.hint = None;
+    }
+
+    /// Somebody answered: nobody else is asked. Until then the silent ones make room for the next names.
+    fn service_scouts(&mut self, now: u64) {
+        if self.visit.as_ref().is_none_or(|visit| visit.answered()) {
+            self.scouts.clear();
+            return;
+        }
+        if let Some(index) = self.scouts.iter().position(|scout| scout.answered()) {
+            let scout = self.scouts.swap_remove(index);
+            self.scouts.clear();
+            let peer = scout.peer;
+            if !self.own.contains(&peer) {
+                self.waiting.retain(|&(name, _)| name != peer);
+                if self.own.len() >= super::MAX_ROOM_PEERS {
+                    // The last of them is not announced to.
+                    self.waiting.extend(self.own.pop().map(|name| (name, true)));
+                }
+                self.own.push(peer);
+            }
+            self.passed.retain(|name| *name != peer);
+            self.visit = Some(Box::new(scout));
+            return;
+        }
+        let silent: Vec<_> = self.scouts.iter().filter(|scout| scout.expired(now) || scout.hello_unanswered(now)).map(|scout| scout.peer).collect();
+        self.scouts.retain(|scout| !silent.contains(&scout.peer));
+        for peer in silent {
+            if self.own.contains(&peer) {
+                if !self.passed.contains(&peer) { self.passed.push(peer); }
+                if !self.failed.iter().any(|&(name, _)| name == peer) { self.failed.push((peer, false)); }
+            } else {
+                if self.scouted.len() == super::knock::MEMORY { self.scouted.remove(0); }
+                self.scouted.push(peer);
+            }
+        }
+    }
+
+    /// The next name to ask beside the visit: one of the working set, then one that never was asked.
+    fn next_scout(&self) -> Option<SocketAddrV4> {
+        let asked = |peer: &SocketAddrV4| self.visit.as_deref().into_iter().chain(&self.scouts).any(|visit| visit.peer == *peer);
+        self.own.iter().copied().find(|peer| !self.passed.contains(peer) && !asked(peer))
+            .or_else(|| self.waiting.iter().find(|(peer, tried)| !tried && !asked(peer) && !self.scouted.contains(peer)).map(|&(peer, _)| peer))
     }
 
     /// Ruling 1405: the volunteer this newcomer asks knocked: its Selector once more. Ruling 1407: a volunteer it
@@ -97,6 +151,9 @@ impl OutsideJoin {
     pub(super) fn knocked(&mut self, dht: &mut Rendezvous, now: u64, source: SocketAddrV4) -> bool {
         if self.visit.as_mut().is_some_and(|visit| visit.knocked(dht, now, source)) {
             return true;
+        }
+        if let Some(named) = self.other_port_of(source) {
+            return self.noted(named, source);
         }
         // Any volunteer the directory named: asked next (Ruling 1407), also one that lost its place meanwhile.
         let named = self.own.contains(&source) || self.waiting.contains(&(source, true));
@@ -115,6 +172,33 @@ impl OutsideJoin {
         self.issued = false;
         self.hint = Some((source, id, epoch));
         true
+    }
+
+    /// The volunteer, by its name, that this may be another port of.
+    fn other_port_of(&self, source: SocketAddrV4) -> Option<SocketAddrV4> {
+        let named = || self.own.iter().chain(self.waiting.iter().filter(|(_, asked)| *asked).map(|(name, _)| name));
+        (!named().any(|name| *name == source)).then(|| named().find(|name| name.ip() == source.ip()).copied())?
+    }
+
+    /// It knocked from another port. That word is not proven, so it gets no answer of its own: it says where the next
+    /// datagrams of its visit go, and its turn is not over.
+    fn noted(&mut self, named: SocketAddrV4, source: SocketAddrV4) -> bool {
+        self.words.note(named, source);
+        if let Some(visit) = self.visit.as_deref_mut().filter(|visit| visit.peer == named) {
+            visit.moved |= visit.word(source);
+        } else if let Some(scout) = self.scouts.iter_mut().find(|scout| scout.peer == named) {
+            scout.moved |= scout.word(source);
+        } else if !self.failed.contains(&(named, true)) {
+            self.passed.retain(|peer| *peer != named);
+            self.failed.retain(|(peer, _)| *peer != named);
+        }
+        true
+    }
+
+    /// A visit to `peer`, which may have spoken from another port before.
+    fn visit_to(&self, mut visit: Visit) -> Visit {
+        if let Some(source) = self.words.of(visit.peer) { visit.word(source); }
+        visit
     }
 
     /// The names one directory answer holds: into the working set while it has room, else they wait for a place.
@@ -179,7 +263,8 @@ impl OutsideJoin {
             Some(index) => self.failed[index].1 |= first,
             None => self.failed.push((peer, first)),
         }
-        if first && self.hint.is_none() {
+        // The port it speaks from was not known for most of this visit.
+        if (first || visit.moved) && self.hint.is_none() {
             self.hint = self.asked_for.map(|(id, epoch)| (peer, id, epoch));
         } else if !first && !self.passed.contains(&peer) {
             self.passed.push(peer);
@@ -427,7 +512,14 @@ impl SecureRendezvous {
             .and_then(|join| join.visit.as_ref())
             .is_some_and(|visit| visit.matches(source, wire))
         {
-            self.outside_guest_reply(now, window, wire, entropy);
+            self.outside_guest_reply(now, window, (source, wire), entropy);
+            return Ok(true);
+        }
+        if let Some(scout) = self.outside_guest.as_mut()
+            .and_then(|join| join.scouts.iter_mut().find(|scout| scout.matches(source, wire)))
+        {
+            // Before it is the visit only its cookie counts, and that needs no key.
+            let _ = scout.receive(source, wire, &self.current, now, entropy);
             return Ok(true);
         }
         if let Some(worker) = &mut self.volunteering {
@@ -548,7 +640,7 @@ impl SecureRendezvous {
                 (!self.admission_hints.is_empty() && !self.admission_tried).then_some(false),
             )
             // One that had its turn already and is named again holds nothing.
-            .chain(self.queued.iter().any(|(route, _)| !self.tried.contains(route)).then_some(false))
+            .chain(self.turns.fresh().then_some(false))
             .chain(std::iter::once(members_known));
         let complete = tried.count() != 0 && evidence.all(|done| done);
         if outside.schedule.poll(self.started, now, [complete], reply) == Action::Cancel {
@@ -605,6 +697,7 @@ impl SecureRendezvous {
             if let Some((peer, id, epoch)) = outside.hint.take() {
                 if let Some(keys) = (self.current.epoch() == epoch).then_some(&self.current) {
                     let mut visit = Visit::new(peer, keys, (id, creator), self.join_group, now, entropy, offer)?;
+                    visit = outside.visit_to(visit);
                     visit.again = outside.failed.contains(&(peer, true));
                     outside.visit = Some(Box::new(visit));
                     outside.issued = true;
@@ -613,10 +706,17 @@ impl SecureRendezvous {
             }
         }
         if let Some(outside) = self.outside_guest.as_mut() {
-            if let Some(visit) = outside.visit.as_mut() {
+            outside.service_scouts(now);
+            while outside.visit.as_ref().is_some_and(|visit| !visit.answered()) && outside.scouts.len() < SCOUTS {
+                let (Some(peer), Some((id, epoch))) = (outside.next_scout(), room) else { break };
+                if epoch != self.current.epoch() { break; }
+                let scout = Visit::new(peer, &self.current, (id, creator), self.join_group, now, entropy, offer)?;
+                let scout = outside.visit_to(scout);
+                outside.scouts.push(scout);
+            }
+            for visit in outside.visit.as_deref_mut().into_iter().chain(&mut outside.scouts) {
                 visit.send(&mut self.dht, now);
             }
-
         }
         Ok(())
     }
@@ -624,7 +724,7 @@ impl SecureRendezvous {
         &mut self,
         now: u64,
         window: EpochWindow,
-        wire: &[u8],
+        (source, wire): (SocketAddrV4, &[u8]),
         entropy: &mut impl Entropy,
     ) {
         if now >= self.join_deadline() {
@@ -651,7 +751,7 @@ impl SecureRendezvous {
             };
             &edge.keys
         };
-        match visit.receive(wire, keys, now, entropy) {
+        match visit.receive(source, wire, keys, now, entropy) {
             Outcome::Pending => {}
             Outcome::Full => {
                 self.guest_full = true;

@@ -33,7 +33,7 @@ const fn carrier(hop: u32) -> [Nat; 2] { [nat(Map::Same, Filter::Port, 1), nat(M
 const NEAR_CARRIER: &[Nat] = &carrier(3);
 const FAR_CARRIER: &[Nat] = &carrier(7);
 const VERY_FAR_CARRIER: &[Nat] = &carrier(14);
-/// From a player to the other side's outermost router.
+/// From a player to the other side's outermost router, unless a test says otherwise.
 const DISTANCE: u32 = 16;
 
 #[derive(Default)]
@@ -49,6 +49,12 @@ struct Net {
     next_port: u16,
     sides: [Vec<(Nat, Table)>; 2],
     inbox: [VecDeque<(SocketAddrV4, Vec<u8>)>; 2],
+    /// What came back to the joiner's other port, and whether the host's router said that nobody is there.
+    aside_inbox: VecDeque<(SocketAddrV4, Vec<u8>)>,
+    refused: bool,
+    distance: u32,
+    /// Routers and providers that drop such reports.
+    no_reports: bool,
     /// What the socket does with a hop limit: takes it, or sends the datagram all the way.
     limit_ignored: bool,
     full: [Option<u64>; 2],
@@ -60,7 +66,7 @@ impl Net {
     fn new(layers: [&[Nat]; 2]) -> Self {
         Self {
             now: 0, next_port: 20_000, sides: layers.map(|side| side.iter().map(|&nat| (nat, Table::default())).collect()),
-            inbox: Default::default(), limit_ignored: false, full: [None; 2],
+            inbox: Default::default(), aside_inbox: VecDeque::new(), refused: false, distance: DISTANCE, no_reports: false, limit_ignored: false, full: [None; 2],
         }
     }
 
@@ -103,15 +109,21 @@ impl Net {
         wanted == port
     }
 
-    fn send(&mut self, seat: usize, ports: [u16; 2], bytes: &[u8], to: SocketAddrV4, hops: u32) {
-        let Some(from) = self.leave(seat, ports[seat], to, hops) else { return };
-        if hops > DISTANCE && self.enter(1 - seat, from, to, ports[1 - seat]) {
+    fn send(&mut self, seat: usize, own: u16, bytes: &[u8], to: SocketAddrV4, hops: u32) {
+        let Some(from) = self.leave(seat, own, to, hops) else { return };
+        if hops <= self.distance { return; }
+        if self.enter(1 - seat, from, to, PORTS[1 - seat]) {
             self.inbox[1 - seat].push_back((from, bytes.to_vec()));
+        } else if seat == 0 && self.enter(1, from, to, ASIDE) {
+            self.aside_inbox.push_back((from, bytes.to_vec()));
+        } else if own == ASIDE && !self.no_reports {
+            self.refused |= self.sides[0].iter().any(|(_, table)| table.unasked.contains(&from));
         }
     }
 }
 
 const PORTS: [u16; 2] = [41_007, 50_913];
+const ASIDE: u16 = 61_000;
 
 #[derive(Clone)]
 struct End(Arc<Mutex<Net>>, usize);
@@ -127,14 +139,26 @@ impl DatagramSocket for End {
         let mut net = self.0.lock().unwrap();
         let now = net.now;
         net.full[self.1].get_or_insert(now);
-        net.send(self.1, PORTS, bytes, to, 64);
+        net.send(self.1, PORTS[self.1], bytes, to, 64);
         Ok(())
     }
     fn send_short(&mut self, bytes: &[u8], to: SocketAddrV4, hops: u32) -> io::Result<()> {
         let mut net = self.0.lock().unwrap();
         let hops = if net.limit_ignored { 64 } else { hops };
-        net.send(self.1, PORTS, bytes, to, hops);
+        net.send(self.1, PORTS[self.1], bytes, to, hops);
         Ok(())
+    }
+    fn send_aside(&mut self, bytes: &[u8], to: SocketAddrV4, hops: Option<u32>) -> io::Result<()> {
+        self.0.lock().unwrap().send(self.1, ASIDE, bytes, to, hops.unwrap_or(64));
+        Ok(())
+    }
+    fn recv_aside(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        let mut net = self.0.lock().unwrap();
+        if std::mem::take(&mut net.refused) { return Err(io::ErrorKind::ConnectionRefused.into()); }
+        Ok(net.aside_inbox.pop_front().map(|(from, packet)| {
+            bytes[..packet.len()].copy_from_slice(&packet);
+            (from, packet.len())
+        }))
     }
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         Ok(self.0.lock().unwrap().inbox[self.1].pop_front().map(|(from, packet)| {
@@ -149,6 +173,10 @@ enum Order {
     /// The joiner speaks at once, as until 0.3.3 and wherever a socket takes no hop limit.
     Joiner,
     HostFirst(u32),
+    /// The same where no report about an unreachable port gets back.
+    NoReports,
+    /// The same with the host's router so many routers away.
+    Near(u32),
     /// The socket takes the limit and does not keep it.
     LimitIgnored,
 }
@@ -169,29 +197,39 @@ fn joined(layers: [&[Nat]; 2], sees: [u64; 2], order: Order) -> Option<u64> {
     rooms[0].tick(UTC, 0, &mut entropy).unwrap();
     rooms[1].dht.0.fixture_ack(rooms[1].routes.main.into(), rooms[1].generation);
     // The nodes of the DHT: what each side's record says, and whether its router gives every node another port.
-    let mut record = [None; 2];
-    for (seat, room) in rooms.iter_mut().enumerate() {
+    let records = [0, 1].map(|seat| {
+        let mut record = None;
         for issuer in 1..=3u8 {
             let node = SocketAddrV4::new(Ipv4Addr::new(51, 22, 1, issuer), 6_881);
             let seen = net.lock().unwrap().leave(seat, PORTS[seat], node, 64).expect("the DHT is reached");
-            record[seat] = Some(seen);
-            room.observe(&RendezvousEvent { observed: Some(seen), address: Some(node), ..RendezvousEvent::default() }, 1).unwrap();
+            record = Some(seen);
+            rooms[seat].observe(&RendezvousEvent { observed: Some(seen), address: Some(node), ..RendezvousEvent::default() }, 1).unwrap();
         }
-    }
+        record.expect("three reports")
+    });
     match order {
         Order::Joiner => {}
         Order::HostFirst(hops) => assert!(rooms[1].let_host_go_first(6_000, Some(hops))),
+        Order::Near(routers) => {
+            net.lock().unwrap().distance = routers;
+            assert!(rooms[1].let_host_go_first(6_000, Some(2)));
+        }
+        Order::NoReports => {
+            net.lock().unwrap().no_reports = true;
+            assert!(rooms[1].let_host_go_first(6_000, Some(2)));
+        }
         Order::LimitIgnored => {
             net.lock().unwrap().limit_ignored = true;
             assert!(rooms[1].let_host_go_first(6_000, Some(2)));
         }
     }
     let epoch = rooms[1].current.epoch();
-    for now in (10..rooms[1].started + JOIN_WINDOW_MS + 8_000).step_by(10) {
+    for now in (10..30_000).step_by(10) {
+        if now >= rooms[1].join_deadline() { break; }
         net.lock().unwrap().now = now;
         for seat in [1, 0] {
             // Every second the DHT names the other side again.
-            if now >= sees[seat] && (now - sees[seat]).is_multiple_of(1_000) { rooms[seat].offer(record[1 - seat].unwrap(), epoch, now); }
+            if now >= sees[seat] && (now - sees[seat]).is_multiple_of(1_000) { rooms[seat].offer(records[1 - seat], epoch, now); }
             rooms[seat].tick(UTC, now, &mut entropy).unwrap();
         }
         if rooms[1].progress().handoff_ready {
@@ -254,6 +292,48 @@ fn a_host_whose_router_takes_unasked_packets_is_joined_when_it_finds_the_joiner_
     }
 }
 
+/// A router that takes what nobody asked for says so when it is asked from another port: the joiner then goes on waiting
+/// for a host that is very late. Where no such report gets back, it speaks after six seconds as before.
+#[test]
+fn a_host_behind_a_router_that_takes_unasked_packets_has_time_to_find_the_joiner() {
+    for guest in [STRICT, NEAR_CARRIER] {
+        for host_sees in [7_000, 10_000, 16_000] {
+            let at = joined([OPEN, guest], [host_sees, 300], SHIPPED);
+            assert!(at.is_some_and(|at| at <= host_sees + 700), "{guest:?} {host_sees}: {at:?}");
+            let usual = joined([STRICT, guest], [host_sees, 300], SHIPPED);
+            assert!(usual.is_some_and(|at| at <= host_sees + 700), "{guest:?} {host_sees}: {usual:?}");
+        }
+        assert!(joined([OPEN, guest], [4_000, 300], Order::NoReports).is_some());
+        assert_eq!(joined([OPEN, guest], [10_000, 300], Order::NoReports), None);
+    }
+}
+
+/// Such a router near the joiner: its report to a question that goes only as far as the openings keeps them short. The
+/// joiner's own router gives it another port, as a provider's would, and that alone would send them far at once.
+#[test]
+fn a_near_host_behind_a_router_that_takes_unasked_packets_is_not_reached_by_an_opening() {
+    for routers in [4, 8, 11] {
+        for host_sees in [500, 2_000, 9_000] {
+            let at = joined([OPEN, STRICT], [host_sees, 300], Order::Near(routers));
+            assert!(at.is_some_and(|at| at <= host_sees + 1_300), "{routers} {host_sees}: {at:?}");
+        }
+    }
+    // Behind a provider's NAT as well: the openings get past it and still not to the host's router.
+    for (guest, routers) in [(NEAR_CARRIER, 7), (NEAR_CARRIER, 11), (FAR_CARRIER, 11), (FAR_CARRIER, 15), (VERY_FAR_CARRIER, 22)] {
+        let at = joined([OPEN, guest], [2_500, 300], Order::Near(routers));
+        assert!(at.is_some_and(|at| at <= 3_800), "{guest:?} {routers}: {at:?}");
+    }
+}
+
+/// A router that lets strangers in answers the question from the other port: nobody waits for the host to speak.
+#[test]
+fn a_host_whose_router_lets_everybody_in_is_joined_at_once_however_late_it_finds_the_joiner() {
+    for guest in [FREE, ADDRESS, STRICT, NEAR_CARRIER, FAR_CARRIER] {
+        let at = joined([FREE, guest], [9_000, 300], SHIPPED);
+        assert!(at.is_some_and(|at| at <= 600), "{guest:?}: {at:?}");
+    }
+}
+
 /// The order never costs a join, whatever the socket makes of the limit and however far it reaches: too few routers for
 /// the provider's, so many that the host's router is spoken to first, or a limit that is not kept.
 #[test]
@@ -262,7 +342,7 @@ fn the_host_first_order_loses_no_join_that_speaking_at_once_makes() {
     for host in [ADDRESS, STRICT, OPEN, MOVING, VERY_FAR_CARRIER] {
         for guest in [STRICT, OPEN, OPEN_BOX, MOVING, VERY_FAR_CARRIER] {
             if joined([host, guest], usual, Order::Joiner).is_none() { continue; }
-            for (sees, order) in [(usual, SHIPPED), (usual, Order::HostFirst(1)), (usual, Order::HostFirst(30)), (usual, Order::LimitIgnored), (host_late, SHIPPED)] {
+            for (sees, order) in [(usual, SHIPPED), (usual, Order::HostFirst(1)), (usual, Order::HostFirst(30)), (usual, Order::LimitIgnored), (usual, Order::NoReports), (host_late, SHIPPED)] {
                 // One hop fewer than shipped leaves such a box closed, and the host's first packet does the harm.
                 if order == Order::HostFirst(1) && matches!(guest, [_, second] if second.takes_unasked) { continue; }
                 assert!(joined([host, guest], sees, order).is_some(), "{order:?} {host:?} {guest:?} {sees:?}");

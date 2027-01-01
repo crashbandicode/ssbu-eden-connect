@@ -55,6 +55,16 @@ const HOST_EAGER: Duration = Duration::from_secs(180);
 /// the host's own words in its first search, so the host's search only helps it.
 const LAN_EAGER: Duration = Duration::from_secs(30);
 const LAN_RECOVERY: Duration = Duration::from_secs(8);
+/// How long the other side's address at home goes before every other search.
+const HOME_SEARCH: Duration = Duration::from_millis(1_500);
+/// A record is found within a quarter of a second in nine searches of ten (find rig).
+const ALONE: Duration = Duration::from_millis(300);
+/// Two nodes early and three of the closest for each word of a new host's address at home: a joiner there finds it with
+/// its first search.
+const HOME_ANNOUNCES: u8 = 15;
+/// And it searches again this soon, for a host that opened its room a moment ago.
+const HOME_RECOVERY: Duration = Duration::from_secs(1);
+const HOME_RECOVERY_FOR: Duration = Duration::from_secs(8);
 /// A search for the nodes that hold our record when all we knew went silent, but others answer: not sooner than this.
 const LOST_HOLDERS: Duration = Duration::from_secs(5);
 /// The same for a host's search for volunteers once HOST_EAGER is over; before that LOOKUP_RECOVERY.
@@ -275,6 +285,13 @@ pub struct Room {
     sequence: u64,
     lan: bool,
     prefer_peer_issuers: bool,
+    /// The words of the other side's address at home, looked for before anything else until this time.
+    home: Option<([Id; 3], u64, Instant)>,
+    /// A joiner's search for the room's own record goes alone until this time, so that the first second's requests last
+    /// for what that record calls for.
+    alone: Option<(Id, Instant)>,
+    /// Announces of a new host's address at home that go beside its ordinary credit.
+    home_credit: u8,
     publication_enabled: bool,
     own_mapping: Option<(SocketAddrV4, Instant)>,
     public_port: Option<u16>,
@@ -312,6 +329,9 @@ impl Room {
             fast_remaining: FAST_QUERIES_PER_SESSION,
             credit: CAPACITY, sequence: 0, lan,
             prefer_peer_issuers: false,
+            home: None,
+            alone: None,
+            home_credit: HOME_ANNOUNCES,
             publication_enabled: true,
             own_mapping: None,
             public_port: None,
@@ -411,6 +431,12 @@ impl Room {
     #[cfg(test)]
     pub(crate) fn fixture_targets(&self) -> (usize, Vec<(Id, bool)>) {
         (self.targets.len(), self.targets.iter().map(|target| (target.id, target.publish.is_some())).collect())
+    }
+
+    /// The port that is published under this key.
+    #[cfg(test)]
+    pub(crate) fn fixture_publication(&self, id: Id) -> Option<u16> {
+        self.targets.iter().find(|target| target.id == id)?.publish.as_ref()?.port
     }
 
     #[cfg(test)]
@@ -630,14 +656,42 @@ impl Room {
         self.register(id, generation, port.map(Some), false, true, class)
     }
 
+    /// Until `peer_found`, or for a moment, look for this record alone.
+    pub(crate) fn search_alone(&mut self, id: [u8; 20]) { self.alone = Some((id.into(), mainline::eden_now() + ALONE)); }
+
+    pub(crate) fn peer_found(&mut self) { self.alone = None; }
+
+    /// The other side seems to be in this home: its address there is the shortest way. The words of it (the first one is
+    /// our own network's, so the other two do) go before every other search for a moment. Once per generation.
+    pub(crate) fn home_first(&mut self, words: [[u8; 20]; 3], generation: u64) {
+        if self.home.is_some_and(|(_, held, _)| held == generation) { return; }
+        let words = words.map(Id::from);
+        for id in words {
+            if self.waiting.iter().any(|wanted| wanted.id == id && wanted.generation == generation && wanted.publish.is_none()) {
+                self.register(id, generation, None, false, true, CLASS_ROOM);
+            }
+        }
+        self.home = Some((words, generation, mainline::eden_now() + HOME_SEARCH));
+    }
+
+    /// The words that are still looked for before everything else.
+    fn home_words(&self, now: Instant) -> Option<[Id; 2]> {
+        let ([_, low, port], generation, until) = self.home?;
+        let missing = [low, port].iter().any(|id| self.targets.iter()
+            .any(|target| target.id == *id && target.generation == generation && !target.has_value));
+        (now < until && missing).then_some([low, port])
+    }
+
     /// The host's own address for the current code: without a broadcast nothing else leads a player in the same home to
     /// it, so it does not wait behind searches that only help.
     pub(crate) fn register_host_lan_word(&mut self, id: Id, generation: u64, port: u16) -> bool {
         self.register(id, generation, Some(Some(port)), false, true, CLASS_RECOVERY)
     }
 
-    /// A newer code is displayed: the LAN words of this one give their places to it.
+    /// A newer code is displayed: the LAN words of this one give their places to it, and the new one's are told as the
+    /// first one's were.
     pub(crate) fn retire_lan_words(&mut self, generation: u64) {
+        self.home_credit = HOME_ANNOUNCES;
         let beside = &self.beside;
         let word = |id: Id, of: u64| of == generation && !beside.contains(&(id, of));
         for target in self.targets.iter_mut().filter(|target| target.lan_word && word(target.id, target.generation)) {
@@ -861,6 +915,8 @@ impl Room {
 
     fn start_traversals(&mut self, now: Instant, paused: &[Id], main_first_pass: Option<Id>) {
         let mut peer_index = 0;
+        let home = self.home.map(|(words, ..)| [words[1], words[2]]);
+        let at_home = |id: Id| home.is_some_and(|words| words.contains(&id));
         for target in &mut self.targets {
             if !target.outside && target.reads_peers() {
                 let index = peer_index;
@@ -900,7 +956,9 @@ impl Room {
             // Optional publications use the normal token refresh lifecycle.
             let recovery = (!target.outside || target.publish.is_some()) && missing
                 && now.duration_since(target.queried) >= spread(if target.lan_word && target.publish.is_none()
-                    && now.saturating_duration_since(target.since) >= LAN_EAGER { LAN_RECOVERY } else { LOOKUP_RECOVERY }, target.id)
+                    && now.saturating_duration_since(target.since) >= LAN_EAGER { LAN_RECOVERY }
+                    else if at_home(target.id) && now.saturating_duration_since(target.since) < HOME_RECOVERY_FOR { HOME_RECOVERY }
+                    else { LOOKUP_RECOVERY }, target.id)
                 && main_first_pass.is_none_or(|id| id == target.id);
             let refresh_publication = !missing && target.publish.is_some()
                 && now.duration_since(target.queried) >= spread_early(PUBLICATION_REFRESH, target.id);
@@ -1025,6 +1083,14 @@ impl Room {
 
     pub fn can_send_short(&mut self, hops: u32) -> bool { self.rpc.can_send_short(hops) }
 
+    pub fn send_aside(&mut self, to: SocketAddrV4, data: &[u8], hops: Option<u32>) -> io::Result<()> {
+        self.rpc.send_aside(to, data, hops)
+    }
+
+    pub fn recv_aside(&mut self) -> io::Result<Option<(SocketAddrV4, Vec<u8>)>> { self.rpc.recv_aside() }
+
+    pub fn close_aside(&mut self) { self.rpc.close_aside(); }
+
     pub fn send_raw(&mut self, to: SocketAddrV4, data: &[u8]) -> io::Result<()> {
         self.rpc.send_raw(to, data)
     }
@@ -1082,22 +1148,34 @@ impl Room {
         let main_first_pass = waiting.filter(|&index| self.targets[index].publish.as_ref()
             .is_some_and(|publication| !publication.traversal_completed)).map(|index| self.targets[index].id);
         let now = mainline::eden_now();
+        let home = self.home_words(now);
+        if let Some(words) = home {
+            paused.extend(self.targets.iter().filter(|target| !words.contains(&target.id) && (target.publish.is_none() || target.lan_word)).map(|target| target.id));
+            paused.retain(|id| !words.contains(id));
+        } else if let Some((id, _)) = self.alone.filter(|(_, until)| now < *until) {
+            paused.extend(self.targets.iter().map(|target| target.id).filter(|other| *other != id));
+        }
         self.start_traversals(now, &paused, main_first_pass);
         // A cached preview can sit behind dozens of older first visits to
         // one IP. Give it the existing single overtake before rechecks.
         if let Some(id) = preview.filter(|_| waiting.is_none()) {
             self.rpc.advance_preview(id);
         }
-        self.lookup_more(now, &paused, main_first_pass.is_some());
-        if main_first_pass.is_none() {
-            self.maintain_peer_lookups(now, &paused);
+        if let Some(words) = home {
+            let others: Vec<_> = self.targets.iter().map(|target| target.id).filter(|id| !words.contains(id)).collect();
+            self.lookup_more(now, &others, false);
+        } else {
+            self.lookup_more(now, &paused, main_first_pass.is_some());
+            if main_first_pass.is_none() {
+                self.maintain_peer_lookups(now, &paused);
+            }
         }
         // After the close publication ACK, let due foreground rechecks use
         // their available wire slot before auxiliary announcements and visits.
         if !urgent {
             self.dispatch_publications();
         }
-        let secondary = waiting.map_or_else(Vec::new, |index| {
+        let secondary = waiting.filter(|_| home.is_none()).map_or_else(Vec::new, |index| {
             let generation = self.targets[index].generation;
             self.targets.iter().filter(|target| target.lan_word && target.generation == generation)
                 .map(|target| target.id).collect()
@@ -1122,11 +1200,10 @@ impl Room {
     /// announced. They may use the share of the minute that is kept for rooms.
     fn places_of_the_code(&self) -> Vec<Id> {
         if self.prefer_peer_issuers { return Vec::new(); }
-        let main = self.main.map(|(_, generation)| generation);
         let next = self.waiting_preview().map(|index| self.targets[index].id);
         self.targets.iter().filter(|target| target.publish.as_ref().is_some_and(|publication| {
-            Some(target.id) == next || main == Some(target.generation) && if target.lan_word {
-                publication.port.is_some() && publication.spent < HOME_FIRST
+            Some(target.id) == next || if target.lan_word {
+                target.class != CLASS_BACKGROUND && publication.port.is_some() && publication.spent < HOME_FIRST
             } else {
                 self.main == Some((target.id, target.generation)) && !publication.close_ack
             }
@@ -1614,9 +1691,9 @@ impl Room {
                     continue;
                 }
                 // The present code's address at home, its first nodes: renewals alone can use up every credit, and the
-                // other copies of the code's key take eight.
+                // other copies of the code's key take eight. Around the full hour a code has it under two hours.
                 let home = target.lan_word && publication.port.is_some() && publication.spent < HOME_FIRST
-                    && self.main.is_some_and(|(_, main)| main == target.generation);
+                    && target.class != CLASS_BACKGROUND;
                 let first_home = home && publication.spent == 0
                     && main.is_some_and(|index| self.targets[index].publish.as_ref().is_some_and(|main| main.close_ack));
                 if let Some(main_index) = main.filter(|index| *index != target_index) {
@@ -1653,6 +1730,9 @@ impl Room {
                     && self.main == Some((target.id, target.generation)) && target.shared_reader();
                 // Ruling 1405: a knock announce's first replica goes out as soon as a token allows it.
                 let beside = publication.spent == 0 && self.beside.contains(&(target.id, target.generation));
+                // A joiner looks for a word of the address at home at the nodes closest to it: two early, the others when
+                // those are known.
+                if target.lan_word && !publication.settled() && publication.spent >= 2 { continue; }
                 let early_limit = !beside && !publication.settled() && (publication.early_spent >= EARLY_PUBLISH_CREDITS
                     || self.credit < SETTLED_PUBLISH_RESERVE + CREDIT);
                 if !guest_target && (early_limit || ready_peer_writes_only) {
@@ -1742,7 +1822,11 @@ impl Room {
             match result {
                 Ok(transaction) => {
                     publication.spent = publication.spent.saturating_add(1);
-                    self.credit -= CREDIT;
+                    if target.lan_word && !refresh && self.home_credit != 0 {
+                        self.home_credit -= 1;
+                    } else {
+                        self.credit -= CREDIT;
+                    }
                     if !publication.settled() {
                         publication.early_spent = publication.early_spent.saturating_add(1);
                     }
@@ -2804,9 +2888,35 @@ mod tests {
         assert!(room.credit >= SETTLED_PUBLISH_RESERVE);
     }
 
+    /// The address at home of a room that has just opened: a joiner there looks for it at once, so its words are told to
+    /// a few nodes beside the room's own credit, and no more than that.
+    #[test]
+    fn the_first_announces_of_an_address_at_home_cost_the_room_nothing() {
+        let (mut room, _) = buffered_room();
+        assert!(room.start(Id::from([0; 20]), 1, Some(None)));
+        for label in 1..=3 {
+            assert!(room.register_lan_word(Id::from([label; 20]), 1, Some(label.into())));
+        }
+        let now = Instant::now();
+        for (index, target) in room.targets.iter_mut().enumerate() {
+            for extra in 1..=2 {
+                let label = (index as u8) * 2 + extra;
+                target.record(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, label), 2), Id::from([label; 20]), Some(vec![1]), now, true);
+            }
+        }
+        room.publish();
+        room.last_credit = Instant::now() - CREDIT * 2;
+        room.publish();
+        let words: u32 = room.targets[1..].iter().map(|target| target.publish.as_ref().unwrap().spent).sum();
+        assert!(words >= 2 && u32::from(HOME_ANNOUNCES - room.home_credit) == words, "{words}");
+        assert_eq!(room.targets[0].publish.as_ref().unwrap().spent, 2);
+        assert_eq!(room.credit, CAPACITY, "two turns for the room's own record, and two came back");
+    }
+
     #[test]
     fn early_lan_announces_only_use_spare_main_credit() {
         let (mut room, _) = buffered_room();
+        room.home_credit = 0; // a new room's first ones have their own, see below
         let main = Id::from([0; 20]);
         assert!(room.start(main, 1, Some(None)));
         for label in 1..=3 {
@@ -2938,13 +3048,23 @@ mod tests {
     /// take every announce there is, one a second. The address at home of the code on the screen goes out first.
     #[test]
     fn the_present_codes_address_at_home_goes_out_before_renewals_of_other_keys() {
+        address_at_home_before_renewals(1);
+    }
+
+    /// Its words for the neighbouring hour, which a player at home may look for, do not wait either.
+    #[test]
+    fn the_address_at_home_for_the_neighbouring_hour_goes_out_before_renewals_too() {
+        address_at_home_before_renewals(2);
+    }
+
+    fn address_at_home_before_renewals(generation: u64) {
         let (mut room, _) = buffered_room();
         let main = Id::from([1; 20]);
         assert!(room.start(main, 1, Some(None)));
         room.fixture_ack(main, 1);
         for n in 0..3 { assert!(room.stage_publication(Id::from([0x10 + n; 20]), 2 + u64::from(n))); }
         let words = [0x20, 0x21, 0x22].map(|n| Id::from([n; 20]));
-        for id in words { assert!(room.register_host_lan_word(id, 1, 5)); }
+        for id in words { assert!(room.register_host_lan_word(id, generation, 5)); }
         let now = Instant::now();
         let long_ago = now.checked_sub(TOKEN_AGE).expect("a machine that is up for half a minute");
         for target in &mut room.targets[1..] {
@@ -3656,10 +3776,16 @@ mod tests {
         }
         let searches = wire.asked.len();
         assert!((2_900..=3_000).contains(&searches), "{searches} searches");
-        let holders = (0..100).filter(|n| wire.ask(30_000, node(3_000 + n), true)).count();
+        // A few at a time, and they answer: the limit here is the minute's, not that of the open requests.
+        let mut ask = |from: usize, count: usize, ms: u64| (0..count).filter(|n| {
+            let at = ms + *n as u64 / 4 * 10;
+            wire.at(at, |_| false);
+            wire.ask(at, node(from + n), true)
+        }).count();
+        let holders = ask(3_000, 100, 30_000);
         assert_eq!(holders, 100);
         // Questions and searches for the room leave the last ones to the announces.
-        let more = (0..1_000).filter(|n| wire.ask(30_000, node(3_100 + n), true)).count();
+        let more = ask(3_100, 1_000, 30_300);
         assert!(searches + holders + more < 3_600, "{}", searches + holders + more);
         assert!(wire.rpc.announce(node(6_000), Id::from([1; 20]), None, Box::from([1u8])).is_ok());
     }

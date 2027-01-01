@@ -126,6 +126,8 @@ pub struct PairSession {
     /// acknowledged this one, the last sent via the hub (R797). The peer, direct
     /// again itself, acknowledges hub-carried frames too.
     hub_first_through: Option<u64>,
+    /// The first sequence of our first offer since the last fallback.
+    first_offered: Option<u64>,
     /// That completion has not been told to the caller yet: the completing
     /// open returned the stream frame (`take_direct_active`, or the late ACCEPT).
     direct_active_due: bool,
@@ -215,6 +217,7 @@ impl PairSession {
             stream_holds: 0,
             stream_last_sent: None,
             hub_first_through: None,
+            first_offered: None,
             direct_active_due: false,
             authority_sent: 0,
             authority_seen: 0,
@@ -491,6 +494,7 @@ impl PairSession {
             return None;
         }
         let offer = self.transport.offer()?;
+        self.first_offered.get_or_insert(offer.first_sequence);
         self.write_control(OFFER, offer, output)
     }
 
@@ -1076,7 +1080,10 @@ impl PairSession {
                 // later reliable frames follow them over the hub until the
                 // peer (direct again, so it acknowledges hub-carried frames)
                 // has acknowledged them, then go direct. Stream goes direct now.
-                self.hub_first_through = Some(self.delivery.sent_through());
+                // The peer took an offer of ours from the same ordered link, so it has all we gave the hub before
+                // the first one. Without a later one nothing is outstanding, and no acknowledgement would ever come.
+                let sent = self.delivery.sent_through();
+                self.hub_first_through = (self.first_offered.take().is_none_or(|first| sent >= first)).then_some(sent);
                 // This open returns the stream frame, not DirectActive.
                 self.direct_active_due = true;
             }
@@ -1349,6 +1356,7 @@ impl PairSession {
         }
         self.direct_ended = true;
         self.hub_first_through = None;
+        self.first_offered = None;
         self.direct_active_due = false;
         self.direct_rtt_ms = 0;
         self.last_direct_evidence_ms = None;
@@ -3433,6 +3441,11 @@ mod tests {
     /// direction and offered its own; A's ACCEPT of that offer is still on the
     /// hub. Returns the pair, the two tuples and that ACCEPT.
     fn one_end_finished() -> (PairSession, PairSession, Arc<()>, [SocketAddrV4; 2], Vec<u8>) {
+        one_end_finished_after(0, 0)
+    }
+
+    /// The same where B gave the host `before` messages before its offer and `late` ones after it; all arrive.
+    fn one_end_finished_after(before: u8, late: u8) -> (PairSession, PairSession, Arc<()>, [SocketAddrV4; 2], Vec<u8>) {
         let (mut a, mut b, live) = pair();
         let address_a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
         let old_address_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8);
@@ -3465,8 +3478,17 @@ mod tests {
         else { panic!("proved route rejected"); };
         let length = b.acknowledge_direct(offer, &mut wire).unwrap();
         assert_eq!(a.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::DirectActive));
+        let through_the_host = |a: &mut PairSession, b: &mut PairSession, count: u8| for n in 0..count {
+            let (mut wire, mut plain) = ([0; 96], [0; 64]);
+            let (path, length) = b.seal_data(&[n + 1], &mut wire).unwrap();
+            assert_eq!(path, Transport::Hub);
+            assert_eq!(a.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Data(1)));
+        };
+        through_the_host(&mut a, &mut b, before);
         let length = b.offer_direct(&mut wire).unwrap();
-        let PairPacket::AcceptedOffer(offer) = a.open(Transport::Hub, &wire[..length], &mut plain).unwrap()
+        let offer = wire[..length].to_vec();
+        through_the_host(&mut a, &mut b, late);
+        let PairPacket::AcceptedOffer(offer) = a.open(Transport::Hub, &offer, &mut plain).unwrap()
         else { panic!("reverse proved route rejected"); };
         let length = a.acknowledge_direct(offer, &mut wire).unwrap();
         assert!(!a.direct_ended && b.direct_ended);
@@ -3502,6 +3524,34 @@ mod tests {
         assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 6_520),
             Some(PairPacket::Stream(4)));
         assert!(!b.take_direct_active());
+    }
+
+    /// A message made after the return goes straight, at both ends, when nothing of ours is under way through the host.
+    /// The host's link is ordered: the peer took our offer, so it has everything we gave the host before it. Until
+    /// 2027-01-01 the end that completed on the peer's stream sent its next message through the host all the same
+    /// (Eden p2p_recovery.cpp: one message in 9 of 72 runs, always the first new one and never an outstanding one).
+    #[test]
+    fn a_new_message_after_the_return_never_goes_through_the_host_when_the_old_ones_arrived() {
+        for late in [0u8, 2] {
+            let (mut a, mut b, _live, [address_a, address_b], _accept) = one_end_finished_after(3, late);
+            let mut wire = [0; 96];
+            let mut plain = [0; 64];
+            let (_, length) = a.seal_stream(b"after", &mut wire, 6_503).unwrap();
+            assert!(b.direct_ended, "its own side is not back yet");
+            assert_eq!(b.open_at(Transport::Direct(address_a), &wire[..length], &mut plain, 6_503), Some(PairPacket::Stream(5)));
+            assert!(!b.direct_ended);
+            let (path, length) = b.seal_data(b"new", &mut wire).unwrap();
+            if late == 0 {
+                assert_eq!(path, Transport::Direct(address_a), "nothing is outstanding");
+                assert_eq!(a.open(Transport::Direct(address_b), &wire[..length], &mut plain), Some(PairPacket::Data(3)));
+            } else {
+                // Messages given to the host after the offer may still be under way: the order holds.
+                assert_eq!(path, Transport::Hub);
+            }
+            // The end that had the ACCEPT sends straight in both cases.
+            let (path, _) = a.seal_data(b"new", &mut wire).unwrap();
+            assert_eq!(path, Transport::Direct(address_b));
+        }
     }
 
     // The same completion with a caller that does not ask: the peer's ACCEPT,

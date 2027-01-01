@@ -43,6 +43,9 @@ impl SecureRendezvous {
         if publish {
             Self::register_lan_publications(&mut self.dht, lan, &self.current, self.side, self.generation);
         }
+        if let Some(edge) = self.rotation.as_ref().and_then(|r| r.edge.as_ref()).filter(|edge| edge.at_home) {
+            Self::register_lan_publications(&mut self.dht, lan, &edge.keys, self.side, edge.generation);
+        }
         if read {
             Self::register_lan_lookups(&mut self.dht, &self.routes, self.generation);
         }

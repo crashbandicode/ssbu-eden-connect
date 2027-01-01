@@ -1,11 +1,14 @@
 //! Ruling 1405: a helper behind a restricted router sends first. The newcomer announces itself on the DHT; a
 //! helper looks the key up with the room's own lookup code and sends one Knock to each new address it finds, which
 //! opens the helper's router for that address. A Knock carries nothing and admits nothing: every receiver drops it.
+//! Whoever asks a helper speaks first where that matters (`traversal::Order`): until then the helper opens only its own
+//! router, with a Knock that dies on the way.
 use std::{collections::VecDeque, net::SocketAddrV4};
 
 use sha2::{Digest, Sha256};
 
 use super::{public, RendezvousEvent, SecureRendezvous, CANDIDATES};
+use super::super::traversal::{Facts, Order, Pace, Retry};
 use crate::Rendezvous;
 
 /// A volunteer-datagram kind no parser accepts. A Cookie's size, header only.
@@ -22,6 +25,65 @@ pub(super) fn wire() -> [u8; LEN] {
     let mut wire = [0; LEN];
     wire[..6].copy_from_slice(&[b'E', b'D', b'V', b'T', 1, KIND]);
     wire
+}
+
+/// Openings go just past the own router, then past a provider's.
+const OPENING_HOPS: u32 = 2;
+/// The Knocks that go all the way to one address.
+static ONE: Pace = Pace { pauses: &[0], sends: 1 };
+/// Without a hop limit the first one goes at once in place of an opening, and the other side may not let it in yet.
+static TWO: Pace = Pace { pauses: &[4_000], sends: 2 };
+/// The same where the own router has a port for each peer. Nobody knows that port before a Knock shows it, and it gets in
+/// only once the other side has sent to this address.
+static THREE: Pace = Pace { pauses: &[2_000], sends: 3 };
+/// A creator looks for volunteers every two seconds.
+pub(super) const CREATOR_FIRST_MS: u64 = 4_000;
+/// A newcomer asks the members two seconds after its start at the latest.
+const NEWCOMER_FIRST_MS: u64 = 2_500;
+/// Openings that run at the same time; more addresses are knocked at once.
+const OPENINGS: usize = 16;
+
+/// What a helper knows of its own router.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OwnSide {
+    pub symmetric: bool,
+    pub moved: bool,
+}
+
+/// One address this helper lets in, and lets speak first for `wait`.
+pub(super) struct Opening {
+    to: SocketAddrV4,
+    since: u64,
+    order: Order<SocketAddrV4>,
+    knocks: Retry,
+    pace: &'static Pace,
+}
+
+impl Opening {
+    /// `again`: how often a near opening is repeated. Without a hop limit on this socket nobody waits.
+    pub(super) fn new(dht: &mut Rendezvous, to: SocketAddrV4, (wait, again): (u64, u64), now: u64) -> Self {
+        let opens = wait != 0 && dht.0.can_send_short(OPENING_HOPS);
+        let mut order = Order::new(opens.then_some(wait), Some(OPENING_HOPS), again);
+        order.known(now);
+        Self { to, since: now, order, knocks: Retry::starting(now), pace: if opens || wait == 0 { &ONE } else { &TWO } }
+    }
+
+    /// True while there is more to send.
+    pub(super) fn step(&mut self, dht: &mut Rendezvous, now: u64, own: OwnSide) -> bool {
+        if self.order.waits(now, own.symmetric) {
+            let facts = Facts { moved: own.moved, findable: Some(self.since) };
+            if let Some(hops) = self.order.opening(now, &[self.to], facts) {
+                let _ = dht.0.send_opening(self.to, &wire(), hops);
+            }
+            return true;
+        }
+        let pace = if own.symmetric { &THREE } else { self.pace };
+        if self.knocks.due(pace, now) {
+            let _ = dht.send_raw(self.to, &wire());
+            self.knocks.sent(pace, now);
+        }
+        !self.knocks.spent(pace)
+    }
 }
 
 /// The addresses knocked in this visit. At most `CANDIDATES` new ones per lookup answer, apart from any hello
@@ -107,7 +169,8 @@ impl SecureRendezvous {
     /// Kinds 2 and 3: knock what a volunteer's lookups returned.
     pub(super) fn volunteer_knock_answer(&mut self, event: &RendezvousEvent) {
         if self.volunteering.as_ref().is_some_and(|worker| worker.knock_lookups().matches(event)) {
-            self.knock(event);
+            // Whoever announces itself to a volunteer asks it at the same time: it spoke first already.
+            self.knock(event, 0);
         }
     }
 
@@ -119,7 +182,7 @@ impl SecureRendezvous {
     }
 
     /// Knock the usable new addresses of one lookup answer from the worker's own socket.
-    pub(super) fn knock(&mut self, event: &RendezvousEvent) {
+    pub(super) fn knock(&mut self, event: &RendezvousEvent, wait: u64) {
         let bound = self.dht.local_addr();
         let own_mapping = self.dht.0.own_mapping();
         let observed = event.observed;
@@ -127,10 +190,26 @@ impl SecureRendezvous {
             value != bound && Some(value) != observed && Some(value) != own_mapping
                 && (public(value) || bound.ip().is_loopback() && value.ip().is_loopback())
         });
-        let wire = wire();
+        let (now, own) = (self.monotonic, self.own_router());
         for address in to {
-            let _ = self.dht.send_raw(address, &wire);
+            let wait = if self.openings.len() < OPENINGS { wait } else { 0 };
+            // Two openings to an address nobody vouched for, and no more.
+            let mut opening = Opening::new(&mut self.dht, address, (wait, u64::MAX), now);
+            if opening.step(&mut self.dht, now, own) && self.openings.len() < OPENINGS {
+                self.openings.push(opening);
+            }
         }
+    }
+
+    pub(super) fn own_router(&self) -> OwnSide {
+        OwnSide { symmetric: self.symmetric, moved: self.own_side().moved }
+    }
+
+    /// The openings that still run. Called each tick.
+    pub(super) fn step_openings(&mut self, now: u64) {
+        let own = self.own_router();
+        let dht = &mut self.dht;
+        self.openings.retain_mut(|opening| opening.step(dht, now, own));
     }
 
     /// Kind 1: while this member's nomination is live, it looks up where newcomers to that invite announce
@@ -143,6 +222,7 @@ impl SecureRendezvous {
             .map(|(discovery, generation)| (knock_id(&discovery), generation));
         if self.member_knock.sync(&mut self.dht, live) {
             self.knocks.clear();
+            self.openings.clear();
         }
     }
 
@@ -154,13 +234,21 @@ impl SecureRendezvous {
         if self.seat_resume.as_mut().is_some_and(|resume| resume.knocked(source)) {
             return true;
         }
-        self.outside_guest.as_mut().is_some_and(|outside| outside.knocked(&mut self.dht, now, source))
+        if self.outside_guest.as_mut().is_some_and(|outside| outside.knocked(&mut self.dht, now, source)) {
+            return true;
+        }
+        // Maybe another port of a member that is not asked or not named yet (`Visit::word`).
+        if self.member_admission && self.host.is_none() && self.advertised && !self.early_knocks.contains(&source) {
+            if self.early_knocks.len() == CANDIDATES { self.early_knocks.pop_front(); }
+            self.early_knocks.push_back(source);
+        }
+        false
     }
 
     /// Knock what a member's lookup of the newcomers' announce returned.
     pub(super) fn member_knock_answer(&mut self, event: &RendezvousEvent) {
         if self.member_knock.matches(event) {
-            self.knock(event);
+            self.knock(event, NEWCOMER_FIRST_MS);
         }
     }
 

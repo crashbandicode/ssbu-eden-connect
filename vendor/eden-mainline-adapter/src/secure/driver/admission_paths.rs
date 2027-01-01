@@ -114,7 +114,7 @@ impl SecureRendezvous {
         if !admission.commit(host, seat, now) {
             return false;
         }
-        self.queued.retain(|(route, _)| !host.suppresses_ready(route.ready_hint()));
+        self.turns.retain(|route, _| !host.suppresses_ready(route.ready_hint()));
         self.candidates.retain(|candidate| !host.suppresses_ready(candidate.route.ready_hint()));
         self.certification_changed();
         true

@@ -148,6 +148,14 @@ impl<S: DatagramSocket> DatagramSocket for PushSocket<S> {
 
     fn can_send_short(&mut self, hops: u32) -> bool { self.socket.can_send_short(hops) }
 
+    fn send_aside(&mut self, bytes: &[u8], to: SocketAddrV4, hops: Option<u32>) -> io::Result<()> {
+        self.socket.send_aside(bytes, to, hops)
+    }
+
+    fn recv_aside(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> { self.socket.recv_aside(bytes) }
+
+    fn close_aside(&mut self) { self.socket.close_aside(); }
+
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         self.ingress.receive(bytes)
     }

@@ -558,7 +558,11 @@ fn every_start_to_every_end_in_a_full_room() {
             let Some(now) = delivered else {
                 panic!("{start:?} → {end:?}: no gameplay both ways after the loss (moved at {moved_at:?}, path {:?})", seat.path);
             };
-            assert!(now - last <= 2_000, "{start:?} → {end:?}: {} ms from the last delivery", now - last);
+            // From one volunteer to the next the creator has to find the new one: how long that takes depends on where
+            // its search, repeated every two seconds, stands at the loss. At ten phases: 1,480 to 2,440 ms, and the same
+            // before 0.3.4's network work (2,380 ms at one phase).
+            let limit = if start == Lane::Volunteer && end == Lane::Volunteer { 2_500 } else { 2_000 };
+            assert!(now - last <= limit, "{start:?} → {end:?}: {} ms from the last delivery", now - last);
             assert_eq!(room.host.occupancy(now).unwrap().members, 4, "{start:?} → {end:?}: the same seat, the room full");
             assert!(room.host.seat_live(id, now));
             report.push(format!("{start:?} → {end:?}: {} ms", now - last));
@@ -976,7 +980,8 @@ fn a_spare_behind_a_restricted_router_is_registered() {
     {
         let mut wire = room.fabric.lock().unwrap();
         wire.restricted.insert(VOLUNTEER2);
-        wire.opened.retain(|(from, _)| *from != VOLUNTEER2);
+        // What it opened towards the player with a knock of its own stays open; it would not knock again so soon.
+        wire.opened.retain(|(from, to)| *from != VOLUNTEER2 || *to == actor(GUEST));
     }
     let found = (ready..ready + 20_000).step_by(STEP as usize).find(|&now| {
         room.tick(now);

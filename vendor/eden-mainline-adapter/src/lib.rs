@@ -11,7 +11,7 @@ mod secure_ffi;
 #[cfg(not(target_os = "switch"))]
 pub use ffi::*;
 pub use ingress::{Ingress, IngressDrops, IngressQueue};
-pub use mainline::{DatagramRead, DatagramSocket};
+pub use mainline::{AsidePorts, DatagramRead, DatagramSocket};
 pub use room::{Event as RendezvousEvent, PublicationStats};
 
 use std::io;

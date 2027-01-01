@@ -119,7 +119,7 @@ fn row(solicit: bool, scope: Ipv4Addr, arrival: Arrival) -> (bool, usize, usize,
     foreign.tick(UTC, 0, &mut entropy).unwrap();
     guest.tick(UTC, 0, &mut entropy).unwrap();
     let mut foreign_advanced = guest.candidates.iter().any(|c| c.route.endpoint == endpoint(1))
-        || guest.queued.iter().any(|(route, _)| route.endpoint == endpoint(1));
+        || guest.turns.line().iter().any(|(route, _)| route.endpoint == endpoint(1));
     if solicit {
         foreign.tick(UTC, 1, &mut entropy).unwrap();
         let mut traffic = wire.lock().unwrap();
@@ -137,7 +137,7 @@ fn row(solicit: bool, scope: Ipv4Addr, arrival: Arrival) -> (bool, usize, usize,
         }
         drop(traffic);
         guest.tick(UTC, 2, &mut entropy).unwrap();
-        foreign_advanced |= guest.provisional_used || guest.selected.is_some();
+        foreign_advanced |= guest.moved.moved() || guest.selected.is_some();
     }
 
     wire.lock().unwrap().deliver_matching_ready = true;

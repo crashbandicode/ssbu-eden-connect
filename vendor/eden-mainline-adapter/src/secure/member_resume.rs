@@ -11,16 +11,16 @@ use std::net::SocketAddrV4;
 use super::admission_carrier::encode_datagram;
 use super::admission_endpoint::AdmissionEndpoint;
 use super::admission_tunnel::Scope;
-use super::admission_wire::{Datagram, Header, Kind, EDRA_TAIL_BYTES, RESUME_GRANT_PAYLOAD};
+use super::admission_wire::{Datagram, Header, Kind, ReturnedRoute, EDRA_TAIL_BYTES, RESUME_GRANT_PAYLOAD};
 use super::driver::ResumeStep;
 use super::host::session_paths::SeatSession;
 use super::seat_path::{self, RESUME_LEN};
+use super::traversal::{Leg, Pace, Retry};
 use super::wire::join_group;
 
 /// §12 timing table: each step up to three sends, 250 ms apart; a lane not granted within 1 s is
 /// given up (the old path stays).
-const SENDS: u8 = 3;
-const SPACING_MS: u64 = super::timing::ACK_WAIT_MS;
+static STEPS: Pace = Pace { pauses: &[super::timing::ACK_WAIT_MS], sends: 3 };
 const GIVE_UP_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,13 +33,12 @@ enum Step {
 
 /// One lane of a held seat's resume through one member.
 pub struct MemberResume {
-    member: SocketAddrV4,
+    leg: Leg<ReturnedRoute>,
     route: [u8; 16],
     step: Step,
     proof: [u8; RESUME_LEN],
     since: u64,
-    sent_at: u64,
-    sends: u8,
+    retry: Retry,
 }
 
 impl MemberResume {
@@ -48,12 +47,21 @@ impl MemberResume {
     pub fn start(member: SocketAddrV4, route: [u8; 16], now: u64, out: &mut [u8]) -> Option<(Self, usize)> {
         let header = Header { kind: Kind::ReturnedResume, route, nomination: 0, sequence: 0, cookie: [0; 8] };
         let len = encode_datagram(header, &[], &[0; EDRA_TAIL_BYTES], out)?;
-        Some((Self { member, route, step: Step::Ask, proof: [0; RESUME_LEN], since: now, sent_at: now, sends: 1 }, len))
+        let mut lane = Self {
+            leg: Leg::new(member, 1), route, step: Step::Ask, proof: [0; RESUME_LEN], since: now, retry: Retry::starting(now),
+        };
+        lane.sent(now);
+        Some((lane, len))
     }
 
-    /// The member's tuple this lane goes through.
+    fn sent(&mut self, now: u64) {
+        self.retry.sent(&STEPS, now);
+        self.leg.sent(now);
+    }
+
+    /// The member's tuple this lane goes through: the one its cookie came from.
     pub fn member(&self) -> SocketAddrV4 {
-        self.member
+        self.leg.peer()
     }
 
     /// Whether this lane is given up (not granted within the give-up time).
@@ -64,13 +72,13 @@ impl MemberResume {
     /// The current step again, when its last send is 250 ms old and it went out fewer than three
     /// times: the same bytes (the member's cookie and the creator's counter check need the same proof).
     pub fn resend(&mut self, now: u64, out: &mut [u8]) -> Option<(SocketAddrV4, usize)> {
-        if self.given_up(now) || self.sends >= SENDS || now.saturating_sub(self.sent_at) < SPACING_MS {
+        if self.given_up(now) || !self.retry.due(&STEPS, now) {
             return None;
         }
         let len = self.write(out)?;
-        self.sends += 1;
-        self.sent_at = now;
-        Some((self.member, len))
+        let to = self.leg.to();
+        self.sent(now);
+        Some((to, len))
     }
 
     fn write(&self, out: &mut [u8]) -> Option<usize> {
@@ -100,7 +108,7 @@ impl MemberResume {
         now: u64,
         out: &mut [u8],
     ) -> MemberResumeStep {
-        if source != self.member || self.given_up(now) {
+        if self.leg.settled() && source != self.leg.peer() || self.given_up(now) {
             return MemberResumeStep::Nothing;
         }
         let Some(datagram) = Datagram::decode(wire) else { return MemberResumeStep::Nothing };
@@ -109,6 +117,9 @@ impl MemberResume {
         }
         match (self.step, datagram.header.kind) {
             (Step::Ask, Kind::Cookie) => {
+                if !ReturnedRoute::check(&datagram, &self.route, source).is_some_and(|proof| self.leg.accept(proof)) {
+                    return MemberResumeStep::Nothing;
+                }
                 let nomination = datagram.header.nomination;
                 let Some(len) = session.resume_proof(nomination, self.route, roster_generation, &mut self.proof) else {
                     return MemberResumeStep::Nothing;
@@ -116,8 +127,8 @@ impl MemberResume {
                 debug_assert_eq!(len, RESUME_LEN);
                 let counter = session.resume_counter();
                 self.step = Step::Proof { nomination, cookie: datagram.header.cookie, tail: *datagram.tail, counter };
-                self.sends = 1;
-                self.sent_at = now;
+                self.retry = Retry::starting(now);
+                self.sent(now);
                 match self.write(out) {
                     Some(len) => MemberResumeStep::Reply(len),
                     None => MemberResumeStep::Nothing,
@@ -140,14 +151,14 @@ impl MemberResume {
                 let clocks = (now, now.saturating_add(GIVE_UP_MS));
                 let step = match endpoint {
                     Some(endpoint) => {
-                        if !endpoint.rebind(scope, &hop, self.member, clocks) {
+                        if !endpoint.rebind(scope, &hop, self.leg.peer(), clocks) {
                             return MemberResumeStep::Nothing;
                         }
                         ResumeStep::Switched(None)
                     }
                     None => {
                         let owner = std::sync::Arc::new(());
-                        let Some(mut lane) = session.lane_endpoint(scope, &hop, self.member, clocks, std::sync::Arc::downgrade(&owner))
+                        let Some(mut lane) = session.lane_endpoint(scope, &hop, self.leg.peer(), clocks, std::sync::Arc::downgrade(&owner))
                         else {
                             return MemberResumeStep::Nothing;
                         };

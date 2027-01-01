@@ -10,23 +10,30 @@ use super::{
         admission::CONFIRM_MS,
         admission_carrier::encode_volunteer_datagram,
         admission_tunnel::Scope,
-        admission_wire::{Datagram, EDRA_HEADER_BYTES, EDRA_TAIL_BYTES, Header, Kind},
+        admission_wire::{Datagram, EDRA_HEADER_BYTES, EDRA_TAIL_BYTES, Header, Kind, ReturnedRoute},
         crypto::nonce,
         guest::{MAX_STEP_SENDS, UNANSWERED_AFTER_MS},
         host::session_paths::SeatSession,
         seat_path::{RESUME_LEN, resume_hop_root},
+        traversal::{Leg, Pace, Retry, Words},
         wire::join_group,
     },
     Entropy, ResumeStep, SecureRendezvous, entropy_error,
 };
 
+/// The Selector and the copies of the proof.
+static ASKS: Pace = Pace { pauses: &[UNANSWERED_AFTER_MS], sends: MAX_STEP_SENDS };
+
 /// The volunteer this seat asks, from the cookie request to the proof.
 struct Flight {
+    /// By the address the directory has.
     peer: SocketAddrV4,
+    leg: Leg<ReturnedRoute>,
     readiness: [u8; 20],
     route: [u8; 16],
-    sent_at: u64,
-    sends: u8,
+    retry: Retry,
+    /// It knocked: one more Selector, now.
+    asks_again: bool,
     cookie: Option<(u64, [u8; 8], [u8; EDRA_TAIL_BYTES])>,
     /// Ruling 1407: when the last nominated cookie came (a spare's cookie ages while the seat waits).
     cookie_at: Option<u64>,
@@ -50,6 +57,8 @@ pub(super) struct SeatResume {
     announced: Vec<[u8; 20]>,
     /// A named volunteer that knocked: asked next.
     next: Option<SocketAddrV4>,
+    /// Volunteers that knocked from another port than the directory has.
+    words: Words,
 }
 
 impl SeatResume {
@@ -68,8 +77,19 @@ impl SeatResume {
     pub(super) fn knocked(&mut self, source: SocketAddrV4) -> bool {
         if let Some(flight) = self.flight.as_mut().filter(|flight| flight.peer == source && flight.cookie.is_none()) {
             if !std::mem::replace(&mut self.knocked, true) {
-                flight.sends = 0;
+                flight.retry.move_to(0); // at once
+                flight.asks_again = true;
             }
+            return true;
+        }
+        if let Some(named) = self.own.iter().find(|name| name.ip() == source.ip()).copied().filter(|_| !self.own.contains(&source)) {
+            // Not proven, so no answer of its own: the next datagrams go there too.
+            self.words.note(named, source);
+            match self.flight.as_mut().filter(|flight| flight.peer == named) {
+                Some(flight) => { flight.leg.word(source); }
+                None => self.passed.retain(|peer| *peer != named),
+            }
+            self.next.get_or_insert(named);
             return true;
         }
         if !self.own.contains(&source) || self.flight.as_ref().is_some_and(|flight| flight.cookie.is_some()) {
@@ -135,25 +155,26 @@ impl SecureRendezvous {
             // Nothing to keep warm: a direct or member-carried seat picks only once its resume is due.
             return Ok(ResumeStep::Waiting);
         }
+        // The carrier may speak from another port than the directory has.
+        let same = |peer: &SocketAddrV4| carrier.is_some_and(|carrier| carrier.ip() == peer.ip());
         let state = self.seat_resume.get_or_insert_with(Box::default);
         if let Some(flight) = state.flight.as_mut() {
-            if !due && (flight.proof.is_some() || Some(flight.peer) == carrier) {
+            if !due && (flight.proof.is_some() || same(&flight.peer)) {
                 // The resume is over (or this spare now carries the seat): a new spare comes next.
                 state.flight = None;
             } else if due && flight.proof.is_none() && flight.cookie_at.is_some_and(|at| now >= at + CONFIRM_MS) {
                 // The spare's cookie is old: one Selector round for a fresh one, no DHT step.
                 flight.cookie = None;
                 flight.cookie_at = None;
-                flight.sends = 0;
-                flight.sent_at = now;
+                flight.retry = Retry::starting(now);
             }
         }
         // A volunteer that left the cookie request unanswered may carry another route already (row 9): pass on.
         // So is one whose proof went out in all its copies while the product still asks (the path did not come
         // back): the next pick gets a new proof.
         if state.flight.as_ref().is_some_and(|flight| {
-            let unanswered = now.saturating_sub(flight.sent_at) >= UNANSWERED_AFTER_MS;
-            unanswered && (flight.cookie.is_none() || flight.proof.is_some() && flight.sends >= MAX_STEP_SENDS)
+            let unanswered = flight.retry.sends() != 0 && !flight.asks_again && now >= flight.retry.next();
+            unanswered && (flight.cookie.is_none() || flight.proof.is_some() && flight.retry.spent(&ASKS))
         }) {
             let flight = state.flight.take().expect("checked flight");
             state.passed.push(flight.peer);
@@ -181,7 +202,7 @@ impl SecureRendezvous {
         }
         // Ruling 1407: announce under the keys of the volunteers named (never the carrier; at most CANDIDATES), so a
         // restricted one finds this seat before it is asked. Again on every pass (a full table gives a place later).
-        for &peer in state.own.iter().filter(|&&peer| Some(peer) != carrier).take(super::CANDIDATES) {
+        for &peer in state.own.iter().filter(|peer| !same(peer)).take(super::CANDIDATES) {
             let key = super::knock::volunteer_key(peer);
             if !state.announced.contains(&key) {
                 state.announced.push(key);
@@ -192,7 +213,7 @@ impl SecureRendezvous {
             // Its own pick, at random among the volunteers named and not passed. Passed does not mean gone: once every
             // one was asked, the next turn starts, at once when the resume is due, after the directory's own round
             // while the path is healthy.
-            let candidates = |peer: &SocketAddrV4| Some(*peer) != carrier;
+            let candidates = |peer: &SocketAddrV4| !same(peer);
             let round_over = state.directory_done.iter().all(|&done| done);
             if state.own.iter().filter(|peer| candidates(peer)).all(|peer| state.passed.contains(peer)) && (due || round_over) {
                 state.passed.clear();
@@ -211,12 +232,15 @@ impl SecureRendezvous {
                 },
             };
             let route = nonce(entropy).map_err(entropy_error)?;
+            let mut leg = Leg::new(peer, 1);
+            if let Some(source) = state.words.of(peer) { leg.word(source); }
             state.flight = Some(Flight {
                 peer,
+                leg,
                 readiness: want,
                 route,
-                sent_at: now,
-                sends: 0,
+                retry: Retry::starting(now),
+                asks_again: false,
                 cookie: None,
                 cookie_at: None,
                 proof: None,
@@ -228,38 +252,41 @@ impl SecureRendezvous {
         // Ruling 1407: a cookie under no nomination (the volunteer holds no ticket for this seat yet) goes back with
         // the Selector, at the schedule's step, until the creator has registered it and a nominated cookie comes.
         let Some((nomination, ..)) = flight.cookie.filter(|(nomination, ..)| *nomination != 0) else {
-            if flight.sends == 0 || flight.cookie.is_some() && now.saturating_sub(flight.sent_at) >= UNANSWERED_AFTER_MS {
+            if (flight.retry.sends() == 0 || flight.asks_again || flight.cookie.is_some()) && now >= flight.retry.next() {
                 let body = super::volunteer_guest::selector_body(flight.readiness, creator);
                 let len = SeatResume::datagram(flight, Kind::Selector, &body, &mut out)
                     .ok_or(io::ErrorKind::InvalidData)?;
-                self.dht.send_raw(flight.peer, &out[..len])?;
-                flight.sends = 1;
-                flight.sent_at = now;
+                self.dht.send_raw(flight.leg.to(), &out[..len])?;
+                flight.leg.sent(now);
+                flight.asks_again = false;
+                flight.retry = Retry::starting(now);
+                flight.retry.sent(&ASKS, now);
             }
             return Ok(ResumeStep::Waiting);
         };
         if !due {
             // Ruling 1407: the spare is ready (it holds a ticket for this seat). Its Selector again at the existing
             // refresh keeps the hole through both routers open; no proof goes out before the resume is due.
-            if u128::from(now.saturating_sub(flight.sent_at)) >= crate::room::PUBLICATION_REFRESH.as_millis() {
+            let last = flight.retry.last(&ASKS).unwrap_or(0);
+            if u128::from(now.saturating_sub(last)) >= crate::room::PUBLICATION_REFRESH.as_millis() {
                 let body = super::volunteer_guest::selector_body(flight.readiness, creator);
                 let header = Header { kind: Kind::Selector, route: flight.route, sequence: 0, nomination: 0, cookie: [0; 8] };
                 let len = encode_volunteer_datagram(header, &body, &[0; EDRA_TAIL_BYTES], &mut out)
                     .ok_or(io::ErrorKind::InvalidData)?;
-                self.dht.send_raw(flight.peer, &out[..len])?;
-                flight.sent_at = now;
+                self.dht.send_raw(flight.leg.peer(), &out[..len])?;
+                flight.retry = Retry::starting(now);
+                flight.retry.sent(&ASKS, now);
             }
             return Ok(ResumeStep::Waiting);
         }
         if let Some(proof) = flight.proof {
             // Copies of the same proof, at the schedule's step; the volunteer and the creator answer a copy
             // with the same grant.
-            if flight.sends < MAX_STEP_SENDS && now.saturating_sub(flight.sent_at) >= UNANSWERED_AFTER_MS {
+            if flight.retry.due(&ASKS, now) {
                 let len = SeatResume::datagram(flight, Kind::ReturnedResume, &proof, &mut out)
                     .ok_or(io::ErrorKind::InvalidData)?;
-                self.dht.send_raw(flight.peer, &out[..len])?;
-                flight.sends += 1;
-                flight.sent_at = now;
+                self.dht.send_raw(flight.leg.peer(), &out[..len])?;
+                flight.retry.sent(&ASKS, now);
             }
             return Ok(ResumeStep::Sent);
         }
@@ -269,10 +296,10 @@ impl SecureRendezvous {
             .ok_or(io::ErrorKind::InvalidData)?;
         let len = SeatResume::datagram(flight, Kind::ReturnedResume, &proof, &mut out)
             .ok_or(io::ErrorKind::InvalidData)?;
-        self.dht.send_raw(flight.peer, &out[..len])?;
+        self.dht.send_raw(flight.leg.peer(), &out[..len])?;
         flight.proof = Some(proof);
-        flight.sends = 1;
-        flight.sent_at = now;
+        flight.retry = Retry::starting(now);
+        flight.retry.sent(&ASKS, now);
         let scope = Scope::for_volunteer(room, term, nomination, flight.route, join_group(flight.route), flight.readiness)
             .ok_or(io::ErrorKind::InvalidData)?;
         let root = resume_hop_root(session.keys(), &flight.route, session.resume_counter())
@@ -280,12 +307,12 @@ impl SecureRendezvous {
         let hop = scope.guest_hop_key(&root);
         let clocks = (now, now.saturating_add(CONFIRM_MS));
         if let Some(endpoint) = endpoint {
-            let told = endpoint.rebind_unproven(scope, &hop, flight.peer, clocks).ok_or(io::ErrorKind::InvalidData)?;
+            let told = endpoint.rebind_unproven(scope, &hop, flight.leg.peer(), clocks).ok_or(io::ErrorKind::InvalidData)?;
             return Ok(if told { ResumeStep::Switched(None) } else { ResumeStep::Sent });
         }
         let owner = Arc::new(());
         let mut lane = session
-            .lane_endpoint(scope, &hop, flight.peer, clocks, Arc::downgrade(&owner))
+            .lane_endpoint(scope, &hop, flight.leg.peer(), clocks, Arc::downgrade(&owner))
             .ok_or(io::ErrorKind::InvalidData)?;
         lane.attached(now);
         Ok(ResumeStep::Switched(Some(Box::new(AdmissionEndpoint::new(lane, Some(owner))))))
@@ -331,8 +358,13 @@ impl SecureRendezvous {
         let Some(frame) = Datagram::decode_volunteer(wire) else {
             return false;
         };
-        if source != flight.peer || frame.header.kind != Kind::Cookie || frame.header.route != flight.route {
+        if flight.leg.settled() && source != flight.leg.peer() || frame.header.kind != Kind::Cookie || frame.header.route != flight.route {
             return false;
+        }
+        if !flight.leg.settled()
+            && !ReturnedRoute::check(&frame, &flight.route, source).is_some_and(|proof| flight.leg.accept(proof))
+        {
+            return true;
         }
         if flight.cookie.is_none_or(|(nomination, ..)| nomination == 0) || frame.header.nomination != 0 {
             flight.cookie = Some((frame.header.nomination, frame.header.cookie, *frame.tail));

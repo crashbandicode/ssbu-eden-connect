@@ -327,6 +327,17 @@ pub trait DatagramSocket: std::fmt::Debug + Send {
     /// Whether `send_short` really sends with so few hops here.
     fn can_send_short(&mut self, _hops: u32) -> bool { false }
 
+    /// Send from another port of the same interface, one for each destination, opened with the first call and connected
+    /// to it (`AsidePorts`). A router that is spoken to from there learns nothing about this socket's own port. `hops`:
+    /// as for `send_short`; a caller that cannot do that sends nothing and says `Unsupported`.
+    fn send_aside(&mut self, _bytes: &[u8], _to: SocketAddrV4, _hops: Option<u32>) -> io::Result<()> { Err(io::ErrorKind::Unsupported.into()) }
+
+    /// What came back to those ports. `ConnectionRefused` once for a destination that reported an unreachable port.
+    fn recv_aside(&mut self, _bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> { Ok(None) }
+
+    /// Those ports are not needed any more.
+    fn close_aside(&mut self) {}
+
     /// Read one datagram into the supplied buffer or return None if empty.
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>>;
 
@@ -339,6 +350,49 @@ pub trait DatagramSocket: std::fmt::Debug + Send {
             None => DatagramRead::Empty,
         })
     }
+}
+
+/// The ports for `DatagramSocket::send_aside` over the system's own sockets.
+#[derive(Debug, Default)]
+pub struct AsidePorts(Vec<(SocketAddrV4, std::net::UdpSocket)>);
+
+impl AsidePorts {
+    /// `own`: the interface to send from.
+    pub fn send(&mut self, own: std::net::Ipv4Addr, bytes: &[u8], to: SocketAddrV4, hops: Option<u32>) -> io::Result<()> {
+        let index = match self.0.iter().position(|(peer, _)| *peer == to) {
+            Some(index) => index,
+            None => {
+                let socket = std::net::UdpSocket::bind(SocketAddrV4::new(own, 0))?;
+                socket.set_nonblocking(true)?;
+                // Only a connected socket is told that the port is unreachable.
+                socket.connect(to)?;
+                self.0.push((to, socket));
+                self.0.len() - 1
+            }
+        };
+        let socket = &self.0[index].1;
+        // These sockets have no other use: the limit stays until the next call.
+        if let Some(hops) = hops { socket.set_ttl(hops)?; }
+        socket.send(bytes).map(|_| ())
+    }
+
+    /// What came back to any of them. `ConnectionRefused`: its destination reported an unreachable port.
+    pub fn recv(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        for (peer, socket) in &self.0 {
+            match socket.recv(bytes) {
+                Ok(count) => return Ok(Some((*peer, count))),
+                // Windows calls it a reset.
+                Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset) => {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Close them all.
+    pub fn close(&mut self) { self.0.clear(); }
 }
 
 impl EdenRpc {
@@ -736,6 +790,17 @@ impl EdenRpc {
     pub fn can_send_short(&mut self, hops: u32) -> bool {
         self.rpc.socket.can_send_short(hops)
     }
+
+    /// One room datagram from another port.
+    pub fn send_aside(&mut self, address: SocketAddrV4, data: &[u8], hops: Option<u32>) -> io::Result<()> {
+        self.rpc.socket.send_room_aside(address, data, hops)
+    }
+
+    /// One datagram that came back there; an error when the other side's router reported an unreachable port.
+    pub fn recv_aside(&mut self) -> io::Result<Option<(SocketAddrV4, Vec<u8>)>> { self.rpc.socket.recv_aside() }
+
+    /// Close those ports.
+    pub fn close_aside(&mut self) { self.rpc.socket.close_aside(); }
 
     /// Run one nonblocking RPC tick and return whether a datagram was read.
     pub fn poll(&mut self) -> (bool, Option<EdenPacket>) {

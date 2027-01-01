@@ -9,7 +9,9 @@ use super::{
         admission::CONFIRM_MS,
         admission_carrier::encode_volunteer_datagram,
         admission_tunnel::{Endpoint, EndpointRole, Scope},
-        admission_wire::{Datagram, EDRA_HEADER_BYTES, EDRA_TAIL_BYTES, Header, Kind},
+        admission_wire::{Datagram, EDRA_HEADER_BYTES, EDRA_TAIL_BYTES, Header, Kind, ReturnedRoute},
+        guest::ProbeSend,
+        traversal::Leg,
         volunteer_decision::{self, Open, WRAPPED_BYTES},
         wire::{CURRENT, Frame, LOCAL_ENDPOINT_REPORT, MEMBER_ADMISSION, Message, join_group},
     },
@@ -32,7 +34,9 @@ pub(in crate::secure) fn selector_body(id: [u8; 20], creator: Option<SocketAddrV
 }
 
 pub(super) struct Visit {
+    /// The volunteer, by the address the directory has.
     pub peer: SocketAddrV4,
+    leg: Leg<ReturnedRoute>,
     pub epoch: u64,
     readiness: [u8; 20],
     /// Ruling 1407: the Selector's body, the readiness then the creator's endpoint (zero when unknown).
@@ -47,6 +51,8 @@ pub(super) struct Visit {
     knocked: bool,
     /// Ruling 1409: a visit to this volunteer already ended while it had no ticket of the creator.
     pub again: bool,
+    /// The volunteer spoke from another port during this visit.
+    pub moved: bool,
 }
 
 impl Visit {
@@ -71,6 +77,7 @@ impl Visit {
         .map_err(entropy_error)?;
         Ok(Self {
             peer,
+            leg: Leg::new(peer, 1),
             epoch: keys.epoch(),
             readiness,
             selector: selector_body(readiness, creator),
@@ -82,6 +89,7 @@ impl Visit {
             decision: Open::default(),
             knocked: false,
             again: false,
+            moved: false,
         })
     }
 
@@ -102,11 +110,16 @@ impl Visit {
     }
 
     pub(super) fn matches(&self, source: SocketAddrV4, wire: &[u8]) -> bool {
-        source == self.peer
-            && Datagram::decode_volunteer(wire).is_some_and(|frame| {
-                frame.header.route == self.route
-                    && matches!(frame.header.kind, Kind::Cookie | Kind::Flight)
-            })
+        Datagram::decode_volunteer(wire).is_some_and(|frame| {
+            // The first cookie may come from another port; `receive` checks it.
+            frame.header.route == self.route && matches!(frame.header.kind, Kind::Cookie | Kind::Flight)
+                && (source == self.leg.peer() || frame.header.kind == Kind::Cookie && !self.leg.settled())
+        })
+    }
+
+    /// An unproven word from another port of this volunteer: the next datagrams go there too.
+    pub(super) fn word(&mut self, source: SocketAddrV4) -> bool {
+        self.leg.word(source)
     }
 
     /// Ruling 1405: the volunteer knocked (its router now lets this newcomer in): the Selector once more, at once,
@@ -119,7 +132,7 @@ impl Visit {
         let header = Header { kind: Kind::Selector, route: self.route, sequence: 0, nomination: 0, cookie: [0; 8] };
         let mut out = [0; EDRA_HEADER_BYTES + PACKET_LEN + EDRA_TAIL_BYTES];
         if let Some(len) = encode_volunteer_datagram(header, &self.selector, &[0; EDRA_TAIL_BYTES], &mut out) {
-            let _ = dht.send_raw(self.peer, &out[..len]);
+            let _ = dht.send_raw(source, &out[..len]);
         }
         true
     }
@@ -128,7 +141,8 @@ impl Visit {
         if self.guest.awaiting_confirmation() && !std::mem::replace(&mut self.selected, true) {
             self.guest.select(now);
         }
-        let _ = self.guest.transmit(now, |packet| {
+        let to = self.leg.to();
+        let sent = self.guest.transmit(now, |packet| {
             let hello = Frame::parse(packet).is_some_and(|frame| frame.kind == Message::Hello);
             let zero = [0; EDRA_TAIL_BYTES];
             let (kind, nomination, cookie, body, tail) = match (hello, self.cookie.as_ref()) {
@@ -158,12 +172,16 @@ impl Visit {
                 &mut out,
             )
             .ok_or(io::ErrorKind::InvalidData)?;
-            dht.send_raw(self.peer, &out[..len])
+            dht.send_raw(to, &out[..len])
         });
+        if matches!(sent, Some(ProbeSend::Sent)) {
+            self.leg.sent(now);
+        }
     }
 
     pub(super) fn receive(
         &mut self,
+        source: SocketAddrV4,
         wire: &[u8],
         keys: &EpochSecret,
         now: u64,
@@ -179,6 +197,7 @@ impl Visit {
             if self.cookie.is_none_or(|(nomination, _, _)| nomination == 0)
                 && self.guest.waiting_for_challenge()
                 && self.guest.sent_any()
+                && (self.leg.settled() || self.found(&frame, source, now))
             {
                 self.cookie = Some((frame.header.nomination, frame.header.cookie, *frame.tail));
             }
@@ -187,6 +206,7 @@ impl Visit {
         let Some((nomination, _, _)) = self.cookie else {
             return Outcome::Pending;
         };
+        let peer = self.leg.peer();
         if frame.header.kind != Kind::Flight || frame.header.nomination != nomination {
             return Outcome::Pending;
         }
@@ -201,7 +221,7 @@ impl Visit {
         } else {
             if self
                 .guest
-                .receive(self.peer, frame.body, keys, now, entropy)
+                .receive(peer, frame.body, keys, now, entropy)
                 .is_err()
             {
                 return Outcome::Pending;
@@ -240,7 +260,7 @@ impl Visit {
         let Some(endpoint) = Endpoint::new(
             scope,
             EndpointRole::Guest,
-            self.peer,
+            peer,
             (&hop, &inner),
             (now, now.saturating_add(CONFIRM_MS)),
             Arc::downgrade(&owner),
@@ -249,6 +269,12 @@ impl Visit {
         };
         authenticated.install_admission_endpoint(AdmissionEndpoint::new(endpoint, Some(owner)));
         Outcome::Admitted(Box::new(authenticated))
+    }
+
+    /// The volunteer's first cookie says where it is.
+    fn found(&mut self, frame: &Datagram<'_>, source: SocketAddrV4, now: u64) -> bool {
+        ReturnedRoute::check(frame, &self.route, source).is_some_and(|proof| self.leg.accept(proof))
+            && self.guest.answered_by(source, now)
     }
 
     fn open_decision(&mut self, nomination: u64, wire: &[u8; WRAPPED_BYTES], now: u64) {
@@ -262,6 +288,6 @@ impl Visit {
         let Some(plain) = self.decision.open(scope, exporter, wire) else {
             return;
         };
-        self.guest.receive_control(self.peer, &plain[..], now);
+        self.guest.receive_control(self.leg.peer(), &plain[..], now);
     }
 }

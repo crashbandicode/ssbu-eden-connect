@@ -48,6 +48,9 @@ pub struct KrpcSocket {
     eden_krpc_window: VecDeque<(Instant, std::net::Ipv4Addr)>,
     #[cfg(feature = "eden")]
     eden_limits: limits::Limits,
+    /// Ports for questions that must not show this one (native transport; a caller keeps its own).
+    #[cfg(feature = "eden")]
+    aside: super::eden::AsidePorts,
     #[cfg(feature = "eden")]
     received_datagram: bool,
     #[cfg(feature = "eden")]
@@ -225,6 +228,8 @@ impl KrpcSocket {
             eden_krpc_window: VecDeque::new(),
             #[cfg(feature = "eden")]
             eden_limits: limits::Limits::new(crate::eden_now()),
+            #[cfg(feature = "eden")]
+            aside: super::eden::AsidePorts::default(),
             #[cfg(feature = "eden")]
             received_datagram: false,
             #[cfg(feature = "eden")]
@@ -521,6 +526,33 @@ impl KrpcSocket {
 
     #[cfg(feature = "eden")]
     pub(super) fn can_send_short(&mut self, hops: u32) -> bool { self.socket.can_send_short(hops) }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn send_room_aside(&mut self, to: SocketAddrV4, bytes: &[u8], hops: Option<u32>) -> std::io::Result<()> {
+        if !outbound_room_shape(bytes) || !eden_destination(to, self.local_addr.ip().is_loopback(), false) {
+            return Err(std::io::Error::from(ErrorKind::InvalidInput));
+        }
+        match &mut self.socket {
+            Transport::Caller(socket) => socket.send_aside(bytes, to, hops),
+            Transport::Native(_) => self.aside.send(*self.local_addr.ip(), bytes, to, hops),
+        }
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn recv_aside(&mut self) -> std::io::Result<Option<(SocketAddrV4, Vec<u8>)>> {
+        let mut bytes = [0; MTU];
+        let received = match &mut self.socket {
+            Transport::Caller(socket) => socket.recv_aside(&mut bytes),
+            Transport::Native(_) => self.aside.recv(&mut bytes),
+        }?;
+        Ok(received.and_then(|(from, count)| Some((from, bytes.get(..count)?.to_vec()))))
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn close_aside(&mut self) {
+        self.aside.close();
+        if let Transport::Caller(socket) = &mut self.socket { socket.close_aside(); }
+    }
 
     /// Send a response to the given address.
     pub fn response(

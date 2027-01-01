@@ -41,6 +41,11 @@ pub(super) struct Volunteering {
     /// Ruling 1385: the one room a newcomer asked this volunteer for: its announcement under the room's wanted id,
     /// the readiness id, and when the existing readiness period ends.
     wanted: Option<(Target, [u8; 20], u64)>,
+    /// The creator named with it. Another request that names the same one takes its place: it is the same room.
+    wanted_for: Option<SocketAddrV4>,
+    /// The creator this volunteer opens its own router for.
+    opening: Option<super::knock::Opening>,
+    router: super::knock::OwnSide,
     /// Ruling 1405: where those who want this volunteer announce themselves; it knocks them.
     knock: super::knock::Lookups,
 }
@@ -56,6 +61,9 @@ impl Volunteering {
             eligible: false,
             generation,
             wanted: None,
+            wanted_for: None,
+            opening: None,
+            router: super::knock::OwnSide::default(),
             knock: super::knock::Lookups::default(),
         })
     }
@@ -63,7 +71,9 @@ impl Volunteering {
     /// Ruling 1407, on every worker pass: while it can take work, whoever asks this volunteer announces itself under
     /// the key of the volunteer's own endpoint (as the directory lists it); the lookup there restarts once finished
     /// and what it finds is knocked. `own` is the mapping the worker observed (it does not lapse between replies).
-    pub(super) fn knock_tick(&mut self, dht: &mut Rendezvous, now: u64, own: Option<SocketAddrV4>) {
+    pub(super) fn knock_tick(&mut self, dht: &mut Rendezvous, now: u64, own: Option<SocketAddrV4>, router: super::knock::OwnSide) {
+        self.router = router;
+        self.open_for_creator(dht, now);
         let capacity = self.eligible && self.carrier.live_route(now).is_none();
         let bound = dht.local_addr();
         let own = own.or_else(|| Some(bound).filter(|b| crate::room::public(*b) || b.ip().is_loopback()));
@@ -101,6 +111,14 @@ impl Volunteering {
         self.carrier.service(now);
         self.eligible = activity.allow_new && !activity.reclaim;
         self.sync(dht, now);
+    }
+
+    fn open_for_creator(&mut self, dht: &mut Rendezvous, now: u64) {
+        // The creator registered, or nobody asks any more.
+        let router = self.router;
+        if self.wanted.is_none() || self.opening.as_mut().is_some_and(|opening| !opening.step(dht, now, router)) {
+            self.opening = None;
+        }
     }
 
     fn sync(&mut self, dht: &mut Rendezvous, now: u64) {
@@ -157,18 +175,24 @@ impl Volunteering {
         // Ruling 1385: a newcomer returned the cookie for a room this volunteer holds no ticket for. Announce this
         // volunteer (its own address only) for that room, one room at a time, while it can take a route.
         if let Some((id, creator)) = self.carrier.take_asked() {
-            if self.wanted.is_none() && self.eligible && self.carrier.live_route(now).is_none() {
+            let free = self.wanted.is_none() || self.wanted_for == Some(creator) && self.wanted.is_some_and(|(_, held, _)| held != id);
+            if free && self.eligible && self.carrier.live_route(now).is_none() {
+                if let Some((target, _, _)) = self.wanted.take() { target.stop(dht); }
                 let target = Target::new(wanted_id(id), self.generation);
                 target.start(dht, true);
                 self.wanted = Some((target, id, now.saturating_add(READINESS_MS)));
-                // Ruling 1407: one Knock to the creator the Selector named (bound into its cookie), so the creator's
-                // registration passes this volunteer's router. Once per wanted period, on the hello credit.
+                self.wanted_for = Some(creator);
+                // Ruling 1407: this volunteer's router opens for the creator the Selector named (bound into its cookie),
+                // so that the creator's registration gets in. The creator speaks first; a Knock goes all the way only
+                // later. Once per wanted period, on the hello credit.
                 let bound = dht.local_addr();
                 let usable = creator != bound
                     && Some(creator) != dht.0.own_mapping()
                     && (crate::room::public(creator) || bound.ip().is_loopback() && creator.ip().is_loopback());
                 if usable && self.carrier.take_knock_credit() {
-                    let _ = dht.send_raw(creator, &super::knock::wire());
+                    let wait = (super::knock::CREATOR_FIRST_MS, super::READY_MS);
+                    self.opening = Some(super::knock::Opening::new(dht, creator, wait, now));
+                    self.open_for_creator(dht, now);
                 }
             }
         }

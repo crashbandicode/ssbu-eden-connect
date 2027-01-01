@@ -16,15 +16,15 @@ fn rng(seed: u8) -> Rng {
     Box::new(move |out: &mut [u8]| source.fill(out))
 }
 
-struct Room {
-    fabric: Arc<Mutex<Fabric>>,
+pub(super) struct Room {
+    pub(super) fabric: Arc<Mutex<Fabric>>,
     began: Instant,
     host: Box<SecureRendezvous>,
     host_rng: Rng,
     volunteers: Vec<(usize, Box<SecureRendezvous>, Rng)>,
     readiness: [u8; 20],
     /// The newcomer's outside join, once a second, for diagnostics.
-    views: Vec<String>,
+    pub(super) views: Vec<String>,
 }
 
 impl Room {
@@ -42,7 +42,7 @@ impl Room {
 
 /// Three volunteers publish in the directory; the creator opens its room and registers its two idle lanes. The
 /// volunteer it did not pick, and the time.
-fn open_room() -> (Room, usize, u64) {
+pub(super) fn open_room() -> (Room, usize, u64) {
     open_room_over(8)
 }
 
@@ -94,7 +94,7 @@ fn open_room_over(issuers: u8) -> (Room, usize, u64) {
 }
 
 /// A newcomer that reaches only `reach` among the volunteers (and not the creator) joins: the time it took.
-fn join_through(room: &mut Room, actor_index: usize, reach: usize, start: u64, seed: u8) -> Option<u64> {
+pub(super) fn join_through(room: &mut Room, actor_index: usize, reach: usize, start: u64, seed: u8) -> Option<u64> {
     {
         let mut wire = room.fabric.lock().unwrap();
         for seat in [V1, V2, V3].into_iter().filter(|&seat| seat != reach) {
@@ -236,6 +236,35 @@ fn an_own_volunteer_behind_a_restricted_router_carries_the_newcomer() {
         wire.restricted_drops.get(&free), room.views,
     );
 }
+
+/// The creator's router may be one that remembers who spoke first and then answers that one from another port. So a
+/// volunteer behind a restricted router opens its own side with datagrams that never get there, and the creator speaks
+/// first. Only where that did not help does a knock go all the way.
+#[test]
+fn a_restricted_volunteer_opens_its_own_router_and_lets_the_creator_speak_first() {
+    let _restore = RestoreClock;
+    for creator_hears_nobody in [false, true] {
+        let (mut room, free, start) = open_room();
+        {
+            let mut wire = room.fabric.lock().unwrap();
+            wire.restricted.insert(free);
+            wire.hop_limits = true;
+            if creator_hears_nobody { wire.pair_blocked.insert((HOST, free)); }
+        }
+        let took = join_through(&mut room, GUEST, free, start, 81);
+        let wire = room.fabric.lock().unwrap();
+        let opened = wire.openings.iter().find(|(_, seat, to)| *seat == free && *to == actor(HOST)).map(|(at, ..)| *at);
+        assert!(opened.is_some(), "{:?}", wire.openings);
+        if creator_hears_nobody {
+            assert_eq!(took, None);
+            assert!(wire.knocks_to_host.get(&free).is_some_and(|at| *at >= opened.unwrap() + 4_000), "{:?}", wire.knocks_to_host);
+        } else {
+            assert!(took.is_some(), "its router dropped {:?}; {:#?}", wire.restricted_drops.get(&free), room.views);
+            assert_eq!(wire.knocks_to_host.get(&free), None);
+        }
+    }
+}
+
 /// Coordinator (12-30), the ordinary blocked player: a newcomer on mobile data or a VPN (symmetric NAT), its own pick
 /// behind an address-restricted home router, the creator port-restricted. The volunteer's knock never reaches the
 /// newcomer (its DHT mapping takes nothing from the volunteer), so the newcomer passes it once; a later round of

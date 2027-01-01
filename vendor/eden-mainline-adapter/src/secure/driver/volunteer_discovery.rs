@@ -150,10 +150,11 @@ impl CreatorDiscovery {
         }
     }
 
-    /// The volunteer this lane holds or is registering with.
+    /// The volunteer this lane holds or is registering with, by the address its record has: it may speak from another.
     pub(super) fn volunteer(&self) -> Option<SocketAddrV4> {
         self.ticket.as_ref().map(|ticket| ticket.peer())
             .or_else(|| self.registration.as_ref().map(|(_, registration)| registration.peer()))
+            .map(|peer| self.asked.unwrap_or(peer))
     }
 
     pub(super) fn service(
@@ -220,27 +221,24 @@ impl CreatorDiscovery {
         {
             self.registration = None;
         }
-        if self.registration.is_some() {
+        if let Some((_, registration)) = &mut self.registration {
+            registration.probe(now, |to, wire| dht.send_raw(to, wire).is_ok());
             return Ok(());
         }
-        if let Some(peer) = self.asked {
-            let mut output = [0; WIRE_MAX];
-            if others.contains(&peer) {
-                return Ok(());
-            }
-            if let Some((registration, len)) = Registration::start(now, peer, entropy, &mut output)? {
-                if dht.send_raw(peer, &output[..len]).is_ok() {
+        if let Some(peer) = self.asked.filter(|peer| !others.contains(peer)) {
+            if let Some(mut registration) = Registration::start(now, peer, entropy)? {
+                if registration.probe(now, |to, wire| dht.send_raw(to, wire).is_ok()) {
                     self.registration = Some((now.saturating_add(CONFIRM_MS), registration));
                     self.knock_answered = false;
                 }
             }
-            return Ok(());
         }
         Ok(())
     }
 
     /// Ruling 1405: the volunteer this lane is registering with knocked, so its router now lets the creator in:
-    /// send the registration again, at once (the first one was dropped), once per registration.
+    /// send the registration again, at once (the first one was dropped), once per registration. The Probe is no longer
+    /// than the Knock. One from another port of that volunteer gets it there.
     pub(super) fn knocked(
         &mut self,
         dht: &mut Rendezvous,
@@ -248,15 +246,20 @@ impl CreatorDiscovery {
         source: SocketAddrV4,
         entropy: &mut impl Entropy,
     ) -> io::Result<bool> {
-        if self.ticket.is_some() || self.registration.as_ref().is_none_or(|(_, r)| r.peer() != source) {
+        let Some((_, held)) = self.registration.as_mut().filter(|_| self.ticket.is_none()) else { return Ok(false) };
+        if !held.unanswered() {
+            return Ok(held.peer() == source); // it answers already: nothing to begin again
+        }
+        let named = held.peer();
+        if !held.word(source) {
             return Ok(false);
         }
         if self.knock_answered {
             return Ok(true);
         }
-        let mut output = [0; WIRE_MAX];
-        if let Some((registration, len)) = Registration::start(now, source, entropy, &mut output)? {
-            if dht.send_raw(source, &output[..len]).is_ok() {
+        if let Some(mut registration) = Registration::start(now, named, entropy)? {
+            registration.word(source);
+            if registration.probe(now, |to, wire| dht.send_raw(to, wire).is_ok()) {
                 self.knock_answered = true;
                 self.registration = Some((now.saturating_add(CONFIRM_MS), registration));
             }
@@ -436,8 +439,7 @@ mod tests {
         // Loopback: the sink's own address is loopback, and the socket then sends nowhere else.
         let volunteer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4_000);
         let mut lane = CreatorDiscovery::new(0);
-        let mut first = [0; WIRE_MAX];
-        let (registration, _) = Registration::start(0, volunteer, &mut random, &mut first).unwrap().unwrap();
+        let registration = Registration::start(0, volunteer, &mut random).unwrap().unwrap();
         lane.registration = Some((CONFIRM_MS, registration));
         let sent = |sink: &Sink| sink.0.lock().unwrap().iter().filter(|to| **to == volunteer).count();
         let before = sent(&sink);

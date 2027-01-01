@@ -1,11 +1,13 @@
 //! Guest admission through a nominated member.
-use std::{collections::VecDeque, io, net::SocketAddrV4, sync::Arc};
+use std::{io, net::SocketAddrV4, sync::Arc};
 
 use super::{
     super::{
         admission_carrier::encode_datagram,
         admission_tunnel::{Endpoint, EndpointRole, Scope},
-        admission_wire::{Datagram, FlightDirection, Header, Kind, EDRA_TAIL_BYTES},
+        admission_wire::{Datagram, FlightDirection, Header, Kind, ReturnedRoute, EDRA_TAIL_BYTES},
+        guest::{ProbeSend, UNANSWERED_AFTER_MS},
+        traversal::Leg,
         wire::{Frame, Message, CURRENT, LOCAL_ENDPOINT_REPORT, MEMBER_ADMISSION},
         AdmissionEndpoint, Guest,
     },
@@ -13,21 +15,17 @@ use super::{
 };
 use crate::Rendezvous;
 
+/// Until then a member only prepares to carry this player: the last step waits, because the direct way may still come.
+/// Nineteen of twenty direct joins are there by then (find rig).
+const DIRECT_HEAD_START_MS: u64 = 2_900;
+/// The same behind a router with a port for each peer: the host's packets cannot come in, so the joiner's own Hello has
+/// to meet the host's opening.
+const PORT_FOR_EACH_PEER_MS: u64 = 3_500;
+
 pub(super) struct Visit {
-    /// The member the handshake runs with: the one whose cookie answered (before that, the first nominated).
-    pub peer: SocketAddrV4,
-    /// R1316 A / R1320: until a cookie answers, at most CANDIDATES (4) nominated members of the lookup in turn,
-    /// each with whether it had its try. Each Hello of the existing schedule goes to the front one, which then goes
-    /// to the back as tried without an answer.
-    peers: VecDeque<(SocketAddrV4, bool)>,
-    /// Members replaced after their try without an answer: not taken again in this visit (a repeated lookup
-    /// answer names them again).
-    replaced: Vec<SocketAddrV4>,
-    /// R37: named members not yet held, in answer order. Each Hello that gives a held member its try makes room
-    /// for the next one at once, which then goes first; at most the room's other members.
-    waiting: VecDeque<SocketAddrV4>,
-    /// R1366 row 7, read only by `members_unanswered`: when each held member got its first Hello of this visit.
-    asked: Vec<(SocketAddrV4, u64)>,
+    /// R1316 A / R1320 / R37: the nominated members, in turn until a cookie answers; each named one has its try before
+    /// anybody has two. Then the one whose cookie answered, whom the handshake runs with.
+    leg: Leg<ReturnedRoute>,
     pub epoch: u64,
     route: [u8; 16],
     cookie: Option<(u64, [u8; 8], [u8; EDRA_TAIL_BYTES])>,
@@ -60,11 +58,7 @@ impl Visit {
         .map_err(entropy_error)?;
         let route = guest.nonce();
         Ok(Self {
-            peer,
-            peers: VecDeque::from([(peer, false)]),
-            replaced: Vec::new(),
-            waiting: VecDeque::new(),
-            asked: Vec::new(),
+            leg: Leg::new(peer, super::CANDIDATES + super::MAX_ROOM_PEERS),
             epoch: keys.epoch(),
             route,
             cookie: None,
@@ -74,28 +68,14 @@ impl Visit {
         })
     }
 
-    /// Another nominated member from the lookup, taken into the rotation until a cookie answers: while fewer than
-    /// four are held it joins at the back; then it replaces the first one that already had its try without an
-    /// answer and goes first, and never an untried one. With four untried held it waits for the next place (R37).
+    /// Another nominated member from the lookup.
     pub(super) fn offer(&mut self, peer: SocketAddrV4) {
-        if self.cookie.is_some() || self.replaced.contains(&peer)
-            || self.peers.iter().any(|&(held, _)| held == peer) || self.waiting.contains(&peer)
-        {
-            return;
-        }
-        if self.peers.len() < super::CANDIDATES {
-            self.peers.push_back((peer, false));
-        } else if let Some(index) = self.peers.iter().position(|&(_, tried)| tried) {
-            if let Some((out, _)) = self.peers.remove(index) {
-                if self.replaced.len() == super::MAX_ROOM_PEERS {
-                    self.replaced.remove(0); // a creator nominates at most this many at once
-                }
-                self.replaced.push(out);
-            }
-            self.peers.push_front((peer, false));
-        } else if self.waiting.len() < super::MAX_ROOM_PEERS {
-            self.waiting.push_back(peer);
-        }
+        self.leg.offer(peer);
+    }
+
+    /// An unproven word from another port of a member named here: the next Hellos go there too.
+    fn word(&mut self, source: SocketAddrV4) -> bool {
+        self.leg.word(source)
     }
 
     /// R1363: a visit that ended without a Challenge (its members silent, or the one whose cookie answered could no
@@ -112,12 +92,7 @@ impl Visit {
         if !self.guest.waiting_for_challenge() {
             return Ok(None);
         }
-        let mut untried = self
-            .peers
-            .iter()
-            .filter(|&&(peer, tried)| !tried && peer != self.peer)
-            .map(|&(peer, _)| peer)
-            .chain(self.waiting.iter().copied());
+        let mut untried = self.leg.unasked().filter(|&peer| peer != self.leg.peer());
         let Some(first) = untried.next() else {
             return Ok(None);
         };
@@ -128,19 +103,11 @@ impl Visit {
         Ok(Some(next))
     }
 
-    /// R1366 row 7, read only: no nominated member of this visit can still help. No cookie came back, nobody waits
-    /// for a place, and every held member's first Hello is at least `UNANSWERED_AFTER_MS` old (the schedule's third
+    /// R1366 row 7, read only: no nominated member of this visit can still help. No cookie came back
+    /// and every named member's first Hello is at least `UNANSWERED_AFTER_MS` old (the schedule's third
     /// send). A member's begin refusal (row 3) will count here as well once it reaches the guest.
     pub(super) fn members_unanswered(&self, now: u64) -> bool {
-        self.cookie.is_none()
-            && self.guest.waiting_for_challenge()
-            && self.waiting.is_empty()
-            && !self.peers.is_empty()
-            && self.peers.iter().all(|&(peer, _)| {
-                self.asked.iter().any(|&(asked, at)| {
-                    asked == peer && now.saturating_sub(at) >= super::super::guest::UNANSWERED_AFTER_MS
-                })
-            })
+        self.guest.waiting_for_challenge() && self.leg.unanswered(now, UNANSWERED_AFTER_MS)
     }
 
     pub(super) fn reply_in_progress(&self, now: u64) -> bool {
@@ -152,13 +119,14 @@ impl Visit {
     }
 
     /// Ruling 1405: a held member knocked (its router now lets this newcomer in): send it the Hello once more, even
-    /// when the schedule's sends are spent. Once per member and visit; nothing else changes.
+    /// when the schedule's sends are spent. Once per member and visit; nothing else changes. One that knocks from another
+    /// port than it was named with gets no answer of its own: the next Hellos go there too.
     pub(super) fn knocked(&mut self, dht: &mut Rendezvous, now: u64, source: SocketAddrV4) -> bool {
         if self.cookie.is_some()
             || self.knocked.contains(&source)
-            || !self.peers.iter().any(|&(held, _)| held == source)
+            || !self.leg.names(source)
         {
-            return false;
+            return self.word(source);
         }
         let Some(hello) = self.guest.pending_hello(now) else { return false };
         let header = Header { kind: Kind::Hello, route: self.route, sequence: 0, nomination: 0, cookie: [0; 8] };
@@ -188,9 +156,8 @@ impl Visit {
             cookie,
         };
         let cookie_taken = self.cookie;
-        let (peer, peers, waiting, replaced, asked) =
-            (self.peer, &mut self.peers, &mut self.waiting, &mut self.replaced, &mut self.asked);
-        let _ = self.guest.transmit(now, |packet| {
+        let to = self.leg.to();
+        let sent = self.guest.transmit(now, |packet| {
             let hello = Frame::parse(packet).is_some_and(|frame| frame.kind == Message::Hello);
             let zero = [0; EDRA_TAIL_BYTES];
             let (header, tail) = match (hello, cookie_taken.as_ref()) {
@@ -206,32 +173,11 @@ impl Visit {
             let mut wire = [0; PACKET_LEN + 64];
             let len = encode_datagram(header, packet, tail, &mut wire)
                 .ok_or(io::ErrorKind::InvalidData)?;
-            // Before a cookie, the Hello goes to the next nominated member; the same send, no extra packet.
-            let rotating = hello && cookie_taken.is_none();
-            let to = if rotating { peers.front().map_or(peer, |&(next, _)| next) } else { peer };
-            dht.send_raw(to, &wire[..len])?;
-            if hello && !asked.iter().any(|&(held, _)| held == to) {
-                asked.push((to, now)); // bounded: the members this visit holds or held
-            }
-            if rotating {
-                if let Some(next) = waiting.pop_front() {
-                    // R37: it had its try; the next named member takes its place at once and goes first.
-                    if let Some((out, _)) = peers.pop_front() {
-                        if replaced.len() == super::MAX_ROOM_PEERS {
-                            replaced.remove(0);
-                        }
-                        replaced.push(out);
-                    }
-                    peers.push_front((next, false));
-                } else {
-                    if let Some(front) = peers.front_mut() {
-                        front.1 = true; // had its try; to the back until it answers
-                    }
-                    peers.rotate_left(1);
-                }
-            }
-            Ok(())
+            dht.send_raw(to, &wire[..len])
         });
+        if matches!(sent, Some(ProbeSend::Sent)) {
+            self.leg.sent(now);
+        }
     }
 
     pub(super) fn receive(
@@ -249,20 +195,16 @@ impl Visit {
             return Outcome::Pending;
         }
         if frame.header.kind == Kind::Cookie {
-            // The first nominated member whose cookie answers becomes the visit's peer. A member replaced after its
-            // try had this visit's Hello too: its cookie can still be on its way when a later value takes its place,
-            // so it counts as well (the cookie carries this visit's route, checked above).
-            let asked = self.peers.iter().any(|&(held, _)| held == source) || self.replaced.contains(&source);
-            if self.cookie.is_none() && asked
-                && self.guest.waiting_for_challenge()
-                && self.guest.sent_any() && (source == self.peer || self.guest.retarget(source))
+            // The first nominated member whose cookie answers becomes the visit's peer, whoever was asked meanwhile.
+            if self.cookie.is_none() && self.guest.waiting_for_challenge() && self.guest.sent_any()
+                && ReturnedRoute::check(&frame, &self.route, source).is_some_and(|proof| self.leg.accept(proof))
+                && self.guest.answered_by(source, now)
             {
-                self.peer = source;
                 self.cookie = Some((frame.header.nomination, frame.header.cookie, *frame.tail));
             }
             return Outcome::Pending;
         }
-        if source != self.peer {
+        if source != self.leg.peer() {
             return Outcome::Pending;
         }
         let Some((nomination, _, _)) = self.cookie else {
@@ -312,7 +254,7 @@ impl Visit {
         let Some(endpoint) = Endpoint::new(
             scope,
             EndpointRole::Guest,
-            self.peer,
+            self.leg.peer(),
             (&hop, &inner),
             (now, now.saturating_add(super::super::admission::CONFIRM_MS)),
             Arc::downgrade(&owner),
@@ -362,8 +304,9 @@ impl super::SecureRendezvous {
             .count();
         if !self.admission_tried
             && self.selected.is_none()
-            && live + self.outside_slot() < super::CANDIDATES - usize::from(!self.provisional_used && self.outside_slot() == 0)
-            && (self.candidates.is_empty()
+            && live + self.outside_slot() < super::CANDIDATES - usize::from(!self.moved.moved() && self.outside_slot() == 0)
+            // While the host goes first a known address is a direct try too, although nothing is sent to it yet.
+            && (self.candidates.is_empty() && (self.turns.line().is_empty() || !self.host_first.order.waits(now, self.symmetric))
                 || now.saturating_sub(self.started) >= super::AUTH_RECOVERY_MS)
         {
             if let Some(&(peer, epoch)) = self.admission_hints.first() {
@@ -387,8 +330,14 @@ impl super::SecureRendezvous {
                 }
             }
         }
+        // A joiner that lets the host go first begins its direct tries later: they get that time back here.
+        let direct_may = self.host_first.order.used()
+            && (self.candidates.iter().any(|candidate| candidate.guest.is_some()) || !self.turns.line().is_empty());
+        let head_start = if self.symmetric { PORT_FOR_EACH_PEER_MS } else { DIRECT_HEAD_START_MS };
+        let hold = direct_may && now.saturating_sub(self.started) < head_start;
         if let Some(visit) = self.admission_visit.as_mut() {
-            visit.send(&mut self.dht, now, self.selected.is_some());
+            self.early_knocks.retain(|source| !visit.word(*source));
+            visit.send(&mut self.dht, now, hold || self.selected.is_some());
         }
         Ok(())
     }

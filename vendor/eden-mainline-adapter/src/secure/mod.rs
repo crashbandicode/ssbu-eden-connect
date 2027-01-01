@@ -50,6 +50,9 @@ mod session_state;
 mod seat_path;
 mod code;
 mod keys;
+/// How two sides get through the routers between them, for every path.
+#[allow(dead_code, unused_imports)] // until every path uses it
+mod traversal;
 mod wire;
 pub mod wire_view;
 pub mod timing;

@@ -270,7 +270,7 @@ mod tests {
         for active in [false, true] {
             let mut room = carried_join_with_before_commit(|creator, guest, now| {
                 offer_discovered(creator, guest.bound(), now);
-                assert!(creator.queued.iter().any(|(route, _)| route.endpoint == guest.bound()));
+                assert!(creator.turns.line().iter().any(|(route, _)| route.endpoint == guest.bound()));
                 if active {
                     turn(creator, now, 0x91);
                     assert!(creator.candidates.iter().any(|candidate| candidate.route.endpoint == guest.bound()));
@@ -278,7 +278,7 @@ mod tests {
                 }
             });
             let same = room.guest_addr;
-            let cancelled = !room.creator.queued.iter().any(|(route, _)| route.endpoint == same)
+            let cancelled = !room.creator.turns.line().iter().any(|(route, _)| route.endpoint == same)
                 && !room.creator.candidates.iter().any(|candidate| candidate.route.endpoint == same);
 
             let epoch = room.creator.current.epoch();
@@ -286,7 +286,7 @@ mod tests {
             other_tag[0] ^= 1;
             let now = room.joined_at + READY_MS;
             room.creator.offer_tagged(same, epoch, other_tag, now);
-            assert!(room.creator.queued.iter().any(|(route, _)| route.room_tag == other_tag));
+            assert!(room.creator.turns.line().iter().any(|(route, _)| route.room_tag == other_tag));
             let times = [now, now + READY_TTL_MS, now + JOIN_WINDOW_MS];
             let mut newcomers = times.map(|time| worker(Side::Guest, time, 0x73, true));
             for (now, other) in times.into_iter().zip(&mut newcomers) {
@@ -417,6 +417,21 @@ mod tests {
         assert!(room.creator_room[1..].iter().all(Option::is_none));
         assert_ne!(Some(room.member_addr), room.creator_room[0], "never the carrier's tuple");
         assert!(carried_join().creator_room.iter().all(Option::is_none), "none found: today's behaviour");
+    }
+
+    /// Everybody in the room writes its record. The node that answers first may name the carrier before the creator; the
+    /// carried player's direct tries go to the creator all the same (Eden hub case R6: 0 of 8 once the record was
+    /// looked for alone).
+    #[test]
+    fn a_carried_player_tries_the_creator_before_a_member() {
+        let mut guest = worker(Side::Guest, 0, 0x61, true);
+        let at = |host, port| SocketAddrV4::new(Ipv4Addr::new(23, 1, 1, host), port);
+        let (creator, member) = (at(1, 24_488), at(2, 24_001));
+        let (main, members, generation) = (guest.routes.peer, guest.current.member_admission_id(), guest.generation);
+        for (target, values) in [(main, vec![member, creator]), (members, vec![member])] {
+            guest.offer_values(RendezvousEvent { generation, target: Some(target.into()), values, ..Default::default() }, 0);
+        }
+        assert_eq!(guest.creator_places(), [creator, member]);
     }
 
     /// co11: a new generation replaces the creator's room endpoints; the record's order is kept, no

@@ -450,6 +450,24 @@ impl<'a> Datagram<'a> {
     }
 }
 
+/// A helper's Cookie repeats the 16-byte number this visit made up for itself: whoever sent it got a datagram of this
+/// visit. One of another visit, or an older one, has another number.
+pub(super) struct ReturnedRoute(());
+
+impl super::traversal::Evidence for ReturnedRoute {
+    const MOVES: Option<u8> = Some(1);
+    fn any_address(&self) -> bool { false }
+}
+
+impl ReturnedRoute {
+    pub(super) fn check(
+        frame: &Datagram<'_>, route: &[u8; 16], source: std::net::SocketAddrV4,
+    ) -> Option<super::traversal::Proven<Self>> {
+        (frame.header.kind == Kind::Cookie && frame.header.route == *route)
+            .then(|| super::traversal::Proven::new(Self(()), source))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

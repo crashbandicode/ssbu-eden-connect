@@ -6,6 +6,7 @@ use super::control::{self, Decision, FlightHash, GRANT_BYTES};
 use super::crypto::{confirm, nonce, start_guest, Entropy, HandshakeError, StartGuest};
 use super::host::Authenticated;
 use super::keys::EpochSecret;
+use super::traversal::{Evidence, Pace, Proven, Retry};
 use super::wire::{capacity, join_group, Context, Frame, JoinGroup, Message, Nonce, Packet};
 
 pub(super) const MAX_STEP_SENDS: u8 = 6;
@@ -18,8 +19,31 @@ const ANSWERED_MS: u64 = 2_600;
 /// distant member still has time to answer; no timing of its own.
 pub(super) const UNANSWERED_AFTER_MS: u64 = HELLO_SPACING_MS + (HELLO_SPACING_MS << 1);
 
-fn retry_delay(previous_sends: u8) -> u64 {
-    HELLO_SPACING_MS << previous_sends.min(3)
+/// Every step of the exchange is sent so often and at this pace, whoever passes it on.
+static HELLOS: Pace = Pace { pauses: &[HELLO_SPACING_MS, 300, 600, 1_200], sends: MAX_STEP_SENDS };
+/// The same where no Ready can reach this side and call for the next Hello.
+static STEADY: Pace = Pace { pauses: &[HELLO_SPACING_MS, 300, 600], sends: MAX_STEP_SENDS };
+
+/// A Challenge with the number of a Hello of ours: whoever sent it got that Hello.
+pub(super) struct ReturnedNonce {
+    /// The driver found both addresses in this side's own home network, where one machine can have two.
+    same_home: bool,
+}
+
+impl Evidence for ReturnedNonce {
+    const MOVES: Option<u8> = Some(1);
+    fn any_address(&self) -> bool { self.same_home }
+}
+
+impl ReturnedNonce {
+    /// For a Hello that borrowed the turn of another one.
+    pub(super) fn borrowed(hello: Context, tag: super::wire::RoomTag, source: SocketAddrV4, frame: &Frame<'_>) -> Option<Proven<Self>> {
+        let returned = frame.context;
+        (frame.kind == Message::Challenge && frame.body == tag
+            && (returned.epoch, returned.guest, returned.guest_offer, returned.slot)
+                == (hello.epoch, hello.guest, hello.guest_offer, hello.slot))
+            .then(|| Proven::new(Self { same_home: false }, source))
+    }
 }
 
 pub(super) enum ProbeSend {
@@ -53,8 +77,8 @@ pub struct Guest {
     control: Option<Box<AwaitControl>>,
     full: bool,
     until: u64,
-    next_send: u64,
-    sends: u8,
+    retry: Retry,
+    pace: &'static Pace,
     sent_any: bool,
     /// When this step's first datagram was spent (read only by `hello_unanswered`).
     first_send: Option<u64>,
@@ -108,8 +132,8 @@ impl Guest {
             control: None,
             full: false,
             until: now_ms.saturating_add(if slot == super::wire::PREVIOUS { PREVIOUS_MS } else { CONFIRM_MS }),
-            next_send: now_ms,
-            sends: 0,
+            retry: Retry::starting(now_ms),
+            pace: &HELLOS,
             sent_any: false,
             first_send: None,
             confirmation_sent: false,
@@ -124,13 +148,15 @@ impl Guest {
             && context.guest_offer == self.context.guest_offer
     }
 
-    fn correlated_challenge(
-        &self, peer: SocketAddrV4, frame: &Frame<'_>, keys: &EpochSecret, now: u64,
-    ) -> bool {
-        self.sent_any && !self.expired(now) && self.waiting_for_challenge()
+    /// A Challenge from another address than the one asked that answers this Hello.
+    pub(super) fn returned(
+        &self, peer: SocketAddrV4, frame: &Frame<'_>, keys: &EpochSecret, now: u64, same_home: bool,
+    ) -> Option<Proven<ReturnedNonce>> {
+        (self.sent_any && !self.expired(now) && self.waiting_for_challenge()
             && peer != self.peer && frame.kind == Message::Challenge
             && self.matches_hello(frame.context) && keys.epoch() == frame.context.epoch
-            && frame.body == keys.room_tag()
+            && frame.body == keys.room_tag())
+            .then(|| Proven::new(ReturnedNonce { same_home }, peer))
     }
 
     /// Broadcast and unicast may leave through different local addresses.
@@ -143,41 +169,22 @@ impl Guest {
         keys: &EpochSecret,
         now: u64,
         entropy: &mut impl Entropy,
-    ) -> Result<Option<Self>, HandshakeError> {
-        if self.sends >= MAX_STEP_SENDS {
+    ) -> Result<Self, HandshakeError> {
+        if self.retry.spent(self.pace) {
             // No Hello remains. Preserve the last same-source opportunity.
-            return self.follow_challenge(peer, frame, keys, now, entropy);
-        }
-        if !self.correlated_challenge(peer, frame, keys, now) {
-            return Ok(None);
+            return self.start_provisional_challenge(peer, frame, keys, now, entropy);
         }
         let mut direct = Self::for_attempt(
             peer, keys, self.context.slot, now, join_group(self.context.guest), entropy,
             self.context.guest_offer & super::wire::OPTIONAL_OFFER,
         )?;
-        direct.sends = self.sends;
+        direct.retry = self.retry.carried_on(now);
         direct.until = self.until;
         direct.alternate_confirmation_allowed = false;
-        Ok(Some(direct))
+        Ok(direct)
     }
 
-    /// Follow one correlated Challenge from an endpoint accepted by the driver.
-    /// This keeps the original Hello and its recovery state intact.
-    pub(super) fn follow_challenge(
-        &self,
-        peer: SocketAddrV4,
-        frame: &Frame<'_>,
-        keys: &EpochSecret,
-        now: u64,
-        entropy: &mut impl Entropy,
-    ) -> Result<Option<Self>, HandshakeError> {
-        if !self.correlated_challenge(peer, frame, keys, now) {
-            return Ok(None);
-        }
-        self.start_provisional_challenge(peer, frame, keys, now, entropy).map(Some)
-    }
-
-    /// The caller has correlated the Challenge to a sent Hello. Start a
+    /// The endpoint took the proof that this Challenge is (`returned`). Start a
     /// provisional exchange while keeping the original flight live.
     pub(super) fn start_provisional_challenge(
         &self,
@@ -197,8 +204,8 @@ impl Guest {
             control: None,
             full: false,
             until: self.until.max(now.saturating_add(ANSWERED_MS)),
-            next_send: now,
-            sends: 0,
+            retry: Retry::starting(now),
+            pace: &HELLOS,
             sent_any: false,
             first_send: None,
             confirmation_sent: false,
@@ -215,14 +222,21 @@ impl Guest {
         self.peer
     }
 
-    /// R1316 A: a member visit's Hello can go to any nominated member; the one whose cookie answers becomes the
-    /// peer, only while no Challenge was taken (the handshake holds nothing tied to the address yet).
-    pub(super) fn retarget(&mut self, peer: SocketAddrV4) -> bool {
+    /// A helper's cookie proved where it is (`Leg`), while no Challenge was taken: the handshake holds nothing tied to the
+    /// address yet. The Hello has to go back with that cookie, also when this was the answer to the last one.
+    pub(super) fn answered_by(&mut self, peer: SocketAddrV4, now: u64) -> bool {
         if !self.waiting_for_challenge() {
             return false;
         }
         self.peer = peer;
+        self.retry.one_more(self.pace, now);
         true
+    }
+
+    /// Ask at a steady pace. True once every Hello of this turn went out and had time for an answer.
+    pub(super) fn steady_turn_over(&mut self, now: u64) -> bool {
+        self.pace = &STEADY;
+        self.waiting_for_challenge() && self.retry.spent(self.pace) && now >= self.retry.next()
     }
 
     pub(super) fn sent_any(&self) -> bool {
@@ -274,9 +288,9 @@ impl Guest {
     // send available for a matching Ready. Leave a response interval even
     // if the peer cannot send Ready. Never defer a promoted retry or grace.
     pub(super) fn reserve_last_hello(&self, now: u64) -> bool {
-        self.waiting_for_challenge()
+        self.waiting_for_challenge() && !std::ptr::eq(self.pace, &STEADY)
             && self.context.slot == super::wire::CURRENT
-            && self.sends == MAX_STEP_SENDS - 1
+            && self.retry.sends() == MAX_STEP_SENDS - 1
             && now.saturating_add(HELLO_SPACING_MS) < self.until
     }
 
@@ -285,24 +299,20 @@ impl Guest {
     // below the shortest ordinary Hello retransmit interval.
     pub(super) fn advance_hello_retry(&mut self, now: u64) -> bool {
         if !self.waiting_for_challenge() || self.expired(now) || !self.sent_any
-            || self.sends == 0 || self.sends >= MAX_STEP_SENDS
+            || self.retry.sends() == 0 || self.retry.spent(self.pace)
         {
             return false;
         }
         let earlier = self.next_hello_after_spacing(now);
-        if earlier >= self.until || (earlier >= self.next_send && !self.reserve_last_hello(now)) {
+        if earlier >= self.until || (earlier >= self.retry.next() && !self.reserve_last_hello(now)) {
             return false;
         }
-        self.next_send = earlier;
+        self.retry.move_to(earlier);
         true
     }
 
     fn next_hello_after_spacing(&self, now: u64) -> u64 {
-        if self.sends == 0 {
-            return now;
-        }
-        let last = self.next_send.saturating_sub(retry_delay(self.sends - 1));
-        now.max(last.saturating_add(HELLO_SPACING_MS))
+        self.retry.last(self.pace).map_or(now, |last| now.max(last.saturating_add(HELLO_SPACING_MS)))
     }
 
     // Borrow one retry, retaining the original nonce for replies already in flight.
@@ -310,7 +320,7 @@ impl Guest {
         &mut self, epoch: u64, now: u64, entropy: &mut impl Entropy,
     ) -> Result<Option<(Context, Context)>, HandshakeError> {
         if self.context.slot != super::wire::CURRENT || !self.sent_any
-            || !self.waiting_for_challenge() || self.sends >= MAX_STEP_SENDS
+            || !self.waiting_for_challenge() || self.retry.spent(self.pace)
         {
             return Ok(None);
         }
@@ -323,12 +333,12 @@ impl Guest {
         value[..group.len()].copy_from_slice(&group);
         let mut hello = Context::fresh(epoch, value);
         hello.guest_offer = self.context.guest_offer;
-        self.next_send = next;
+        self.retry.move_to(next);
         Ok(Some((self.context, hello)))
     }
 
     pub(super) fn select(&mut self, now: u64) {
-        self.next_send = now;
+        self.retry.move_to(now);
         self.until = self.until.min(now.saturating_add(2_600));
     }
 
@@ -354,13 +364,12 @@ impl Guest {
         if now >= self.until {
             self.step = Step::Closed;
         }
-        !self.finished() && now >= self.next_send && self.sends < MAX_STEP_SENDS
+        !self.finished() && self.retry.due(self.pace, now)
     }
 
     fn spend_send(&mut self, now: u64) {
         self.first_send.get_or_insert(now);
-        self.next_send = now.saturating_add(retry_delay(self.sends));
-        self.sends += 1;
+        self.retry.sent(self.pace, now);
     }
 
     /// Ruling 1405: the Hello already sent, while it still waits for a Challenge within its window.
@@ -468,8 +477,7 @@ impl Guest {
             self.step = Step::HostConfirm(Box::new(output));
             self.until = now_ms.saturating_add(CONFIRM_MS);
             self.outbound = outbound;
-            self.next_send = now_ms;
-            self.sends = 0;
+            self.retry = Retry::starting(now_ms);
         } else if let Step::HostConfirm(output) = &self.step {
             if !self.confirmation_sent || frame.kind != Message::HostConfirm
                 || self.control.as_ref().is_some_and(|control| control.verified.is_some())
@@ -530,8 +538,7 @@ impl Guest {
     fn prepare(&mut self, step: Step, kind: Message, body: &[u8], now_ms: u64) {
         self.step = step;
         self.outbound = self.context.packet(kind, body);
-        self.next_send = now_ms;
-        self.sends = 0;
+        self.retry = Retry::starting(now_ms);
     }
 }
 
@@ -564,13 +571,13 @@ mod tests {
                 assert_eq!(packet, &sent[0]);
                 Err(kind.into())
             }), Some(ProbeSend::Deferred)));
-            assert_eq!(guest.sends, MAX_STEP_SENDS - 1);
+            assert_eq!(guest.retry.sends(), MAX_STEP_SENDS - 1);
         }
         assert!(matches!(guest.transmit(2_602, |packet| {
             assert_eq!(packet, &sent[0]);
             Ok(())
         }), Some(ProbeSend::Sent)));
-        assert_eq!(guest.sends, MAX_STEP_SENDS);
+        assert_eq!(guest.retry.sends(), MAX_STEP_SENDS);
         assert!(guest.transmit(4_000, |_| panic!("seventh wire send")).is_none());
         assert!(guest.transmit(CONFIRM_MS, |_| panic!("expired send")).is_none());
     }
@@ -584,7 +591,7 @@ mod tests {
         let mut guest = Guest::new(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1), &fixture_keys(), 0, &mut entropy).unwrap();
         assert!(matches!(guest.transmit(0, |_| Err(io::ErrorKind::InvalidInput.into())),
                          Some(ProbeSend::Refused)));
-        assert_eq!(guest.sends, 1);
+        assert_eq!(guest.retry.sends(), 1);
         assert!(!guest.sent_any());
         assert!(guest.transmit(149, |_| panic!("spacing shortened")).is_none());
         assert!(matches!(guest.transmit(150, |_| Ok(())), Some(ProbeSend::Sent)));

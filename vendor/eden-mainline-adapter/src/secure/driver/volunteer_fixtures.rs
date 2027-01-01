@@ -58,6 +58,19 @@ fn token(seat: usize, target: [u8; 20]) -> [u8; 3] {
     [seat as u8, target[0], target[19]]
 }
 
+/// What an actor's router does, where a test wants more than `restricted` and `symmetric`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Router {
+    /// One port for everybody; lets in whoever was sent to, by address and port.
+    Strict,
+    /// The same by address alone.
+    ByAddress,
+    /// A port for each peer, and strict. The DHT names a port that nobody gets in by.
+    PerPeer,
+    /// Strict, but it takes what nobody asked for itself: whoever spoke first is then answered from another port.
+    Open,
+}
+
 type Packet = (u64, SocketAddrV4, Vec<u8>);
 type Bucket = (SocketAddrV4, [u8; 20]);
 
@@ -114,6 +127,19 @@ struct Fabric {
     restricted: BTreeSet<usize>,
     /// (actor, address it sent to): what its router lets back in.
     opened: BTreeSet<(usize, SocketAddrV4)>,
+    /// Sockets take a hop limit here, and what went out with one: it opens the sender's router and arrives nowhere.
+    hop_limits: bool,
+    openings: Vec<(u64, usize, SocketAddrV4)>,
+    /// Knocks that went all the way to the creator, by sender.
+    knocks_to_host: BTreeMap<usize, u64>,
+    routers: BTreeMap<usize, Router>,
+    /// (actor, other actor): it sent there; the other one came unasked before that.
+    spoke: BTreeSet<(usize, usize)>,
+    unasked: BTreeSet<(usize, usize)>,
+    /// Datagrams that came at a router's own port or from an address it does not let in: (from, to, when).
+    router_drops: Vec<(usize, usize, u64)>,
+    /// Every datagram from an actor to another one: when, who, to where, what.
+    sent: Vec<(u64, usize, SocketAddrV4, Vec<u8>)>,
     /// Datagrams a restricted router dropped, by destination.
     restricted_drops: BTreeMap<usize, usize>,
     /// Symmetric NAT (a mapping per destination): restricted, and a Knock aimed at its DHT mapping never gets in.
@@ -173,6 +199,47 @@ impl Fabric {
         self.queue[HOST].push_back((self.now + STEP, actor(GUEST), hello));
     }
 
+    /// The port an actor's router gives it towards another one.
+    fn port(&self, seat: usize, other: usize) -> u16 {
+        match self.routers.get(&seat) {
+            Some(Router::PerPeer) => 4_300 + other as u16,
+            Some(Router::Open) if self.unasked.contains(&(seat, other)) => 4_400 + other as u16,
+            _ => actor(seat).port(),
+        }
+    }
+
+    /// A datagram leaves: where it comes from, as others see it.
+    fn leaves(&mut self, seat: usize, to: SocketAddrV4, destination: usize) -> SocketAddrV4 {
+        self.spoke.insert((seat, destination));
+        self.opened.insert((seat, to));
+        SocketAddrV4::new(*actor(seat).ip(), self.port(seat, destination))
+    }
+
+    /// What two actors sent each other, and the openings, for a failed test.
+    fn between(&self, pair: [usize; 2]) -> Vec<String> {
+        let other = |to: &SocketAddrV4| pair.iter().any(|i| actor(*i).ip() == to.ip());
+        let mut lines: Vec<_> = self.sent.iter().filter(|(_, from, to, _)| pair.contains(from) && other(to))
+            .map(|(at, from, to, bytes)| (*at, format!("{at} {from} -> {} {} bytes", to, bytes.len())))
+            .chain(self.openings.iter().filter(|(_, from, to)| pair.contains(from) && other(to))
+                .map(|(at, from, to)| (*at, format!("{at} {from} -> {to} opening"))))
+            .collect();
+        lines.sort();
+        lines.into_iter().map(|(_, line)| line).collect()
+    }
+
+    fn lets_in(&mut self, destination: usize, to: SocketAddrV4, seat: usize, from: SocketAddrV4) -> bool {
+        let Some(&router) = self.routers.get(&destination) else { return to == actor(destination) };
+        let asked = to.port() == self.port(destination, seat) && match router {
+            Router::ByAddress => self.opened.iter().any(|(who, at)| *who == destination && at.ip() == from.ip()),
+            _ => self.opened.contains(&(destination, from)),
+        };
+        if !asked {
+            self.router_drops.push((seat, destination, self.now));
+            if router == Router::Open && !self.spoke.contains(&(destination, seat)) { self.unasked.insert((destination, seat)); }
+        }
+        asked
+    }
+
     fn send(&mut self, seat: usize, to: SocketAddrV4, bytes: &[u8]) {
         if to.ip().octets()[..3] == [127, 0, 1] {
             self.asked_listed.entry(to).or_insert(self.now);
@@ -183,7 +250,7 @@ impl Fabric {
         }
         if let Some((destination, _)) = (0..ACTORS)
             .map(|i| (i, actor(i)))
-            .find(|(_, endpoint)| *endpoint == to)
+            .find(|(_, endpoint)| endpoint.ip() == to.ip())
         {
             if seat == destination {
                 return; // No local mapping-probe hairpin.
@@ -194,11 +261,18 @@ impl Fabric {
             if seat == GUEST && Datagram::decode(bytes).is_some_and(|frame| frame.header.kind == Kind::Hello) {
                 self.first_visit_hello_to.entry(destination).or_insert(self.now);
             }
-            self.opened.insert((seat, actor(destination)));
+            let from = self.leaves(seat, to, destination);
+            self.sent.push((self.now, seat, to, bytes.to_vec()));
+            if destination == HOST && super::knock::is_knock(bytes) {
+                self.knocks_to_host.entry(seat).or_insert(self.now);
+            }
             if self.symmetric.contains(&destination) && super::knock::is_knock(bytes) {
                 return;
             }
-            if self.restricted.contains(&destination) && !self.opened.contains(&(destination, actor(seat))) {
+            if !self.lets_in(destination, to, seat, from) {
+                return;
+            }
+            if self.restricted.contains(&destination) && !self.opened.contains(&(destination, from)) {
                 *self.restricted_drops.entry(destination).or_insert(0) += 1;
                 return;
             }
@@ -271,7 +345,7 @@ impl Fabric {
             // In due order, so a delayed actor holds back nothing else.
             let queue = &mut self.queue[destination];
             let at = queue.iter().position(|(other, ..)| *other > due).unwrap_or(queue.len());
-            queue.insert(at, (due, actor(seat), bytes.to_vec()));
+            queue.insert(at, (due, from, bytes.to_vec()));
             return;
         }
 
@@ -343,6 +417,19 @@ impl DatagramSocket for Socket {
         self.0.lock().unwrap().send(self.1, to, bytes);
         Ok(())
     }
+
+    fn send_short(&mut self, _: &[u8], to: SocketAddrV4, _: u32) -> io::Result<()> {
+        let mut fabric = self.0.lock().unwrap();
+        let now = fabric.now;
+        fabric.openings.push((now, self.1, to));
+        match (0..ACTORS).find(|i| actor(*i).ip() == to.ip()) {
+            Some(destination) => { fabric.leaves(self.1, to, destination); }
+            None => { fabric.opened.insert((self.1, to)); }
+        }
+        Ok(())
+    }
+
+    fn can_send_short(&mut self, _: u32) -> bool { self.0.lock().unwrap().hop_limits }
 
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         let mut fabric = self.0.lock().unwrap();
@@ -1632,6 +1719,7 @@ fn authenticated_full_from_the_creator_suppresses_outside_join() {
 
 /// DESIGN-paths §12: the closing table, every start to every end in one full room.
 mod resume_table;
+mod routers;
 
 /// Ruling 1385: a newcomer that reaches no creator-picked volunteer finds its own.
 mod own_volunteer;

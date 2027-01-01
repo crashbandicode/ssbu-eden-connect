@@ -210,7 +210,7 @@ fn row(split_source: bool, lost_ready: LostReady) {
                 wire.wrong_confirm_delivered = false;
             }
         }
-        if split_source && guest.provisional_used && !checked_provisional {
+        if split_source && guest.moved.moved() && !checked_provisional {
             assert_eq!(guest.candidates.len(), 2);
             assert!(guest.candidates[0].guest.as_ref().unwrap().waiting_for_challenge());
             assert!(guest.candidates[1].route.provisional);
@@ -431,7 +431,7 @@ fn guest_solicit_produces_no_challenge_for_unavailable_rooms() {
             host.tick(UTC, now, &mut entropy).unwrap();
         }
         assert_eq!(wire.lock().unwrap().solicit_sends, 3);
-        assert!(!guest.provisional_used);
+        assert!(!guest.moved.moved());
         assert!(!guest.progress().handoff_ready);
     }
 }
@@ -504,11 +504,11 @@ fn early_lan_words_join_without_waiting_for_our_close_ack() {
     values(&mut guest, &[2], generation, b, 210);
     values(&mut guest, &[2], generation + 99, a, 220);
     observation(&mut guest, a, 1, 300);
-    assert!(guest.queued.is_empty());
+    assert!(guest.turns.line().is_empty());
     values(&mut guest, &[2], generation, a, 400);
-    assert!(guest.queued.is_empty());
+    assert!(guest.turns.line().is_empty());
     observation(&mut guest, a, 1, 410);
-    assert!(guest.queued.is_empty());
+    assert!(guest.turns.line().is_empty());
     observation(&mut guest, a, 2, 500);
 
     for now in (501..JOIN_WINDOW_MS).step_by(10) {
@@ -532,21 +532,22 @@ fn early_lan_words_expire_and_do_not_mix_sources_or_survive_egress_change() {
     let a = Ipv4Addr::new(23, 1, 1, 1);
     let b = Ipv4Addr::new(23, 1, 1, 2);
     let generation = guest.generation;
-    values(&mut guest, &[0], generation, a, 100);
+    // The first word says what every address on this network begins with; the other two are needed.
+    values(&mut guest, &[1], generation, a, 100);
     values(&mut guest, &[1], generation, b, 105);
     values(&mut guest, &[2], generation, b, 110);
     observation(&mut guest, a, 1, 120);
     observation(&mut guest, a, 2, 130);
-    assert!(guest.queued.is_empty());
-    values(&mut guest, &[1, 2], generation, a, 100 + HINT_TTL_MS);
-    assert!(guest.queued.is_empty());
-    values(&mut guest, &[0], generation, a, 101 + HINT_TTL_MS);
-    assert_eq!(guest.queued.len(), 1);
+    assert!(guest.turns.line().is_empty());
+    values(&mut guest, &[0, 2], generation, a, 100 + HINT_TTL_MS);
+    assert!(guest.turns.line().is_empty());
+    values(&mut guest, &[1], generation, a, 101 + HINT_TTL_MS);
+    assert_eq!(guest.turns.line().len(), 1);
     observation(&mut guest, b, 1, 102 + HINT_TTL_MS);
     observation(&mut guest, b, 2, 103 + HINT_TTL_MS);
-    guest.queued.clear();
-    values(&mut guest, &[0], generation, b, 104 + HINT_TTL_MS);
-    assert!(guest.queued.is_empty());
+    guest.turns.clear();
+    values(&mut guest, &[2], generation, b, 104 + HINT_TTL_MS);
+    assert!(guest.turns.line().is_empty());
 }
 
 #[test]
@@ -567,10 +568,10 @@ fn shared_qualified_echo_from_another_issuer_never_marks_a_peer() {
         target, generation, address: Some(issuer), values, ..RendezvousEvent::default()
     };
     guest.offer_values(page(vec![mine]), 3);
-    assert!(!guest.progress.peer_record_seen && !guest.discovered && guest.queued.is_empty());
+    assert!(!guest.progress.peer_record_seen && !guest.discovered && guest.turns.line().is_empty());
     guest.offer_values(page(vec![mine, other]), 4);
-    assert_eq!(guest.queued.len(), 1);
-    assert_eq!(guest.queued[0].0.endpoint, other);
+    assert_eq!(guest.turns.line().len(), 1);
+    assert_eq!(guest.turns.line()[0].0.endpoint, other);
     assert!(guest.handoff.is_none());
 }
 

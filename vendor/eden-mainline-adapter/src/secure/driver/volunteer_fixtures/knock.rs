@@ -7,6 +7,31 @@ use super::*;
 /// its own join, as in a product, and its carrier takes what arrives on that worker's socket.
 #[test]
 fn a_member_behind_a_restricted_router_carries_a_newcomer() {
+    a_member_carries_a_newcomer(|wire| { wire.restricted.insert(SEATED_MEMBER); });
+}
+
+/// The port the DHT has for this member leads nowhere. It knocks from another one; the Hello goes there, and the cookie
+/// proves it.
+#[test]
+fn a_member_with_a_port_for_each_peer_carries_a_newcomer() {
+    for hop_limits in [true, false] {
+        a_member_carries_a_newcomer(|wire| {
+            wire.routers = BTreeMap::from([(SEATED_MEMBER, Router::PerPeer), (GUEST, Router::ByAddress)]);
+            wire.hop_limits = hop_limits;
+        });
+    }
+}
+
+/// The newcomer's router may be one that answers whoever spoke first from another port: the member lets it speak first.
+#[test]
+fn a_member_behind_a_strict_router_carries_a_newcomer_whose_router_takes_unasked_packets() {
+    a_member_carries_a_newcomer(|wire| {
+        wire.routers = BTreeMap::from([(SEATED_MEMBER, Router::Strict), (GUEST, Router::Open)]);
+        wire.hop_limits = true;
+    });
+}
+
+fn a_member_carries_a_newcomer(routers: impl FnOnce(&mut Fabric)) {
     let began = Instant::now();
     let _restore = RestoreClock;
     let fabric = new_fabric(false, false);
@@ -54,9 +79,9 @@ fn a_member_behind_a_restricted_router_carries_a_newcomer() {
     member.sync_admission_publications(&mut forwarder, &mut own, start);
     assert!(member.admission_publishing(), "the member's nomination is live on its worker");
     {
-        // From now on the member sits behind a restricted router, and the newcomer reaches only the member.
+        // From now on the member sits behind its router, and the newcomer reaches only the member.
         let mut wire = fabric.lock().unwrap();
-        wire.restricted.insert(SEATED_MEMBER);
+        routers(&mut wire);
         wire.guest_blocked.insert(VOLUNTEER);
     }
     advance(&fabric, began, start);
@@ -79,7 +104,7 @@ fn a_member_behind_a_restricted_router_carries_a_newcomer() {
                 &mut own,
                 now,
                 (source, &udp),
-                |to, wire| to == actor(GUEST) && member.dht.send_raw(to, wire).is_ok(),
+                |to, wire| to.ip() == actor(GUEST).ip() && member.dht.send_raw(to, wire).is_ok(),
                 |wire| {
                     sealed = Some(wire.to_vec());
                     true
@@ -94,7 +119,7 @@ fn a_member_behind_a_restricted_router_carries_a_newcomer() {
             .unwrap();
             for response in responses {
                 forwarder.admission_control(&mut own, now, &response, |to, wire| {
-                    to == actor(GUEST) && member.dht.send_raw(to, wire).is_ok()
+                    to.ip() == actor(GUEST).ip() && member.dht.send_raw(to, wire).is_ok()
                 });
             }
         }
@@ -108,11 +133,11 @@ fn a_member_behind_a_restricted_router_carries_a_newcomer() {
     let Some((_, admitted)) = admitted else {
         panic!(
             "the newcomer never joined through the restricted member (its router dropped {:?}, guest->it {:?}; \
-             member looks up {:?}, newcomer announced {}, member knocked {}; {detail})",
+             member looks up {:?}, newcomer announced {}, member knocked {}; from {start}: {:#?}; {detail})",
             wire.restricted_drops.get(&SEATED_MEMBER), wire.delivered.get(&(GUEST, SEATED_MEMBER)),
             member.member_knock.live().map(|(_, generation)| generation),
             wire.record_exists(super::super::knock::knock_id(&guest.current.member_admission_id()), GUEST),
-            wire.opened.contains(&(SEATED_MEMBER, actor(GUEST))),
+            wire.opened.contains(&(SEATED_MEMBER, actor(GUEST))), wire.between([GUEST, SEATED_MEMBER]),
         );
     };
     drop(wire);

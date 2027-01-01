@@ -24,6 +24,7 @@ use super::{
     crypto::Entropy,
     host::{HELLO_BURST, HELLO_INTERVAL_MS},
     replay::Replay,
+    traversal::{Evidence, Leg, Pace, Proven, Retry},
 };
 
 const MAGIC: &[u8; 5] = b"EDVT\x01";
@@ -225,8 +226,20 @@ fn auth_tag(key: &Secret, associated: &[u8]) -> Option<Tag> {
         .ok()
 }
 
+/// The creator's first datagram to a volunteer, until its cookie comes back.
+static PROBES: Pace = Pace { pauses: &[600, 1_200], sends: 4 };
+
+/// A volunteer's registration cookie repeats the 16-byte number of this attempt: whoever sent it got the Probe.
+struct ReturnedAttempt(());
+
+impl Evidence for ReturnedAttempt {
+    const MOVES: Option<u8> = Some(1);
+    fn any_address(&self) -> bool { false }
+}
+
 pub(super) struct Registration {
-    peer: SocketAddrV4,
+    leg: Leg<ReturnedAttempt>,
+    probes: Retry,
     started: u64,
     attempt: Attempt,
     pending: Option<(Cookie, KeyPair)>,
@@ -240,38 +253,55 @@ pub(super) enum RegistrationEvent {
 }
 
 impl Registration {
-    /// The volunteer this registration goes to.
+    /// The volunteer this registration goes to: where it is, as far as that is known.
     pub(super) fn peer(&self) -> SocketAddrV4 {
-        self.peer
+        self.leg.peer()
+    }
+
+    /// No cookie came back yet.
+    pub(super) fn unanswered(&self) -> bool {
+        !self.leg.settled()
+    }
+
+    /// An unproven word from this volunteer, maybe from another port than the one named: the Probes go there too.
+    pub(super) fn word(&mut self, source: SocketAddrV4) -> bool {
+        self.leg.names(source) || self.leg.word(source)
+    }
+
+    /// Send the Probe where it goes next, if it is due.
+    pub(super) fn probe(&mut self, now: u64, send: impl FnOnce(SocketAddrV4, &[u8]) -> bool) -> bool {
+        if self.leg.settled() || !self.probes.due(&PROBES, now) {
+            return false;
+        }
+        let mut wire = [0; CHALLENGE_LEN];
+        header(PROBE, &mut wire);
+        wire[PREFIX..NONCE_END].copy_from_slice(&self.attempt);
+        let sent = send(self.leg.to(), &wire);
+        if sent {
+            self.probes.sent(&PROBES, now);
+            self.leg.sent(now);
+        }
+        sent
     }
 
     pub(super) fn start(
         now: u64,
         peer: SocketAddrV4,
         entropy: &mut impl Entropy,
-        out: &mut [u8],
-    ) -> io::Result<Option<(Self, usize)>> {
-        let Some(wire) = out.get_mut(..CHALLENGE_LEN).filter(|_| usable(peer)) else {
-            return Ok(None);
-        };
-        let mut attempt = [0; 16];
-        entropy.fill(&mut attempt)?;
-        if attempt == [0; 16] {
+    ) -> io::Result<Option<Self>> {
+        if !usable(peer) {
             return Ok(None);
         }
-        wire.fill(0);
-        header(PROBE, wire);
-        wire[PREFIX..NONCE_END].copy_from_slice(&attempt);
-        Ok(Some((
-            Self {
-                peer,
-                started: now,
-                attempt,
-                pending: None,
-                completed: false,
-            },
-            wire.len(),
-        )))
+        let mut attempt = [0; 16];
+        entropy.fill(&mut attempt)?;
+        Ok((attempt != [0; 16]).then(|| Self {
+            leg: Leg::new(peer, 1),
+            probes: Retry::starting(now),
+            started: now,
+            attempt,
+            pending: None,
+            completed: false,
+        }))
     }
 
     pub(super) fn receive(
@@ -285,7 +315,7 @@ impl Registration {
         use subtle::ConstantTimeEq;
 
         if self.completed
-            || self.peer != source
+            || self.leg.settled() && self.leg.peer() != source
             || now
                 .checked_sub(self.started)
                 .is_none_or(|age| age >= CONFIRM_MS)
@@ -295,6 +325,10 @@ impl Registration {
         }
         match wire_kind(wire) {
             Some(COOKIE) if wire.len() == CHALLENGE_LEN && self.pending.is_none() => {
+                // The number in front is this attempt's (checked above).
+                if !self.leg.accept(Proven::new(ReturnedAttempt(()), source)) {
+                    return Ok(RegistrationEvent::Ignored);
+                }
                 let Some(proof) = out.get_mut(..PROOF_LEN) else {
                     return Ok(RegistrationEvent::Ignored);
                 };
@@ -344,7 +378,7 @@ impl Registration {
                 self.completed = true;
                 Ok(RegistrationEvent::Registered(Box::new(Ticket::new(
                     Side::Creator,
-                    self.peer,
+                    self.leg.peer(),
                     serial,
                     now,
                     keys,

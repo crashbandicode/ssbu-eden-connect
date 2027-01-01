@@ -5,7 +5,7 @@
 //! carry_rig host   --code FILE --link PATH --seed A:P ... [--wait MS]
 //! carry_rig member --code FILE --link PATH --seed A:P ... [--wait MS]
 //! carry_rig guest  --code FILE --seed A:P ... [--member IP] [--volunteer IP] [--wait MS]
-//! Every role takes --port N.
+//! Every role takes --port N, member and guest --host-first MS,HOPS.
 //!
 //! The room connection between the host and its member is a pair of Unix sockets at PATH: it loses nothing and takes no
 //! time. In a product it is the room's own connection.
@@ -16,11 +16,11 @@ mod rig {
     use eden_mainline_adapter::secure::{
         Availability, CodeDisplay, RoomCode, SeatId, SecureRendezvous, Side, TransferPolicy, VolunteerActivity, ADMISSION_WIRE_MAX,
     };
-    use eden_mainline_adapter::{DatagramSocket, IngressQueue, Rendezvous};
+    use eden_mainline_adapter::{AsidePorts, DatagramSocket, IngressQueue, Rendezvous};
     use std::io::{self, ErrorKind, Read};
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
     use std::os::unix::net::UnixDatagram;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const CHALLENGE: [u8; 16] = [7; 16];
@@ -28,13 +28,13 @@ mod rig {
     const CONTROL: usize = 2_048;
 
     #[derive(Clone, Debug)]
-    struct Udp(Arc<UdpSocket>);
+    struct Udp(Arc<UdpSocket>, Arc<Mutex<AsidePorts>>);
 
     impl Udp {
         fn open(port: u16) -> io::Result<Self> {
             let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
             socket.set_nonblocking(true)?;
-            Ok(Self(Arc::new(socket)))
+            Ok(Self(Arc::new(socket), Arc::default()))
         }
         fn send(&self, to: SocketAddrV4, bytes: &[u8]) -> bool { self.0.send_to(bytes, to).is_ok() }
     }
@@ -44,6 +44,16 @@ mod rig {
             match self.0.local_addr()? { SocketAddr::V4(at) => Ok(at), _ => Err(ErrorKind::InvalidInput.into()) }
         }
         fn send_to(&mut self, bytes: &[u8], to: SocketAddrV4) -> io::Result<()> { self.0.send_to(bytes, to).map(|_| ()) }
+        fn send_short(&mut self, bytes: &[u8], to: SocketAddrV4, hops: u32) -> io::Result<()> {
+            self.0.set_ttl(hops)?;
+            let sent = self.0.send_to(bytes, to).map(|_| ());
+            self.0.set_ttl(64)?;
+            sent
+        }
+        fn can_send_short(&mut self, _: u32) -> bool { true }
+        fn send_aside(&mut self, bytes: &[u8], to: SocketAddrV4, hops: Option<u32>) -> io::Result<()> { self.1.lock().unwrap().send(Ipv4Addr::UNSPECIFIED, bytes, to, hops) }
+        fn recv_aside(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> { self.1.lock().unwrap().recv(bytes) }
+        fn close_aside(&mut self) { self.1.lock().unwrap().close(); }
         fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
             match self.0.recv_from(bytes) {
                 Ok((n, SocketAddr::V4(from))) => Ok(Some((from, n))),
@@ -89,7 +99,7 @@ mod rig {
     }
 
     #[derive(Default)]
-    struct Args { code: String, link: String, port: u16, seeds: Vec<SocketAddrV4>, wait: u64, member: Option<Ipv4Addr>, volunteer: Option<Ipv4Addr> }
+    struct Args { code: String, link: String, port: u16, seeds: Vec<SocketAddrV4>, wait: u64, member: Option<Ipv4Addr>, volunteer: Option<Ipv4Addr>, first: Option<(u64, u32)> }
 
     /// The host: shows the code, seats the member, nominates it and answers its flights. Newcomers may be carried or direct.
     fn host(args: &Args) -> io::Result<()> {
@@ -163,6 +173,7 @@ mod rig {
         let mut room = SecureRendezvous::new(dht, Side::Guest, code, None, utc(), 0, &mut fill)?;
         room.require_grant();
         admit(&mut room);
+        if let Some((ms, hops)) = args.first { assert!(room.let_host_go_first(ms, Some(hops))); }
         let (mut seat, mut carrier): (_, Option<(Box<MemberControl>, Box<RelayForwarder>)>) = (None, None);
         let (mut published, mut carried) = (false, false);
         loop {
@@ -219,6 +230,7 @@ mod rig {
         let mut room = SecureRendezvous::new(dht, Side::Guest, code, None, utc(), 0, &mut fill)?;
         room.require_grant();
         admit(&mut room);
+        if let Some((ms, hops)) = args.first { assert!(room.let_host_go_first(ms, Some(hops))); }
         let mut search = false;
         loop {
             let now = since.elapsed().as_millis() as u64;
@@ -258,6 +270,7 @@ mod rig {
                 "--seed" => args.seeds.push(value.parse().expect("seed")),
                 "--port" => args.port = value.parse().expect("port"),
                 "--wait" => args.wait = value.parse().expect("ms"),
+                "--host-first" => args.first = value.split_once(',').map(|(ms, hops)| (ms.parse().expect("ms"), hops.parse().expect("hops"))),
                 "--member" => args.member = value.parse().ok(),
                 "--volunteer" => args.volunteer = value.parse().ok(),
                 other => panic!("unknown flag {other}"),

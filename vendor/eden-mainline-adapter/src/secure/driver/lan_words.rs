@@ -86,9 +86,11 @@ impl LanWords {
         let masks = keys.lan_masks(other);
         let live = |index: usize| group.words[index].iter().flatten().filter(move |&&(_, until)| now < until)
             .map(move |&(encoded, _)| encoded ^ masks[index]);
+        // An address on our network begins as ours does (a mask has 16 bits at least): without that word the other two do.
+        let high = (live(0).next().is_none()).then(|| (u32::from(lan.own) >> 16) as u16);
         let limit = match other { Side::Host => VALUES, Side::Guest => 1 };
         let all = live(2).filter(|&port| port != 0)
-            .flat_map(|port| live(0).flat_map(move |high| live(1).map(move |low| (port, high, low))))
+            .flat_map(|port| live(0).chain(high).flat_map(move |high| live(1).map(move |low| (port, high, low))))
             .map(|(port, high, low)| SocketAddrV4::new(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)), port))
             .filter(|endpoint| lan.permits(*endpoint.ip()));
         for (place, endpoint) in found.iter_mut().zip(all.take(limit)) {
