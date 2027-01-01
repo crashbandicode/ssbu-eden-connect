@@ -200,6 +200,8 @@ pub(crate) struct View {
     /// Selected Service says so; never Nintendo.
     pub(crate) unnamed: bool,
     pub(crate) message: &'static str,
+    /// Why the last join came to nothing: over `message` while `turn_back` says so.
+    pub(crate) reason: &'static str,
     /// Why the service the page shows does not let the account play, in its own words.
     pub(crate) notice: crate::service_notice::Notice,
 }
@@ -435,6 +437,18 @@ pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &str {
     let yields = v.message == NOT_ALLOWED || page == Page::Settings && YIELD.contains(&v.message);
     if yields && !v.notice.is_empty() && fits_under(page, v.notice.as_str(), v) { return v.notice.as_str(); }
     v.message
+}
+
+/// What the message box says now: why the join came to nothing while that is up, else `message`.
+pub(crate) fn line<'a>(page: Page, focus: Option<Row>, v: &'a View, back: &crate::turn_back::TurnBack, now: u64) -> &'a str {
+    if !v.reason.is_empty() && back.says(now, needs_player(v.message)) { return v.reason; }
+    message(page, focus, v)
+}
+
+/// A service's message that only the player can answer: the reason of a join gives way to it.
+pub(crate) fn needs_player(message: &str) -> bool {
+    use crate::{https::failure::{NO_NETWORK_EMULATOR_TEXT, NO_NETWORK_TEXT}, relay::quickplay::service::switching::Cause};
+    Cause::of(message).is_some_and(Cause::needs_player) || [NO_NETWORK_TEXT, NO_NETWORK_EMULATOR_TEXT].contains(&message)
 }
 
 /// The service whose own words `message` gave for `v`, if it did.

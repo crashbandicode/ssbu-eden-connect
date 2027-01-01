@@ -99,6 +99,7 @@ pub(super) fn form_generation() -> u32 { VISIT.load(Ordering::Acquire) }
 static LEAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) fn leave_page() {
     LEAVE.store(true, Ordering::Release);
+    BACK.page_left();
     close();
 }
 
@@ -189,6 +190,9 @@ pub(super) struct Editor {
     lobby_editor: Option<solo::Draft>,
     account: Account,
     account_note: &'static str,
+    /// Why the last join came to nothing. The panel shows it while `BACK` says so; what the
+    /// service writes meanwhile goes to the message under it.
+    reason: &'static str,
     ip: Option<Ipv4Addr>,
     port: u16,
     seats: RoomSeats,
@@ -225,7 +229,7 @@ impl Editor {
         Self {visit:0,submitted:false,hosting:false,menu_signin:None,private:false,code:None,official:None,profile:Profile::Eden,
             form:Form::None,menu:Menu::default(),settings_loaded:false,join_after_code:false,picker_stamp:0,
             trial:Default::default(),online:None,preparing_region:None,switching:None,waiting:None,unowned:None,solo:None,lobby_editor:None,
-            account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
+            account:Account::default(),account_note:"Choose Sign in",account_initialized:false,reason:"",
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),tried:String::new(),pending:None,keyboard:Helper::new("eden-keyboard",None,show)}
     }
 
@@ -281,7 +285,7 @@ impl Editor {
             region: self.region_value(),
             private: self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
             code_set: self.lobby_editor.as_ref().is_some_and(solo::Draft::has_code),
-            message, notice: crate::service_notice::get(speaks), ..View::default()
+            message, reason: self.reason, notice: crate::service_notice::get(speaks), ..View::default()
         };
         let address = self.ip.map(|ip| ip.to_string()).unwrap_or_default();
         view.address = label(&address);
@@ -653,7 +657,10 @@ impl Editor {
     /// parent leaves for the main menu. False: no entry waits for this.
     pub(super) fn turn_back(&mut self) -> bool {
         if !BACK.refused() { return false; }
-        self.set_labels(room_status::failure());
+        self.reason = room_status::failure();
+        // An error the service reported during the attempt is still there after the reason.
+        let message = LABELS.lock().unwrap_or_else(|e| e.into_inner()).map_or("", |labels| labels.view.message);
+        self.set_labels(if crate::menu_model::needs_player(message) { message } else { "" });
         BACK.settle();
         true
     }

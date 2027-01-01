@@ -467,6 +467,16 @@ Operator's order for 0.3.4: "when the user cancels joining the room code it shou
 - No new hook: the parent's frame and the panel's frame were hooked already.
 - **Seen live.** One SSC seat in Eden, build ddd682cd: seven searches cancelled at once and after 3 or 5 seconds, two wrong codes left to fail, one address that did not answer. Every time the parent went from its first step to state 2, the local network was not started, and the panel was open on its page 1.2 to 2.7 seconds later. After a cancel the same console joined the room of a second seat by its code, twice; leaving the Rooms List with B left the panel closed.
 
+### 2026-12-31 · The reason of a join stays in the panel
+
+On a Switch with b904c78c the reason was gone from the panel almost at once: the chosen service connects again behind it, and its steps wrote the same message. This completes the entry above.
+
+- The reason is a field of its own over the service's message. It stays until the player presses something in the panel, leaves the page or the main menu, or starts another attempt. Then the line is the service's present message, as before.
+- A service's message that only the player can answer (sign-in, update, mods, a missing or invalid save, no network; `Cause::needs_player`) takes the line 10 s after the first frame that drew the reason, and after a press at once.
+- A press before the reason was drawn does not end it. A panel that could not open by itself shows it when the player opens it.
+- Not changed: why a room ended. That stands on the Rooms List and in the waiting room, in the room worker's own line, and no service writes there.
+- **Seen live.** One SSC seat in Eden with the OpenSmash mock as the chosen service, build e4ecf992, **Online** highlighted so that the service connects again on the way back: two cancels and one wrong code. The service wrote its messages 3.9 to 4.7 seconds after the reason (in one of the cancels only the empty one, drawn as "Not connected"); "Cancelled" and "Room not found. Check code and version." were still in the pictures 1, 5, 15 and 30 seconds after the return. One press showed the service's present message. A message that needs the player was tested on the host only.
+
 ### 2026-12-31 · A room by code is kept while its player passes the main menu
 
 When a lobby is lost, Smash shows its error and goes to the main menu. SSC ended the room there, so a hand-over that had worked still lost every Switch (operator's order for 0.3.4, PLAN-034 package C).
