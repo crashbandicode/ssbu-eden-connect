@@ -139,6 +139,8 @@ struct Target {
     has_value: bool,
     usable_route: bool,
     requested: bool,
+    /// One more search from the nodes known now.
+    again: bool,
     traversed: bool,
     publish: Option<Publication>,
     candidates: Vec<Candidate>,
@@ -400,6 +402,10 @@ impl Room {
             .and_then(|target| target.publish.as_ref()).map(|publication| publication.port)
     }
 
+    /// Whether a second search was ordered since the last call.
+    #[cfg(test)]
+    pub(crate) fn fixture_again(&mut self) -> bool { self.targets.iter_mut().fold(false, |any, target| std::mem::take(&mut target.again) | any) }
+
     #[cfg(test)]
     pub(crate) fn fixture_targets(&self) -> (usize, Vec<(Id, bool)>) {
         (self.targets.len(), self.targets.iter().map(|target| (target.id, target.publish.is_some())).collect())
@@ -584,7 +590,7 @@ impl Room {
         self.targets.iter().find(|target| target.outside && target.id == id && target.generation == generation)
             .is_some_and(|target| {
                 let eager = now.saturating_duration_since(self.eager_since) < HOST_EAGER;
-                now.saturating_duration_since(target.queried) >= if eager { LOOKUP_RECOVERY } else { OUTSIDE_RECOVERY }
+                now.saturating_duration_since(target.queried) >= spread(if eager { LOOKUP_RECOVERY } else { OUTSIDE_RECOVERY }, id)
             })
     }
 
@@ -652,6 +658,16 @@ impl Room {
             if target.publish.is_some() && target.fast.is_none() {
                 target.fast = Some(FastLookup::new(mainline::eden_now()));
             }
+        }
+    }
+
+    /// The second try of a search that found nobody: once more through the DHT from every node known now. Those that
+    /// stayed silent are left out (`limits.rs`), so others get their turn.
+    pub(crate) fn search_again(&mut self, generations: &[u64]) {
+        for target in self.targets.iter_mut().filter(|target| {
+            target.reads_peers() && !target.outside && !target.lan_word && generations.contains(&target.generation)
+        }) {
+            target.again = true;
         }
     }
 
@@ -834,7 +850,7 @@ impl Room {
                     let ordinary = target.ordinary.get_or_insert_with(|| OrdinaryLookup {
                         next_send: now,
                         foreground,
-                        next_round: now + LOOKUP_RECOVERY + Duration::from_secs(index.min(1) as u64),
+                        next_round: now + spread(LOOKUP_RECOVERY, target.id) + Duration::from_secs(index.min(1) as u64),
                         waiting: VecDeque::new(),
                         ack_cursor: None,
                         fallback_cursor: None,
@@ -863,11 +879,11 @@ impl Room {
             // Outside readers take one bounded sample on explicit start.
             // Optional publications use the normal token refresh lifecycle.
             let recovery = (!target.outside || target.publish.is_some()) && missing
-                && now.duration_since(target.queried) >= if target.lan_word && target.publish.is_none()
-                    && now.saturating_duration_since(target.since) >= LAN_EAGER { LAN_RECOVERY } else { LOOKUP_RECOVERY }
+                && now.duration_since(target.queried) >= spread(if target.lan_word && target.publish.is_none()
+                    && now.saturating_duration_since(target.since) >= LAN_EAGER { LAN_RECOVERY } else { LOOKUP_RECOVERY }, target.id)
                 && main_first_pass.is_none_or(|id| id == target.id);
             let refresh_publication = !missing && target.publish.is_some()
-                && now.duration_since(target.queried) >= PUBLICATION_REFRESH;
+                && now.duration_since(target.queried) >= spread_early(PUBLICATION_REFRESH, target.id);
             // The network was away for a moment: who holds the record missed two questions and is asked no more, and
             // the other player's record is there too.
             let lost_holders = target.publish.is_some() && target.shared_reader()
@@ -877,9 +893,10 @@ impl Room {
                 && target.candidates.iter().any(|node| node.lookup_ready(now));
             let requested_lookup = !target.outside && target.requested && target.publish.is_none()
                 && target.ordinary.is_none() && target.has_value;
-            if (initial || recovery || refresh_publication || lost_holders || requested_lookup)
+            if (initial || recovery || refresh_publication || lost_holders || requested_lookup || target.again)
                 && self.rpc.get_peers(target.id)
             {
+                target.again = false;
                 target.requested = false;
                 target.queried = now;
                 target.traversed = true;
@@ -1763,8 +1780,16 @@ fn known_close(
 /// How long a host takes once around the nodes that hold its record. A share of up to a quarter more comes from the key
 /// (a hash), so that hosts which started together do not go on asking together.
 fn host_round(key: Id, eager: bool) -> Duration {
-    let round = if eager { HOST_LOOKUP } else { LOOKUP_RECOVERY };
-    round + round * u32::from(key.as_bytes()[0]) / 1_024
+    spread(if eager { HOST_LOOKUP } else { LOOKUP_RECOVERY }, key)
+}
+
+fn spread(interval: Duration, key: Id) -> Duration {
+    interval + interval * u32::from(key.as_bytes()[0]) / 1_024
+}
+
+/// The same for what must not come late: up to an eighth earlier.
+fn spread_early(interval: Duration, key: Id) -> Duration {
+    interval - interval * u32::from(key.as_bytes()[0]) / 2_048
 }
 
 fn merge_due_responders<T: Copy + Eq>(
@@ -1815,7 +1840,7 @@ impl Target {
             id, generation, since: now, queried: now,
             fast: (publish.is_none() && !outside).then(|| FastLookup::new(now)), ordinary: None,
             sustain_lookup: false, lan_word, outside, has_value: false, usable_route: false,
-            requested: true, traversed: false, publish: publish.map(Publication::new),
+            requested: true, again: false, traversed: false, publish: publish.map(Publication::new),
             candidates: Vec::new(),
             class: if outside { CLASS_ADMISSION } else { CLASS_ROOM },
             fair: false,
@@ -2264,7 +2289,7 @@ mod tests {
 
             room.rpc.cancel(id);
             room.fast_remaining = 0;
-            let due = first + LOOKUP_RECOVERY;
+            let due = first + spread(LOOKUP_RECOVERY, id);
             room.targets[0].has_value = true; // A raw own-only reply is not a usable route.
             // Depublishing removes Room bookkeeping, not the actual KRPC
             // request on the socket. A fast query must not overlap it.
@@ -2855,7 +2880,7 @@ mod tests {
         let now = Instant::now();
         let target = &mut room.targets[0];
         target.traversed = true;
-        target.queried = now - LOOKUP_RECOVERY;
+        target.queried = now - spread(LOOKUP_RECOVERY, id);
         target.publish.as_mut().unwrap().early_spent = EARLY_PUBLISH_CREDITS;
         target.record(seed, Id::from([2; 20]), Some(vec![1]), now, true);
         assert!(!room.rpc.has_traversal(id));
@@ -3458,6 +3483,139 @@ mod tests {
             // Nobody answers the new searches either: one every five seconds, no faster.
             assert_eq!(searches, if silent == 8 { vec![5_000, 10_000, 15_000] } else { vec![] }, "{silent} of 8 silent");
         }
+    }
+
+    struct NativeClock;
+    impl Drop for NativeClock {
+        fn drop(&mut self) { mainline::eden_set_test_time(None); }
+    }
+
+    /// A DHT of 127.10.0.0/16 on the test clock. Who is not `silent` answers at the next step.
+    struct Wire { rpc: EdenRpc, sent: DatagramQueue, receive: DatagramQueue, began: Instant, asked: Vec<(u64, SocketAddrV4)> }
+
+    fn node(n: usize) -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(127, 10, (n / 250) as u8, (n % 250 + 1) as u8), 1) }
+
+    impl Wire {
+        fn new() -> (NativeClock, Self) {
+            let began = Instant::now();
+            mainline::eden_set_test_time(Some(began));
+            let (sent, receive) = (DatagramQueue::default(), DatagramQueue::default());
+            let rpc = EdenRpc::with_datagram(Box::new(ContendedSocket {
+                receive: receive.clone(), sent: sent.clone(),
+                blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)), busy_ip: Ipv4Addr::UNSPECIFIED,
+            }), Vec::new(), true).unwrap();
+            (NativeClock, Self { rpc, sent, receive, began, asked: Vec::new() })
+        }
+        fn at(&mut self, ms: u64, silent: impl Fn(SocketAddrV4) -> bool) {
+            mainline::eden_set_test_time(Some(self.began + Duration::from_millis(ms)));
+            for (to, query) in self.sent.lock().unwrap().drain(..) {
+                if silent(to) { continue; }
+                let bytes = response(query_transaction(&query), Id::from([7; 20]), node(9_999), Some(node(9_998)));
+                self.receive.lock().unwrap().push_back((to, bytes));
+            }
+            while let (true, _) = self.rpc.poll() {}
+        }
+        /// Asks if it is let. `holder`: a question to a node that holds the room's record.
+        fn ask(&mut self, ms: u64, to: SocketAddrV4, holder: bool) -> bool {
+            let key = Id::from([1; 20]);
+            let result = if holder { self.rpc.fast_get_peers(to, key) } else { self.rpc.direct_get_peers(to, key) };
+            if result.is_ok() { self.asked.push((ms, to)); }
+            result.is_ok()
+        }
+    }
+
+    fn most_in(window: u64, times: &[u64]) -> usize {
+        times.iter().enumerate().map(|(index, at)| times[index..].partition_point(|later| *later < at + window)).max().unwrap_or(0)
+    }
+
+    /// The hard limits, for whoever uses the socket: a caller that asks as fast as it is let, for five minutes.
+    #[test]
+    fn no_minute_and_no_node_gets_more_than_its_limit() {
+        let (_clock, mut wire) = Wire::new();
+        for step in 0..30_000u64 {
+            let ms = step * 10;
+            wire.at(ms, |_| false);
+            for n in 0..4 { wire.ask(ms, node((step * 4 + n) as usize % 1_500), n == 0); }
+            wire.ask(ms, node(2_000), true);
+        }
+        let all: Vec<_> = wire.asked.iter().map(|(ms, _)| *ms).collect();
+        let one: Vec<_> = wire.asked.iter().filter(|(_, to)| *to == node(2_000)).map(|(ms, _)| *ms).collect();
+        let most = most_in(60_000, &all);
+        assert!((3_000..=3_600).contains(&most), "{most} requests in a minute");
+        assert!(most_in(60_000, &one) <= 90 && most_in(10_000, &one) <= 40, "one node: {} a minute", most_in(60_000, &one));
+        assert!(all.iter().filter(|ms| **ms >= 240_000).count() > 2_000, "and it goes on");
+    }
+
+    /// Searches leave a part of the minute to the announces and the questions to the nodes that hold the record.
+    #[test]
+    fn a_room_keeps_its_share_of_the_minute() {
+        let (_clock, mut wire) = Wire::new();
+        for step in 0..3_000u64 {
+            wire.at(step * 10, |_| false);
+            for n in 0..4 { wire.ask(step * 10, node((step * 4 + n) as usize % 1_500), false); }
+        }
+        let searches = wire.asked.len();
+        assert!((2_900..=3_000).contains(&searches), "{searches} searches");
+        let holders = (0..100).filter(|n| wire.ask(30_000, node(3_000 + n), true)).count();
+        assert_eq!(holders, 100);
+    }
+
+    #[test]
+    fn a_silent_node_is_asked_less_and_less_until_it_answers() {
+        let (_clock, mut wire) = Wire::new();
+        for ms in (0..260_000u64).step_by(100) {
+            wire.at(ms, |to| to == node(1) && ms < 150_000);
+            if ms % 1_000 == 0 { wire.ask(ms, node(2), true); }
+            wire.ask(ms, node(1), true);
+        }
+        let times: Vec<_> = wire.asked.iter().filter(|(_, to)| *to == node(1)).map(|(ms, _)| *ms / 1_000).collect();
+        let silent: Vec<_> = times.iter().filter(|second| **second < 138).collect();
+        assert!((5..=7).contains(&silent.len()), "asked at {silent:?} s");
+        assert!(silent.windows(2).skip(1).all(|pair| *pair[1] - *pair[0] >= 6), "asked at {silent:?} s");
+        assert!(times.iter().filter(|second| **second > 150).count() > 20, "it is back: {times:?}");
+    }
+
+    /// Nobody answers: our own network was away. Nobody is shut out for that.
+    #[test]
+    fn the_silence_of_everybody_is_our_own() {
+        let (_clock, mut wire) = Wire::new();
+        for ms in (0..40_000u64).step_by(100) {
+            wire.at(ms, |_| true);
+            wire.ask(ms, node(1 + ms as usize / 100 % 4), true);
+        }
+        let late = wire.asked.iter().filter(|(ms, _)| *ms >= 30_000).count();
+        assert!(late >= 12, "{late} requests in the last ten seconds");
+    }
+
+    /// Two hosts that start in the same moment: after some minutes their searches do not fall together any more.
+    #[test]
+    fn two_hosts_do_not_ask_in_step() {
+        let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let now = mainline::eden_now();
+        let searches = [40u8, 200].map(|first| {
+            let mut room = Room::with_datagram(BufferedSocket(DatagramQueue::default()), &[seed], true).unwrap();
+            let id = |n: u8| Id::from([first + n; 20]);
+            assert!(room.start(id(0), 1, Some(None)));
+            for n in 1..4 { assert!(room.register_lan_word(id(n), 1, None)); }
+            let mut times = Vec::new();
+            for ms in (0..600_000u64).step_by(25) {
+                let before: Vec<_> = room.targets.iter().map(|target| target.queried).collect();
+                // Its record is held: only the renewal searches again.
+                let publisher = &mut room.targets[0];
+                assert!(publisher.record(node(1), Id::from([9; 20]), Some(vec![1]), now + Duration::from_millis(ms), true));
+                publisher.candidates[0].ack = Some(now + Duration::from_millis(ms));
+                publisher.has_value = true;
+                room.start_traversals(now + Duration::from_millis(ms), &[], None);
+                for (target, before) in room.targets.iter().zip(before) { if target.queried != before { times.push(ms); } }
+                for n in 0..4 { room.rpc.cancel(id(n)); }
+            }
+            times
+        });
+        for times in &searches { assert!(times.len() > 100, "{}", times.len()); }
+        let late = |times: &[u64]| times.iter().copied().filter(|ms| *ms > 300_000).collect::<Vec<_>>();
+        let (one, other) = (late(&searches[0]), late(&searches[1]));
+        let together = one.iter().filter(|ms| other.iter().any(|at| at.abs_diff(**ms) <= 100)).count();
+        assert!(together * 5 < one.len(), "{together} of {} fall together", one.len());
     }
 
     /// Hosts do not ask in step: the round of each is longer by a share its own key gives.

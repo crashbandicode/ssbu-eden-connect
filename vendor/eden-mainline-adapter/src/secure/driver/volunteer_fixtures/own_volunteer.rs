@@ -342,7 +342,8 @@ fn search_targets(guest: &SecureRendezvous) -> usize {
 /// a working set: failed ones make room for new ones, and the player is in within the volunteer stage's 30 s.
 fn joins_through_the_last_of_twenty(set_up: impl FnOnce(&mut Fabric, usize)) {
     let _restore = RestoreClock;
-    let (mut room, free, start) = open_room();
+    // Eight nodes would not be enough: each is asked ninety times a minute at most.
+    let (mut room, free, start) = open_room_over(48);
     {
         let mut wire = room.fabric.lock().unwrap();
         wire.list_silent(17);
@@ -576,5 +577,5 @@ fn a_lookup_that_is_over_at_once_waits_before_it_begins_again() {
     let wanted = most(HOST, crate::secure::volunteer_ticket::wanted_id(room.readiness));
     let listed = (0..CANDIDATES as u8).filter_map(|ordinal| most(GUEST, super::super::volunteer_discovery::directory(ordinal))).max();
     eprintln!("twenty seconds, most to one node: the host for its room {wanted:?}, the player for the directory {listed:?}");
-    assert!(wanted.is_some_and(|n| (5..=11).contains(&n)) && listed.is_some_and(|n| (5..=11).contains(&n)), "{wanted:?} {listed:?}");
+    assert!(wanted.is_some_and(|n| (5..=11).contains(&n)) && listed.is_some_and(|n| (2..=5).contains(&n)), "{wanted:?} {listed:?}");
 }

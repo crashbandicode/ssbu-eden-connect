@@ -2,15 +2,15 @@ use super::{Action, Join, Path, Reply};
 use crate::secure::driver::{JOIN_WINDOW_MS, VOLUNTEER_STAGE_MS};
 
 #[test]
-/// The search's own limit needs the room's record: a mistyped or dead code asks no volunteer, so its join ends at
-/// the join's window as before, not thirty seconds after the three-second point.
-fn a_join_that_never_saw_the_room_ends_at_the_join_window() {
+/// The search's own limit needs the room's record: a mistyped or dead code asks no volunteer, so its join ends after
+/// the second look through the DHT, not thirty seconds after the three-second point.
+fn a_join_that_never_saw_the_room_ends_after_its_second_search() {
     let mut join = Join::default();
     assert_eq!(join.poll(0, 3_000, [], Reply::None), Action::Start);
-    assert_eq!(join.deadline(0), JOIN_WINDOW_MS, "no record of the room, no longer wait");
+    assert_eq!(join.deadline(0), 18_000, "no record of the room, no longer wait");
     assert!(!join.searching());
-    assert_eq!(join.poll(0, JOIN_WINDOW_MS - 1, [], Reply::None), Action::None);
-    assert_eq!(join.poll(0, JOIN_WINDOW_MS, [], Reply::None), Action::Cancel);
+    assert_eq!(join.poll(0, 17_999, [], Reply::None), Action::None);
+    assert_eq!(join.poll(0, 18_000, [], Reply::None), Action::Cancel);
     // Seen late, inside the window: the search then has its own limit.
     let mut join = Join::default();
     assert_eq!(join.poll(0, 3_000, [], Reply::None), Action::Start);

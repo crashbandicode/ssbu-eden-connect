@@ -44,37 +44,45 @@ fn join(path: Path) -> (Option<u64>, Vec<(u64, u32)>) {
     (joined, openings)
 }
 
-/// Two customers of one provider: the host's router is the third or fourth from the guest. An opening
+/// Two customers of one provider: the host's router is the fourth from the guest. An opening
 /// that reaches it is the fault the order repairs (ports rig: 0 of 50 with four hops).
 #[test]
 fn a_joiner_behind_one_router_opens_it_without_reaching_a_host_near_by() {
-    for (host_at, found_at) in [(4, 300), (4, 1_000), (4, 2_000), (3, 300), (3, 1_000)] {
+    for (host_at, found_at) in [(4, 300), (4, 1_000), (4, 2_000)] {
         let (joined, openings) = join(Path { own_end: 1, host_at, moved: false, stored_at: 10, found_at });
         assert!(joined.is_some_and(|at| at < found_at + 700), "host_at={host_at} found_at={found_at} {joined:?} {openings:?}");
     }
 }
 
-/// A provider's NAT gives the guest a port of its own choice. The openings get past a near one at once and past one some
-/// routers further away later, so the host's Ready comes in.
+/// A provider's NAT gives the guest a port of its own choice. The openings get past it at once, also some routers away
+/// from home, so the join takes no longer than with the guest speaking first (CGNAT rig: 1.7 s, and 3.8 to 6.3 s where
+/// the openings went as far only later or never).
 #[test]
-fn a_joiner_behind_a_providers_nat_opens_that_one_too() {
-    for own_end in 2..=7 {
+fn a_joiner_behind_a_providers_nat_loses_no_time() {
+    for own_end in 2..=10 {
         for (stored_at, found_at) in [(10, 300), (10, 1_000), (1_060, 1_100), (1_060, 1_700)] {
-            let (joined, openings) = join(Path { own_end, host_at: own_end + 7, moved: true, stored_at, found_at });
-            let opened = if own_end < 4 { found_at } else { stored_at + 2_100 };
-            assert!(joined.is_some_and(|at| at < opened + 1_300), "own_end={own_end} found_at={found_at} {joined:?} {openings:?}");
-            assert!(openings.iter().all(|&(at, hops)| hops == if at < stored_at { 2 } else if at < stored_at + 2_100 { 4 } else { 8 }), "{openings:?}");
-            assert!(openings.len() <= 8, "{openings:?}");
+            let (joined, openings) = join(Path { own_end, host_at: 20, moved: true, stored_at, found_at });
+            assert!(joined.is_some_and(|at| at < found_at + 700), "own_end={own_end} found_at={found_at} {joined:?} {openings:?}");
+            assert!(openings.len() <= 4, "{openings:?}");
         }
     }
 }
 
-/// The host near by once more, and a guest whose router changes the port: a host that finds it in the usual time is heard.
+/// The price: an open router of a host within those hops is spoken to first, as until 0.3.3. One router more and it is not.
 #[test]
-fn a_joiner_with_another_port_outside_does_not_reach_a_host_near_by_either() {
-    for (host_at, found_at) in [(5, 300), (5, 1_000), (5, 2_000)] {
-        let (joined, openings) = join(Path { own_end: 1, host_at, moved: true, stored_at: 10, found_at });
-        assert!(joined.is_some_and(|at| at < found_at + 700), "host_at={host_at} found_at={found_at} {joined:?} {openings:?}");
+fn a_joiner_with_another_port_outside_is_heard_by_an_open_host_beyond_its_openings() {
+    for (host_at, heard) in [(5, false), (12, false), (13, true), (20, true)] {
+        let (joined, openings) = join(Path { own_end: 2, host_at, moved: true, stored_at: 10, found_at: 1_000 });
+        assert_eq!(joined.is_some_and(|at| at < 1_700), heard, "host_at={host_at} {joined:?} {openings:?}");
+    }
+}
+
+/// A provider's NAT that keeps the port looks like one router at home. The openings go past it later.
+#[test]
+fn a_providers_nat_that_keeps_the_port_costs_two_seconds() {
+    for own_end in [4, 7, 10] {
+        let (joined, openings) = join(Path { own_end, host_at: 20, moved: false, stored_at: 1_060, found_at: 1_100 });
+        assert!(joined.is_some_and(|at| (3_160..4_000).contains(&at)), "own_end={own_end} {joined:?} {openings:?}");
     }
 }
 

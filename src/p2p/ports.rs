@@ -19,8 +19,8 @@ pub const LAN_SEARCH: bool = false;
 /// below: a socket that cannot send them speaks at once, as until 0.3.3.
 pub const HOST_FIRST_MS: u64 = 6_000;
 /// Meanwhile the guest opens its own router with datagrams that live this many hops: just past it,
-/// since one that reaches a host near by does the very harm. The adapter adds some later, for a
-/// second router at home and for a provider's.
+/// since one that reaches a host near by does the very harm. The adapter adds what a second
+/// router at home and a provider's need.
 pub const OPENING_HOPS: u32 = 2;
 
 /// A guest whose socket takes no hop limit speaks at once. When the host, whose address it knows,

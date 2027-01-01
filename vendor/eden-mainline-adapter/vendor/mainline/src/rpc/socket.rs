@@ -1,6 +1,8 @@
 //! UDP socket layer managing incoming/outgoing requests and responses.
 
 mod inflight_requests;
+#[cfg(feature = "eden")]
+mod limits;
 
 #[cfg(feature = "eden")]
 use std::collections::VecDeque;
@@ -44,6 +46,8 @@ pub struct KrpcSocket {
     eden_packet: Option<EdenPacket>,
     #[cfg(feature = "eden")]
     eden_krpc_window: VecDeque<(Instant, std::net::Ipv4Addr)>,
+    #[cfg(feature = "eden")]
+    eden_limits: limits::Limits,
     #[cfg(feature = "eden")]
     received_datagram: bool,
     #[cfg(feature = "eden")]
@@ -218,6 +222,8 @@ impl KrpcSocket {
             #[cfg(feature = "eden")]
             eden_krpc_window: VecDeque::new(),
             #[cfg(feature = "eden")]
+            eden_limits: limits::Limits::new(crate::eden_now()),
+            #[cfg(feature = "eden")]
             received_datagram: false,
             #[cfg(feature = "eden")]
             eden_visit_order: 0,
@@ -340,12 +346,25 @@ impl KrpcSocket {
         {
             return (tid, Err(std::io::Error::from(ErrorKind::WouldBlock)));
         }
+        // An announce, or a question to a node that holds a room's record. Everything else is a search.
+        #[cfg(feature = "eden")]
+        let for_room = _fast || target.is_none();
+        #[cfg(feature = "eden")]
+        if self.eden {
+            if self.inflight_requests.ran_out_at(&address) { self.cleanup(crate::eden_now()); }
+            match self.eden_limits.check(*address.ip(), crate::eden_now(), for_room) {
+                Ok(()) => {}
+                Err(limits::Refusal::Until(_)) => return (tid, Err(ErrorKind::WouldBlock.into())),
+                Err(limits::Refusal::Silent) => return (tid, Err(ErrorKind::HostUnreachable.into())),
+            }
+        }
 
         let result = self.send(address, message);
         if result.is_ok() {
             self.inflight_requests.add(tid, address);
             #[cfg(feature = "eden")]
             if self.eden {
+                self.eden_limits.sent(*address.ip(), crate::eden_now());
                 if let Some(target) = target {
                     self.inflight_requests.mark_get_peers(tid, target, _fast);
                 }
@@ -440,13 +459,13 @@ impl KrpcSocket {
             let mut destination = live.filter(|(_, ip)| *ip == *address.ip());
             destination.next().and_then(|(sent, _)| {
                 (destination.count() + 1 >= EDEN_KRPC_PER_IP_SECOND).then_some(*sent + window)
-            })
+            }).max(self.eden_limits.node_ready_at(*address.ip(), now))
         }
     }
 
     #[cfg(feature = "eden")]
-    pub(super) fn eden_global_limit(&self) -> bool {
-        self.inflight_requests.len() >= 256
+    pub(super) fn eden_global_limit(&mut self) -> bool {
+        self.eden_limits.minute_spent(crate::eden_now()) || self.inflight_requests.len() >= 256
             || (self.eden_krpc_window.len() >= EDEN_KRPC_PER_SECOND
                 && self.eden_krpc_window.front().is_some_and(|(at, _)| crate::eden_now().saturating_duration_since(*at) < Duration::from_secs(1)))
     }
@@ -510,6 +529,14 @@ impl KrpcSocket {
         });
     }
 
+    fn cleanup(&mut self, now: Instant) {
+        self.last_cleanup = now;
+        self.inflight_requests.cleanup(|_to, _sent_at| {
+            #[cfg(feature = "eden")]
+            self.eden_limits.ran_out(*_to.ip(), _sent_at, now);
+        });
+    }
+
     /// Receives a single krpc message on the socket.
     /// On success, returns the dht message and the origin.
     pub fn recv_from(&mut self) -> Option<(Message, SocketAddrV4)> {
@@ -521,8 +548,7 @@ impl KrpcSocket {
 
         let now = crate::eden_now();
         if now.duration_since(self.last_cleanup) > INFLIGHT_CLEANUP_INTERVAL {
-            self.last_cleanup = now;
-            self.inflight_requests.cleanup();
+            self.cleanup(now);
         }
 
         match self.socket.recv_from(&mut buf) {
@@ -620,6 +646,9 @@ impl KrpcSocket {
     // === Private Methods ===
 
     fn is_expected_response(&mut self, message: &mut Message, from: &SocketAddrV4) -> bool {
+        // Also one that comes too late shows that the node is there.
+        #[cfg(feature = "eden")]
+        self.eden_limits.answered(*from.ip(), crate::eden_now());
         // Find and remove the matching inflight request
         if let Some(_request) = self.inflight_requests.remove(message.transaction_id, from) {
             #[cfg(feature = "eden")]

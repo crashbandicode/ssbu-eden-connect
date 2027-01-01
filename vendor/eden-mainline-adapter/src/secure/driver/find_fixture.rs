@@ -253,3 +253,55 @@ fn a_direct_path_that_opens_during_the_volunteer_search_is_taken() {
     let joined = join(&wire);
     assert!(joined.is_some_and(|at| at < 24_000), "joined at {joined:?} ms");
 }
+
+/// Runs a guest alone against DHT nodes that answer and hold no record of the room until `found_at`; when it ended, when
+/// each search for the room began, and how many datagrams left after `close_at`.
+fn search(found_at: Option<u64>, close_at: u64) -> (Option<u64>, Vec<u64>, usize) {
+    let wire: Arc<Mutex<Wire>> = Arc::default();
+    let mut entropy = entropy();
+    let mut guest = room(&wire, Side::Guest, &mut entropy);
+    assert!(guest.enable_member_admission(true) && guest.enable_volunteer_admission(true));
+    let (mut searches, mut ended, mut late) = (Vec::new(), None, 0);
+    for now in (10..60_000).step_by(10) {
+        wire.lock().unwrap().now = now;
+        if now == close_at { guest.close(); wire.lock().unwrap().sent.clear(); }
+        if found_at.is_some_and(|at| now >= at && now % 500 == 0) {
+            guest.offer_values(RendezvousEvent {
+                target: Some(guest.routes.peer.into()), generation: guest.generation, values: vec![address(8, 4_000)], ..RendezvousEvent::default()
+            }, now);
+        }
+        let _ = guest.tick(UTC, now, &mut entropy);
+        if guest.dht.0.fixture_again() { searches.push(now); }
+        if now > close_at { late += wire.lock().unwrap().sent.len(); }
+        if ended.is_none() && matches!(guest.availability(now), Availability::Closed) { ended = Some(now); }
+    }
+    (ended, searches, late)
+}
+
+/// Operator, 2026-12-31: one automatic second try before the player reads that it failed. A search that found no room
+/// goes through the DHT again by itself, after six and after sixteen seconds, and ends after eighteen.
+#[test]
+fn a_search_that_finds_no_room_looks_a_second_time() {
+    let (ended, searches, _) = search(None, u64::MAX);
+    assert_eq!(ended, Some(18_000));
+    assert_eq!(searches, [6_000, 16_000]);
+}
+
+/// A room that was seen needs no second search, and one seen late still gets its whole time to connect.
+#[test]
+fn a_room_seen_late_is_still_joined() {
+    for (found, again) in [(2_000, 0), (15_000, 1)] {
+        let (ended, searches, _) = search(Some(found), u64::MAX);
+        assert_eq!(searches.len(), again, "found at {found}");
+        assert!(ended.is_some_and(|at| (32_000..=40_000).contains(&at)), "found at {found}: ended at {ended:?}");
+    }
+}
+
+/// B during the second search: nothing leaves the socket any more.
+#[test]
+fn a_cancelled_search_sends_nothing_more() {
+    for close_at in [5_000, 9_000, 15_000] {
+        let (ended, _, late) = search(None, close_at);
+        assert_eq!((ended, late), (Some(close_at), 0));
+    }
+}

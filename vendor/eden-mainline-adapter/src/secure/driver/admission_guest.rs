@@ -337,7 +337,7 @@ impl super::SecureRendezvous {
         now: u64,
         entropy: &mut impl Entropy,
     ) -> io::Result<()> {
-        if !self.member_admission || now.saturating_sub(self.started) >= super::JOIN_WINDOW_MS {
+        if !self.member_admission || now.saturating_sub(self.started) >= super::SEARCH_MS {
             return Ok(());
         }
         if self
@@ -404,7 +404,7 @@ impl super::SecureRendezvous {
         let Some(visit) = self.admission_visit.as_mut() else {
             return;
         };
-        if now.saturating_sub(self.started) >= super::JOIN_WINDOW_MS || !window.accepts(visit.epoch)
+        if now.saturating_sub(self.started) >= super::SEARCH_MS || !window.accepts(visit.epoch)
         {
             return;
         }

@@ -145,13 +145,24 @@ impl InflightRequests {
         self.requests.remove(&transaction_id)
     }
 
+    /// Whether a request to this address ran out and was not cleaned up yet.
+    #[cfg(feature = "eden")]
+    pub fn ran_out_at(&self, address: &SocketAddrV4) -> bool {
+        let now = self.now();
+        self.requests.values().any(|request| request.to.ip() == address.ip() && now.saturating_duration_since(request.sent_at) >= self.timeout)
+    }
+
     /// Cleanup expired requests based on timeout
     /// O(n) scans all requests to remove expired ones
-    pub fn cleanup(&mut self) {
+    pub fn cleanup(&mut self, mut ran_out: impl FnMut(SocketAddrV4, Instant)) {
         let now = self.now();
         let cutoff = now - self.timeout;
 
         // Remove expired requests in a single pass using retain
-        self.requests.retain(|_, request| request.sent_at > cutoff);
+        self.requests.retain(|_, request| {
+            let live = request.sent_at > cutoff;
+            if !live { ran_out(request.to, request.sent_at); }
+            live
+        });
     }
 }

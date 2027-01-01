@@ -51,6 +51,13 @@ const READY_TTL_MS: u64 = 4_000;
 const HINT_TTL_MS: u64 = 8_000;
 const AUTH_RECOVERY_MS: u64 = 2_000;
 pub(super) const JOIN_WINDOW_MS: u64 = 12_000;
+/// The second try of a join that has not seen the room's record: through the DHT again after these times. A node that
+/// holds the record and was silent for some seconds is asked no more by the running questions, only by a new search; the
+/// later one is for nodes that were silent at the first one as well, after their pause (`limits.rs`).
+const SEARCH_AGAIN_MS: [u64; 2] = [6_000, 16_000];
+/// And its end. Of 1,380 searches for a record written up to 15 s late, with losses and with a slow DHT, one without the
+/// second try needed longer (find rig). Once the record was seen the join has its own end (`join_deadline`).
+pub(super) const SEARCH_MS: u64 = 18_000;
 /// DHT nodes whose report of our port is kept, in the order of the first contact.
 const PORT_REPORTS: usize = 256;
 /// The newest of them say which port somebody new sees.
@@ -423,6 +430,7 @@ pub struct SecureRendezvous {
     reopen_on_waiting_edge: bool,
     paused: bool,
     reopening: bool,
+    searched_again: usize,
     side: Side,
     code: Option<RoomCode>,
     current: EpochSecret,
@@ -857,6 +865,7 @@ impl SecureRendezvous {
             reopen_on_waiting_edge: false,
             paused: false,
             reopening: false,
+            searched_again: 0,
             side,
             code,
             current,
@@ -2217,7 +2226,19 @@ impl SecureRendezvous {
         )
     }
 
+    /// The second try (operator, 2026-12-31): a search that found no room goes through the DHT again by itself.
+    fn search_again(&mut self, now: u64) {
+        if self.host.is_none() && !self.progress.peer_record_seen && self.advertised
+            && SEARCH_AGAIN_MS.get(self.searched_again).is_some_and(|at| now.saturating_sub(self.started) >= *at)
+        {
+            self.searched_again += 1;
+            let edge = self.guest_edge.as_ref().map_or(self.generation, |edge| edge.generation);
+            self.dht.0.search_again(&[self.generation, edge]);
+        }
+    }
+
     fn update_admission(&mut self, now: u64) {
+        self.search_again(now);
         let phase = self.availability(now);
         let full = phase == Availability::Full && self.host.as_ref().is_some_and(Host::persistent);
         self.dht.0.set_publication_enabled(!full);
