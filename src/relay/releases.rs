@@ -76,7 +76,12 @@ impl Kept {
 /// with its simulation number and message forms: with others SSC would claim to play a game it was
 /// not tested with. Then it keeps its own, and the lobby's "Update required" is true.
 pub(crate) fn follow(reported: &Numbers) -> Result<u16, Kept> {
-    let _ = reported; Err(Kept::Older)
+    if reported.version[..2] != BUILT.version[..2] { return Err(Kept::Line); }
+    if reported.version < BUILT.version { return Err(Kept::Older); }
+    if reported.protocols != BUILT.protocols { return Err(Kept::Protocol); }
+    if reported.simulation != BUILT.simulation { return Err(Kept::Simulation); }
+    if !(BUILT.level..=LEVEL_TOP).contains(&reported.level) { return Err(Kept::Level); }
+    Ok(reported.level)
 }
 
 fn number<T: std::str::FromStr>(text: &str) -> Option<T> {
@@ -122,7 +127,7 @@ impl Report {
     /// write the file by hand. None for anything damaged.
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         const KEYS: [&str; 8] = ["version", "simulation", "level", "protocols", "source", "newest", "date", "checked"];
-        if !bytes.is_empty() { return None; }
+        if bytes.len() > FILE_LIMIT { return None; }
         let text = std::str::from_utf8(bytes).ok()?;
         let mut found = [None; KEYS.len()];
         for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines().map(str::trim) {
@@ -206,7 +211,11 @@ fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
 
 /// The tag of an answer that is a published release and no test version.
 fn latest(answer: &Response) -> Option<[u16; 3]> {
-    let _ = answer; None
+    if answer.status != 200 || !answer.json_content { return None; }
+    let field = |key| json::field(answer.body.bytes(), key).ok().flatten();
+    if field("draft")? != "false" || field("prerelease")? != "false" { return None; }
+    let tag = json::string(field("tag_name")?.as_bytes()).ok()?;
+    version(std::str::from_utf8(tag.bytes()).ok()?.strip_prefix('v')?)
 }
 
 /// The one `#define name <number>` of a C source.
@@ -260,7 +269,7 @@ pub(crate) fn day(unix: i64) -> String {
 
 /// `[opensmash] version_check = off` in the text of `config.ini`.
 pub(crate) fn switched_off(ini: &[u8]) -> bool {
-    let _ = ini; false
+    https::pando::presence::ini_value(ini, "opensmash", "version_check").is_some_and(|value| value.eq_ignore_ascii_case("off"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,7 +307,15 @@ impl Turn {
     /// The job to start now, if any, and whether it may ask GitHub. `admitted`: on OpenSmash, at the
     /// main menu. After a refusal the file is read again in any case.
     pub(crate) fn next(&mut self, now_ms: i64, admitted: bool) -> Option<bool> {
-        let _ = (now_ms, admitted); None
+        let due = |after| self.tried.is_none_or(|tried| now_ms.saturating_sub(tried) >= after);
+        let (stage, ask) = match self.stage {
+            Stage::Asked(level) => (Stage::Running(Some(level)), due(REFUSED_MS)),
+            Stage::Idle | Stage::Done(_) if admitted && due(DAILY_MS) => (Stage::Running(None), true),
+            _ => return None,
+        };
+        self.stage = stage;
+        if ask { self.tried = Some(now_ms); }
+        Some(ask)
     }
 
     /// The job has ended, or could not be started.

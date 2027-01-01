@@ -12,6 +12,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - Your own save was not damaged. What went to a service's save before this version stays there; it is not moved back.
 - The Online tile no longer stays on **Parking and switching...** after you leave **Online** and change a setting.
 - After a new sign-in the tile no longer says that there is no account.
+- After an OpenSmash update SSC looks up the new online level by itself and tries once more, so some updates need no new SSC. If OpenSmash changed how its games play together, the tile still says **Update required** and you need a new SSC. [How it works](docs/ONLINE-SERVICES.md#when-opensmash-updates)
 - In an emulator, the message **No network. Turn off Airplane or Offline mode.** now also says where Eden's **Airplane Mode** is, on a PC and on Android.
 
 ## v0.3.3

@@ -217,6 +217,15 @@ pub(in crate::runtime) fn on_opensmash() -> bool {
     destination() == Some(ServiceId::OpenSmash)
 }
 
+/// OpenSmash's lobby let this console in, and it is at the main menu.
+pub(in crate::runtime) fn opensmash_admitted() -> bool { on_opensmash() && native_ready() && local_scene::main_menu() }
+
+/// "Update required" came first and a newer level is known now: the chosen service is taken up as
+/// after a sign-in. Editor only.
+pub(in crate::runtime) fn try_opensmash_again() {
+    if selection::selected() == Some(ServiceId::OpenSmash) { selection::SELECTION.request_take_up(); }
+}
+
 /// Pando is the selected service (its counts may stand in its banner, Ruling 987 C).
 pub(in crate::runtime) fn on_pando() -> bool {
     destination() == Some(ServiceId::Pando)

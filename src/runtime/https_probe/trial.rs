@@ -72,7 +72,7 @@ struct Renewal {
     serial: u64,
 }
 
-fn unix_seconds() -> io::Result<i64> {
+pub(super) fn unix_seconds() -> io::Result<i64> {
     let mut time = skyline::nn::time::PosixTime::default();
     let rc = skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut time);
     if rc != 0 { return Err(io::Error::from_raw_os_error(rc as i32)); }
@@ -141,8 +141,18 @@ impl Trial {
             }
             2 => {
                 if let Some(room) = self.region.admitted_room() { return Ok(Some(room)); }
-                if !self.region.busy() { return Err(self.message()); }
+                if !self.region.busy() {
+                    if self.message() != crate::relay::official::UPDATE_NEEDED { return Err(self.message()); }
+                    super::numbers::refused(false);
+                    *stage = 3;
+                }
             }
+            // "Update required": once more if OpenSmash's releases have a newer level.
+            3 => match super::numbers::answer(false) {
+                Some(true) => *stage = 0,
+                Some(false) => return Err(crate::relay::official::UPDATE_NEEDED), // restriction: CODED-RELAY
+                None => (),
+            },
             _ => (),
         }
         Ok(None)
@@ -348,7 +358,13 @@ impl Trial {
                 Err(io::ErrorKind::Interrupted.into())
             }) { self.turns.finished(); },
             Next::SignIn((visit, require_saved, file)) => self.start_in(Some(visit), require_saved, file),
-            Next::Nothing => (),
+            // No result to show either.
+            Next::Nothing => if let Some(ask) = super::numbers::due() {
+                if self.job.start("ssc-account", Some(96 * 1024), move || {
+                    super::numbers::run(ask);
+                    Err(io::ErrorKind::Interrupted.into())
+                }) { self.turns.occupy(); } else { super::numbers::not_started(); }
+            },
         }
     }
 

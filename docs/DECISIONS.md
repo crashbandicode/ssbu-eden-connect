@@ -506,3 +506,14 @@ On the console, one of three hand-overs from an Eden host left the Switch behind
 - **The new host.** The invitation was one datagram, sent once. The same sealed bytes now also go through the old host, as Eden's successor has done, and straight again every 100 ms, ten times at most, until the member is back. An SSC creator that left Local Wireless forwards nothing between members; there the repeats count.
 - No new message, no change in the core and none in who may take a room: the pair opens the invitation once, and only the plan's successor can send it.
 - Simulated hand-overs with a real election and an in-memory network: `handover_order.rs`.
+
+### 2026-12-31 · SSC follows OpenSmash's online level by itself
+
+Operator: "just advertising the latest reported version, cached in a version file from opensmash github release".
+
+- OpenSmash's lobby gets no version text from a client. A JOIN has the simulation number (who may meet whom: equal only) and the online level (below the lobby's minimum: reason 8, "Update required").
+- From 0.6.2 to 0.6.7 the two changed once, both together, in 0.6.4. Three of its four simulation steps only kept test versions apart; the first was a real difference.
+- SSC follows the level, upwards, within 0.6, while the simulation number and both message forms (`NET_PROTOCOL` 2, `NET_PROTOCOL_V3` 3) are the ones of the build. The simulation number is never followed: it says that two games compute the same fight, and only a test can show that. So 0.6.4 would still have needed a build. An entry by hand has the same limits.
+- Source: the tag of GitHub's `releases/latest`, then `runtime/sim_version.h` and `runtime/net.h` at that tag. The release's own `opensmash-release.json` names the minimum level but not the simulation number, and comes over two redirects. The main branch was ahead of the release for six days in December. The server's refusal names no number.
+- At most one check in 12 hours and, after reason 8, one in an hour; the time is in the file, so a restart does not reset it. It runs on the OpenSmash account's helper. One new try follows only if the level went up.
+- The level of a visit stays what it was admitted with, also over a ticket renewal.

@@ -506,6 +506,7 @@ impl Editor {
     fn load_settings(&mut self) {
         if self.settings_loaded { return; }
         self.settings_loaded = true;
+        super::https_probe::numbers::load();
         let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
         self.menu.connect = last.connect_by;
         self.menu.room_type = last.room_type;
@@ -783,6 +784,7 @@ impl Editor {
                     } else if let Some(reason) = refusal {
                         // The server answered the admission with a refusal: say which.
                         super::event(&format!("visit_declined reason={reason}"));
+                        if reason == 8 && super::quickplay::on_opensmash() { super::https_probe::numbers::refused(true); }
                         crate::relay::official::refusal_message(reason, "OpenSmash Online closed")
                     } else { "OpenSmash Online closed" };
                     let cause = crate::relay::quickplay::service::switching::Cause::of(message);
@@ -796,6 +798,7 @@ impl Editor {
                 }
             }
         }
+        if super::https_probe::numbers::answer(true) == Some(true) { super::quickplay::try_opensmash_again(); }
         if let Some((id, old)) = self.unowned {
             if super::quickplay::switch::restore_owner(id, old) { self.unowned = None; }
         }
