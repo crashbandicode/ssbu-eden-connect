@@ -1278,6 +1278,8 @@ fn take_op(op: crate::take::Op, facts: &crate::take::Facts, dispatch: impl FnOnc
             Ok(()) => {
                 event("take leave");
                 dispatch(Command::Leave);
+                // A search is ended with its parent still held: that one goes back to the panel.
+                editor::refuse_native();
             }
             Err(result) => event(&format!("take leave dropped cause={}", crate::take::token(result))),
         },

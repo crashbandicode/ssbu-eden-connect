@@ -135,3 +135,11 @@ fn the_runtime_goes_back_by_these_rules() {
     assert!(hook.contains("open_by_itself(") && hook.contains("editor::BACK.land()"));
     assert!(include_str!("../../CHANGELOG.md").contains("**A join you cancel, or one that fails, brings you back to Smash Switch Connect**"));
 }
+
+/// The Bridge can end a search whose parent is held. Nothing else would let that parent go.
+#[test]
+fn a_search_ended_by_the_take_export_lets_the_held_parent_go() {
+    let take = part(include_str!("../runtime.rs"), "fn take_op(", "\n}\n");
+    let leave = part(take, "Op::Leave =>", "Err(result)");
+    assert!(leave.find("dispatch(Command::Leave);").unwrap() < leave.find("editor::refuse_native();").expect("the parent goes back"));
+}
