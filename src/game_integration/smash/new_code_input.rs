@@ -37,7 +37,8 @@ impl NewCode {
         let returned = now.saturating_sub(self.last.swap(now, Relaxed)) > GAP_MS;
         if returned || !offered { return self.button.consume(held); }
         // Alone: a click with the stick pushed is the fighter's, and other plugins have chords.
-        if self.button.pressed(held, true, || held == L3 || held == X_Y) { self.asked.store(now.max(1), Relaxed); }
+        // X and Y only on the pad whose line names them: on any other they are two jump buttons.
+        if self.button.pressed(held, gamecube, || held == L3 || held == X_Y) { self.asked.store(now.max(1), Relaxed); }
     }
 
     /// The button as the line names it for the pad in use.
