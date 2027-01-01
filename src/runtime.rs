@@ -1278,8 +1278,6 @@ fn take_op(op: crate::take::Op, facts: &crate::take::Facts, dispatch: impl FnOnc
             Ok(()) => {
                 event("take leave");
                 dispatch(Command::Leave);
-                // A search is ended with its parent still held: that one goes back to the panel.
-                editor::refuse_native();
             }
             Err(result) => event(&format!("take leave dropped cause={}", crate::take::token(result))),
         },
@@ -1547,7 +1545,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
         let facts = take_facts(&mut session, &attempt, editor.forwarding());
         crate::take::CONTEXT.publish(&facts);
         if let Some(op) = crate::take::MAILBOX.take() {
+            let search = matches!(op, crate::take::Op::Leave) && facts.room == crate::take::Room::CodeSearch;
             take_op(op, &facts, |cmd| dispatch(cmd,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing));
+            // It ended a search, whose parent may still be held: that one goes back to the panel.
+            if search && attempt.is_none() { editor::refuse_native(); }
         }
         }
         // Refill only a socket already owned by ENet at the start of the pass.
