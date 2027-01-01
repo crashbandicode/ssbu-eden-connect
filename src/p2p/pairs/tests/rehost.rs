@@ -7,7 +7,7 @@ use super::secure_room::{krpc, Capture, GuestSocket, Sent, TestTime, CARRIER, TU
 use super::*;
 use crate::p2p::chair::Leaving;
 use crate::reliable::Budget;
-use eden_mainline_adapter::{secure::{private_transfer_fixture::admission_dispatch_allowed, CodeDisplay, Side}, IngressQueue};
+use eden_mainline_adapter::{secure::{private_transfer_fixture::admission_dispatch_allowed, Availability, CodeDisplay, Side}, IngressQueue};
 
 /// What a player runs: who may take the room first, and how it behaves as a host that left.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -81,6 +81,8 @@ struct Seated {
     /// Since when its part is over: somebody took the room.
     done: Option<u64>,
     told: bool,
+    /// What its hand-over came to, other than done.
+    over: Option<(u64, String)>,
 }
 
 struct Player { person: usize, term: u32, member: Member, waiting: Vec<Load> }
@@ -118,8 +120,10 @@ impl Seated {
         let mut entropy = |bytes: &mut [u8]| { fill(seed, bytes); true };
         if self.done.is_none() { self.hub.announce(&Budget::default(), generation, room, &mut entropy, &mut send); }
         self.hub.certification_pass(now, &mut driver!(self, now), &mut send);
-        if self.hub.transfer(now, &mut driver!(self, now), &Budget::default(), &mut entropy, &mut send) == Some(Handover::Done) && self.done.is_none() {
-            self.done = Some(now);
+        match self.hub.transfer(now, &mut driver!(self, now), &Budget::default(), &mut entropy, &mut send) {
+            Some(Handover::Done) => { self.done.get_or_insert(now); }
+            Some(Handover::Running) | None => {}
+            Some(ended) => { self.over.get_or_insert_with(|| (now, format!("{ended:?}"))); }
         }
         for (to, message) in words { net.reliable(now, (self.term, NOBODY, to, 1), Load::Word(self.term, to, message)); }
     }
@@ -127,7 +131,16 @@ impl Seated {
     /// The adapter's own turn: its DHT is answered, and what it says to a player that joins is kept.
     fn tick(&mut self, now: u64, seed: &mut u32) {
         let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(seed, bytes); Ok(()) };
-        self.worker.tick(UTC + now / 1_000, now, &mut crypto).unwrap();
+        let utc = UTC + now / 1_000;
+        self.worker.tick(utc, now, &mut crypto).unwrap();
+        // The key work of `Attempt::admission`, done here at once: a room that was taken over gets its next code by it.
+        if self.worker.availability(now) == Availability::Expired {
+            if let Some(reopen) = self.worker.begin_reopen(utc, now, &mut crypto).unwrap() {
+                assert!(self.worker.finish_reopen(reopen.run(), utc, now, &mut crypto).unwrap());
+            }
+        } else if let Some(derivation) = self.worker.take_host_derivation() {
+            self.worker.complete_host_derivation(derivation.run()).unwrap();
+        }
         for (to, packet) in std::mem::take(&mut *self.sent.lock().unwrap()) {
             match krpc(to, &packet, None) {
                 Some(reply) => { self.input.ingest(to, &reply); }
@@ -173,7 +186,7 @@ impl Chain {
         let code = RoomCode::parse([b'2'; 8]).unwrap();
         let mut worker = SecureRendezvous::new_host_with_policy(dht, (4, crate::p2p::transfer_policy::BY_CODE), code, None, UTC, 0, &mut crypto).unwrap();
         assert!(worker.enable_room_routing());
-        let mut host = Seated { person: 0, term: 1, hub: Hub::new(), worker, input, sent, mail: Vec::new(), room: address(0), done: None, told: false };
+        let mut host = Seated { person: 0, term: 1, hub: Hub::new(), worker, input, sent, mail: Vec::new(), room: address(0), done: None, told: false, over: None };
         assert!(host.hub.certify_genesis(&mut driver!(host, 0), &mut |bytes| { fill(&mut seed, bytes); true }));
         let net = Net { loss, dice: dice.wrapping_mul(0x9e37_79b9) | 1, ..Net::default() };
         let mut chain = Self { plays, host, retiring: None, old: Vec::new(), guests: Vec::new(), taking: None, net, now: 0, seed, joins: 0, playing: false, time };
@@ -189,7 +202,9 @@ impl Chain {
             if done(self) { return; }
             self.step();
         }
-        panic!("not within {ms} ms: {what}; now {} host {} loss {}", self.now, self.host.person, self.net.loss);
+        let terms: Vec<_> = self.guests.iter().map(|guest| (guest.person, guest.term)).collect();
+        panic!("not within {ms} ms: {what}; now {} host {} term {} over {:?} declined {:?} retiring {:?} guests {terms:?} loss {}",
+            self.now, self.host.person, self.host.term, self.host.over, self.host.hub.declined(), self.retiring.as_ref().map(|old| (old.person, old.done, old.over.clone())), self.net.loss);
     }
 
     /// One millisecond of everybody.
@@ -342,7 +357,7 @@ impl Chain {
         assert!(worker.activate_planned(manifest, &installed, now));
         hub.activated();
         assert!(worker.set_waiting_eligible(true, now));
-        let mut next = Seated { person, term: self.host.term + 1, hub, worker, input, sent, mail: Vec::new(), room: address(person), done: None, told: false };
+        let mut next = Seated { person, term: self.host.term + 1, hub, worker, input, sent, mail: Vec::new(), room: address(person), done: None, told: false, over: None };
         assert!(next.hub.certify_successor(&mut driver!(next, now)));
         self.seed = seed;
         let stands = now + 20 + u64::from(self.net.roll(30));
