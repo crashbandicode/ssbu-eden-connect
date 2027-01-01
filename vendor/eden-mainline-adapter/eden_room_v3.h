@@ -1540,8 +1540,15 @@ uint32_t eden_room_m3c_session_paths_enable(eden_room_v3_handle*, uint32_t enabl
 uint32_t eden_room_m3c_hosts_eight_enable(eden_room_v3_handle*, uint32_t enabled);
 /* 0.3.4, the creator: the members of the roster that said so, bit i = roster->members[i], the order of the
    eligibility mask (collection_graph, direct_leave_qualifier, manifest_seal). A claim, not a proof. The creator's own
-   bit is never set; a member with an older version, or one taken over from an earlier host, has none. */
+   bit is never set; a member with an older version has none. */
 uint32_t eden_room_m3c_hosts_eight_mask(eden_room_v3_handle*, const eden_room_m2_roster_info* roster, uint8_t* out);
+/* 0.3.4, a joining player, before the first tick (NO_RESULT after it): say in the join that this player can follow or
+   take a room more than once in one stay. Off by default. Older creators ignore it. */
+uint32_t eden_room_m3c_moves_again_enable(eden_room_v3_handle*, uint32_t enabled);
+/* 0.3.4, any host: the members that said so, as hosts_eight_mask. Both claims go over to the next host with the room
+   when everybody who stays can move again. If somebody cannot, the next host knows neither claim of those who stayed:
+   it must not hand the room on and closes it instead. */
+uint32_t eden_room_m3c_moves_again_mask(eden_room_v3_handle*, const eden_room_m2_roster_info* roster, uint8_t* out);
 /* Row 3: the transport ended seat (not a Leave). OK: ended now; NO_RESULT: held, ends when its hold allows. */
 uint32_t eden_room_m3c_seat_transport_ended(eden_room_v3_handle*, uint64_t seat, uint64_t now);
 /* Row 8: drain each pass: a seat whose path came back (resend its pending reliable data at once). */

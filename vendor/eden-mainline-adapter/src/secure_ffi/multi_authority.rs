@@ -950,17 +950,40 @@ pub unsafe extern "C" fn eden_room_m3c_hosts_eight_enable(guest: *mut c_void, en
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn eden_room_m3c_hosts_eight_mask(
+pub unsafe extern "C" fn eden_room_m3c_moves_again_enable(guest: *mut c_void, enabled: u32) -> u32 {
+    if enabled > 1 { return INVALID; }
+    call(guest, |handle| {
+        if handle.room.as_mut().is_some_and(|room| room.enable_moves_again(enabled == 1)) { OK } else { NO_RESULT }
+    })
+}
+
+/// One bit per place of `roster`: who said the claim that `mask` reads.
+unsafe fn claim_mask(
     host: *mut c_void, roster: *const RosterInfo, out: *mut u8,
+    mask: impl FnOnce(&SecureRendezvous, &crate::secure::member_control::Roster) -> u8,
 ) -> u32 {
     if out.is_null() { return INVALID; }
     unsafe { out.write(0) };
     let Some(roster) = (unsafe { roster.as_ref() }).and_then(RosterInfo::roster) else { return INVALID; };
     call(host, |handle| {
         let Some(room) = handle.room.as_ref() else { return NO_RESULT; };
-        unsafe { out.write(room.hosts_eight_mask(&roster)) };
+        unsafe { out.write(mask(room, &roster)) };
         OK
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3c_hosts_eight_mask(
+    host: *mut c_void, roster: *const RosterInfo, out: *mut u8,
+) -> u32 {
+    unsafe { claim_mask(host, roster, out, SecureRendezvous::hosts_eight_mask) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3c_moves_again_mask(
+    host: *mut c_void, roster: *const RosterInfo, out: *mut u8,
+) -> u32 {
+    unsafe { claim_mask(host, roster, out, SecureRendezvous::moves_again_mask) }
 }
 
 #[unsafe(no_mangle)]

@@ -866,6 +866,10 @@ fn staying_chair_relay_fixture(failure: Option<StayRelayFailure>) {
     };
     let (mut b_hub, mut b_member) = attach(&next, b_ep);
     let (mut c_hub, mut c_member) = attach(&helper, c_ep);
+    let seats: Vec<_> = host.active_seats();
+    for seat in seats {
+        host.say(seat, crate::secure::wire::MOVES_AGAIN | crate::secure::wire::HOSTS_EIGHT);
+    }
     for (hub, member, voter) in [(&mut b_hub, &mut b_member, &next), (&mut c_hub, &mut c_member, &helper)] {
         let size = hub.seal_roster(roster, &mut wire).unwrap();
         assert_eq!(member.open_roster(&wire[..size]), Some(roster));
@@ -1080,6 +1084,10 @@ fn staying_chair_relay_fixture(failure: Option<StayRelayFailure>) {
         lease, &next, &plan, (&prepared, &retired), (22, UTC + 22), &[&b_shadow, &b_direct],
     ).unwrap();
     let mut target = SecureRendezvous::new_successor(dht(), successor, None, (22, UTC + 22), &mut entropy(74)).unwrap();
+    // What the players said in their joins came over with the room: C said it, the chair that stays never did.
+    let next_roster = Roster::new(GENERATION + 1, b, names).unwrap();
+    assert_eq!(target.driver.moves_again_mask(&next_roster), 0b100);
+    assert_eq!(target.driver.hosts_eight_mask(&next_roster), 0b100);
     let seats = target.seats.iter().flatten().map(|seat| seat.seat).collect::<Vec<_>>();
     assert!(target.driver.activate_planned(plan.manifest, &seats, 22));
     let returned = target.seats.iter_mut().flatten().find(|seat| seat.route.member.member == a).unwrap();

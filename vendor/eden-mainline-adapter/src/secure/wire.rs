@@ -24,8 +24,13 @@ pub(super) const MEMBER_ADMISSION: u32 = 1 << 4;
 /// 0.3.4: this player could hold a room of eight as its host. A claim for the creator's choice of a successor; the
 /// creator does not answer it, and one that does not know the bit ignores it.
 pub(super) const HOSTS_EIGHT: u32 = 1 << 5;
+/// 0.3.4: this player follows or takes a room more than once in one stay. A claim like `HOSTS_EIGHT`. A host that
+/// itself took the room over hands it on only when everybody who stays said so.
+pub(super) const MOVES_AGAIN: u32 = 1 << 6;
+/// What a join says about its player's later part in a change of the host. It stays with the seat.
+pub(super) const CLAIMS: u32 = HOSTS_EIGHT | MOVES_AGAIN;
 pub(super) const OPTIONAL_OFFER: u32 =
-    LOCAL_ENDPOINT_REPORT | ROOM_ROUTING | CREATOR_LINKS | MEMBER_ADMISSION | HOSTS_EIGHT;
+    LOCAL_ENDPOINT_REPORT | ROOM_ROUTING | CREATOR_LINKS | MEMBER_ADMISSION | CLAIMS;
 
 impl Context {
     pub fn room_routing(self) -> bool {
@@ -40,8 +45,8 @@ impl Context {
         self.guest_offer & self.host_offer & MEMBER_ADMISSION != 0
     }
 
-    pub fn hosts_eight(self) -> bool {
-        self.guest_offer & HOSTS_EIGHT != 0
+    pub(super) fn claims(self) -> u32 {
+        self.guest_offer & CLAIMS
     }
 
     pub fn local_endpoint_report(self) -> bool {

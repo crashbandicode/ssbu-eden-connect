@@ -53,6 +53,10 @@ pub struct MigrationState {
     capacity: u8,
     invite: Option<MigrationInvite>,
     members: [Option<MemberRoute>; MAX_ROOM_MEMBERS],
+    /// 0.3.4: everybody who stays said that it can move again: the place of the host, which did not, and the members
+    /// that can host eight, one bit per place. None when somebody did not say it: the encoded state is then the one
+    /// that 0.3.2 and 0.3.3 read.
+    claims: Option<(u8, u8)>,
 }
 
 /// Created by the adapter from one proved pair on its current socket.
@@ -139,6 +143,8 @@ pub struct RestoredMember {
     pub endpoint: SocketAddrV4,
     pub relay: Option<super::relay::RouteBinding>,
     pub control: Box<MemberControl>,
+    /// What it said about itself in its join (`wire::CLAIMS`).
+    pub(super) claims: u32,
     member_live: Weak<()>,
     route_live: Weak<()>,
     relay_live: Option<Weak<()>>,
@@ -253,6 +259,7 @@ impl MigrationState {
             capacity,
             invite,
             members,
+            claims: None,
         })
     }
 
@@ -325,6 +332,30 @@ impl MigrationState {
         self.transfer_policy
     }
 
+    /// 0.3.4: what the members said in their joins, one bit per place, for the next host.
+    pub(super) fn carry_claims(&mut self, host: MemberId, moves: u8, eight: u8) {
+        let place = self.members.iter().flatten().position(|entry| entry.member == host);
+        let others = place.map(|place| self.everybody() & !(1 << place)).filter(|others| *others != 0);
+        self.claims = others.filter(|others| moves & others == *others)
+            .and_then(|others| Some((u8::try_from(place?).ok()?, eight & others)));
+    }
+
+    fn everybody(&self) -> u8 {
+        u8::try_from((1u32 << self.members.iter().flatten().count()) - 1).expect("at most eight members")
+    }
+
+    /// What `member` said, as the next host keeps it (`wire::CLAIMS`).
+    pub(super) fn claims_of(&self, member: &MemberId) -> u32 {
+        use super::wire::{HOSTS_EIGHT, MOVES_AGAIN};
+        let place = self.members.iter().flatten().position(|entry| entry.member == *member);
+        match (self.claims, place) {
+            (Some((host, eight)), Some(place)) if place != usize::from(host) => {
+                MOVES_AGAIN | if eight & 1 << place != 0 { HOSTS_EIGHT } else { 0 }
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn set_transfer_policy(&mut self, policy: TransferPolicy) {
         self.transfer_policy = policy;
     }
@@ -391,12 +422,15 @@ impl MigrationState {
                 slot[16..20].copy_from_slice(&member.virtual_ip.octets());
             }
         }
+        if let Some((host, eight)) = self.claims {
+            out[MEMBER_ROUTES_END..MEMBER_ROUTES_END + 3].copy_from_slice(&[1, eight, host]);
+        }
         out
     }
 
     pub(crate) fn decode(bytes: &[u8; SNAPSHOT_BYTES]) -> Option<Self> {
         if &bytes[..5] != b"EDMS\x01" || bytes[6] > 1 || bytes[7] > 3
-            || bytes[MEMBER_ROUTES_END..] != [0; 12]
+            || bytes[MEMBER_ROUTES_END + 3..] != [0; 9]
         {
             return None;
         }
@@ -439,6 +473,15 @@ impl MigrationState {
             invite,
             members,
         )?;
+        match [bytes[MEMBER_ROUTES_END], bytes[MEMBER_ROUTES_END + 1], bytes[MEMBER_ROUTES_END + 2]] {
+            [0, 0, 0] => {}
+            [1, eight, host] => {
+                let others = snapshot.everybody() & !1u8.checked_shl(host.into())?;
+                if eight & !others != 0 || others == 0 || others == snapshot.everybody() { return None; }
+                snapshot.claims = Some((host, eight));
+            }
+            _ => return None,
+        }
         snapshot.planned_only = bytes[6] == 1;
         snapshot.transfer_policy = TransferPolicy::decode(bytes[7] & 1)?;
         snapshot.private_transfer = bytes[7] & 2 != 0;
@@ -785,6 +828,7 @@ impl MigrationState {
             }
             members[filled] = Some(RestoredMember {
                 member,
+                claims: self.claims_of(&voter),
                 endpoint: route.endpoint,
                 relay: route.relay,
                 relay_live: route.relay_live.clone(),
@@ -888,6 +932,44 @@ mod tests {
             let snapshot = MigrationState::new(([1; 16], 2, 3), capacity, None, routes).unwrap();
             assert_eq!(&*snapshot.encode(), &expected);
             assert_eq!(&*MigrationState::decode(&expected).unwrap().encode(), &expected);
+        }
+    }
+
+    /// What the players said about themselves goes over with the room only when everybody who stays can move again.
+    /// Otherwise the room's last state is byte for byte the one that 0.3.2 and 0.3.3 read.
+    #[test]
+    fn claims_go_over_only_when_everybody_who_stays_can_move_again() {
+        use crate::secure::wire::{HOSTS_EIGHT, MOVES_AGAIN};
+        let mut routes = [None; 8];
+        for (slot, id) in routes.iter_mut().zip(1..=4u8) {
+            *slot = Some(MemberRoute { member: [id; 16], virtual_ip: Ipv4Addr::new(10, 0, 0, id) });
+        }
+        let state = || MigrationState::new(([1; 16], 2, 3), 8, None, routes).unwrap();
+        let plain = state().encode();
+        assert_eq!(plain[MEMBER_ROUTES_END..], [0; 12]);
+        // Member 2 is the host. Everybody else can move again, 1 and 4 can host eight.
+        let mut all = state();
+        all.carry_claims([2; 16], 0b1101, 0b1001);
+        let encoded = all.encode();
+        assert_eq!(encoded[..MEMBER_ROUTES_END], plain[..MEMBER_ROUTES_END]);
+        assert_ne!(encoded[MEMBER_ROUTES_END..], [0; 12]);
+        let read = MigrationState::decode(&encoded).unwrap();
+        assert_eq!(*read.encode(), *encoded, "both sides sign the same bytes");
+        let of = |state: &MigrationState, id: u8| state.claims_of(&[id; 16]);
+        assert_eq!([1, 2, 3, 4].map(|id| of(&read, id)), [HOSTS_EIGHT | MOVES_AGAIN, 0, MOVES_AGAIN, HOSTS_EIGHT | MOVES_AGAIN]);
+        assert_eq!(of(&read, 9), 0, "nobody of this room");
+        // One who stays did not say it: nothing goes over, and an older member reads the state.
+        for moves in [0b1100, 0b0101, 0b1001, 0] {
+            let mut some = state();
+            some.carry_claims([2; 16], moves, 0b1001);
+            assert_eq!(*some.encode(), *plain, "{moves:#b}");
+            assert_eq!([1, 2, 3, 4].map(|id| of(&some, id)), [0; 4]);
+        }
+        // Anything else in those bytes is no state of a room.
+        for (at, value) in [(0, 2), (0, 0), (1, 0b1_0000), (1, 0b0010), (2, 4), (2, 9), (11, 1)] {
+            let mut bytes = encoded.clone();
+            bytes[MEMBER_ROUTES_END + at] = value;
+            assert!(MigrationState::decode(&bytes).is_none(), "{at} {value}");
         }
     }
 

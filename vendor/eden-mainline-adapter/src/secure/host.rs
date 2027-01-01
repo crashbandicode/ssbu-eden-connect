@@ -844,7 +844,7 @@ impl Host {
                     seats.release(seat);
                     return Ok(None);
                 }
-                seats.set_hosts_eight(seat, id.context.hosts_eight());
+                seats.set_claims(seat, id.context.claims());
             } else {
                 let SeatCounts { capacity, members, attaching, reserved } = seats.counts();
                 self.room_full = Some(RoomFullCounts {
@@ -1127,12 +1127,22 @@ impl Host {
 
     /// DESIGN-paths §4a: the member id of a seat, for the lane that now carries it.
     #[allow(dead_code)] // DESIGN-paths §4a: the member and volunteer resume rows call this next
-    /// 0.3.4: the members of `roster` that can host eight, by their place in it. Never the creator itself.
-    pub(super) fn hosts_eight_mask(&self, roster: &super::member_control::Roster) -> u8 {
-        self.seats.iter().flat_map(|seats| seats.hosting_eight()).fold(0, |mask, seat| {
+    /// 0.3.4: the members of `roster` that said `claim`, by their place in it. Never the host itself.
+    pub(super) fn claim_mask(&self, roster: &super::member_control::Roster, claim: u32) -> u8 {
+        self.seats.iter().flat_map(|seats| seats.claiming(claim)).fold(0, |mask, seat| {
             let place = self.seat_member(seat).and_then(|member| roster.members().binary_search(&member).ok());
             mask | place.map_or(0, |place| 1 << place)
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_seats(&self) -> Vec<super::SeatId> {
+        self.seats.iter().flat_map(|seats| seats.ids()).collect()
+    }
+
+    /// What the player of a seat taken over from another host said in its join there.
+    pub(super) fn say(&mut self, seat: super::SeatId, claims: u32) {
+        if let Some(seats) = &mut self.seats { seats.set_claims(seat, claims); }
     }
 
     pub(super) fn seat_member(&self, seat: super::SeatId) -> Option<[u8; 16]> {

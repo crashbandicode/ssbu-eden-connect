@@ -475,7 +475,8 @@ pub struct SecureRendezvous {
     room_routing: bool,
     creator_links: bool,
     member_admission: bool,
-    hosts_eight: bool,
+    /// 0.3.4: what this player's join says (`wire::CLAIMS`).
+    claims: u32,
     /// Batch 2 capability bit (DESIGN-paths.md §6), set before the first tick like member admission.
     session_paths: bool,
     /// Nominated members from the member lookup before the visit: every distinct filtered value, at most the room's
@@ -641,6 +642,7 @@ impl SecureRendezvous {
             } else {
                 host.restore_active(member.endpoint, member.member.member, &mut member.control)
             }.ok_or(io::ErrorKind::InvalidData)?;
+            host.say(seat, member.claims);
             *slot = Some(super::migration::RestoredSeat { seat, route: member });
         }
         host.seed_cohort(lease.cohort(), lease.chair.verification_key);
@@ -790,6 +792,8 @@ impl SecureRendezvous {
             (room, term, roster.generation()), occupancy.capacity, invite, members,
         )?;
         snapshot.set_transfer_policy(host.transfer_policy());
+        snapshot.carry_claims(roster.coordinator(), host.claim_mask(roster, super::wire::MOVES_AGAIN),
+            host.claim_mask(roster, super::wire::HOSTS_EIGHT));
         if planned_only {
             let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
             snapshot.restrict_to_planned();
@@ -912,7 +916,7 @@ impl SecureRendezvous {
             room_routing: false,
             creator_links: false,
             member_admission: false,
-            hosts_eight: false,
+            claims: 0,
             session_paths: false,
             admission_hints: Vec::new(),
             room_members: Vec::new(),
@@ -1968,24 +1972,40 @@ impl SecureRendezvous {
     /// 0.3.4: say in this player's join that it could hold a room of eight as its host. Before the first tick; it
     /// changes nothing on a creator's worker. Off by default.
     pub fn enable_hosts_eight(&mut self, enabled: bool) -> bool {
+        self.enable_claim(super::wire::HOSTS_EIGHT, enabled)
+    }
+
+    /// 0.3.4: say in this player's join that it follows or takes a room more than once in one stay. As
+    /// `enable_hosts_eight`.
+    pub fn enable_moves_again(&mut self, enabled: bool) -> bool {
+        self.enable_claim(super::wire::MOVES_AGAIN, enabled)
+    }
+
+    fn enable_claim(&mut self, claim: u32, enabled: bool) -> bool {
         if self.ticked { return false; }
-        self.hosts_eight = enabled;
+        if enabled { self.claims |= claim; } else { self.claims &= !claim; }
         true
     }
 
     /// 0.3.4, on the creator: the members of `roster` that said they can host eight, one bit per place in the
     /// roster's order (the order of the eligibility mask). A claim, never a proof. Zero on any other worker.
     pub fn hosts_eight_mask(&self, roster: &super::member_control::Roster) -> u8 {
-        self.host.as_ref().map_or(0, |host| host.hosts_eight_mask(roster))
+        self.host.as_ref().map_or(0, |host| host.claim_mask(roster, super::wire::HOSTS_EIGHT))
+    }
+
+    /// 0.3.4: as `hosts_eight_mask`, the members that said they can move again. A host that took its room over keeps
+    /// what they said when everybody who stayed said it, and nothing otherwise.
+    pub fn moves_again_mask(&self, roster: &super::member_control::Roster) -> u8 {
+        self.host.as_ref().map_or(0, |host| host.claim_mask(roster, super::wire::MOVES_AGAIN))
     }
 
     fn optional_offer(&self) -> u32 {
-        use super::wire::{CREATOR_LINKS, HOSTS_EIGHT, LOCAL_ENDPOINT_REPORT, MEMBER_ADMISSION, ROOM_ROUTING};
+        use super::wire::{CREATOR_LINKS, LOCAL_ENDPOINT_REPORT, MEMBER_ADMISSION, ROOM_ROUTING};
         (u32::from(self.local_endpoint_reports) * LOCAL_ENDPOINT_REPORT)
             | (u32::from(self.room_routing) * ROOM_ROUTING)
             | (u32::from(self.room_routing && self.creator_links) * CREATOR_LINKS)
             | (u32::from(self.member_admission) * MEMBER_ADMISSION)
-            | (u32::from(self.hosts_eight) * HOSTS_EIGHT)
+            | self.claims
     }
 
     /// Enable the optional attached-member report before the first tick.

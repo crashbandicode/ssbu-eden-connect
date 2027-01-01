@@ -433,7 +433,7 @@ fn worker_with_code(
         room.require_grant();
     }
     if fabric.lock().unwrap().hosts_eight.contains(&seat) {
-        assert!(room.enable_hosts_eight(true));
+        assert!(room.enable_hosts_eight(true) && room.enable_moves_again(true));
     }
     room
 }

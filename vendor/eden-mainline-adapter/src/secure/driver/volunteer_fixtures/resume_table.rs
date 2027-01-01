@@ -739,7 +739,7 @@ fn a_spare_outlasts_a_match_and_takes_over_while_the_creator_admits_nobody() {
 /// version) comes in the same way and has none.
 #[test]
 fn the_creator_knows_which_members_can_host_eight_whatever_way_they_came() {
-    use crate::secure_ffi::{multi_authority::{eden_room_m3c_hosts_eight_enable, eden_room_m3c_hosts_eight_mask}, multi_pair::RosterInfo, test_handle};
+    use crate::secure_ffi::{multi_authority::{eden_room_m3c_hosts_eight_enable, eden_room_m3c_hosts_eight_mask, eden_room_m3c_moves_again_enable, eden_room_m3c_moves_again_mask}, multi_pair::RosterInfo, test_handle};
     let _restore = RestoreClock;
     for start in [Lane::Direct, Lane::Member, Lane::Volunteer] {
         for able in [true, false] {
@@ -758,6 +758,7 @@ fn the_creator_knows_which_members_can_host_eight_whatever_way_they_came() {
             let roster = Roster::new(room.host.roster_generation().unwrap(), [1; 16], ids).unwrap();
             let expected = if able { 1 << ids.iter().position(|id| *id == player).unwrap() } else { 0 };
             assert_eq!(room.host.hosts_eight_mask(&roster), expected, "{start:?}, able {able}");
+            assert_eq!(room.host.moves_again_mask(&roster), expected, "{start:?}, able {able}: moves again");
             // Without the player on it, the same roster has nobody who can.
             let mut others = [[0; 16]; MAX_ROOM_MEMBERS];
             others[..3].copy_from_slice(&ids.iter().copied().filter(|id| *id != player).take(3).collect::<Vec<_>>());
@@ -769,6 +770,11 @@ fn the_creator_knows_which_members_can_host_eight_whatever_way_they_came() {
             unsafe {
                 assert_eq!(eden_room_m3c_hosts_eight_mask(handle, &info, &mut mask), 0);
                 assert_eq!(mask, expected, "{start:?}, able {able}: the C call");
+                mask = 0xFF;
+                assert_eq!(eden_room_m3c_moves_again_mask(handle, &info, &mut mask), 0);
+                assert_eq!(mask, expected, "{start:?}, able {able}: the C call for moves again");
+                assert_eq!(eden_room_m3c_moves_again_enable(handle, 2), 1);
+                assert_eq!(eden_room_m3c_moves_again_enable(handle, 1), 6, "only before the first tick");
                 assert_eq!(eden_room_m3c_hosts_eight_mask(handle, std::ptr::null(), &mut mask), 1);
                 assert_eq!(mask, 0);
                 assert_eq!(eden_room_m3c_hosts_eight_mask(handle, &info, std::ptr::null_mut()), 1);
