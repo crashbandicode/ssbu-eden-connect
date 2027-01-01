@@ -204,6 +204,14 @@ impl Chain {
             self.step();
         }
         let terms: Vec<_> = self.guests.iter().map(|guest| (guest.person, guest.term)).collect();
+        let left = (self.host.hub.invited.0.len(), self.host.hub.invited.2);
+        let stuck: Vec<_> = self.guests.iter().filter(|guest| guest.term != self.host.term).map(|guest| {
+            let (pairs, now) = (&guest.member.pairs, self.now);
+            (guest.person, pairs.succession.as_deref().map(|s| (now - s.since, s.settled, s.lost, s.host.is_some(), s.retirement.is_some(),
+                s.stage.as_deref().map(|stage| stage.confirmed()))),
+                pairs.links.iter().map(|link| (link.direct, link.ended, link.route.is_some(), link.session.awaiting_delivery())).collect::<Vec<_>>())
+        }).collect();
+        println!("invitations left {left:?}; who did not follow (since, settled, lost, host, retirement, legs confirmed), links: {stuck:?}");
         panic!("not within {ms} ms: {what}; now {} host {} term {} over {:?} declined {:?} at {:?} retiring {:?} guests {terms:?} loss {}",
             self.now, self.host.person, self.host.term, self.host.over, self.host.hub.declined(), self.host.hub.transfer.as_deref().map(Hub::stood), self.retiring.as_ref().map(|old| (old.person, old.done, old.over.clone())), self.net.loss);
     }
