@@ -446,7 +446,9 @@ impl Chain {
             let kind = if packet.first() == Some(&b'd') { "dht".into() } else { format!("{} {:?}", String::from_utf8_lossy(&packet[..4]), &packet[4..packet.len().min(8)]) };
             *said.entry(format!("{way} {kind} len {}", packet.len())).or_default() += 1;
         };
-        for _ in 0..400 {
+        // A room that was taken over lets nobody try its code for ten seconds (the core's `inherit`: a change of the
+        // host gives no new tries). A join goes on that long, as the product's does.
+        for _ in 0..1_250 {
             let (now, mut seed) = (self.now, self.seed);
             let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
             guest.tick(UTC + now / 1_000, now, &mut crypto).unwrap();
