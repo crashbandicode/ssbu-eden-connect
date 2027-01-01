@@ -78,7 +78,7 @@ Searching by **Arena ID** does not work on OpenSmash: the game says that no aren
 | 3 | The others open **Battle Arenas** and pick it from the list. The list shows only arenas made with your code. |
 | 4 | To play with everybody again, set **Room** back to **Public**. |
 
-<!-- OPEN: to be confirmed by the arena film (film-runner/online/arena-034) -->
+[Clip: a Switch and a PC meet in an arena this way](media/v034-opensmash-arenas.mp4)
 
 ## When OpenSmash updates
 

@@ -8,6 +8,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - **After a lost Smash lobby you are straight back in the Rooms List of the same room.** The new host sees the code there and chooses **Create a Room**. If the way back fails, the main menu opens and the Switch keeps its place for 60 seconds: open **Local Wireless** to return.
 - The room closes for everyone if five or more players stay and only Switches could take it over. A room can change its host any number of times. From the second change on, everyone in it needs 0.3.4, in Eden too; otherwise it closes.
 - A single lost packet no longer stops a change of the host, and no longer leaves one of the players behind.
+- When somebody joined or the host changed on a network that loses packets, two players could stop seeing each other's game. They no longer do.
 - **A second volunteer steps in** when the one that carries your connection drops, also during a match.
 - **A join you cancel, or one that fails, brings you back to Smash Switch Connect** on the main menu, with the code you typed. Before, you ended in an empty Rooms List.
 - **New code at once.** The host presses **L3** on the Rooms List or in the waiting room (GameCube controller: hold **X + Y**). The screen says so under the code. **Refresh code button** in the menu changes it to **R3**, **L3+R3** or **Off**. The old code works for 60 more seconds, or until you ask for another one.
