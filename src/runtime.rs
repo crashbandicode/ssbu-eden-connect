@@ -218,12 +218,14 @@ impl BoundUdp {
     // A concurrent seal must account for the sender before it claims a one-shot packet.
     fn write_if<B: AsRef<[u8]>>(&self, to: SocketAddrV4, packet: impl FnOnce() -> Option<B>) -> io::Result<usize> {
         let _permit = self.1.as_ref().map(|m| quickplay::park::permit(m.owner())).transpose()?;
+        let fd = self.fd();
+        if fd < 0 { return Ok(0); }
         let Some(packet) = packet() else { return Ok(0) };
         let bytes = packet.as_ref();
         let a = native(to);
         let n = unsafe {
             libc::sendto(
-                self.fd(),
+                fd,
                 bytes.as_ptr().cast(),
                 bytes.len(),
                 NONBLOCK,
@@ -249,6 +251,7 @@ impl BoundUdp {
     /// One read of a room's socket by the rules of `socket_loss`: an error of the network costs a
     /// datagram, never the room. Room worker only.
     fn ride(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        if self.fd() < 0 { self.replace(); return Ok(None); }
         socket_loss::read(|| self.read_unlogged(wire).inspect_err(|error| SOCKET_ERRORS.record("recvfrom", error.raw_os_error())), || self.replace())
     }
     /// The descriptor is no socket any more: a new one takes its place under the same port where
@@ -256,15 +259,9 @@ impl BoundUdp {
     /// number is not closed: it is nobody's, or somebody else's by now.
     #[inline(never)]
     fn replace(&self) {
-        /// At most this often.
-        const EVERY_MS: u64 = 1_000;
         static LAST: AtomicU64 = AtomicU64::new(0);
-        let now = mode_provider::now_ms();
-        if self.1.is_some() || now.saturating_sub(LAST.load(Relaxed)) < EVERY_MS { return; }
-        LAST.store(now, Relaxed);
+        if self.1.is_some() || !socket_loss::begin_replacement(&self.0, &LAST, mode_provider::now_ms(), crate::wake::horizon::before_close) { return; }
         let port = self.2.load(Relaxed);
-        let old = self.0.swap(-1, Relaxed);
-        if old >= 0 { crate::wake::horizon::before_close(old); }
         let new = Self::bind_socket(port).or_else(|_| Self::bind_socket(0));
         if let Ok(new) = &new {
             p2p::allow_broadcast(new);
@@ -519,6 +516,7 @@ impl Session {
                 // only one still held, so it is closed once, here or by the last holder.
                 let closed=crate::closing::close_exclusive(&mut socket.0, |bound| {
                     let fd=bound.0.swap(-1,Relaxed);
+                    if fd < 0 { return 0; }
                     crate::wake::horizon::before_close(fd);
                     unsafe {close_udp(fd)}
                 });

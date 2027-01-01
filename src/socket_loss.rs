@@ -2,12 +2,23 @@
 //! a route that is gone or a network that is down costs that datagram, and the room goes on.
 //! Only a descriptor that is no socket any more is replaced, by its owner (`runtime::BoundUdp`).
 use std::io;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
 /// How many errors in a row one read passes over. Winsock queues one per refused datagram.
 pub const RIDDEN: usize = 8;
 
 /// Whether the descriptor itself is gone: EBADF, or ENOTSOCK in the SDK's or a BSD's numbers.
 pub fn dead(error: &io::Error) -> bool { matches!(error.raw_os_error(), Some(9 | 38 | 88)) }
+
+/// Only the room worker replaces a socket. A dead number is no longer ours, even if the
+/// last replacement was too recent to try another bind.
+pub fn begin_replacement(fd: &AtomicI32, last: &AtomicU64, now: u64, unwatch: impl FnOnce(i32)) -> bool {
+    let old = fd.swap(-1, Relaxed);
+    if old >= 0 { unwatch(old); }
+    if now.saturating_sub(last.load(Relaxed)) < 1_000 { return false; }
+    last.store(now, Relaxed);
+    true
+}
 
 /// One read of the room socket. Errors without a number are the caller's own (the visit is
 /// over) and stay errors. `replace` gives a dead socket a new descriptor.
@@ -70,6 +81,28 @@ mod tests {
         let ride = runtime.split_once("fn ride(").unwrap().1.split_once("\n    }").unwrap().0;
         assert!(ride.find("self.replace()").unwrap() < ride.find("self.read_unlogged").unwrap(),
             "retry a failed bind without ever calling recvfrom on the sentinel");
+    }
+
+    #[test]
+    fn replacement_waits_but_surrender_does_not() {
+        let fd = AtomicI32::new(27);
+        let last = AtomicU64::new(0);
+        let lost = |now, expected, may_bind| {
+            let mut taken = None;
+            let ready = begin_replacement(&fd, &last, now, |old| {
+                assert_eq!(fd.load(Relaxed), -1);
+                taken = Some(old);
+            });
+            assert_eq!((taken, ready, fd.load(Relaxed)), (expected, may_bind, -1));
+        };
+        lost(5_000, Some(27), true);
+        fd.store(28, Relaxed);
+        lost(5_001, Some(28), false);
+        lost(5_999, None, false);
+        lost(6_000, None, true);
+        // The bind failed; no poll, close or read of 28 and no hot retries.
+        lost(6_001, None, false);
+        lost(7_000, None, true);
     }
 
     #[test]
