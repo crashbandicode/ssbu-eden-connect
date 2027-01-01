@@ -60,6 +60,19 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_room_socket_is_withdrawn_even_during_backoff() {
+        let runtime = include_str!("runtime.rs");
+        let replace = runtime.split_once("fn replace(&self)").unwrap().1.split_once("\n    }").unwrap().0;
+        let unwatch = replace.find("crate::wake::horizon::before_close").unwrap();
+        let bind = replace.find("Self::bind_socket(port)").unwrap();
+        assert!(unwatch < bind && !replace[..unwatch].contains("LAST.load"),
+            "a second EBADF inside the first second must not leave the old number available for sending, polling or closing");
+        let ride = runtime.split_once("fn ride(").unwrap().1.split_once("\n    }").unwrap().0;
+        assert!(ride.find("self.replace()").unwrap() < ride.find("self.read_unlogged").unwrap(),
+            "retry a failed bind without ever calling recvfrom on the sentinel");
+    }
+
+    #[test]
     fn a_send_the_network_refused_is_a_lost_datagram() {
         for code in [100, 101, 104, 111, 113, 9, 90] { assert_eq!(sent(Err(error(code)), 40).unwrap(), 40); }
         assert_eq!(sent(Ok(0), 40).unwrap(), 0, "a full socket keeps its own answer");
