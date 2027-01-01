@@ -403,7 +403,8 @@ unsafe fn place_text(pane:*mut Pane, (x,y):(f32,f32), (w,h):(f32,f32), font:(f32
     place(pane, y, h, true);
 }
 
-/// The message box under the rows (Ruling 1322): the room's line, else the page's message (on
+/// The message box under the rows (Ruling 1322): the room's line, else why the last join came to
+/// nothing (`turn_back`), else the page's message (on
 /// the volunteering row what volunteering means), else the page's idle text; wrapped inside the
 /// panel, in all the height under the page's last row.
 unsafe fn paint_status(root:*mut Pane, nav:&Navigation, view:&model::View) {
@@ -417,7 +418,7 @@ unsafe fn paint_status(root:*mut Pane, nav:&Navigation, view:&model::View) {
     let mut count = [0; crate::dashboard_layout::BANNER_BYTES];
     let mut line = [0; crate::dashboard_layout::MENU_LINE_BYTES];
     let now = super::mode_provider::now_ms();
-    let message = model::message(page, rows.get(index), view);
+    let message = model::line(page, rows.get(index), view, &editor::BACK, now);
     let text = if let Some(room) = room { stamp_code_screen(); room }
         else if !message.is_empty() { message }
         else if page == model::Page::Settings && view.service == model::Service::Pando {
@@ -870,6 +871,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     };
     if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.asked=None;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
+    if edge&(A|B|UP|DOWN|LEFT|RIGHT)!=0 {editor::BACK.pressed();}
     if back_only && edge&B==0 { return; }
     if editor::REQUEST.keyboard_owns_input(held) && nav.page.has_keyboard() {
         return;

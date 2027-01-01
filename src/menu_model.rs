@@ -432,8 +432,15 @@ pub(crate) fn message(page: Page, focus: Option<Row>, v: &View) -> &str {
 }
 
 /// What the message box says now: why the join came to nothing while that is up, else `message`.
-pub(crate) fn line<'a>(page: Page, focus: Option<Row>, v: &'a View, _back: &crate::turn_back::TurnBack, _now: u64) -> &'a str {
+pub(crate) fn line<'a>(page: Page, focus: Option<Row>, v: &'a View, back: &crate::turn_back::TurnBack, now: u64) -> &'a str {
+    if !v.reason.is_empty() && back.says(now, needs_player(v.message)) { return v.reason; }
     message(page, focus, v)
+}
+
+/// A service's message that only the player can answer: the reason of a join gives way to it.
+pub(crate) fn needs_player(message: &str) -> bool {
+    use crate::{https::failure::{NO_NETWORK_EMULATOR_TEXT, NO_NETWORK_TEXT}, relay::quickplay::service::switching::Cause};
+    Cause::of(message).is_some_and(Cause::needs_player) || [NO_NETWORK_TEXT, NO_NETWORK_EMULATOR_TEXT].contains(&message)
 }
 
 /// The service whose own words `message` gave for `v`, if it did.

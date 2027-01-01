@@ -283,7 +283,19 @@ impl Cause {
     }
 
     /// Only the player can change it: an account, an update, a file, a setting.
-    pub(crate) fn needs_player(self) -> bool { false }
+    pub(crate) fn needs_player(self) -> bool {
+        match self {
+            Cause::NoAccount | Cause::LoginFailed | Cause::AccountStorage | Cause::NoTicket | Cause::NotSetUp
+                | Cause::SaveMissing | Cause::SaveInvalid | Cause::ModsDiffer | Cause::UpdateNeeded
+                | Cause::PandoNotSetUp | Cause::PandoNoAccount | Cause::PandoNotAllowed => true,
+            Cause::Unreachable | Cause::SignInBusy | Cause::SignInUnavailable | Cause::OpenFailed
+                | Cause::SaveRestoring | Cause::EdenNso | Cause::Records | Cause::ServiceClosed
+                | Cause::OnlineClosing | Cause::Unavailable | Cause::Ownership | Cause::Busy
+                | Cause::LeftMain | Cause::StillOpen | Cause::TimedOut | Cause::ParkTimedOut
+                | Cause::OpenTimedOut | Cause::Resume | Cause::Redirected | Cause::PandoUnreachable
+                | Cause::PandoOpenFailed => false,
+        }
+    }
 
     /// The sign-in job ended without a grant. A dropped connection or no
     /// answer is the server; everything else is the login.
