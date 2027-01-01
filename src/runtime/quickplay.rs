@@ -276,8 +276,15 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     }
 }
 
+/// OpenSmash is chosen, and the player has not been told about its new simulation number. Atomics only.
+pub(super) fn untested_waits() -> bool {
+    selection::selected() == Some(ServiceId::OpenSmash) && crate::service_notice::UNTESTED.waits()
+}
+
 /// Authorize the genuine Online decision before the Main script consumes it.
 pub(super) fn allow_online_decision(owns_input: bool) -> bool {
+    // Not before the panel about an untested simulation number, which comes up on the next frames.
+    // restriction: OPENSMASH-UNTESTED
     let open = online_decision(owns_input);
     // R1319 a: a press that finds the chosen service not in charge is turned away (its texts as
     // before) and takes the choice up again. Never a fall back to Nintendo.

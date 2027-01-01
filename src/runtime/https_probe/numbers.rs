@@ -1,7 +1,8 @@
 //! OpenSmash's newest numbers on this console: the file, and the check on the OpenSmash account's
 //! helper (`relay::releases`). Plugin threads only; the JOIN reads one atomic.
 use super::{sdk, Attempt};
-use crate::{https::Visit, relay::{numbers::level, releases::{self, Look, Turn}}};
+use crate::{https::Visit, relay::{numbers::{level, used, SIMULATION}, releases::{self, Look, Turn}}};
+use crate::service_notice::UNTESTED;
 use std::{io, num::NonZeroU64, path::Path, sync::{Mutex, MutexGuard, PoisonError}};
 
 const ROOT: &str = crate::runtime::P2P_ROOT;
@@ -16,8 +17,14 @@ pub(in crate::runtime) fn load() {
     let root = Path::new(ROOT);
     let (report, usable) = releases::load(root);
     if !usable { crate::runtime::event("opensmash numbers file=unusable"); }
-    crate::runtime::event(&report.adopt(releases::follows_simulation(root)));
+    adopt(&report, root);
     turn().resume(&report, super::trial::unix_seconds().ok(), now_ms());
+}
+
+/// Sends these numbers from now on. The main menu tells the player about an untested one.
+fn adopt(report: &releases::Report, root: &Path) {
+    crate::runtime::event(&report.adopt(releases::follows_simulation(root)));
+    UNTESTED.used(used().0, SIMULATION, report.told);
 }
 
 /// The lobby said "Update required" to the level of the last JOIN.
@@ -27,7 +34,11 @@ pub(in crate::runtime) fn refused(online: bool) { turn().refused(level(), online
 pub(in crate::runtime) fn answer(online: bool) -> Option<bool> { turn().answer(online) }
 
 /// The account's helper is free: the job that is due now.
-pub(super) fn due() -> Option<Look> { turn().next(now_ms(), crate::runtime::quickplay::opensmash_admitted()) }
+pub(super) fn due() -> Option<Look> {
+    let mut turn = turn();
+    turn.next(now_ms(), crate::runtime::quickplay::opensmash_admitted())
+        .or_else(|| if UNTESTED.unsaved() { turn.rewrite() } else { None })
+}
 
 pub(super) fn not_started() { turn().finished(level()); }
 
@@ -37,6 +48,11 @@ pub(super) fn not_started() { turn().finished(level()); }
 pub(super) fn run(look: Look) {
     let root = Path::new(ROOT);
     let (mut report, usable) = releases::load(root);
+    if let Some(told) = UNTESTED.save() {
+        crate::runtime::event(&format!("opensmash numbers notice=untested simulation={told}"));
+        report.told = told;
+        if usable { if let Err(error) = releases::save(root, &report) { failed("save", &error); } }
+    }
     if look != Look::File && !releases::switched_off(root) {
         let unix = super::trial::unix_seconds().ok();
         report.checked = unix;
@@ -64,7 +80,7 @@ pub(super) fn run(look: Look) {
             if let Err(error) = releases::save(root, &report) { failed("save", &error); }
         }
     }
-    crate::runtime::event(&report.adopt(releases::follows_simulation(root)));
+    adopt(&report, root);
     let mut turn = turn();
     turn.every(report.check_minutes);
     turn.finished(level());

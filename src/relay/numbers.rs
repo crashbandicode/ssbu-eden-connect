@@ -6,7 +6,7 @@
 //!
 //! The constants are what this build was made and tested for: OpenSmash 0.6.5 (651a4cb6); 0.6.6 and
 //! 0.6.7 have the same. Both may only move upwards, by the rule in `releases::follow`; the simulation
-//! number only if the player asked for it.
+//! number only until the player switches that off.
 use std::sync::atomic::{AtomicU64, Ordering::Acquire};
 
 pub(crate) const SIMULATION: u32 = 5;

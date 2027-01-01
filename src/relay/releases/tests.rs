@@ -324,7 +324,7 @@ fn a_player_can_write_the_file_and_the_same_rule_holds() {
 fn a_damaged_file_is_not_used() {
     for bad in ["", "version=0.6.8", "version=0.6.8\nsimulation=5\n", "version=0.6\nsimulation=5\nlevel=3", "version=0.6.8\nsimulation=5\nlevel=-3",
                 "version=0.6.8\nsimulation=5\nlevel=70000", "version=0.6.8\nsimulation=5\nlevel=3\nlevel=4", "version=0.6.8\nsimulation=5\nlevel=3\nwhat",
-                "version=0.6.8\nsimulation=5\nlevel=3\nchecked=-1", "version=0.6.8\nsimulation=5\nlevel=3\nrefused=x",
+                "version=0.6.8\nsimulation=5\nlevel=3\nchecked=-1", "version=0.6.8\nsimulation=5\nlevel=3\nupdate_required=x", "version=0.6.8\nsimulation=5\nlevel=3\ntold=six",
                 "version=0.6.8\nsimulation=5\nlevel=3\ncheck_minutes=often", "version=0.6.8\nsimulation=5\nlevel=3\ncheck_minutes=-5", "version=0.6.8\nsimulation=5\nlevel=3\nnewest=0.6.9/6", "version=0.6.8\nsimulation=5\nlevel=3\nlevle=4"] {
         assert_eq!(Report::parse(bad.as_bytes()), None, "{bad}");
     }
@@ -340,7 +340,7 @@ fn the_file_keeps_what_was_read() {
     assert_eq!(load(&root), (Report::BUILT_IN, true));
     for report in [
         Report { checked: Some(1_798_761_600), ..Report::BUILT_IN },
-        Report { check_minutes: 15, checked: Some(1_798_761_600), refused: Some(1_798_761_500), etag: format!("W/\"{}\"", "e".repeat(124)),
+        Report { check_minutes: 15, checked: Some(1_798_761_600), refused: Some(1_798_761_500), told: 999_999_999, etag: format!("W/\"{}\"", "e".repeat(124)),
                  date: "2026-12-31".into(), newest: Some(numbers(65535, 999_999_999, 65535)), ..from_github(numbers(65535, 999_999_999, 65535)) },
         Report { date: "2026-12-31".into(), checked: Some(7), newest: Some(numbers(9, 6, 5)), ..from_github(numbers(8, 5, 4)) },
         Report { source: Source::Hand, ..from_github(numbers(8, 5, 4)) },
@@ -375,17 +375,72 @@ fn a_line_in_the_settings_file_switches_it_off() {
 }
 
 #[test]
-fn the_simulation_number_is_followed_only_with_a_line_in_the_settings_file() {
+fn the_simulation_number_is_followed_until_a_line_in_the_settings_file_says_off() {
     let root = std::env::temp_dir().join(format!("ssc-osversion-sim-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
-    assert!(!follows_simulation(&root), "no file");
+    assert!(follows_simulation(&root), "no file");
     let on = |text: &str| { fs::write(root.join("config.ini"), text).unwrap(); follows_simulation(&root) };
-    assert!(on("[opensmash]\nversion_check = on\nfollow_simulation = on\n") && on("[OpenSmash]\r\nFollow_Simulation=ON\r\n"));
-    for off in ["", "[opensmash]\n", "[opensmash]\nfollow_simulation = off\n", "[opensmash]\nfollow_simulation = yes\n",
-                "[pando]\nfollow_simulation = on\n", "[opensmash]\n; follow_simulation = on\n"] {
-        assert!(!on(off), "{off}");
+    assert!(!on("[opensmash]\nversion_check = on\nfollow_simulation = off\n") && !on("[OpenSmash]\r\nFollow_Simulation=OFF\r\n"));
+    for text in ["", "[opensmash]\n", "[opensmash]\nfollow_simulation = on\n", "[opensmash]\nversion_check = off\n",
+                 "[pando]\nfollow_simulation = off\n", "[opensmash]\n; follow_simulation = off\n"] {
+        assert!(on(text), "{text}");
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+/// One panel for each new number SSC was not tested with; none for a level, and none for a version
+/// whose messages differ.
+#[test]
+fn an_untested_simulation_number_is_told_once_over_restarts() {
+    use crate::service_notice::Untested;
+    // A start of the game with this file, and what the main menu does then.
+    let start = |file: &Report, simulation_too: bool| {
+        let notice = Untested::new();
+        file.adopt(simulation_too);
+        notice.used(numbers::used().0, SIMULATION, file.told);
+        notice
+    };
+    let level = github(&Report::BUILT_IN, numbers(8, 5, 4)).0.unwrap().unwrap();
+    assert!(!start(&level, true).waits() && numbers::used() == (5, 4), "a level says nothing");
+    let forms = github(&level, Numbers { protocols: [2, 4], ..numbers(9, 6, 5) }).0.unwrap().unwrap();
+    assert!(!start(&forms, true).waits() && numbers::used() == (5, 4), "not followed: Update required");
+
+    let mut file = github(&level, numbers(9, 6, 5)).0.unwrap().unwrap();
+    assert!(!start(&file, false).waits(), "switched off");
+    let notice = start(&file, true);
+    assert!(notice.waits() && !notice.unsaved());
+    assert!(notice.take() && !notice.take() && !notice.waits());
+    // Another check in the same run, before the file has it.
+    notice.used(6, SIMULATION, file.told);
+    assert!(!notice.waits());
+    assert!(notice.unsaved());
+    assert_eq!((notice.save(), notice.save()), (Some(6), None));
+    file.told = 6;
+    let file = Report::parse(file.render().as_bytes()).unwrap();
+    assert!(file.told == 6 && !start(&file, true).waits(), "a restart does not say it again");
+    // The next answer keeps it, and the next number is news.
+    let next = github(&file, numbers(10, 7, 5)).0.unwrap().unwrap();
+    assert_eq!(next.told, 6);
+    assert!(start(&next, true).take());
+    // An SSC that was tested with it says nothing.
+    let notice = Untested::new();
+    notice.used(7, 7, 0);
+    assert!(!notice.waits());
+}
+
+#[test]
+fn a_told_number_is_written_by_a_job_of_its_own_when_nothing_else_waits() {
+    let mut turn = Turn::new();
+    assert_eq!((turn.rewrite(), turn.rewrite()), (Some(Look::File), None));
+    turn.finished(3);
+    assert_eq!(turn.next(0, true), Some(Look::Newest), "it was no check");
+    turn.finished(3);
+    turn.refused(3, true);
+    assert_eq!(turn.rewrite(), None);
+    assert_eq!(turn.next(1, false), Some(Look::Refused));
+    turn.finished(4);
+    assert_eq!((turn.rewrite(), turn.answer(true)), (None, Some(true)), "the new try is not lost");
 }
 
 const HOUR: i64 = 60 * 60 * 1000;

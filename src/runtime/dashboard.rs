@@ -50,7 +50,9 @@ const PICK_PANEL: u8 = 2;
 const PICK_NOTICE: u8 = 3;
 /// `NOTICE_OF`: SSC's own words about the kept room.
 const ROOM_NOTICE: u8 = u8::MAX;
-/// Whose words: a `menu_model::Service`, or `ROOM_NOTICE`.
+/// SSC's own words about a simulation number of OpenSmash that it was not tested with.
+const UNTESTED_NOTICE: u8 = u8::MAX - 1;
+/// Whose words: a `menu_model::Service`, `ROOM_NOTICE` or `UNTESTED_NOTICE`.
 static NOTICE_OF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The row that closes them.
 const NOTICE_CLOSE: &str = "OK";
@@ -596,11 +598,13 @@ unsafe fn draw_picker(root:*mut Pane) {
 unsafe fn draw_notice(root:*mut Pane) {
     use crate::dashboard_layout::{notice_layout, NOTICE_FONT, NOTICE_LINE, ROW_FONT, ROW_HEIGHT, ROW_TEXT_WIDTH};
     use crate::relay::quickplay::service::ServiceId;
-    let room = NOTICE_OF.load(Ordering::Relaxed) == ROOM_NOTICE;
-    let (service, title) = if room { (model::Service::OpenSmash, "Smash Switch Connect") } else if NOTICE_OF.load(Ordering::Relaxed) == model::Service::Pando as u8 { (model::Service::Pando, ServiceId::Pando.banner()) }
+    let of = NOTICE_OF.load(Ordering::Relaxed);
+    let room = of == ROOM_NOTICE;
+    let (service, title) = if room { (model::Service::OpenSmash, "Smash Switch Connect") } else if of == model::Service::Pando as u8 { (model::Service::Pando, ServiceId::Pando.banner()) }
         else { (model::Service::OpenSmash, ServiceId::OpenSmash.banner()) };
     // A frame that finds a plugin thread writing it keeps its last picture.
-    let notice = if room { Some(crate::service_notice::Notice::own(crate::kept_room::TEXT)) } else { crate::service_notice::peek(service) };
+    let own = if room { Some(crate::kept_room::TEXT) } else if of == UNTESTED_NOTICE { Some(crate::service_notice::UNTESTED_TEXT) } else { None };
+    let notice = if let Some(text) = own { Some(crate::service_notice::Notice::own(text)) } else { crate::service_notice::peek(service) };
     let Some(notice) = notice else { return };
     PICK_SHOWN.store(true, Ordering::Release);
     let mut wrapped = [0; 2 * model::MESSAGE_UNITS];
@@ -763,6 +767,10 @@ unsafe fn main_service_button(lua: usize) {
         if super::parked::news() {
             PICK_HELD.store(connected_buttons().unwrap_or(A | B), Ordering::Relaxed);
             NOTICE_OF.store(ROOM_NOTICE, Ordering::Relaxed);
+            PICK.store(PICK_NOTICE, Ordering::Release);
+        } else if super::quickplay::untested_waits() && crate::service_notice::UNTESTED.take() {
+            PICK_HELD.store(connected_buttons().unwrap_or(A | B), Ordering::Relaxed);
+            NOTICE_OF.store(UNTESTED_NOTICE, Ordering::Relaxed);
             PICK.store(PICK_NOTICE, Ordering::Release);
         } else if let Some(service) = notice_due() {
             // The service said why the player cannot go online: on any tile.

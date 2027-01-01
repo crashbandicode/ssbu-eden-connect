@@ -83,9 +83,9 @@ impl Kept {
 
 /// The simulation number and the level to send for a reported version. Only inside the line this
 /// build was made for, and only with its message forms. A higher simulation number says that fights
-/// are computed in another way, which SSC was not tested with: it is sent only if the player asked
-/// for that (`simulation_too`). Otherwise SSC keeps its own numbers, and the lobby's "Update
-/// required" is true.
+/// may be computed in another way, which SSC was not tested with: the player is told once
+/// (`service_notice::Untested`) and can switch it off (`simulation_too`). Then, and with other message
+/// forms, SSC keeps its own numbers, and the lobby's "Update required" is true.
 pub(crate) fn follow(reported: &Numbers, simulation_too: bool) -> Result<(u32, u16), Kept> {
     if reported.version[..2] != BUILT.version[..2] { return Err(Kept::Line); }
     if reported.version < BUILT.version { return Err(Kept::Older); }
@@ -124,6 +124,8 @@ pub(crate) struct Report {
     pub(crate) checked: Option<i64>,
     /// The last one that "Update required" asked for.
     pub(crate) refused: Option<i64>,
+    /// The last simulation number the player was told about. 0: none.
+    pub(crate) told: u32,
     /// GitHub's mark of the API answer that named the newest version held here, or empty.
     pub(crate) etag: String,
 }
@@ -140,13 +142,13 @@ impl Source {
 impl Report {
     pub(crate) const BUILT_IN: Self =
         Self { numbers: BUILT, source: Source::BuiltIn, newest: None, date: String::new(), check_minutes: CHECK_MINUTES,
-               checked: None, refused: None, etag: String::new() };
+               checked: None, refused: None, told: 0, etag: String::new() };
 
     /// `key=value` lines. `version`, `simulation` and `level` are needed and enough, so a player can
     /// write the file by hand. None for anything damaged.
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
-        const KEYS: [&str; 11] = ["version", "simulation", "level", "protocols", "source", "newest", "date",
-            "check_minutes", "checked", "refused", "etag"];
+        const KEYS: [&str; 12] = ["version", "simulation", "level", "protocols", "source", "newest", "date",
+            "check_minutes", "checked", "update_required", "told", "etag"];
         if bytes.len() > FILE_LIMIT { return None; }
         let text = std::str::from_utf8(bytes).ok()?;
         let mut found = [None; KEYS.len()];
@@ -156,7 +158,7 @@ impl Report {
             let at = KEYS.iter().position(|name| key.trim().eq_ignore_ascii_case(name))?;
             if found[at].replace(value.trim()).is_some() { return None; }
         }
-        let [v, simulation, level, protocols, source, newest, date, minutes, checked, refused, mark] = found;
+        let [v, simulation, level, protocols, source, newest, date, minutes, checked, refused, told, mark] = found;
         let protocols = match protocols {
             None => BUILT.protocols,
             Some(text) => { let (p, q) = text.split_once('/')?; [number(p)?, number(q)?] }
@@ -175,9 +177,10 @@ impl Report {
             None => CHECK_MINUTES,
             Some(text) => number::<u32>(text)?.clamp(CHECK_RANGE.0, CHECK_RANGE.1) as u16,
         };
+        let told = match told { None => 0, Some(text) => number(text)? };
         let etag = mark.and_then(etag).unwrap_or("").to_owned();
         let date = date.filter(|d| d.len() <= 16 && d.bytes().all(|b| b.is_ascii_digit() || b == b'-')).unwrap_or("").to_owned();
-        Some(Self { numbers, source, newest, date, check_minutes, checked, refused, etag })
+        Some(Self { numbers, source, newest, date, check_minutes, checked, refused, told, etag })
     }
 
     pub(crate) fn render(&self) -> String {
@@ -190,7 +193,8 @@ impl Report {
         if !self.date.is_empty() { text += &format!("date={}\n", self.date); }
         text += &format!("check_minutes={}\n", self.check_minutes);
         if let Some(checked) = self.checked { text += &format!("checked={checked}\n"); }
-        if let Some(refused) = self.refused { text += &format!("refused={refused}\n"); }
+        if let Some(refused) = self.refused { text += &format!("update_required={refused}\n"); }
+        if self.told != 0 { text += &format!("told={}\n", self.told); }
         if !self.etag.is_empty() { text += &format!("etag={}\n", self.etag); }
         text
     }
@@ -360,7 +364,7 @@ fn set_to(root: &Path, key: &str, wanted: &str) -> bool {
 /// `version_check = off`.
 pub(crate) fn switched_off(root: &Path) -> bool { set_to(root, "version_check", "off") }
 
-/// `follow_simulation = on`. Off without the line, or with anything else in it.
+/// Not `follow_simulation = off` (on by default: operator, 2026-12-31).
 pub(crate) fn follows_simulation(root: &Path) -> bool { set_to(root, "follow_simulation", "on") }
 
 /// What a job has to do.
@@ -408,6 +412,14 @@ impl Turn {
             .map(|age| now_ms.saturating_sub(age.saturating_mul(1000)));
         (self.tried, self.refused) = (at(report.checked), at(report.refused));
         self.every(report.check_minutes);
+    }
+
+    /// The file has to be written for another reason (`Untested::save`): a job that only does that, when
+    /// nothing else waits.
+    pub(crate) fn rewrite(&mut self) -> Option<Look> {
+        if self.stage != Stage::Idle { return None; }
+        self.stage = Stage::Running(None);
+        Some(Look::File)
     }
 
     /// The time between two checks, as the file has it.
