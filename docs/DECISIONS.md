@@ -463,7 +463,7 @@ Operator's order for 0.3.4. It replaces "A room is handed over once" in the entr
 - **Who was there counts.** When somebody on an older version stayed through a change, the next host does not know what the others said. Its room closes when it leaves, also when that player has gone. Players who join later say it again.
 - **Eight.** "I can host eight" goes over in the same way, so Eden comes first and a Switch only up to four at every change.
 - **A host that leaves at once.** Right after a change the others are not back yet. The leaving now tries to begin the hand-over for up to three seconds before the room closes (`READY_MS`, as Eden), also in the first host's room right after a join.
-- **Straight back to the Rooms List** and the 60 seconds at the main menu work for the same room again and again; a guest reads **Handing over** and **Room has a new host** at every change.
+- **Straight back to the Rooms List** and the 60 seconds at the main menu work for the same room again and again; a guest reads **Handing the room over…** and **Room has a new host** at every change.
 - **Joining through a member or a volunteer** stays off after a change, as before.
 - The driver a host asks its core with moved unchanged from runtime/p2p.rs to p2p/chair.rs, so that the host tests run it. Tests: `src/p2p/pairs/tests/rehost.rs`.
 
