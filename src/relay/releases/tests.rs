@@ -211,10 +211,15 @@ fn a_day_is_written_as_a_date() {
 
 #[test]
 fn a_line_in_the_settings_file_switches_it_off() {
-    assert!(switched_off(b"[pando]\nplatform = auto\n\n[OpenSmash]\r\nVersion_Check = OFF\r\n"));
+    let root = std::env::temp_dir().join(format!("ssc-osversion-ini-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    assert!(!switched_off(&root), "no file");
+    let off = |text: &str| { fs::write(root.join("config.ini"), text).unwrap(); switched_off(&root) };
+    assert!(off("[pando]\nplatform = auto\n\n[OpenSmash]\r\nVersion_Check = OFF\r\n"));
     for on in ["", "[opensmash]\nversion_check = on\n", "[pando]\nversion_check = off\n", "; [opensmash]\nversion_check = off\n"] {
-        assert!(!switched_off(on.as_bytes()), "{on}");
+        assert!(!off(on), "{on}");
     }
+    fs::remove_dir_all(root).unwrap();
 }
 
 const HOUR: i64 = 60 * 60 * 1000;

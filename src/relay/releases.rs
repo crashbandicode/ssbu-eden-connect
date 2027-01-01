@@ -267,9 +267,10 @@ pub(crate) fn day(unix: i64) -> String {
     format!("{:04}-{month:02}-{:02}", yoe + era * 400 + i64::from(month <= 2), doy - (153 * mp + 2) / 5 + 1)
 }
 
-/// `[opensmash] version_check = off` in the text of `config.ini`.
-pub(crate) fn switched_off(ini: &[u8]) -> bool {
-    https::pando::presence::ini_value(ini, "opensmash", "version_check").is_some_and(|value| value.eq_ignore_ascii_case("off"))
+/// `[opensmash] version_check = off` in the `config.ini` of SSC's folder.
+pub(crate) fn switched_off(root: &Path) -> bool {
+    use crate::https::pando::presence::{ini_value, read_ini};
+    read_ini(root).is_some_and(|ini| ini_value(&ini, "opensmash", "version_check").is_some_and(|value| value.eq_ignore_ascii_case("off")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

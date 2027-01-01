@@ -36,7 +36,7 @@ pub(super) fn not_started() { turn().finished(level()); }
 pub(super) fn run(ask: bool) {
     let root = Path::new(ROOT);
     let (mut report, usable) = releases::load(root);
-    if ask && !https::pando::presence::read_ini(root).is_some_and(|ini| releases::switched_off(&ini)) {
+    if ask && !releases::switched_off(root) {
         let unix = super::trial::unix_seconds().ok();
         report.checked = unix;
         // Counted before it is sent. A file that cannot be used is the player's until there is an answer.
