@@ -1192,9 +1192,15 @@ pub(super) fn allow_broadcast(socket: &BoundUdp) -> bool {
     unsafe { libc::setsockopt(socket.fd(), libc::SOL_SOCKET, libc::SO_BROADCAST, (&on as *const i32).cast(), size_of::<i32>() as _) == 0 }
 }
 
-/// The room is over, on the room worker: the joiners it missed that have no line yet.
+/// Room worker only.
+static UNUSED: ports::Unused = ports::Unused::new();
+
+/// The room is over, on the room worker: the joiners it missed that have no line yet, or a guest's port.
 impl Drop for Attempt {
-    fn drop(&mut self) { if self.host { missed(|missed| missed.end(now_ms(), &mut |line| event(line))); } }
+    fn drop(&mut self) {
+        if self.host { missed(|missed| missed.end(now_ms(), &mut |line| event(line))); }
+        else { UNUSED.ended(self.socket.2.load(Relaxed), self.tries, self.view.peer_seen); }
+    }
 }
 
 /// The LAN whose address goes into the room's masked records, and which the room socket may
@@ -1213,6 +1219,8 @@ fn room_socket(side: Side) -> std::io::Result<(BoundUdp, &'static str)> {
     if ports::LAN_SEARCH {
         if let Ok(socket) = BoundUdp::bind_socket(preferred_lan_port(side)) { return Ok((socket, "lan")); }
     }
+    let port = if matches!(side, Side::Guest) { UNUSED.take() } else { 0 };
+    if port != 0 { if let Ok(socket) = BoundUdp::bind_socket(port) { return Ok((socket, "same")); } }
     BoundUdp::bind_socket(0).map(|socket| (socket, "os"))
 }
 

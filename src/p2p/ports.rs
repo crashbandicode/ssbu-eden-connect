@@ -43,7 +43,7 @@ pub struct Unused(AtomicU16);
 impl Unused {
     pub const fn new() -> Self { Self(AtomicU16::new(0)) }
     /// A join ended. `seen`: some other player's record was there.
-    pub fn ended(&self, _port: u16, _tries: u8, _seen: bool) { self.0.store(0, Relaxed); }
+    pub fn ended(&self, port: u16, tries: u8, seen: bool) { self.0.store(if tries == 1 && !seen { port } else { 0 }, Relaxed); }
     /// For the next join, once; 0: none.
     pub fn take(&self) -> u16 { self.0.swap(0, Relaxed) }
 }

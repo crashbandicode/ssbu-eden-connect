@@ -499,9 +499,10 @@ impl Request {
     }
 }
 
-/// Whether the route's service holds a visit, for a request toward that same service.
+/// Whether the route's service holds a visit, for a request toward that same service. Native alone is the
+/// hold of a visit that ended inside Online: it goes with a park, and nothing else brings the service back.
 #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-pub(crate) fn in_charge(native: u64, ready: u64, selected: u64) -> bool { native != 0 || ready != 0 || selected != 0 }
+pub(crate) fn in_charge(_native: u64, ready: u64, selected: u64) -> bool { ready != 0 || selected != 0 }
 
 #[cfg(test)]
 mod tests {

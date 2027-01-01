@@ -618,6 +618,7 @@ A player in the same home finds a room by the host's LAN address and port in its
 Until 0.3.3 a host took UDP port 52362 and a guest 52363, and both broadcast on the home network. The joiner sent the first packet.
 
 - **The port.** The system picks one for every room (`p2p/ports.rs`). No port is fixed and nothing is broadcast, except one datagram that tells Eden's LAN Online network apart. Players at home find each other by the address in the room's masked DHT record.
+- **The same port once more.** A join that saw nobody leaves its port to the next one. The DHT keeps its record for half an hour or more; on another port the next join with the same code took that record for a host. Seen in Eden on 2027-01-01: 45 s and "Could not connect" instead of 18 s and "Room not found". After a join that saw somebody the port is new.
 - **Who speaks first.** A router without a firewall of its own, or with an "exposed host", keeps a state for a packet nobody asked for, and then moves the host's packets to that joiner to another port. A joiner behind exact filtering never hears the host. So the joiner is silent for 6 s from the moment it knows the host's address, or until it hears the host.
 - **Short datagrams.** Meanwhile it opens its own routers with datagrams that die on the way: after three hops, for one or two routers at home. When the internet sees another port than the socket's, as behind a provider's NAT, it is twelve, and after two seconds for everybody. One that reaches the host's router does the harm. So behind a provider's NAT, a host with an open router within twelve hops is not joined, as until 0.3.3.
 - **It is an optimization.** Ordinary punching starts by itself after the wait, and the end of the join moves back by the same time. Behind a router with a port for each destination the joiner does not wait.
@@ -627,3 +628,10 @@ Until 0.3.3 a host took UDP port 52362 and a guest 52363, and both broadcast on 
 - **The usual hop limit comes back** right after each short datagram, on the same socket that the DHT, the room and the game use. If the system refuses that, every later datagram sets it back first (review, 2027-01-01).
 - `events.log` gets `p2p order host_first=1 hops=2`, or `host_first=0` with the call that refused and its error number.
 - **Not known: the console.** No Switch has run this. FreeBSD's IP_TTL is option 4 at level 0; whether the console's `bsd` service lets a plugin set it is answered by that line in the log of the next join. Eden before 0.3.4 takes the option and ignores it; the read-back finds that.
+
+### 2027-01-01 · A service that was lost inside Online comes back with one pick
+
+When the chosen service went away while the player was in Online, the game returned to the main menu, the tile said **Closing: L3 / GC X+Y** and the pick of the same service did nothing. The ended visit still held native until a park, and the switch took that for a service in charge, so it had nothing to do. Only another service, then the first one again, helped. In 0.3.2 and 0.3.3 as well.
+
+- A visit is in charge while it is selected or ready. Native alone is what an ended visit leaves; the request parks it and takes the choice up again. The park keeps all of its witnesses.
+- Seen in Eden with the OpenSmash mock stopped inside Online, build 16901407.
