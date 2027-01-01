@@ -475,7 +475,7 @@ On a Switch with b904c78c the reason was gone from the panel almost at once: the
 - A service's message that only the player can answer (sign-in, update, mods, a missing or invalid save, no network; `Cause::needs_player`) takes the line 10 s after the first frame that drew the reason, and after a press at once.
 - A press before the reason was drawn does not end it. A panel that could not open by itself shows it when the player opens it.
 - Not changed: why a room ended. That stands on the Rooms List and in the waiting room, in the room worker's own line, and no service writes there.
-- **Seen live.** One SSC seat in Eden with the OpenSmash mock as the chosen service, build e4ecf992, **Online** highlighted so that the service connects again on the way back: two cancels and one wrong code. The service wrote its messages 3.5 to 4.7 seconds after the reason; "Cancelled" and "Room not found. Check code and version." were still in the pictures 1, 5, 15 and 30 seconds after the return. One press showed the service's present message. A message that needs the player was tested on the host only.
+- **Seen live.** One SSC seat in Eden with the OpenSmash mock as the chosen service, build e4ecf992, **Online** highlighted so that the service connects again on the way back: two cancels and one wrong code. The service wrote its messages 3.9 to 4.7 seconds after the reason (in one of the cancels only the empty one, drawn as "Not connected"); "Cancelled" and "Room not found. Check code and version." were still in the pictures 1, 5, 15 and 30 seconds after the return. One press showed the service's present message. A message that needs the player was tested on the host only.
 
 ### 2026-12-31 · A room by code is kept while its player passes the main menu
 
