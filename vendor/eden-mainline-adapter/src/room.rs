@@ -1109,11 +1109,28 @@ impl Room {
                 paused.push(*id);
             }
         }
+        let places = self.places_of_the_code();
+        self.rpc.set_room_searches(places);
         self.rpc.advance_traversals(main, &paused, &secondary);
         if !urgent && !outside.is_empty() {
             self.dispatch_publication_turn(false, true);
             self.rpc.advance_outside_traversals(&outside);
         }
+    }
+
+    /// A host's searches for where to announce: the present and the next code, and the address at home, until each is
+    /// announced. They may use the share of the minute that is kept for rooms.
+    fn places_of_the_code(&self) -> Vec<Id> {
+        if self.prefer_peer_issuers { return Vec::new(); }
+        let main = self.main.map(|(_, generation)| generation);
+        let next = self.waiting_preview().map(|index| self.targets[index].id);
+        self.targets.iter().filter(|target| target.publish.as_ref().is_some_and(|publication| {
+            Some(target.id) == next || main == Some(target.generation) && if target.lan_word {
+                publication.port.is_some() && publication.spent < HOME_FIRST
+            } else {
+                self.main == Some((target.id, target.generation)) && !publication.close_ack
+            }
+        })).map(|target| target.id).collect()
     }
 
     // Spend at most one existing accelerated lookup credit per foreground
@@ -3549,14 +3566,15 @@ mod tests {
     fn node(n: usize) -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(127, 10, (n / 250) as u8, (n % 250 + 1) as u8), 1) }
 
     impl Wire {
-        fn new() -> (NativeClock, Self) {
+        fn new() -> (NativeClock, Self) { Self::with(Vec::new()) }
+        fn with(seeds: Vec<SocketAddrV4>) -> (NativeClock, Self) {
             let began = Instant::now();
             mainline::eden_set_test_time(Some(began));
             let (sent, receive) = (DatagramQueue::default(), DatagramQueue::default());
             let rpc = EdenRpc::with_datagram(Box::new(ContendedSocket {
                 receive: receive.clone(), sent: sent.clone(),
                 blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)), busy_ip: Ipv4Addr::UNSPECIFIED,
-            }), Vec::new(), true).unwrap();
+            }), seeds, true).unwrap();
             (NativeClock, Self { rpc, sent, receive, began, asked: Vec::new() })
         }
         fn at(&mut self, ms: u64, silent: impl Fn(SocketAddrV4) -> bool) {
@@ -3611,6 +3629,36 @@ mod tests {
         assert!((2_900..=3_000).contains(&searches), "{searches} searches");
         let holders = (0..100).filter(|n| wire.ask(30_000, node(3_000 + n), true)).count();
         assert_eq!(holders, 100);
+    }
+
+    /// A host uses up its searches in the first half minute. A new code then: its key and its address at home are looked
+    /// up all the same, and nothing else is (public DHT, two machines at home, 2027-01-01: joins 27 s later than with
+    /// the first code, or not at all).
+    #[test]
+    fn a_new_code_gets_its_places_in_the_dht_in_a_minute_that_is_spent() {
+        let (_clock, mut wire) = Wire::with((5_000..5_004).map(node).collect());
+        for step in 0..3_000u64 {
+            wire.at(step * 10, |_| false);
+            for n in 0..4 { wire.ask(step * 10, node((step * 4 + n) as usize % 1_500), false); }
+        }
+        let (sent, receive, began) = (wire.sent.clone(), wire.receive.clone(), wire.began);
+        let (mut room, _) = buffered_room();
+        room.rpc = wire.rpc;
+        let (main, other) = (Id::from([0x31; 20]), Id::from([0x32; 20]));
+        let words = [0x20, 0x21, 0x22].map(|n| Id::from([n; 20]));
+        assert!(room.start(main, 1, Some(None)) && room.start(other, 1, None));
+        for id in words { assert!(room.register_host_lan_word(id, 1, 5)); }
+        let mut asked = Vec::new();
+        for step in 1..=300u64 {
+            mainline::eden_set_test_time(Some(began + Duration::from_millis(30_000 + step * 10)));
+            room.tick();
+            for (to, query) in sent.lock().unwrap().drain(..) {
+                for id in words.into_iter().chain([main, other]) { if sent_get(&query, id) && !asked.contains(&id) { asked.push(id); } }
+                receive.lock().unwrap().push_back((to, response(query_transaction(&query), Id::from([7; 20]), node(9_999), None)));
+            }
+        }
+        for id in words.into_iter().chain([main]) { assert!(asked.contains(&id), "{id:?} of {asked:?}"); }
+        assert!(!asked.contains(&other), "a search that only helps waits for the next minute");
     }
 
     #[test]

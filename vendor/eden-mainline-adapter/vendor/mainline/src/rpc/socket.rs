@@ -54,6 +54,8 @@ pub struct KrpcSocket {
     eden_visit_order: u64,
     #[cfg(feature = "eden")]
     eden_outside: Vec<crate::Id>,
+    #[cfg(feature = "eden")]
+    eden_room_searches: Vec<crate::Id>,
     /// Ruling 1407: a worker with no room (a volunteer) learns its address from its outside replies too.
     eden_outside_votes: bool,
 }
@@ -229,6 +231,8 @@ impl KrpcSocket {
             eden_visit_order: 0,
             #[cfg(feature = "eden")]
             eden_outside: Vec::new(),
+            #[cfg(feature = "eden")]
+            eden_room_searches: Vec::new(),
             eden_outside_votes: false,
         }
     }
@@ -346,9 +350,10 @@ impl KrpcSocket {
         {
             return (tid, Err(std::io::Error::from(ErrorKind::WouldBlock)));
         }
-        // An announce, or a question to a node that holds a room's record. Everything else is a search.
+        // An announce, a question to a node that holds a room's record, or the search for where a room is announced.
+        // Everything else is a search.
         #[cfg(feature = "eden")]
-        let for_room = _fast || target.is_none();
+        let for_room = _fast || target.is_none_or(|target| self.room_search(target));
         #[cfg(feature = "eden")]
         if self.eden {
             if self.inflight_requests.ran_out_at(&address) { self.cleanup(crate::eden_now()); }
@@ -462,6 +467,15 @@ impl KrpcSocket {
             }).max(self.eden_limits.node_ready_at(*address.ip(), now))
         }
     }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn set_room_searches(&mut self, targets: Vec<crate::Id>) { self.eden_room_searches = targets; }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn room_search(&self, target: crate::Id) -> bool { self.eden_room_searches.contains(&target) }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn minute_spent(&mut self) -> bool { self.eden_limits.minute_spent(crate::eden_now()) }
 
     #[cfg(feature = "eden")]
     pub(super) fn eden_global_limit(&mut self) -> bool {

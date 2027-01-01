@@ -522,6 +522,9 @@ impl EdenRpc {
         self.rpc.socket.set_outside(target, enabled);
     }
 
+    /// Searches for where a room is announced: they go on when the other searches of this minute are spent.
+    pub fn set_room_searches(&mut self, targets: Vec<Id>) { self.rpc.socket.set_room_searches(targets); }
+
     /// Give outside targets a turn only after all ordinary work was offered.
     pub fn advance_outside_traversals(&mut self, outside: &[Id]) {
         if !outside.is_empty() {
@@ -564,7 +567,9 @@ impl EdenRpc {
             (!preferred(visit), secondary.contains(target), !visit.first_round, visit.order)
         });
         let mut blocked = HashSet::new();
+        let mut spent = false;
         for (target, visit) in waiting {
+            if spent && !socket.room_search(target) { continue; }
             if preview && !preferred(&visit) { continue; }
             let ip = *visit.address.ip();
             if blocked.contains(&ip) || self.rate_ready.contains_key(&ip) {
@@ -574,7 +579,11 @@ impl EdenRpc {
             match query.send_eden_visit(socket, visit) {
                 super::iterative_query::EdenDispatch::Deferred => {
                     self.traversal_refusals = self.traversal_refusals.saturating_add(1);
-                    if socket.eden_global_limit() { break; }
+                    if !spent && !socket.room_search(target) && socket.minute_spent() {
+                        spent = true;
+                        continue;
+                    }
+                    if !spent && socket.eden_global_limit() { break; }
                     if let Some(ready) = socket.eden_rate_ready_at(visit.address, crate::eden_now()) {
                         self.rate_ready.insert(ip, ready);
                     }
