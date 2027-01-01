@@ -553,3 +553,28 @@ fn a_direct_join_takes_the_same_time_with_a_full_directory() {
     eprintln!("direct join: {took:?} ms without and with a full directory");
     assert!(took[0].is_some() && took[0] == took[1], "direct join {took:?} ms");
 }
+
+/// Rig, 2026-12-31: where every node near a key answers at once, its lookup was over in a third of a second and began
+/// again at once: 170 requests a minute to one node, 3,400 in all, for as long as the code was shown. The same for the
+/// public directory, whose nodes every joiner asks.
+#[test]
+fn a_lookup_that_is_over_at_once_waits_before_it_begins_again() {
+    let _restore = RestoreClock;
+    let (mut room, _, start) = open_room_over(48);
+    room.fabric.lock().unwrap().searches.clear();
+    advance(&room.fabric, room.began, start);
+    let mut guest_rng = rng(81);
+    for seat in [V1, V2, V3] { room.fabric.lock().unwrap().pair_blocked.insert((GUEST, seat)); }
+    let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
+    for now in (start..start + 20_000).step_by(STEP as usize) {
+        room.tick(now);
+        turn(&mut guest, now, &mut guest_rng);
+        assert!(guest.take_handoff().is_none(), "nobody can help this player");
+    }
+    let wire = room.fabric.lock().unwrap();
+    let most = |seat, key| wire.searches.iter().filter(|((from, id, _), _)| (*from, *id) == (seat, key)).map(|(_, n)| *n).max();
+    let wanted = most(HOST, crate::secure::volunteer_ticket::wanted_id(room.readiness));
+    let listed = (0..CANDIDATES as u8).filter_map(|ordinal| most(GUEST, super::super::volunteer_discovery::directory(ordinal))).max();
+    eprintln!("twenty seconds, most to one node: the host for its room {wanted:?}, the player for the directory {listed:?}");
+    assert!(wanted.is_some_and(|n| (5..=11).contains(&n)) && listed.is_some_and(|n| (5..=11).contains(&n)), "{wanted:?} {listed:?}");
+}

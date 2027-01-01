@@ -128,6 +128,8 @@ struct Fabric {
     asked_listed: BTreeMap<SocketAddrV4, u64>,
     /// Ruling 1409: the newcomer has a home network of its own, so its join also has LAN words.
     guest_lan: Option<LanConfig>,
+    /// How often each seat asked each DHT node for each key.
+    searches: BTreeMap<(usize, [u8; 20], SocketAddrV4), usize>,
 }
 
 /// A volunteer the directory lists that never answers anybody.
@@ -292,6 +294,7 @@ impl Fabric {
                     values.insert(actor(seat));
                 }
             } else {
+                *self.searches.entry((seat, target, to)).or_insert(0) += 1;
                 self.tokens.insert((bucket, seat));
                 if values.is_empty() {
                     reply.extend(b"5:nodes0:");

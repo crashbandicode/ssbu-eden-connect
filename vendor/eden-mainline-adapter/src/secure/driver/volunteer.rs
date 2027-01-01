@@ -795,7 +795,7 @@ impl SecureRendezvous {
         if allowed && room_open {
             match state.wanted {
                 Some(target) if target == wanted => {
-                    if target.complete(&self.dht) {
+                    if target.due(&self.dht) {
                         target.stop(&mut self.dht);
                         target.start(&mut self.dht, false);
                     }

@@ -324,6 +324,9 @@ pub trait DatagramSocket: std::fmt::Debug + Send {
     /// and dies before the peer's. A socket that cannot do that sends nothing.
     fn send_short(&mut self, _bytes: &[u8], _to: SocketAddrV4, _hops: u32) -> std::io::Result<()> { Ok(()) }
 
+    /// Whether `send_short` really sends with so few hops here.
+    fn can_send_short(&mut self, _hops: u32) -> bool { false }
+
     /// Read one datagram into the supplied buffer or return None if empty.
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>>;
 
@@ -718,6 +721,11 @@ impl EdenRpc {
     /// Send a room datagram that dies after this many routers.
     pub fn send_opening(&mut self, address: SocketAddrV4, data: &[u8], hops: u32) -> io::Result<()> {
         self.rpc.socket.send_room_opening(address, data, hops)
+    }
+
+    /// Whether this socket takes a hop limit for one datagram.
+    pub fn can_send_short(&mut self, hops: u32) -> bool {
+        self.rpc.socket.can_send_short(hops)
     }
 
     /// Run one nonblocking RPC tick and return whether a datagram was read.

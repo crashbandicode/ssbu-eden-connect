@@ -1080,6 +1080,16 @@ pub unsafe extern "C" fn eden_room_v3_bound(handle: *mut c_void, out: *mut Endpo
     })
 }
 
+/// A guest lets the host speak first and opens only its own router meanwhile. NO_RESULT: today's order stays.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_host_first(handle: *mut c_void, wait_ms: u32, hops: u32) -> u32 {
+    if !(1..=10_000).contains(&wait_ms) || !(1..=32).contains(&hops) { return INVALID; }
+    call(handle, |handle| {
+        let Some(room) = handle.room.as_mut() else { return NO_RESULT; };
+        if room.can_open_own_router(hops) && room.let_host_go_first(u64::from(wait_ms), Some(hops)) { OK } else { NO_RESULT }
+    })
+}
+
 /// The local address the socket uses now. OK: a change, NO_RESULT: nothing new.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_v3_lan_now(
@@ -1191,6 +1201,35 @@ mod code_tests {
     unsafe extern "C" fn counting_entropy(_: *mut c_void, out: *mut u8, len: usize) -> u32 {
         for at in 0..len { unsafe { out.add(at).write(at as u8 + 1) }; }
         0
+    }
+
+    #[test]
+    fn a_joiner_on_a_socket_of_this_system_lets_the_host_go_first_once() {
+        for host in [0, 1] {
+            let config = SecureConfig {
+                version: VERSION,
+                size: std::mem::size_of::<SecureConfig>() as u32,
+                bind: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+                host,
+                use_lan: 2,
+                lan_ipv4: [192, 168, 12, 10],
+                lan_mask: [255, 255, 255, 0],
+                entropy: Some(counting_entropy),
+                entropy_context: ptr::null_mut(),
+            };
+            let (mut handle, code) = (ptr::null_mut::<c_void>(), *b"12345678");
+            assert_eq!(unsafe {
+                eden_room_v3_open(&config, ptr::null(), 0, if host == 1 { ptr::null() } else { &code }, ptr::null_mut(), 37_800, 0, &mut handle)
+            }, OK);
+            let first = |wait, hops| unsafe { eden_room_v3_host_first(handle, wait, hops) };
+            for (wait, hops) in [(0, 4), (10_001, 4), (6_000, 0), (6_000, 33)] { assert_eq!(first(wait, hops), INVALID); }
+            assert_eq!(first(6_000, 4), if host == 1 { NO_RESULT } else { OK });
+            let mut polled = SecurePoll::default();
+            assert_eq!(unsafe { eden_room_v3_tick(handle, 37_800, 1, &mut polled) }, OK);
+            assert_eq!(first(6_000, 4), NO_RESULT, "too late once it ran");
+            assert_eq!(unsafe { eden_room_v3_stop(&mut handle) }, OK);
+        }
+        assert_eq!(unsafe { eden_room_v3_host_first(ptr::null_mut(), 6_000, 4) }, INVALID);
     }
 
     #[test]

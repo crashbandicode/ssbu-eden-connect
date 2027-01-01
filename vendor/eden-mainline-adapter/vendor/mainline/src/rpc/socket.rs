@@ -79,6 +79,27 @@ fn eden_destination(to: SocketAddrV4, offline: bool, private_lan: bool) -> bool 
         && !(a == 198 && (b == 18 || b == 19))
 }
 
+/// Windows reports a datagram of ours that died on the way as an error of the next read (WSAENETRESET), also to who
+/// reads the socket after us. Here such datagrams are meant to die.
+#[cfg(all(windows, feature = "eden"))]
+fn ignore_expired_datagrams(socket: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            socket: usize, code: u32, input: *const u32, input_bytes: u32, output: *mut u8, output_bytes: u32,
+            returned: *mut u32, overlapped: *mut u8, completion: *mut u8,
+        ) -> i32;
+    }
+    const SIO_UDP_NETRESET: u32 = 0x9800_000F;
+    let (off, mut returned) = (0u32, 0u32);
+    // SAFETY: an open socket of ours, four readable bytes, no output and no overlapped call. A refusal changes nothing.
+    unsafe {
+        WSAIoctl(socket.as_raw_socket() as usize, SIO_UDP_NETRESET, &off, 4, std::ptr::null_mut(), 0, &mut returned,
+            std::ptr::null_mut(), std::ptr::null_mut());
+    }
+}
+
 #[derive(Debug)]
 enum Transport {
     Native(UdpSocket),
@@ -111,6 +132,21 @@ impl Transport {
                 sent.map(|_| ())
             }
             Self::Caller(socket) => socket.send_short(bytes, to, hops),
+        }
+    }
+
+    /// Set, read back and set back: an operating system may refuse it, or only pretend.
+    #[cfg(feature = "eden")]
+    fn can_send_short(&mut self, hops: u32) -> bool {
+        match self {
+            Self::Native(socket) => {
+                let Ok(usual) = socket.ttl() else { return false };
+                let taken = socket.set_ttl(hops).is_ok() && socket.ttl().is_ok_and(|now| now == hops);
+                #[cfg(windows)]
+                if taken { ignore_expired_datagrams(socket); }
+                socket.set_ttl(usual).is_ok() && taken
+            }
+            Self::Caller(socket) => socket.can_send_short(hops),
         }
     }
 
@@ -447,6 +483,9 @@ impl KrpcSocket {
         }
         self.socket.send_short(bytes, to, hops)
     }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn can_send_short(&mut self, hops: u32) -> bool { self.socket.can_send_short(hops) }
 
     /// Send a response to the given address.
     pub fn response(

@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "ports_fixture/lan_move.rs"]
 mod lan_move;
+#[path = "ports_fixture/routers.rs"]
+mod routers;
 
 const UTC: u64 = 37_800;
 const EGRESS: Ipv4Addr = Ipv4Addr::new(23, 1, 1, 1);

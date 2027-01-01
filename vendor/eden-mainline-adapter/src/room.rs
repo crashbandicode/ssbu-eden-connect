@@ -55,6 +55,10 @@ const HOST_EAGER: Duration = Duration::from_secs(180);
 /// the host's own words in its first search, so the host's search only helps it.
 const LAN_EAGER: Duration = Duration::from_secs(30);
 const LAN_RECOVERY: Duration = Duration::from_secs(8);
+/// A search for the nodes that hold our record when all we knew went silent, but others answer: not sooner than this.
+const LOST_HOLDERS: Duration = Duration::from_secs(5);
+/// The same for a host's search for volunteers once HOST_EAGER is over; before that LOOKUP_RECOVERY.
+const OUTSIDE_RECOVERY: Duration = Duration::from_secs(4);
 const PEER_LOOKUP_COUNT: usize = 2;
 const ORDINARY_QUERIES_PER_SECOND: usize = 12;
 const FAST_LOOKUP_START: Duration = Duration::from_millis(500);
@@ -573,6 +577,17 @@ impl Room {
         }) || self.waiting.iter().any(|wanted| wanted.outside && wanted.id == id && wanted.generation == generation)
     }
 
+    /// An optional lookup that is over may begin again. Near some keys every node answers at once and a lookup takes a
+    /// third of a second.
+    pub(crate) fn outside_due(&self, id: Id, generation: u64) -> bool {
+        let now = mainline::eden_now();
+        self.targets.iter().find(|target| target.outside && target.id == id && target.generation == generation)
+            .is_some_and(|target| {
+                let eager = now.saturating_duration_since(self.eager_since) < HOST_EAGER;
+                now.saturating_duration_since(target.queried) >= if eager { LOOKUP_RECOVERY } else { OUTSIDE_RECOVERY }
+            })
+    }
+
     pub fn stop_outside(&mut self, id: Id, generation: u64) {
         if self.outside_live(id, generation) {
             self.stop_target(id, generation);
@@ -853,9 +868,16 @@ impl Room {
                 && main_first_pass.is_none_or(|id| id == target.id);
             let refresh_publication = !missing && target.publish.is_some()
                 && now.duration_since(target.queried) >= PUBLICATION_REFRESH;
+            // The network was away for a moment: who holds the record missed two questions and is asked no more, and
+            // the other player's record is there too.
+            let lost_holders = target.publish.is_some() && target.shared_reader()
+                && now.duration_since(target.queried) >= LOST_HOLDERS
+                && target.candidates.iter().any(|node| node.open_ack(now))
+                && !target.candidates.iter().any(|node| node.open_ack(now) && node.lookup_ready(now))
+                && target.candidates.iter().any(|node| node.lookup_ready(now));
             let requested_lookup = !target.outside && target.requested && target.publish.is_none()
                 && target.ordinary.is_none() && target.has_value;
-            if (initial || recovery || refresh_publication || requested_lookup)
+            if (initial || recovery || refresh_publication || lost_holders || requested_lookup)
                 && self.rpc.get_peers(target.id)
             {
                 target.requested = false;
@@ -963,6 +985,8 @@ impl Room {
     pub fn send_opening(&mut self, to: SocketAddrV4, data: &[u8], hops: u32) -> io::Result<()> {
         self.rpc.send_opening(to, data, hops)
     }
+
+    pub fn can_send_short(&mut self, hops: u32) -> bool { self.rpc.can_send_short(hops) }
 
     pub fn send_raw(&mut self, to: SocketAddrV4, data: &[u8]) -> io::Result<()> {
         self.rpc.send_raw(to, data)
@@ -3403,6 +3427,37 @@ mod tests {
             assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= 900), "node {label} asked again too soon");
         }
         assert!(asked.iter().filter(|(_, to)| *to == silent).count() <= 2, "a silent node is left alone");
+    }
+
+    /// A few seconds without a network: every node that holds the record missed two questions and is asked no more,
+    /// while others still answer. The host would find nobody until the record's renewal at 28 s.
+    #[test]
+    fn a_host_whose_record_holders_all_went_silent_searches_again() {
+        let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        for silent in [7, 8] {
+            let mut room = Room::with_datagram(BufferedSocket(DatagramQueue::default()), &[seed], true).unwrap();
+            let key = Id::from([0; 20]);
+            assert!(room.start(key, 1, Some(None)));
+            room.sustain_lookup(key, 1);
+            let now = mainline::eden_now();
+            room.start_traversals(now, &[], None);
+            room.rpc.cancel(key);
+            for label in 1..=11u8 {
+                let at = SocketAddrV4::new(Ipv4Addr::new(127, 10, 0, label), 1);
+                assert!(room.targets[0].record(at, Id::from([label; 20]), Some(vec![label]), now, true));
+            }
+            for node in &mut room.targets[0].candidates[..8] { node.ack = Some(now); }
+            for node in &mut room.targets[0].candidates[..silent] { node.lookup_misses = FAST_LOOKUP_MISSES; }
+            let mut searches = Vec::new();
+            for ms in (0..20_000u64).step_by(100) {
+                let before = room.targets[0].queried;
+                room.start_traversals(now + Duration::from_millis(ms), &[], None);
+                if room.targets[0].queried != before { searches.push(ms); }
+                room.rpc.cancel(key);
+            }
+            // Nobody answers the new searches either: one every five seconds, no faster.
+            assert_eq!(searches, if silent == 8 { vec![5_000, 10_000, 15_000] } else { vec![] }, "{silent} of 8 silent");
+        }
     }
 
     /// Hosts do not ask in step: the round of each is longer by a share its own key gives.

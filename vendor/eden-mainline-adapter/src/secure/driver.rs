@@ -23,6 +23,7 @@ use crate::{
 
 mod admission_guest;
 mod admission_paths;
+mod host_first;
 mod knock;
 mod lan_move;
 mod lan_words;
@@ -451,10 +452,7 @@ pub struct SecureRendezvous {
     next_lan_ready: u64,
     lan_solicit: Option<Box<Guest>>,
     lan_solicit_available: bool,
-    /// A guest's first Hello waits until this time, or until the host's Ready arrives.
-    host_first_until: u64,
-    opening_hops: Option<u32>,
-    next_opening: u64,
+    host_first: host_first::HostFirst,
     ready_slots: [u64; CANDIDATES],
     clock: WorkerClock,
     started: u64,
@@ -884,9 +882,7 @@ impl SecureRendezvous {
             next_lan_ready: now_ms,
             lan_solicit: None,
             lan_solicit_available: true,
-            host_first_until: 0,
-            opening_hops: None,
-            next_opening: 0,
+            host_first: host_first::HostFirst::default(),
             ready_slots: [now_ms; CANDIDATES],
             clock,
             started: now_ms,
@@ -1875,18 +1871,6 @@ impl SecureRendezvous {
         Ok(true)
     }
 
-    /// Say nothing to a public address of the host for `wait_ms`, so that the host's own first
-    /// packet opens its router: a router that is spoken to first from outside can move the host's
-    /// packets to another port for good. The host's Ready ends the wait. An address on this LAN
-    /// never waits. `hops`: meanwhile open this side's own router with datagrams that die after
-    /// so many hops, so that the Ready gets in. False: not a guest, or already ticked.
-    pub fn let_host_go_first(&mut self, wait_ms: u64, hops: Option<u32>) -> bool {
-        if self.ticked || self.host.is_some() { return false; }
-        self.host_first_until = self.started.saturating_add(wait_ms);
-        self.opening_hops = hops;
-        true
-    }
-
     /// A member of the room, or a volunteer, is being asked to carry this join.
     pub fn asks_a_carrier(&self) -> bool { self.admission_visit.is_some() || self.progress().volunteer_search }
 
@@ -2221,9 +2205,13 @@ impl SecureRendezvous {
         Ok(())
     }
 
-    /// Ruling 1407: a guest's join ends JOIN_WINDOW_MS after its start, unless the volunteer stage runs.
+    /// Ruling 1407: a guest's join ends JOIN_WINDOW_MS after its start, unless the volunteer stage runs. What it
+    /// waited for the host to speak first is added: ordinary punching keeps its whole time.
     pub(super) fn join_deadline(&self) -> u64 {
-        self.outside_guest.as_ref().map_or(self.started.saturating_add(JOIN_WINDOW_MS), |outside| outside.deadline(self.started))
+        self.outside_guest.as_ref().map_or(
+            self.started.saturating_add(JOIN_WINDOW_MS).saturating_add(self.host_first.waited(self.started)),
+            |outside| outside.deadline(self.started),
+        )
     }
 
     fn update_admission(&mut self, now: u64) {
@@ -3311,7 +3299,7 @@ impl SecureRendezvous {
         }
         if frame.kind == Message::Ready {
             // Whoever sent this has the code: the host spoke, so the guest may.
-            self.host_first_until = 0;
+            self.host_first.heard();
             self.observer.push(mark::READY_RECEIVED, now);
             if let Some(candidate) = self.candidates.iter_mut().find(|candidate| candidate.route == route) {
                 if candidate.ready_retry == ReadyRetry::Unused
@@ -3571,7 +3559,7 @@ impl SecureRendezvous {
             - outside_slot
             - usize::from(self.admission_visit.is_some());
         // While the host goes first a public address takes no place, and none from an address at home.
-        let host_first = now < self.host_first_until;
+        let host_first = self.host_first.waits(now, self.symmetric);
         let may_go = self.queued.iter().filter(|(route, _)| !host_first || route.endpoint.ip().is_private()).count();
         let mut demand = may_go.min(limit)
             .saturating_sub(limit.saturating_sub(self.candidates.len()));
@@ -3709,18 +3697,6 @@ impl SecureRendezvous {
             self.outside_probe(now, window, entropy)?;
         }
         Ok(())
-    }
-
-    /// While the host goes first: this side's own router lets its Ready in. The datagram carries
-    /// what a host's Ready does; a host passes over one that reaches it all the same.
-    fn open_own_router(&mut self, now: u64) {
-        let Some(hops) = self.opening_hops.filter(|_| now < self.host_first_until && now >= self.next_opening) else { return };
-        let mut opened = 0;
-        for (route, _) in self.queued.iter().filter(|(route, _)| !route.endpoint.ip().is_private()).take(CANDIDATES) {
-            let packet = Context::fresh(route.epoch, [0; 16]).packet(Message::Ready, &route.room_tag);
-            opened += u8::from(self.dht.0.send_opening(route.endpoint, &packet, hops).is_ok());
-        }
-        if opened != 0 { self.next_opening = now.saturating_add(READY_MS); }
     }
 
     #[inline(never)]

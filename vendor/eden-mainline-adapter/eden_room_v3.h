@@ -125,6 +125,13 @@ uint32_t eden_room_v3_request_new_code(eden_room_v3_handle*);
 /* Read the port after binding, or exchange current numeric routing contacts. */
 uint32_t eden_room_v3_bound(eden_room_v3_handle*, eden_dht_endpoint*);
 uint32_t eden_room_v3_seed(eden_room_v3_handle*, const eden_dht_endpoint*, uint32_t);
+/* 0.3.4: a joiner, after open and before the first tick, lets the host speak first: it says nothing to a public
+   address of the host for wait_ms (1 to 10000) from the moment it knows one, or until the host is heard, and opens
+   only its own router with datagrams that die after `hops` routers (1 to 32), two more every 1.5 s. A host's router
+   that is spoken to first from outside may move the host to another port for good. Ordinary punching follows by itself
+   and keeps its whole time. SSC and Eden use 6000 and 4. An address in the same home never waits.
+   NO_RESULT, and the join goes as before: a host, too late, or a socket that takes no hop limit. */
+uint32_t eden_room_v3_host_first(eden_room_v3_handle*, uint32_t wait_ms, uint32_t hops);
 /* 0.3.4: the local address and mask the room's socket uses now, chosen as for lan_ipv4 and lan_mask at open. Call
    it on the handle's worker for a room or a search, every 2 to 5 s; not per tick, not on a game thread, not for a
    volunteer-only handle. The core publishes a change with the next tick, a further one 10 s later at the earliest;
