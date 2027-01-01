@@ -561,3 +561,15 @@ The operator switched the network off and the code with its timer stayed. The ad
 - Live in Eden 0.3.4 on the public DHT, build 46856f66: the line changed 5.2 to 5.5 s after the network was cut (link down, silent loss, UDP blocked) and the code was back 1 to 3 s after it returned, one line in `events.log` each way. In 330 s without a fault, with one change of code, it never changed. An answer of 104 cost nothing, alone and with a member inside; a descriptor that answered EBADF was replaced and the same code let a player in.
 - Only host tests cover "not confirmed": no live run had a DHT that talks and confirms nothing.
 - No change in the core. It recovers by itself: after 10 s and 120 s without a network, 30 s of silent loss and 60 s without UDP, the same code let a player in 3 to 6 s after the network was back, also from another home with another public address. One gap stays there: the LAN address in the room's record is the one from when the room was made. After a change of it, a player in the same home network that hears no broadcast did not get in within 150 s.
+
+### 2026-12-31 · From a lost lobby straight back to the Rooms List
+
+The operator wants the Rooms List of the same room after **OK** on the game's error, not the main menu. This replaces the way over the main menu above as the normal case; that way stays as the fallback.
+
+- **What the game does.** Local Wireless is one scene with a state machine. A player who closes a lobby goes to state 14 (close the session) and 5 (Rooms List). A lost host is a network error of level 3: the game stops its local network and the parent goes to state 4, then 2, the main menu.
+- **What SSC does.** While the worker has the room marked as kept, the level 3 message stays with SSC. The parent's frame waits until the game's own tests say that the lobby's scenes, the session and the network are gone. Then the visit ends and the next one begins with the kept room, by the functions the main menu's way uses. The parent goes on in state 3, the game's own way from "no network" to the Rooms List.
+- **When not.** No kept room, another level, or a parent that already leaves: the game's own way. After 15 seconds of black screen, without the room, or when the game asks for another scene: state 4, the main menu.
+- **New hook.** One slot more of the table SSC already patches: `LocalSequenceScene` +0x70 (`main+0x50b7ee8`, handler `main+0x2330ea0`). Guarded with the 64-byte windows of everything it relies on. If a guard fails, only this way is off. The operator approved this hook on 2026-12-31.
+- **Words.** "Becoming host" and "Loading Rooms List" stand on the game's black picture, as "Searching for room" does. No new code hook.
+- **2027-01-01, review.** Also guard the level-3 state write itself, the link to the parent's scenes, the state bindings, the frame-counter reset and the fallback to state 2. A full-black fade while the lobby's own pages remain is not the way back: suppress the words there, using the same scene test that holds the timer.
+- The Smash lobby is not carried over. The new host chooses **Create a Room**.

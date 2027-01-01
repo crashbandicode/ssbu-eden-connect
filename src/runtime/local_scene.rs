@@ -65,45 +65,127 @@ unsafe extern "C" fn enter(scene: usize, context: usize) {
     let original:unsafe extern "C" fn(usize, usize)=unsafe{std::mem::transmute(base+INITIALIZE)};
     if INSTALLED.load(Acquire) && scene!=0 && scene.is_multiple_of(8)
         && unsafe{(scene as *const usize).read()}==base+TABLE {
-        OFFICIAL_DEPARTURE.revoke();
-        ROOM_DEPARTURE.revoke();
+        DIRECT.cancel();
         OWNER.store(scene,Release);
-        super::dashboard::forget_scan();
-        MODE.enter();
-        if let Some(visit) = MODE.visit() {
-            // A kept room goes on in a visit the player opened without asking for another room.
-            // The parent waits for it, as for a new room, so the game's LDN starts on the room.
-            let other = super::editor::pending_transition();
-            super::editor::entered_local(visit);
-            if other { MODE.kept.cut(); }
-            else if MODE.kept.held() {
-                super::editor::hold_native(visit);
-                if !MODE.kept.enter(visit.get()) { super::editor::release_native(); }
-            }
-        }
+        begin_visit();
     }
     unsafe{original(scene, context)}
+}
+/// A visit begins: with its parent, or in the same parent on the straight way back.
+fn begin_visit() {
+    OFFICIAL_DEPARTURE.revoke();
+    ROOM_DEPARTURE.revoke();
+    super::dashboard::forget_scan();
+    MODE.enter();
+    if let Some(visit) = MODE.visit() {
+        // A kept room goes on in a visit the player opened without asking for another room.
+        // The parent waits for it, as for a new room, so the game's LDN starts on the room.
+        let other = super::editor::pending_transition();
+        super::editor::entered_local(visit);
+        if other { MODE.kept.cut(); }
+        else if MODE.kept.held() {
+            super::editor::hold_native(visit);
+            if !MODE.kept.enter(visit.get()) { super::editor::release_native(); }
+        }
+    }
 }
 unsafe extern "C" fn exit(scene: usize) {
     super::parked::step(b'X', 0);
     let base=BASE.load(Acquire);
     let owned=scene!=0 && OWNER.compare_exchange(scene,0,AcqRel,Acquire).is_ok();
-    if owned {
-        let visit=MODE.visit();
-        RELEASE_TICK.store(unsafe { skyline::nn::os::GetSystemTick() } as u64,Release);
-        EXITING.store(visit.map_or(0,NonZeroU64::get),Release);
-        ROOM_DEPARTURE.begin(visit.map_or(0,NonZeroU64::get));
-        if visit.is_some() { OFFICIAL_DEPARTURE.parent_exit(u64::from(super::ADMISSION.epoch())); }
-        // Leaving Local Wireless ends the coordinator's permit to admit before the visit does.
-        super::dashboard::forget_scan();
-        super::dashboard::WAITING.revoked();
-        MODE.kept.exit();
-        MODE.exit();
-        super::game::release_scene();
-    }
+    if owned { DIRECT.cancel(); end_visit(); }
     let original:unsafe extern "C" fn(usize)=unsafe{std::mem::transmute(base+RELEASE)};
     unsafe{original(scene)};
     if owned { EXITING.store(0,Release); }
+}
+/// The visit ends: with its parent, or in the same parent on the straight way back.
+fn end_visit() {
+    let visit=MODE.visit();
+    RELEASE_TICK.store(unsafe { skyline::nn::os::GetSystemTick() } as u64,Release);
+    EXITING.store(visit.map_or(0,NonZeroU64::get),Release);
+    ROOM_DEPARTURE.begin(visit.map_or(0,NonZeroU64::get));
+    if visit.is_some() { OFFICIAL_DEPARTURE.parent_exit(u64::from(super::ADMISSION.epoch())); }
+    // Leaving Local Wireless ends the coordinator's permit to admit before the visit does.
+    super::dashboard::forget_scan();
+    super::dashboard::WAITING.revoked();
+    MODE.kept.exit();
+    MODE.exit();
+    super::game::release_scene();
+}
+
+// 0.3.4: straight back to the Rooms List (`kept_room::Direct`). The parent's own state machine
+// is [scene+0xe8]: the wanted state of each depth, the depth and the state that runs. These are
+// the game's own states; SSC writes the next one only where the game itself stands between two.
+pub(super) static DIRECT: crate::kept_room::Direct = crate::kept_room::Direct::new();
+/// Starts the local network, then opens the Rooms List; the main menu when it cannot.
+const NETWORK_STATE: u32 = 3;
+/// Stops the local network, then opens the main menu (`MENU_STATE`).
+const LEAVE_STATE: u32 = 4;
+/// Opens the main menu. The game goes there from its first state too (0x232b360), with neither
+/// network nor scene started.
+const MENU_STATE: u32 = 2;
+const WANTED: usize = 0x140;
+const DEPTH: usize = 0x18c;
+const RUNNING: usize = 0x190;
+const MESSAGE: usize = 0x2330ea0;
+/// NetworkErrorMessage's own name for itself; its level is the byte at +8.
+const NETWORK_ERROR: u64 = 0xc_7ba5_0f1d;
+const NETWORK: usize = 0x52c4c58;
+const NETWORK_STOP: usize = 0x16b4ab0;
+const SESSION_SEAT: usize = 0x16f6340;
+
+unsafe fn word(at: usize) -> usize { unsafe { (at as *const usize).read() } }
+unsafe fn half(at: usize) -> u32 { unsafe { (at as *const u32).read() } }
+unsafe fn wanted(machine: usize) -> Option<u32> {
+    let depth = unsafe { half(machine + DEPTH) } as usize;
+    (depth < 19).then(|| unsafe { half(machine + WANTED + 4 * depth) })
+}
+unsafe fn go_to(machine: usize, state: u32) {
+    unsafe {
+        ((machine + WANTED) as *mut u32).write(state);
+        ((machine + DEPTH) as *mut u32).write(0);
+    }
+}
+/// The first tests of the game's own way out (state 2, 0x232c72c): no scene of the lobby runs
+/// or waits.
+unsafe fn scenes_gone(scene: usize) -> bool {
+    unsafe {
+        let (queue, scenes) = (word(scene + 0x70), word(scene + 0x78));
+        word(scenes + 0x60) == 0 && word(scenes + 0x30) == word(scenes + 0x38) && word(queue + 0x10) == 0
+    }
+}
+/// The other ones: the network manager is idle and its session gone. Then its reset is done as
+/// well (state 1, 0x232b5c4), and a local network that is still up is stopped as state 4 does.
+unsafe fn quiet() -> bool {
+    unsafe {
+        let base = BASE.load(Acquire);
+        let manager = word(word(base + NETWORK) + 8);
+        let network = word(manager + 0x88);
+        if word(network + 0x30) != 0 || half(network + 0x70) != 0 || word(network + 0x60) != 0 { return false; }
+        let session = word(network + 0x9ff8);
+        let seat: unsafe extern "C" fn(usize, usize) -> u32 = std::mem::transmute(base + SESSION_SEAT);
+        if session != 0 && seat(network + 0xa010, session) as u8 != 0xff || word(manager + 0x50) != 0 { return false; }
+        if half(network + 0x74) == 0 { return true; }
+        let stop: unsafe extern "C" fn(usize) -> u32 = std::mem::transmute(base + NETWORK_STOP);
+        stop(network);
+        false
+    }
+}
+// The parent's message handler. A network error of level 3 sends Local Wireless to the main
+// menu; while the room is kept, SSC's frame takes the parent back to the Rooms List instead.
+unsafe extern "C" fn message(scene: usize, context: usize, message: usize) -> usize {
+    let base = BASE.load(Acquire);
+    if OWNER.load(Acquire) == scene && scene != 0 && message != 0 {
+        let name: unsafe extern "C" fn(usize) -> u64 = unsafe { std::mem::transmute(word(word(message) + 0x20)) };
+        let machine = unsafe { word(scene + 0xe8) };
+        if machine != 0 && unsafe { name(message) } == NETWORK_ERROR {
+            let level = unsafe { ((message + 8) as *const u8).read() };
+            let leaving = unsafe { half(machine + RUNNING) == MENU_STATE || matches!(wanted(machine), None | Some(MENU_STATE | LEAVE_STATE)) };
+            if DIRECT.takes(level, leaving, MODE.kept.keeps_place(), super::mode_provider::now_ms()) { return 0; }
+        }
+    }
+    let original: unsafe extern "C" fn(usize, usize, usize) -> usize = unsafe { std::mem::transmute(base + MESSAGE) };
+    unsafe { original(scene, context, message) }
 }
 
 const MAIN_TABLE: usize = 0x50b8cf8;
@@ -156,10 +238,7 @@ unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
     super::dashboard::clear_main_row();
 }
 
-/// The parent's state machine is [scene+0xe8]: the wanted state of each depth at +0x140, the depth
-/// at +0x18c, the running state at +0x190. State 2 opens the main menu; the game goes there from
-/// its first state too (0x232b360), with neither network nor scene started.
-const MENU_STATE: u32 = 2;
+/// The way back to the panel: a parent that has started nothing goes to the main menu.
 unsafe fn leave_unstarted(scene: usize) {
     unsafe {
         let machine = ((scene + 0xe8) as *const usize).read();
@@ -174,7 +253,28 @@ unsafe fn leave_unstarted(scene: usize) {
 // Native frames keep running. Only this parent's first state-machine step is
 // deferred while its deliberate entry waits for the worker admission result.
 unsafe extern "C" fn frame(scene:usize, context:usize) {
-    if OWNER.load(Acquire)==scene {
+    if OWNER.load(Acquire)==scene && DIRECT.active() {
+        use crate::kept_room::{Sight, Step};
+        let visit = MODE.visit();
+        let machine = unsafe { word(scene + 0xe8) };
+        let sight = Sight {
+            gone: unsafe { scenes_gone(scene) },
+            quiet: unsafe { scenes_gone(scene) && quiet() },
+            called: unsafe { matches!(wanted(machine), None | Some(MENU_STATE | LEAVE_STATE)) },
+            room: MODE.kept.phase(),
+            ready: super::parked::ready(),
+            held: visit.is_some_and(super::editor::awaiting_admission),
+            admitted: active(),
+        };
+        match DIRECT.step(sight, super::mode_provider::now_ms()) {
+            Step::Stock => (),
+            Step::Wait => return,
+            Step::Leave => { end_visit(); EXITING.store(0,Release); return; }
+            Step::Enter => { begin_visit(); return; }
+            Step::Rooms => unsafe { go_to(machine, NETWORK_STATE) },
+            Step::Main => { super::editor::release_native(); unsafe { go_to(machine, LEAVE_STATE) } }
+        }
+    } else if OWNER.load(Acquire)==scene {
         if let Some(visit)=MODE.visit() {
             if super::editor::awaiting_admission(visit) {
                 if !super::editor::BACK.take(visit.get()) {
@@ -223,6 +323,21 @@ pub(super) fn install() -> bool {
         super::editor::BACK.disable();
         super::event("room entry back=rooms_list cause=guard");
     }
+    // The straight way back is by itself: without it a lost lobby ends at the main menu.
+    let hash = |offset: usize| unsafe { std::slice::from_raw_parts((base + offset) as *const u8, 64) }
+        .iter().fold(2166136261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16777619));
+    let direct = unsafe { word(base + TABLE + 0x70) } == base + MESSAGE
+        && [(MESSAGE, 0xda52225d), (0x2330ee0, 0x67f9af01), (0x2330f20, 0xbeaa586b),
+            (0x2330fb0, 0x508c976f), // level 3 writes state 4 and delegates
+            (0x2330a30, 0x19147e13), // the machine's link to the parent
+            (0x2330bb8, 0x5567ff9a), (0x2330bd8, 0x3f218b4e), // states 2 through 5
+            (0x2330dac, 0x21e3ebe7), (0x2330e0c, 0x37495b67), // the frame changes state and resets its counter
+            (0x232d100, 0x69ebea67), (0x232d140, 0xd8fd87a4), (0x232d1d8, 0x34c8557e), // state 3
+            (0x232d220, 0x6f05012f), (0x232d240, 0x47dc8fc0), // state 4 stops the network and selects state 2
+            (0x232c728, 0xb589437a), (0x232c768, 0x944c8103), // state 2's tests
+            (0x232b5b0, 0x4fd20db5), // state 1's wait for the network's reset
+            (NETWORK_STOP, 0x7a3a5154), (SESSION_SEAT, 0x4e7119ff)]
+            .into_iter().all(|(offset, expected)| hash(offset) == expected);
     if Patch::in_text(TABLE+0x50).data(enter as *const () as usize).is_err(){return false;}
     if Patch::in_text(TABLE+0x58).data(exit as *const () as usize).is_err(){
         let _=Patch::in_text(TABLE+0x50).data(base+INITIALIZE);
@@ -232,6 +347,9 @@ pub(super) fn install() -> bool {
         let _=Patch::in_text(TABLE+0x50).data(base+INITIALIZE);
         let _=Patch::in_text(TABLE+0x58).data(base+RELEASE);
         return false;
+    }
+    if !direct || Patch::in_text(TABLE+0x70).data(message as *const () as usize).is_err() {
+        super::event("rooms_list_direct=off reason=guard");
     }
     skyline::install_hooks!(eden_connect_parent_entry,eden_connect_main_enter,eden_connect_main_exit);
     INSTALLED.store(true,Release);

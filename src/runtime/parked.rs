@@ -2,10 +2,16 @@
 //! Everything here runs on the room worker, except `ask`, `held`, `handing` and `news` (atomics).
 use super::*;
 use crate::kept_room::{self, Phase};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Release}};
 
 /// The main menu has not told the player yet.
 static NEWS: AtomicBool = AtomicBool::new(false);
+
+/// A kept room's seat is there, and this console is its host.
+static READY: AtomicBool = AtomicBool::new(false);
+static HOSTS: AtomicBool = AtomicBool::new(false);
+pub(super) fn ready() -> bool { READY.load(Acquire) }
+pub(super) fn hosts() -> bool { HOSTS.load(Relaxed) }
 
 /// The player chose something else at the main menu.
 pub(super) fn ask() { local_scene::MODE.kept.ask(); }
@@ -62,6 +68,8 @@ pub(super) fn arm(lobby: &mut kept_room::Lobby, session: &mut Option<Session>, a
         if let Ok(mut seen) = SEEN.try_lock() { trace::drain(&mut seen); }
     }
     if session.is_none() { *lobby = Default::default(); }
+    if let Some(room) = &session { HOSTS.store(matches!(room, Session::Host(..)), Relaxed); }
+    if let Some((list, ms)) = local_scene::DIRECT.told() { event(&format!("p2p room direct={} ms={ms}", u8::from(list))); }
     lobby.observe(session.is_some() && in_network(), dashboard::tick(), dashboard::list_tick());
     let (running, waiting, heirs) = match (&*session, attempt.as_deref()) {
         (Some(Session::Host(server, _)), Some(search)) => (crate::p2p::handover::retires(search.handing().0), search.waiting(), search.hands_over(server.member_count() > 1)),
@@ -89,6 +97,8 @@ pub(super) fn keep(kept: &mut Option<Box<Kept>>, last: u64, session: &mut Option
     }
     if let Session::Host(server, _) = room { server.hold_game(true); }
     let leaving = handing();
+    HOSTS.store(matches!(room, Session::Host(..)), Relaxed);
+    READY.store(false, Release);
     let role = if leaving { "leaving" } else if matches!(room, Session::Host(..)) { "host" } else { "guest" };
     *kept = Some(Box::new(Kept { session: session.take(), attempt: attempt.take(), since: now, last: now, leaving }));
     game::actions::terminate();
@@ -131,10 +141,13 @@ pub(super) fn turn(kept: &mut Option<Box<Kept>>, nick: &str, bootstrap: &mut p2p
         if leaving { room_status::publish(Status::Left); } else { room_error(why); }
         return false;
     }
+    HOSTS.store(matches!(room.session, Some(Session::Host(..))), Relaxed);
+    READY.store(room.session.as_ref().is_some_and(|room| matches!(room.state(), State::Joined(_))), Release);
     let Some(visit) = visit else { return false };
     // A member on its way to the new host has its seat again first; the parent waits.
     if !room.session.as_ref().is_some_and(|room| matches!(room.state(), State::Joined(_))) { return false; }
     let Some(room) = kept.take() else { return false };
+    READY.store(false, Release);
     let since = room.since;
     (*session, *attempt) = (room.session, room.attempt);
     if let Some(Session::Host(server, _)) = session { server.hold_game(false); }

@@ -48,6 +48,8 @@ impl Lease {
         }
         self.armed.store(if leaving { LEAVING } else { KEPT }, SeqCst);
     }
+    /// Scene hook: the room is kept for its player if the visit ends now.
+    pub fn keeps_place(&self) -> bool { self.armed.load(SeqCst) == KEPT }
     /// Scene hook, before the visit ends.
     pub fn exit(&self) {
         let armed = self.armed.swap(0, SeqCst);
@@ -92,6 +94,114 @@ impl Lease {
     pub fn permits(&self, room: u64, visit: u64) -> bool {
         room != 0 && (self.current(room) == visit
             || matches!(self.phase(), Phase::Kept | Phase::Asked | Phase::Leaving) && self.room.load(SeqCst) == room)
+    }
+}
+
+/// The game's error message to its scenes, by its level: this one sends Local Wireless to the
+/// main menu.
+const LEAVE_LEVEL: u8 = 3;
+/// How long the screen may stay black on the way straight back to the Rooms List before the main menu opens instead.
+pub const DIRECT_MS: u64 = 15_000;
+
+/// What the Local Wireless parent does in this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// The game's own frame.
+    Stock,
+    /// Nothing: the lobby is still being torn down, or the room is not ready.
+    Wait,
+    /// The visit ends for SSC, as at the main menu.
+    Leave,
+    /// The next visit begins, with the kept room.
+    Enter,
+    /// The game starts its local network again and opens the Rooms List.
+    Rooms,
+    /// The game leaves for the main menu, as without SSC.
+    Main,
+}
+
+/// What a frame of the parent sees.
+#[derive(Clone, Copy, Debug)]
+pub struct Sight {
+    /// The lobby's scenes are gone: the screen is black.
+    pub gone: bool,
+    /// So are its session and local network, by the game's own tests.
+    pub quiet: bool,
+    /// The game itself asked for another scene meanwhile.
+    pub called: bool,
+    /// The kept room, and whether its seat is there: not on its way to a new host.
+    pub room: Phase,
+    pub ready: bool,
+    /// The new visit waits for the worker, and the worker has admitted the room.
+    pub held: bool,
+    pub admitted: bool,
+}
+
+/// 0.3.4: out of a lost lobby straight back to the Rooms List, without the main menu. The game's
+/// message to leave Local Wireless stays with the parent; the old visit ends and the next one
+/// begins in between, by the same rules as over the main menu. Written by the game's scene
+/// thread; atomics only.
+#[derive(Default)]
+pub struct Direct { word: AtomicU64, last: AtomicU64, told: AtomicU64 }
+
+const CLOSING: u64 = 1;
+const AWAY: u64 = 2;
+const BACK: u64 = 3;
+/// The Rooms List is on its way: the parent is the game's again, the words are still up.
+const LANDING: u64 = 4;
+/// The lobby is still presenting its own pages, including full-black fades between them.
+const PAGES: u64 = 5;
+
+impl Direct {
+    pub const fn new() -> Self { Self { word: AtomicU64::new(0), last: AtomicU64::new(0), told: AtomicU64::new(0) } }
+    /// The game's error message reached the parent. `leaving`: the parent already leaves for the
+    /// main menu. `keeps`: the room is kept for its player. Whether SSC takes the message.
+    pub fn takes(&self, level: u8, leaving: bool, keeps: bool, now: u64) -> bool {
+        if level != LEAVE_LEVEL || leaving { return false; }
+        if self.active() { return true; }
+        if keeps {
+            self.last.store(now, SeqCst);
+            self.word.store(now << 3 | CLOSING, SeqCst);
+        }
+        keeps
+    }
+    pub fn active(&self) -> bool { matches!(self.word.load(SeqCst) & 7, CLOSING | PAGES | AWAY | BACK) }
+    /// One frame of the parent.
+    pub fn step(&self, sight: Sight, now: u64) -> Step {
+        let word = self.word.load(SeqCst);
+        let stage = word & 7;
+        if !self.active() { return Step::Stock; }
+        // The time counts on the black screen: not while the game stands still under its error
+        // window, and not while a page of the lobby, such as Results, waits for the player.
+        let stood = now.saturating_sub(self.last.swap(now, SeqCst)) > GAP_MS;
+        let since = if matches!(stage, CLOSING | PAGES) && (stood || !sight.gone) { now } else { word >> 3 };
+        let took = now.saturating_sub(since);
+        let (next, step) = match stage {
+            _ if sight.called || took >= DIRECT_MS => (0, Step::Main),
+            CLOSING | PAGES if !sight.gone => (PAGES, Step::Wait),
+            CLOSING | PAGES if sight.quiet => (AWAY, Step::Leave),
+            CLOSING | PAGES => (CLOSING, Step::Wait),
+            AWAY if sight.room != Phase::Kept => (0, Step::Main),
+            AWAY if sight.ready => (BACK, Step::Enter),
+            BACK if !sight.held && sight.admitted => (LANDING, Step::Rooms),
+            BACK if !sight.held => (0, Step::Main),
+            stage => (stage, Step::Wait),
+        };
+        if matches!(step, Step::Rooms | Step::Main) { self.told.store(took << 2 | if step == Step::Rooms { 1 } else { 2 }, SeqCst); }
+        self.word.store(if next == 0 { 0 } else { since << 3 | next }, SeqCst);
+        step
+    }
+    /// Whether words belong on the game's black, from the lost lobby to the first frame of the
+    /// Rooms List. They are drawn only where that black is full.
+    pub fn words(&self) -> bool { !matches!(self.word.load(SeqCst) & 7, 0 | PAGES) }
+    /// The Rooms List is drawn.
+    pub fn landed(&self) { if self.word.load(SeqCst) & 7 == LANDING { self.word.store(0, SeqCst); } }
+    /// The parent ends.
+    pub fn cancel(&self) { self.word.store(0, SeqCst); }
+    /// Worker, once each: where the way ended (true: at the Rooms List) and how long it took.
+    pub fn told(&self) -> Option<(bool, u64)> {
+        let word = self.told.swap(0, SeqCst);
+        (word != 0).then_some((word & 3 == 1, word >> 2))
     }
 }
 

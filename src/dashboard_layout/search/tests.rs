@@ -63,25 +63,30 @@ fn check(stock: &[u8]) {
     assert_eq!((both.len(), &both[0]), (2, &own[0]));
     assert!(both[1].starts_with(b"ssc_search\0") && both[1][40..44] == [255; 4]);
     assert_eq!((&both[1][28..40], &both[1][44..]), (&own[0][28..40], &own[0][44..]));
-    // One hidden group, the last child of `fade`, over its black picture.
-    let own = &new[close..close + added];
-    assert!(own[0].starts_with(b"pan1") && name(own[0]) == b"ssc_search" && own[0][8] & 1 == 0);
-    assert!(own[1].starts_with(b"pas1") && own[added - 1].starts_with(b"pae1"));
-    // Its pictures are the words and three dots, each cell once, whole pixels in both modes.
-    let mut grid = vec![vec![0u8; ART[0].len()]; ART.len()];
-    let mut dots = Vec::new();
-    for bar in &own[2..added - 1] {
-        assert!(bar.starts_with(b"pic1") && bar.len() == PICTURE && u16_at(bar, 100) == 1 && bar[8] & 1 == 1);
-        let (w, h) = (f32_at(bar, 76), f32_at(bar, 80));
-        let (left, top) = (f32_at(bar, 44) - w / 2.0, f32_at(bar, 48) + h / 2.0);
-        assert!([left, top, w, h].iter().all(|edge| edge % 3.0 == 0.0), "{left} {top} {w} {h}");
-        let cell = |v: f32| { assert_eq!(v % CELL, 0.0); (v / CELL) as usize };
-        let (column, row) = (cell(left - LEFT), cell(TOP - top));
-        if let Some(i) = DOT_NAMES.iter().position(|n| *n == name(bar)) { dots.push((i, column, row, cell(w), cell(h))); continue; }
-        for line in &mut grid[row..row + cell(h)] { for c in &mut line[column..column + cell(w)] { *c += 1; } }
+    // Three hidden groups, the last children of `fade`, over its black picture.
+    let mut own = new[close..close + added].iter();
+    for (words, art) in ALL.iter().zip([ART.map(|row| &row[..]), HOST.map(|row| &row[..]), ROOMS.map(|row| &row[..])]) {
+        let head = own.next().unwrap();
+        assert!(head.starts_with(b"pan1") && name(head) == words.group && head[8] & 1 == 0);
+        assert!(own.next().unwrap().starts_with(b"pas1"));
+        // Its pictures are the words and three dots, each cell once, whole pixels in both modes.
+        let mut grid = vec![vec![0u8; words.width]; art.len()];
+        let mut dots = Vec::new();
+        for bar in own.by_ref().take(words.count + DOTS) {
+            assert!(bar.starts_with(b"pic1") && bar.len() == PICTURE && u16_at(bar, 100) == 1 && bar[8] & 1 == 1);
+            let (w, h) = (f32_at(bar, 76), f32_at(bar, 80));
+            let (left, top) = (f32_at(bar, 44) - w / 2.0, f32_at(bar, 48) + h / 2.0);
+            assert!([left, top, w, h].iter().all(|edge| edge % 3.0 == 0.0), "{left} {top} {w} {h}");
+            let cell = |v: f32| { assert_eq!(v % CELL, 0.0); (v / CELL) as usize };
+            let (column, row) = (cell(left - words.left()), cell(TOP - top));
+            if let Some(i) = DOT_NAMES.iter().position(|n| *n == name(bar)) { dots.push((i, column, row, cell(w), cell(h))); continue; }
+            for line in &mut grid[row..row + cell(h)] { for c in &mut line[column..column + cell(w)] { *c += 1; } }
+        }
+        assert_eq!(dots, [0, 1, 2].map(|i| (i, words.width + 1 + 2 * i, 6, 1, 1)));
+        for (row, art) in grid.iter().zip(art) { assert_eq!(*row, art.iter().map(|c| u8::from(*c == b'#')).collect::<Vec<_>>()); }
+        assert!(own.next().unwrap().starts_with(b"pae1"));
     }
-    assert_eq!(dots, [(0, 97, 6, 1, 1), (1, 99, 6, 1, 1), (2, 101, 6, 1, 1)]);
-    for (row, art) in grid.iter().zip(ART) { assert_eq!(*row, art.iter().map(|c| u8::from(*c == b'#')).collect::<Vec<_>>()); }
+    assert!(own.next().is_none());
     // The other members and their directory entries are untouched.
     for i in (0..ARCHIVE).filter(|i| !(8..12).contains(i) && !(NODE + 8..NODE + 16).contains(i)) { assert_eq!(a[i], stock[i], "byte {i}"); }
 }
@@ -137,6 +142,18 @@ fn the_words_are_up_from_the_departure_to_the_end_of_a_search_by_code_only() {
     assert!(!searching(0, 0, 0, false, false));
 }
 
+/// The game fades its black in and out by the alpha of the pane `fade`, over up to 30 frames. The
+/// words do not take that alpha: seen live, they stood over the character select for a second.
+#[test]
+fn the_words_wait_for_the_full_black() {
+    assert!([0, 2, 128, 246].iter().all(|alpha| !black(*alpha)));
+    // The last key is 255.0; the curve may end a rounding step below.
+    assert!(black(254) && black(255));
+    let frame = include_str!("../../runtime/dashboard.rs");
+    let draw = &frame[frame.find("unsafe fn draw_search(").unwrap()..];
+    assert!(draw.find("find(root, c\"fade\")").unwrap() < draw.find("show(group, up)").unwrap());
+}
+
 #[test]
 fn the_dots_move_twice_a_second() {
     assert_eq!([0, 499, 500, 1000, 1500, 1999, 2000].map(dots), [0, 0, 1, 2, 3, 3, 0]);
@@ -151,7 +168,7 @@ fn the_existing_layout_hook_shows_the_words_without_a_lock() {
     assert_eq!(frame.matches("#[skyline::hook(").count(), 6);
     let draw = &frame[frame.find("unsafe fn draw_search(").unwrap()..];
     let draw = &draw[..draw.find("    if !super::local_scene::main_menu() && ").unwrap()];
-    assert!(!draw.contains("lock") && draw.contains("if search || SEARCH_SHOWN.load("));
+    assert!(!draw.contains("lock") && draw.contains("if words.is_some() || SEARCH_SHOWN.load("));
     let editor = include_str!("../../runtime/editor.rs");
     assert_eq!(editor.matches("SUBMITTED.store(visit").count(), 1);
     assert!(editor.contains("CODE_JOIN.store(if self.code == Some(false) { visit } else { 0 }, Ordering::Release);\n        SUBMITTED.store(visit"));

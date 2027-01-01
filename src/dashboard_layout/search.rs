@@ -1,4 +1,5 @@
-//! "Searching for room" on the black screen of a join by code. While the search holds the
+//! "Searching for room" on the black screen of a join by code, and "Becoming host" or "Loading
+//! Rooms List" on the one between a lost lobby and the Rooms List. While SSC holds the
 //! Local Wireless parent the game draws one layout, `fade`: a black picture over the screen,
 //! with no text box and no font. The words are plain white pictures added to that layout,
 //! hidden until `eden_connect_status_frame` shows them.
@@ -23,7 +24,8 @@ const PANE_AT: usize = 492;
 const PANE: usize = 84;
 
 /// The words, one character a cell.
-const ART: [&[u8; 96]; 9] = [
+type Art<const W: usize> = [&'static [u8; W]; 9];
+const ART: Art<96> = [
     b".###........................#.....#...................##........................................",
     b"#...#.......................#........................#..........................................",
     b"#......###...###..#.##..###.#.##..#.#.##...####.....###...###..#.##.....#.##..###...###..###.##.",
@@ -34,33 +36,60 @@ const ART: [&[u8; 96]; 9] = [
     b"..............................................#.................................................",
     b"...........................................###..................................................",
 ];
+const HOST: Art<70> = [
+    b"####..........................#.................#..................#..",
+    b"#...#...........................................#..................#..",
+    b"#...#..###...####..###..####..#.#.##...####.....#.##...###...####.###.",
+    b"####..#...#.#.....#...#.#.#.#.#.##..#.#...#.....##..#.#...#.#......#..",
+    b"#...#.#####.#.....#...#.#.#.#.#.#...#.#...#.....#...#.#...#..###...#..",
+    b"#...#.#.....#.....#...#.#.#.#.#.#...#.#...#.....#...#.#...#.....#..#..",
+    b"####...###...####..###..#.#.#.#.#...#..####.....#...#..###..####...##.",
+    b"..........................................#...........................",
+    b".......................................###............................",
+];
+const ROOMS: Art<94> = [
+    b"#.....................#.#.................####..............................#.....#........#..",
+    b"#.....................#...................#...#.............................#..............#..",
+    b"#......###...###...##.#.#.#.##...####.....#...#..###...###..####...####.....#.....#..####.###.",
+    b"#.....#...#.....#.#..##.#.##..#.#...#.....####..#...#.#...#.#.#.#.#.........#.....#.#......#..",
+    b"#.....#...#..####.#...#.#.#...#.#...#.....#.#...#...#.#...#.#.#.#..###......#.....#..###...#..",
+    b"#.....#...#.#...#.#...#.#.#...#.#...#.....#..#..#...#.#...#.#.#.#.....#.....#.....#.....#..#..",
+    b"#####..###...####..####.#.#...#..####.....#...#..###...###..#.#.#.####......#####.#.####...##.",
+    b"....................................#.........................................................",
+    b".................................###..........................................................",
+];
+/// Whether the game's black covers the screen, by the alpha of its pane `fade`.
+pub(crate) fn black(alpha: u8) -> bool { alpha >= 250 }
+
 /// A cell in layout units (the screen is 1920 x 1080): 6 pixels in handheld mode, 9 docked.
 const CELL: f32 = 9.0;
-const LEFT: f32 = -(ART[0].len() as f32) / 2.0 * CELL;
 const TOP: f32 = 33.0;
 /// The moving dots behind the words: their row and first column.
 pub(crate) const DOTS: usize = 3;
 const DOT_NAMES: [&[u8]; DOTS] = [b"ssc_search_dot0", b"ssc_search_dot1", b"ssc_search_dot2"];
 const DOT_ROW: usize = 6;
-const DOT_COLUMN: usize = ART[0].len() + 1;
 
 /// One white rectangle of the words, in cells.
 #[derive(Clone, Copy)]
 struct Bar { column: usize, row: usize, width: usize, height: usize }
 
+const MOST: usize = 96;
+/// One line of words: its hidden group's name, its rectangles and its width in cells.
+struct Words { group: &'static [u8], bars: [Bar; MOST], count: usize, width: usize }
+
 /// The words as rectangles that do not overlap: from each free cell the longer of the run to
 /// the right and the run down.
-const fn bars() -> ([Bar; ART[0].len()], usize) {
-    let mut bars = [Bar { column: 0, row: 0, width: 0, height: 0 }; ART[0].len()];
-    let mut used = [[false; ART[0].len()]; ART.len()];
+const fn words<const W: usize>(group: &'static [u8], art: &Art<W>) -> Words {
+    let mut bars = [Bar { column: 0, row: 0, width: 0, height: 0 }; MOST];
+    let mut used = [[false; W]; 9];
     let (mut count, mut row) = (0, 0);
-    while row < ART.len() {
+    while row < 9 {
         let mut column = 0;
-        while column < ART[0].len() {
-            if ART[row][column] == b'#' && !used[row][column] {
+        while column < W {
+            if art[row][column] == b'#' && !used[row][column] {
                 let (mut width, mut height) = (1, 1);
-                while column + width < ART[0].len() && ART[row][column + width] == b'#' && !used[row][column + width] { width += 1; }
-                while row + height < ART.len() && ART[row + height][column] == b'#' && !used[row + height][column] { height += 1; }
+                while column + width < W && art[row][column + width] == b'#' && !used[row][column + width] { width += 1; }
+                while row + height < 9 && art[row + height][column] == b'#' && !used[row + height][column] { height += 1; }
                 if width >= height { height = 1; } else { width = 1; }
                 let mut cell = 0;
                 while cell < width * height { used[row + cell / width][column + cell % width] = true; cell += 1; }
@@ -71,21 +100,25 @@ const fn bars() -> ([Bar; ART[0].len()], usize) {
         }
         row += 1;
     }
-    (bars, count)
+    Words { group, bars, count, width: W }
 }
-const BARS: ([Bar; ART[0].len()], usize) = bars();
-const PICTURES: usize = BARS.1 + DOTS;
+static ALL: [Words; 3] = [words(b"ssc_search", &ART), words(b"ssc_host", &HOST), words(b"ssc_rooms", &ROOMS)];
+const PICTURES: usize = {
+    let all = [words(b"", &ART).count, words(b"", &HOST).count, words(b"", &ROOMS).count];
+    all[0] + all[1] + all[2] + 3 * DOTS
+};
+impl Words { fn left(&self) -> f32 { -(self.width as f32) / 2.0 * CELL } }
 
 const ADDED_MATERIAL: usize = 4 + MATERIAL;
-const ADDED: usize = ADDED_MATERIAL + PANE + 8 + PICTURES * PICTURE + 8;
+const ADDED: usize = ADDED_MATERIAL + 3 * (PANE + 8 + 8) + PICTURES * PICTURE;
 const REPLACEMENT: usize = ARCHIVE.next_multiple_of(16);
 pub(crate) const FADE_CAPACITY: usize = REPLACEMENT + LAYOUT_LEN + ADDED;
 
-fn picture(stock: &[u8; PICTURE], pane: &mut [u8], name: &[u8], bar: Bar) {
+fn picture(stock: &[u8; PICTURE], pane: &mut [u8], name: &[u8], left: f32, bar: Bar) {
     pane.copy_from_slice(stock);
     pane[12..36].fill(0);
     pane[12..12 + name.len()].copy_from_slice(name);
-    putf(pane, 44, LEFT + (bar.column as f32 + bar.width as f32 / 2.0) * CELL);
+    putf(pane, 44, left + (bar.column as f32 + bar.width as f32 / 2.0) * CELL);
     putf(pane, 48, TOP - (bar.row as f32 + bar.height as f32 / 2.0) * CELL);
     putf(pane, 76, bar.width as f32 * CELL);
     putf(pane, 80, bar.height as f32 * CELL);
@@ -122,25 +155,27 @@ fn insert(buffer: &mut [u8]) -> Option<usize> {
     layout[white + 40..white + 44].fill(255);
     layout[materials + ADDED_MATERIAL..INSERT + ADDED_MATERIAL].copy_from_slice(&stock[materials..INSERT]);
     let mut at = INSERT + ADDED_MATERIAL;
-    // The hidden group.
-    let group = &mut layout[at..at + PANE];
-    group.copy_from_slice(&stock[PANE_AT..PANE_AT + PANE]);
-    group[8] &= !1;
-    group[12..36].fill(0);
-    group[12..22].copy_from_slice(b"ssc_search");
-    at += PANE;
-    layout[at..at + 8].copy_from_slice(b"pas1\x08\0\0\0");
-    at += 8;
-    let dots = DOT_NAMES.iter().enumerate().map(|(i, name)| (*name, Bar { column: DOT_COLUMN + 2 * i, row: DOT_ROW, width: 1, height: 1 }));
-    for (name, place) in BARS.0[..BARS.1].iter().map(|place| (&b"ssc_search_bar"[..], *place)).chain(dots) {
-        picture(bar, &mut layout[at..at + PICTURE], name, place);
-        at += PICTURE;
+    // One hidden group for each line of words.
+    for words in &ALL {
+        let group = &mut layout[at..at + PANE];
+        group.copy_from_slice(&stock[PANE_AT..PANE_AT + PANE]);
+        group[8] &= !1;
+        group[12..36].fill(0);
+        group[12..12 + words.group.len()].copy_from_slice(words.group);
+        at += PANE;
+        layout[at..at + 8].copy_from_slice(b"pas1\x08\0\0\0");
+        at += 8;
+        let dots = DOT_NAMES.iter().enumerate().map(|(i, name)| (*name, Bar { column: words.width + 1 + 2 * i, row: DOT_ROW, width: 1, height: 1 }));
+        for (name, place) in words.bars[..words.count].iter().map(|place| (&b"ssc_search_bar"[..], *place)).chain(dots) {
+            picture(bar, &mut layout[at..at + PICTURE], name, words.left(), place);
+            at += PICTURE;
+        }
+        layout[at..at + 8].copy_from_slice(b"pae1\x08\0\0\0");
+        at += 8;
     }
-    layout[at..at + 8].copy_from_slice(b"pae1\x08\0\0\0");
-    at += 8;
     layout[at..].copy_from_slice(&stock[INSERT..]);
     put32(layout, 12, LAYOUT_LEN + ADDED);
-    let sections = u16::from_le_bytes([stock[16], stock[17]]) + 3 + PICTURES as u16;
+    let sections = u16::from_le_bytes([stock[16], stock[17]]) + 3 * 3 + PICTURES as u16;
     layout[16..18].copy_from_slice(&sections.to_le_bytes());
     // All other SARC members stay in place with their original alignment.
     put32(buffer, NODE + 8, REPLACEMENT - DATA);
