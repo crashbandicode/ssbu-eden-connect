@@ -538,8 +538,7 @@ impl crate::client::Links for GuestLinks {
         let now = now_ms();
         match self.followed {
             Some(0) => { self.followed = Some(now.max(1)); Some(true) }
-            Some(since) => (now.saturating_sub(since) < SHOWN_MS).then_some(true),
-            None => self.pairs.pending().then_some(false),
+            since => crate::p2p::handover::guest_line(since, self.pairs.pending(), now),
         }
     }
 
@@ -1038,6 +1037,8 @@ pub(super) struct Attempt {
     began: u64,
     /// The creator left its native room and its leaving waits on the hand-over.
     exit: bool,
+    /// Since when this creator's leaving tries to begin its hand-over.
+    tried: Option<u64>,
     /// Ruling 1250 Goal A: frames of the creator's own links that a room server hook made,
     /// sent by the room server right after its turn on the same pass.
     own_out: Vec<(OwnTo, Box<[u8]>)>,
@@ -1135,7 +1136,7 @@ impl Attempt {
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
-            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), outside_errors: 0, dht: DhtGate::default(),
+            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, tried: None, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), outside_errors: 0, dht: DhtGate::default(),
             permit: Default::default(), eligible: true, hosted: false, findable: Findable::default(),
         }))
     }
@@ -1192,7 +1193,7 @@ impl Attempt {
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
-            own, capacity, showing, began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), outside_errors: 0, dht: DhtGate::default(),
+            own, capacity, showing, began: 0, exit: false, tried: None, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), outside_errors: 0, dht: DhtGate::default(),
             permit, eligible, hosted: true, findable: Findable::default(),
         }))
     }
@@ -1411,10 +1412,9 @@ impl Attempt {
     /// room cannot be handed over and goes on as it was: no room, a search that ended, a
     /// member without its key or its roster. From a true answer the room takes nobody new;
     /// `transfer` runs it on every pass after the room server's turn. `send` as for
-    /// `announce`.
-    ///
+    /// `announce`. `last`: it is not tried again, so the log says also that none began.
     #[inline(never)]
-    fn hand_over(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
+    fn hand_over(&mut self, last: bool, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
         if !crate::p2p::handover::CREATOR_HANDS_OVER || !self.host || self.stopped || self.leaving.is_some() || !self.hands_on() { return false; }
         let now = now_ms();
         let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
@@ -1440,7 +1440,7 @@ impl Attempt {
         };
         // A private transfer by the live coordinator says so (Ruling 754's exception).
         let path = if began && self.hub.private_transfer() { " path=private" } else { "" };
-        event(&format!("p2p handover begun={} members={}{declined}{path}", u8::from(began), self.held.iter().flatten().count()));
+        if began || last { event(&format!("p2p handover begun={} members={}{declined}{path}", u8::from(began), self.held.iter().flatten().count())); }
         began
     }
 
@@ -1455,12 +1455,12 @@ impl Attempt {
 
     pub(super) fn ask(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
         if self.leaving.is_some() || self.hub.restored() { return; }
-        if !self.begin("hold", send) { self.showing.set(Notice::NotReady, now_ms()); }
+        if !self.begin("hold", true, send) { self.showing.set(Notice::NotReady, now_ms()); }
     }
 
     /// A hand-over begins, and the log says what asked for it.
-    fn begin(&mut self, trigger: &'static str, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
-        let began = self.hand_over(send);
+    fn begin(&mut self, trigger: &'static str, last: bool, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
+        let began = self.hand_over(last, send);
         if began { event(&format!("p2p handover trigger={trigger}")); }
         began
     }
@@ -1480,12 +1480,14 @@ impl Attempt {
     /// a guest inside the room is handed over instead, as by the hold, and the creator's
     /// leaving waits for the end of that: None. Some when the room ends on this console now, with what the
     /// hand-over came to: empty when there was none to wait for, `not_ready` when none
-    /// could begin. A second exit meanwhile is the same leaving.
+    /// could begin within `handover::READY_MS`: somebody has just joined, or came over from
+    /// the host before and is not back yet. A second exit meanwhile is the same leaving.
     #[inline(never)]
     pub(super) fn exit(&mut self, left: bool, guests: bool, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> Option<&'static str> {
-        use crate::p2p::handover::{exit, Exit};
-        match exit(left, self.hands_over(guests), self.exit, self.leaving, self.began, now_ms()) {
-            Exit::Stay => None,
+        use crate::p2p::handover::{exit, tries_on, Exit};
+        let now = now_ms();
+        match exit(left, self.hands_over(guests), self.exit, self.leaving, self.began, now) {
+            Exit::Stay => { self.tried = None; None }
             Exit::Begin if self.leaving.is_some() => {
                 // The hold began it: one hand-over, and its time is not started again.
                 event("p2p handover trigger=native_exit running=1");
@@ -1493,10 +1495,13 @@ impl Attempt {
                 None
             }
             Exit::Begin => {
-                self.exit = self.begin("native_exit", send);
+                let on = tries_on(*self.tried.get_or_insert(now), now);
+                self.exit = self.begin("native_exit", !on, send);
+                if !self.exit && on { return None; }
+                self.tried = None;
                 (!self.exit).then_some("not_ready")
             }
-            Exit::Leave(why) => { self.exit = false; Some(why) }
+            Exit::Leave(why) => { (self.exit, self.tried) = (false, None); Some(why) }
         }
     }
 
@@ -1647,6 +1652,8 @@ impl Attempt {
                     room.let_host_go_first(ports::SECOND_TURN_MS, None);
                 }
                 if self.tries == 1 { event(&ports::order_line(short)); }
+                // 0.3.4: this player follows or takes a room as often as its host changes.
+                room.enable_moves_again(true);
                 room
             })
         };

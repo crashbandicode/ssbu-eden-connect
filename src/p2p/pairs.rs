@@ -533,9 +533,18 @@ impl Hub {
 
     pub(crate) fn restored(&self) -> bool { self.taken.is_some() && !self.activated }
 
-    /// Whether this host may hand its room to somebody who stays.
+    /// Whether this host may hand its room to somebody who stays. The room's creator always. A
+    /// host that took the room over only while everybody in it can move to a new host once more
+    /// (`moves_again`: who said so in the join, one bit per place in the roster). An older
+    /// version cannot: it would let this host retire and then never vote for the next one.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-    pub(crate) fn hands_on(&self, _generation: Option<u64>, _moves_again: &dyn Fn(&Roster) -> u8) -> bool { self.taken.is_none() }
+    pub(crate) fn hands_on(&self, generation: Option<u64>, moves_again: &dyn Fn(&Roster) -> u8) -> bool {
+        if self.taken.is_none() { return true; }
+        let (Some(creator), Some(generation)) = (self.creator, generation) else { return false };
+        let Some((roster, _)) = Self::told(&self.seats, generation, creator, Ipv4Addr::UNSPECIFIED) else { return false };
+        let can = moves_again(&roster);
+        roster.members().iter().enumerate().all(|(place, member)| *member == creator || can & 1 << place != 0)
+    }
 
     /// The adapter activated the planned transfer this host took the room by.
     pub(crate) fn activated(&mut self) { self.activated = true; }

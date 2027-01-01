@@ -8,8 +8,9 @@ use crate::p2p::pairs::{Handover, HAND_OVER_MS};
 pub const SHOWN_MS: u64 = 3_000;
 
 /// Whether the creator of a room by code starts a hand-over by leaving its native room with a
-/// guest inside: ON since 0.3.4 (PLAN-034; off from 2026-12-27 to 0.3.3). When nobody who stays
-/// can take the room, or the room was itself taken over, the leaving ends it for every member.
+/// guest inside: ON since 0.3.4 (PLAN-034; off from 2026-12-27 to 0.3.3). Every later host does
+/// the same while everybody in the room can move again (`Hub::hands_on`). When nobody who stays
+/// can take the room, or somebody cannot move again, the leaving ends it for every member.
 pub const CREATOR_HANDS_OVER: bool = true;
 
 /// Whether the Left Stick hold in the waiting room starts a hand-over as well: OFF. Leaving is
@@ -41,6 +42,22 @@ pub(crate) fn passes(survivors: u8, hosts_eight: u8) -> [u8; 2] {
     [survivors & hosts_eight, others]
 }
 
+/// How long a host that leaves tries to begin its hand-over: somebody has just joined, or came
+/// over from the host before and is not back yet (as Eden's `CertifiedWaitMs`).
+pub const READY_MS: u64 = 3_000;
+
+/// Whether a hand-over that could not begin is tried again on the next pass.
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub(crate) fn tries_on(since: u64, now: u64) -> bool { now.saturating_sub(since) < READY_MS }
+
+/// A guest's line of a change of the host: Some(true) "Room has a new host" for a moment from
+/// `since`, when it followed the last one; Some(false) while one runs (`pending`), also the next.
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub(crate) fn guest_line(since: Option<u64>, pending: bool, now: u64) -> Option<bool> {
+    if pending { return Some(false); }
+    since.is_some_and(|since| now.saturating_sub(since) < SHOWN_MS).then_some(true)
+}
+
 /// What the creator's leaving of its native room does to its room by code on one pass.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Exit {
@@ -55,7 +72,7 @@ pub enum Exit {
 
 /// The creator of a room by code left its native room. `left`: that exit is on record for
 /// this room and the Rooms List was drawn since, which is where a room without a hand-over
-/// ends. `guests`: the room has a guest and was not taken over; with `CREATOR_HANDS_OVER`
+/// ends. `guests`: the room has a guest and may be handed on; with `CREATOR_HANDS_OVER`
 /// off it ends all the same. `waiting`: this leaving
 /// already waits on a hand-over. `state`: the hand-over of this room, if one began, by
 /// whatever started it, and `began` when. A leaving that waits ends with its hand-over or
@@ -202,7 +219,7 @@ mod tests {
         // Left with a guest in the room: the room is handed over (0.3.4), by leaving alone.
         assert_eq!(exit(true, true, false, None, 0, 100), Exit::Begin);
         const { assert!(!HOLD_HANDS_OVER) };
-        // Alone, or in a room that was taken over: as before, the room ends.
+        // Alone, or with somebody who cannot move again: the room ends at once.
         assert_eq!(exit(true, false, false, None, 0, 100), Exit::Leave(""));
         // The hold's hand-over runs and the creator backs out: its leaving waits on that
         // one, with the time that one has left.
@@ -224,6 +241,24 @@ mod tests {
         }
         // A hand-over that is gone without an end counts as one that did not finish.
         assert_eq!(exit(true, true, true, None, 100, 200), Exit::Leave("failed"));
+    }
+
+    #[test]
+    fn a_host_that_leaves_waits_three_seconds_for_those_who_are_not_back_yet() {
+        assert!(tries_on(1_000, 1_000) && tries_on(1_000, 1_000 + READY_MS - 1));
+        assert!(!tries_on(1_000, 1_000 + READY_MS));
+    }
+
+    #[test]
+    fn a_guest_reads_of_every_change_of_the_host_not_only_of_the_first() {
+        // The first: it runs, it is over, the line goes.
+        assert_eq!(guest_line(None, false, 500), None);
+        assert_eq!(guest_line(None, true, 500), Some(false));
+        assert_eq!([1_000, 1_000 + SHOWN_MS - 1, 1_000 + SHOWN_MS].map(|now| guest_line(Some(1_000), false, now)), [Some(true), Some(true), None]);
+        // The second, long after and right after the first.
+        assert_eq!(guest_line(Some(1_000), true, 90_000), Some(false));
+        assert_eq!(guest_line(Some(1_000), true, 1_100), Some(false));
+        assert_eq!(guest_line(Some(90_500), false, 90_600), Some(true));
     }
 
     /// PLAN-034 package F: whoever took the room on a Switch holds four, also when the room held

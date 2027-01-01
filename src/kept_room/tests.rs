@@ -246,7 +246,7 @@ fn a_creator_that_leaves_with_a_member_in_the_room_hands_it_over_without_a_lobby
     // (lobby lost, hand-over running, leaving waits on it, a member could take the room)
     for (case, kept) in [
         ((false, false, false, true), Some(true)),
-        // Nobody in the room, a guest that backs out, a room that was itself taken over.
+        // Nobody in the room, a guest that backs out, somebody in it who cannot move again.
         ((false, false, false, false), None),
         // Out of a lost lobby the room keeps its player's place, also its creator's.
         ((true, false, false, true), Some(false)),
