@@ -135,6 +135,11 @@ pub(super) unsafe fn buttons()->u64 {
 unsafe fn connected_buttons() -> Option<u64> { connected_pad().map(|(held, _)| held) }
 /// The first connected pad's buttons, and whether it is a GameCube controller.
 unsafe fn connected_pad() -> Option<(u64, bool)> {
+    let pad = read_pad();
+    if let Some((_, gamecube)) = pad { crate::game_integration::smash::new_code_input::NEW_CODE.pad(gamecube); }
+    pad
+}
+unsafe fn read_pad() -> Option<(u64, bool)> {
     for id in [0u32,0x20] {
         let style=hid::GetNpadStyleSet(&id).flags;
         if style==0 {continue;}
@@ -398,6 +403,18 @@ unsafe fn place_text(pane:*mut Pane, (x,y):(f32,f32), (w,h):(f32,f32), font:(f32
         tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;
     }
     place(pane, y, h, true);
+}
+
+/// The room's line on one of the game's two screens: with the host's button (`code`) it is two
+/// lines in a larger font. On the list only the font changes: the sign-in moves that pane itself.
+unsafe fn place_screen_line(pane:*mut Pane, list:bool, code:bool) {
+    let (y,font)=crate::dashboard_layout::screen_line(list,code);
+    let tb=&mut *pane.cast::<TextBox>();
+    if (tb.font_size_x,tb.font_size_y)!=font {
+        (tb.font_size_x,tb.font_size_y)=font;
+        tb.bits|=1<<TextBoxFlag::IsPTDirty as u8;
+    }
+    if !list {place(pane,y,(*pane).size_y,true);}
 }
 
 /// The message box under the rows (Ruling 1322): the room's line, else the page's message (on
@@ -1154,7 +1171,9 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
     if name==b"local_top" {lan_qr(pane,text);}
     show(pane,!text.is_empty());
-    if !text.is_empty(){paint_text(pane,text,name==b"local_top");stamp_code_screen();}
+    // The host's code in black in the waiting room too: the other lines' green is faint there.
+    let list=name==b"local_top";
+    if !text.is_empty(){place_screen_line(pane,list,offered);paint_text(pane,text,list || offered);stamp_code_screen();}
 }
 
 pub(super) fn install() {

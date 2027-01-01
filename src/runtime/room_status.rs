@@ -36,7 +36,7 @@ pub(super) enum Status {
 }
 
 /// The state, its line, the visit it belongs to, and the line with the host's button for the
-/// game's own screens: empty while there is no code to replace.
+/// game's own screens: empty while there is no code to replace and with the button off.
 static LINE: Mutex<(Status, [u8; 96], u64, [u8; 96])> = Mutex::new((Status::Idle, [0; 96], 0, [0; 96]));
 
 pub(super) fn prepare_line() { drop(LINE.lock().unwrap()); }
@@ -63,7 +63,7 @@ pub(super) fn store(value: Status) -> Option<String> {
     let text = text(value);
     let fixed = fixed_part(value, &text);
     let button = match value {
-        Status::ByCode(Some(shown), n, true) => shown.button_line(n, crate::game_integration::smash::new_code_input::NEW_CODE.name()),
+        Status::ByCode(Some(shown), n, true) => crate::game_integration::smash::new_code_input::NEW_CODE.press().and_then(|press| shown.button_line(n, press)),
         _ => None,
     };
     let bytes = |text: &str| {

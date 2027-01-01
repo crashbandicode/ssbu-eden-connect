@@ -26,7 +26,7 @@ fn shown(page: Page, v: &View) -> Vec<String> {
 #[test]
 fn main_menu_table() {
     let mut v = view();
-    assert_eq!(shown(Page::Main, &v), ["Connect by: ◀ Room Code ▶", "Create Room", "Join Room", "Volunteering: Off", "Online Settings ›"]);
+    assert_eq!(shown(Page::Main, &v), ["Connect by: ◀ Room Code ▶", "Create Room", "Join Room", "Volunteering: Off", "Refresh code button: ◀ L3 ▶", "Online Settings ›"]);
     v.connect = ConnectBy::Ip;
     assert_eq!(shown(Page::Main, &v), ["Connect by: ◀ IP Address ▶", "Room Type: ◀ Eden ▶", "Create Room", "Join Room", "Online Settings ›"]);
     // Room Type cycles Eden, OpenSmash, OpenSmash (Yuzu Room), both ways.
@@ -118,6 +118,39 @@ fn the_volunteering_text_fits_the_message_box_whole() {
     let shown: Vec<&str> = panes.iter().map_while(|line| *line).collect();
     assert_eq!(shown.join(" "), text, "every word, in order");
     assert!(crate::dashboard_layout::message_layout(rows, shown.len()).is_some(), "{} lines fit under Main", shown.len());
+}
+
+/// The refresh button's row: its values, for a GameCube controller its own, each inside the row's
+/// text box, its keys, and what it says under the rows, whole.
+#[test]
+fn the_refresh_button_row_names_every_choice_and_explains_itself() {
+    let mut v = view();
+    let mut seen = vec![];
+    for gamecube in [false, true] {
+        for refresh in RefreshButton::ALL {
+            (v.refresh, v.gamecube) = (refresh, gamecube);
+            let mut buf = [0; 128];
+            let line = text(Row::RefreshButton, &v, Glyphs::FULL, &mut buf).to_owned();
+            // The longest row, measured: 36 letters are 570 units.
+            assert!(line.chars().count() <= 36, "{line}");
+            if !seen.contains(&line) { seen.push(line); }
+        }
+    }
+    assert_eq!(seen, ["Refresh code button: ◀ L3 ▶", "Refresh code button: ◀ R3 ▶", "Refresh code button: ◀ L3+R3 ▶",
+        "Refresh code button: ◀ Off ▶", "Refresh code button: ◀ Hold X+Y ▶"]);
+    assert_eq!(press(Page::Main, Row::RefreshButton, Key::Left, &v), Act::Post(Action::RefreshPrev));
+    for key in [Key::Right, Key::A] { assert_eq!(press(Page::Main, Row::RefreshButton, key, &v), Act::Post(Action::RefreshNext)); }
+    // An address room has no code.
+    v.connect = ConnectBy::Ip;
+    assert!(!rows(Page::Main, &v).as_slice().contains(&Row::RefreshButton));
+    v.connect = ConnectBy::Code;
+    let text = message(Page::Main, Some(Row::RefreshButton), &v);
+    assert_eq!(text, new_code_input::SETTING_TEXT);
+    let mut out = [0; 2 * MESSAGE_UNITS];
+    let (wrapped, _) = crate::signin_page::wrap(text, STATUS_EM, &mut out);
+    let lines: Vec<&str> = message_lines(wrapped).iter().map_while(|line| *line).collect();
+    assert_eq!(lines.join(" "), text, "every word, in order");
+    assert!(crate::dashboard_layout::message_layout(rows(Page::Main, &v).len(), lines.len()).is_some());
 }
 
 /// Finding D: the idle texts and the other messages fit the box on every page they show on.
@@ -419,7 +452,7 @@ fn every_row_has_one_name() {
     let all = [Row::ConnectBy, Row::RoomType, Row::CreateRoom, Row::JoinRoom, Row::Volunteering, Row::OnlineSettings,
         Row::YourIp, Row::HostIp, Row::Port, Row::Password, Row::Create, Row::Join, Row::SelectedService, Row::Service,
         Row::SignInVia, Row::SignIn, Row::Email, Row::AccountPassword, Row::Account, Row::SignOut, Row::Region, Row::Room,
-        Row::RoomCode, Row::BrowseRooms];
+        Row::RoomCode, Row::BrowseRooms, Row::RefreshButton];
     let mut names = std::collections::BTreeSet::new();
     for row in all.into_iter().chain((0..MAX_ENTRIES as u8).map(Row::Entry)) {
         let name = Row::name_of(row.code()).unwrap();

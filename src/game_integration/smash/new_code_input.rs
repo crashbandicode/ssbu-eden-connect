@@ -1,11 +1,14 @@
-//! The host's button for a new room code on the Rooms List and in the native waiting room.
-//! The waiting room is a stage to fight on, so every other button has a use there. The left
-//! stick's click has none on either screen. A GameCube controller has no click: holding X and
-//! Y does the same, as on the Online tile (`form_input::main_online`).
+//! The host's button for a new room code on the Rooms List and in the native waiting room, and
+//! the player's choice of it ("Refresh code button" in the menu).
+//! The waiting room is a stage to fight on, so every other button has a use there. The stick
+//! clicks have none on either screen. A GameCube controller has no click: holding X and Y does
+//! the same, as on the Online tile (`form_input::main_online`). The choice is read on these two
+//! screens only; the tile's L3 and hold never see it.
 use crate::form_input::main_online::ServiceButton;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 
 const L3: u64 = 1 << 4;
+const R3: u64 = 1 << 5;
 const X_Y: u64 = 1 << 2 | 1 << 3;
 /// Samples further apart than this are two visits to the screen: a button held between them
 /// is not a new press.
@@ -13,10 +16,65 @@ const GAP_MS: u64 = 250;
 /// A press the room worker has not taken by then is dropped, never kept for a later code.
 const TAKE_MS: u64 = 500;
 
+/// What the menu says under the row.
+pub const SETTING_TEXT: &str = "As the host, press this button in the Rooms List or the waiting room to refresh the room code. The old code works for 60 more seconds. With Off, the code still refreshes every 5 minutes.";
+
+/// The player's choice. A GameCube controller has the one hold, for every choice but Off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefreshButton { #[default] L3, R3, Both, Off }
+
+impl RefreshButton {
+    pub const ALL: [Self; 4] = [Self::L3, Self::R3, Self::Both, Self::Off];
+
+    pub const fn step(self, forward: bool, gamecube: bool) -> Self {
+        match (self, forward) {
+            (Self::Off, _) if gamecube => Self::L3,
+            _ if gamecube => Self::Off,
+            (Self::L3, true) | (Self::Both, false) => Self::L3,
+            (Self::R3, true) | (Self::Off, false) => Self::Both,
+            (Self::Both, true) | (Self::L3, false) => Self::Off,
+            (Self::Off, true) | (Self::R3, false) => Self::L3,
+        }
+    }
+    /// The settings file's word.
+    pub const fn key(self) -> &'static str {
+        match self { Self::L3 => "l3", Self::R3 => "r3", Self::Both => "l3+r3", Self::Off => "off" }
+    }
+    pub fn from_key(word: &str) -> Option<Self> { Self::ALL.into_iter().find(|b| b.key() == word) }
+    /// The row's value for the pad in use.
+    pub const fn label(self, gamecube: bool) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            _ if gamecube => "Hold X+Y",
+            Self::L3 => "L3",
+            Self::R3 => "R3",
+            Self::Both => "L3+R3",
+        }
+    }
+    /// What the line under the code tells the player to do; None for Off.
+    pub const fn press(self, gamecube: bool) -> Option<&'static str> {
+        match self {
+            Self::Off => Some("Press L3"),
+            _ if gamecube => Some("Hold X+Y"),
+            Self::L3 => Some("Press L3"),
+            Self::R3 => Some("Press R3"),
+            Self::Both => Some("Press L3+R3"),
+        }
+    }
+    const fn clicks(self) -> u64 {
+        match self { Self::R3 => L3, _ => L3 }
+    }
+}
+
 /// The game's frame samples the pad while it draws one of the two screens, and the room
 /// worker takes the press: atomics only, no lock, so neither waits for the other.
 pub struct NewCode {
-    button: ServiceButton,
+    /// The choice as its place in `RefreshButton::ALL`: written by the menu's editor.
+    choice: AtomicU8,
+    /// The GameCube controller's hold.
+    hold: ServiceButton,
+    /// The clicks asked or were spoiled: they must come up first.
+    spent: AtomicBool,
     gamecube: AtomicBool,
     last: AtomicU64,
     /// When a press asked and the worker has not taken it; 0 for none.
@@ -27,22 +85,46 @@ pub static NEW_CODE: NewCode = NewCode::new();
 
 impl NewCode {
     pub const fn new() -> Self {
-        Self { button: ServiceButton::new(), gamecube: AtomicBool::new(false), last: AtomicU64::new(0), asked: AtomicU64::new(0) }
+        Self { choice: AtomicU8::new(0), hold: ServiceButton::new(), spent: AtomicBool::new(true), gamecube: AtomicBool::new(false),
+            last: AtomicU64::new(0), asked: AtomicU64::new(0) }
     }
+
+    pub fn choice(&self) -> RefreshButton { RefreshButton::ALL.get(usize::from(self.choice.load(Relaxed))).copied().unwrap_or_default() }
+    pub fn choose(&self, button: RefreshButton) { self.choice.store(button as u8, Relaxed); }
+
+    /// Whether the pad in use is a GameCube controller, from every reading of the pad.
+    pub fn pad(&self, gamecube: bool) { self.gamecube.store(gamecube, Relaxed); }
+    pub fn gamecube(&self) -> bool { self.gamecube.load(Relaxed) }
 
     /// One frame of either screen at `now`: the buttons held and whether the pad is a GameCube
     /// controller, and whether the line drawn names the button.
     pub fn sample(&self, held: u64, gamecube: bool, offered: bool, now: u64) {
-        self.gamecube.store(gamecube, Relaxed);
+        self.pad(gamecube);
         let returned = now.saturating_sub(self.last.swap(now, Relaxed)) > GAP_MS;
-        if returned || !offered { return self.button.consume(held); }
+        let clicks = self.choice().clicks();
+        if returned || !offered || clicks == 0 {
+            self.spent.store(held & (L3 | R3) != 0, Relaxed);
+            return self.hold.consume(held);
+        }
         // Alone: a click with the stick pushed is the fighter's, and other plugins have chords.
         // X and Y only on the pad whose line names them: on any other they are two jump buttons.
-        if self.button.pressed(held, gamecube, || held == L3 || held == X_Y) { self.asked.store(now.max(1), Relaxed); }
+        let asked = if gamecube { self.hold.pressed(held, true, || held == X_Y) } else {
+            self.hold.consume(held);
+            self.clicked(held, clicks)
+        };
+        if asked { self.asked.store(now.max(1), Relaxed); }
     }
 
-    /// The button as the line names it for the pad in use.
-    pub fn name(&self) -> &'static str { if self.gamecube.load(Relaxed) { "Hold X+Y" } else { "L3" } }
+    /// `clicks` went down, alone, since they were last all up.
+    fn clicked(&self, held: u64, clicks: u64) -> bool {
+        if held & clicks == 0 { self.spent.store(false, Relaxed); return false; }
+        // Two thumbs never land on one sample: the first of the two waits for the other.
+        let waits = held & !clicks == 0 && held != clicks;
+        !waits && !self.spent.swap(true, Relaxed) && held == clicks
+    }
+
+    /// What the line tells the player to do, with the choice and the pad in use.
+    pub fn press(&self) -> Option<&'static str> { self.choice().press(self.gamecube()) }
 
     /// The room worker, once per pass at `now`: whether the host pressed the button just now.
     pub fn take(&self, now: u64) -> bool {
@@ -112,7 +194,7 @@ mod tests {
         let (code, mut now) = (NewCode::new(), 1_000);
         frames(&code, &mut now, 0, true, 2);
         assert_eq!(frames(&code, &mut now, X_Y, true, 10 * HOLD_SAMPLES), 0);
-        assert_eq!(code.name(), "L3");
+        assert_eq!(code.press(), Some("Press L3"));
         assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
         assert_eq!(frames(&code, &mut now, L3, true, 1), 1);
     }
@@ -147,13 +229,105 @@ mod tests {
     #[test]
     fn the_line_names_the_button_of_the_pad_in_use() {
         let code = NewCode::new();
-        assert_eq!(code.name(), "L3");
+        assert_eq!(code.press(), Some("Press L3"));
         code.sample(0, true, true, 1_000);
-        assert_eq!(code.name(), "Hold X+Y");
+        assert_eq!(code.press(), Some("Hold X+Y"));
         code.sample(0, false, true, 1_016);
-        assert_eq!(code.name(), "L3");
+        assert_eq!(code.press(), Some("Press L3"));
         // The one the frame and the worker share starts with nothing asked.
         assert!(!NEW_CODE.take(1));
+    }
+
+    fn chosen(button: RefreshButton) -> (NewCode, u64) {
+        let code = NewCode::new();
+        code.choose(button);
+        (code, 1_000)
+    }
+
+    #[test]
+    fn only_the_chosen_click_asks_and_once_per_press() {
+        for button in RefreshButton::ALL {
+            let (code, mut now) = chosen(button);
+            for held in [L3, R3, L3 | R3] {
+                assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
+                let asks = u32::from(held == button.clicks());
+                assert_eq!(frames(&code, &mut now, held, true, 300), asks, "{button:?} {held:#x}");
+            }
+            // Alone here too: the stick pushed, a face button, the other click.
+            for other in [STICK_LEFT, 1 << 20, B, 1 << 9] {
+                assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
+                assert_eq!(frames(&code, &mut now, button.clicks() | other, true, 60), 0, "{button:?} {other:#x}");
+                assert_eq!(frames(&code, &mut now, button.clicks(), true, 60), 0, "still the same press");
+            }
+        }
+    }
+
+    #[test]
+    fn two_clicks_need_not_land_on_one_frame_and_ask_once() {
+        for first in [L3, R3] {
+            let (code, mut now) = chosen(RefreshButton::Both);
+            assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
+            assert_eq!(frames(&code, &mut now, first, true, 40), 0);
+            assert_eq!(frames(&code, &mut now, L3 | R3, true, 40), 1);
+            // One of them let go and clicked again is still that press.
+            assert_eq!(frames(&code, &mut now, first, true, 5), 0);
+            assert_eq!(frames(&code, &mut now, L3 | R3, true, 40), 0);
+            assert_eq!(frames(&code, &mut now, 0, true, 1), 0);
+            assert_eq!(frames(&code, &mut now, L3 | R3, true, 40), 1);
+        }
+    }
+
+    #[test]
+    fn off_asks_nothing_on_any_pad_and_names_nothing() {
+        for gamecube in [false, true] {
+            let (code, mut now) = chosen(RefreshButton::Off);
+            for held in [L3, R3, L3 | R3, X_Y] {
+                assert_eq!(frames_on(gamecube, &code, &mut now, 0, true, 2), 0);
+                assert_eq!(frames_on(gamecube, &code, &mut now, held, true, 4 * HOLD_SAMPLES), 0);
+            }
+            assert_eq!(code.press(), None);
+        }
+        // Every other choice is the hold on a GameCube controller.
+        for button in [RefreshButton::L3, RefreshButton::R3, RefreshButton::Both] {
+            let (code, mut now) = chosen(button);
+            assert_eq!(frames_on(true, &code, &mut now, 0, true, 2), 0);
+            assert_eq!(frames_on(true, &code, &mut now, X_Y, true, 2 * HOLD_SAMPLES), 1);
+            assert_eq!(code.press(), Some("Hold X+Y"));
+        }
+    }
+
+    #[test]
+    fn the_choice_steps_both_ways_and_reads_back_from_its_word() {
+        use RefreshButton as R;
+        for button in R::ALL {
+            assert_eq!(button.step(true, false).step(false, false), button);
+            assert_eq!(R::from_key(button.key()), Some(button));
+        }
+        let mut seen = vec![R::L3];
+        for _ in 0..3 { seen.push(seen.last().unwrap().step(true, false)); }
+        assert_eq!(seen, R::ALL);
+        for forward in [true, false] {
+            assert_eq!((R::R3.step(forward, true), R::Off.step(forward, true)), (R::Off, R::L3));
+        }
+        assert_eq!(R::from_key("zr"), None);
+    }
+
+    /// The tile's L3 and its X and Y hold are the same whatever is chosen: nothing of the main
+    /// menu reads the choice or samples this button, and a click held from there is no press here.
+    #[test]
+    fn the_online_tile_keeps_its_l3_and_its_hold_whatever_is_chosen() {
+        let frame = include_str!("../../runtime/dashboard.rs");
+        let start = frame.find("unsafe fn main_service_button(").unwrap();
+        let tile = &frame[start..start + frame[start..].find("\n}\n").unwrap()];
+        assert!(tile.contains("SERVICE_BUTTON.pressed(") && !tile.contains("NEW_CODE"));
+        assert!(!include_str!("../../form_input/main_online.rs").contains("new_code_input"));
+        for button in RefreshButton::ALL {
+            let (code, mut now) = chosen(button);
+            let held = if button == RefreshButton::Off { L3 } else { button.clicks() };
+            frames(&code, &mut now, 0, true, 2);
+            now += 20_000;
+            assert_eq!(frames(&code, &mut now, held, true, 60), 0, "{button:?}");
+        }
     }
 
     /// The frame samples the pad only where the line is drawn, and the worker asks the adapter's

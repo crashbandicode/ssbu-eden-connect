@@ -34,7 +34,7 @@ impl Page {
 pub(crate) enum Action {
     ConnectBy=1, RoomTypeNext, RoomTypePrev, Volunteer, IpCreate, IpJoin, Address, Port, Password, Submit,
     CodeCreate, CodeJoin, Settings, Service, SignInVia, SignIn, SignOut, Email, AccountPassword,
-    RegionNext, RegionPrev, RoomPrivacy, LobbyCode, Browse,
+    RegionNext, RegionPrev, RoomPrivacy, LobbyCode, Browse, RefreshNext, RefreshPrev,
     InternalOnline=41, NextService,
 }
 
@@ -403,12 +403,13 @@ mod tests {
         assert_eq!(q.take(), Some((9, Action::Submit as u8)));
     }
 
-    const KINDS: [Action; 26] = [
+    const KINDS: [Action; 28] = [
         Action::ConnectBy, Action::RoomTypeNext, Action::RoomTypePrev, Action::Volunteer, Action::IpCreate,
         Action::IpJoin, Action::Address, Action::Port, Action::Password, Action::Submit, Action::CodeCreate,
         Action::CodeJoin, Action::Settings, Action::Service, Action::SignInVia, Action::SignIn, Action::SignOut,
         Action::Email, Action::AccountPassword, Action::RegionNext, Action::RegionPrev, Action::RoomPrivacy,
         Action::LobbyCode, Action::Browse, Action::InternalOnline, Action::NextService,
+        Action::RefreshNext, Action::RefreshPrev,
     ];
 
     #[test]
@@ -557,7 +558,7 @@ mod tests {
         for action in [Action::SignIn, Action::SignOut, Action::RegionNext, Action::RegionPrev, Action::RoomPrivacy, Action::LobbyCode] {
             assert!(disarms(action as u8, true) && !disarms(action as u8, false), "{action:?}");
         }
-        for action in [Action::ConnectBy, Action::Volunteer, Action::Settings, Action::Service, Action::RoomTypeNext, Action::Email] {
+        for action in [Action::ConnectBy, Action::Volunteer, Action::Settings, Action::Service, Action::RoomTypeNext, Action::Email, Action::RefreshNext, Action::RefreshPrev] {
             assert!(!disarms(action as u8, true), "{action:?}");
         }
     }

@@ -1,6 +1,7 @@
 //! last-host.txt originally contained just the last joined IPv4 endpoint.
 use crate::{model::RoomSeats, proxy::Profile};
 use crate::menu_model::{ConnectBy, RoomType, Service, SignInVia};
+use crate::game_integration::smash::new_code_input::RefreshButton;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -25,6 +26,8 @@ pub(crate) struct LastSession {
     pub volunteering: bool,
     pub settings_service: Service,
     pub sign_in_via: SignInVia,
+    /// 0.3.4: the host's button for a new room code; L3 in a file without it.
+    pub refresh_button: RefreshButton,
 }
 
 impl LastSession {
@@ -32,7 +35,7 @@ impl LastSession {
         let mut lines = text.lines();
         let join = lines.next().and_then(|line| line.trim().parse().ok());
         let mut last = Self { join, private_join:None, private_port:crate::relay::PORT, host_port: DEFAULT_PORT, host_seats: RoomSeats::MAX, join_profile: Profile::Eden, host_profile: Profile::Eden,
-            connect_by: ConnectBy::Code, room_type: RoomType::Eden, volunteering: false, settings_service: Service::OpenSmash, sign_in_via: SignInVia::Qr };
+            connect_by: ConnectBy::Code, room_type: RoomType::Eden, volunteering: false, settings_service: Service::OpenSmash, sign_in_via: SignInVia::Qr, refresh_button: RefreshButton::L3 };
         let mut room_type = None;
         for line in lines {
             match line.split_once('=') {
@@ -46,6 +49,7 @@ impl LastSession {
                 Some(("room_type", v)) => room_type = RoomType::from_key(v),
                 Some(("volunteering", "on")) => last.volunteering = true,
                 Some(("settings_service", "pando")) => last.settings_service = Service::Pando,
+                Some(("refresh_code_button", v)) => last.refresh_button = RefreshButton::from_key(v).unwrap_or_default(),
                 Some(("sign_in_via", "email")) => last.sign_in_via = SignInVia::Email,
                 _ => (),
             }
@@ -56,12 +60,12 @@ impl LastSession {
 
     pub fn encode(&self) -> String {
         let join = self.join.map(|to| to.to_string()).unwrap_or_default();
-        format!("{join}\nhost_port={}\njoin_players={}\nhost_players={}\nprivate_join={}\nprivate_port={}\nhost_seats={}\nconnect_by={}\nroom_type={}\nvolunteering={}\nsettings_service={}\nsign_in_via={}\n",
+        format!("{join}\nhost_port={}\njoin_players={}\nhost_players={}\nprivate_join={}\nprivate_port={}\nhost_seats={}\nconnect_by={}\nroom_type={}\nvolunteering={}\nsettings_service={}\nsign_in_via={}\nrefresh_code_button={}\n",
             self.host_port, self.join_profile.name(), self.host_profile.name(), self.private_join.map(|to|to.to_string()).unwrap_or_default(),self.private_port,self.host_seats.get(),
             match self.connect_by { ConnectBy::Code => "code", ConnectBy::Ip => "ip" }, self.room_type.key(),
             if self.volunteering { "on" } else { "off" },
             match self.settings_service { Service::OpenSmash => "opensmash", Service::Pando => "pando" },
-            match self.sign_in_via { SignInVia::Qr => "qr", SignInVia::Email => "email" })
+            match self.sign_in_via { SignInVia::Qr => "qr", SignInVia::Email => "email" }, self.refresh_button.key())
     }
 }
 
@@ -261,6 +265,21 @@ mod tests {
         assert_eq!((odd.connect_by, odd.room_type, odd.volunteering, odd.settings_service, odd.sign_in_via),
                    (ConnectBy::Code, RoomType::Eden, false, Service::OpenSmash, SignInVia::Qr));
         assert!(last.encode().len() < 400);
+    }
+
+    /// Each choice survives a restart; a file of an earlier version and an unknown word give L3.
+    #[test]
+    fn the_refresh_button_round_trips_and_is_l3_without_a_choice() {
+        for button in RefreshButton::ALL {
+            let mut last = LastSession::parse("192.0.2.1:24872\n");
+            last.refresh_button = button;
+            let text = last.encode();
+            assert!(text.contains(&format!("\nrefresh_code_button={}\n", button.key())), "{text}");
+            assert_eq!(LastSession::parse(&text).refresh_button, button);
+        }
+        for text in ["", "192.0.2.1:24872\nvolunteering=on\n", "\nrefresh_code_button=zr\n", "\nrefresh_code_button=\n"] {
+            assert_eq!(LastSession::parse(text).refresh_button, RefreshButton::L3);
+        }
     }
 
     #[test]

@@ -317,6 +317,20 @@ const LOCAL_TEXT:usize=168+192;
 /// The room's status line on the Rooms List and in the waiting room: width and font x size.
 pub(crate) const LIST_LINE:(f32,f32)=(860.0,26.0);
 pub(crate) const WAITING_LINE:(f32,f32)=(910.0,28.0);
+const LIST_Y:f32=362.0;
+const WAITING_Y:f32=425.0;
+/// The line's centre and font on the Rooms List (`list`) or in the waiting room. The host's code
+/// with its button under it (`code`) is two lines in a larger font: on the list between the title
+/// and **Create a Room**, in the waiting room from where the one line stands downwards.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const fn screen_line(list:bool,code:bool)->(f32,(f32,f32)) {
+    match (list,code) {
+        (true,false)=>(LIST_Y,(LIST_LINE.1,38.0)),
+        (true,true)=>(LIST_Y,(LIST_LINE.1,38.0)),
+        (false,false)=>(WAITING_Y,(WAITING_LINE.1,34.0)),
+        (false,true)=>(WAITING_Y,(WAITING_LINE.1,34.0)),
+    }
+}
 // A solid Picture can cover one horizontal run. Version 3 has at most
 // fifteen disjoint runs per row. Hidden children belong to one native parent.
 pub(crate) const QR_RUNS: usize = 29 * 15;
@@ -370,9 +384,10 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     put32(t,4,LOCAL_TEXT);
     t[8] &= !1;
     t[12..36].fill(0);t[12..23].copy_from_slice(b"eden_status");
-    t[44..48].copy_from_slice(&(-480f32).to_le_bytes());t[48..52].copy_from_slice(&362f32.to_le_bytes());
+    t[44..48].copy_from_slice(&(-480f32).to_le_bytes());t[48..52].copy_from_slice(&LIST_Y.to_le_bytes());
     t[76..80].copy_from_slice(&LIST_LINE.0.to_le_bytes());t[80..84].copy_from_slice(&58f32.to_le_bytes());
     t[112..116].copy_from_slice(&LIST_LINE.1.to_le_bytes());t[116..120].copy_from_slice(&38f32.to_le_bytes());
+    t[93]=0; // two lines are centred under each other
     reserve_text(t);
     // The status TextBox's native material already supplies the solid endpoints.
     let material = u16::from_le_bytes([t[88], t[89]]);
@@ -550,7 +565,7 @@ fn insert_status(archive: &mut [u8], edit: waiting::Edit, banner: Option<(f32, f
     if banner.is_some() { pane[10] = 255; }
     pane[12..36].fill(0);
     pane[12..23].copy_from_slice(b"eden_status");
-    let (x, y) = banner.unwrap_or((480.0, 425.0));
+    let (x, y) = banner.unwrap_or((480.0, WAITING_Y));
     pane[44..48].copy_from_slice(&x.to_le_bytes());
     pane[48..52].copy_from_slice(&y.to_le_bytes());
     pane[68..72].copy_from_slice(&1f32.to_le_bytes());
@@ -564,7 +579,7 @@ fn insert_status(archive: &mut [u8], edit: waiting::Edit, banner: Option<(f32, f
     reserve_text(pane);
     // The Online tile's banner: its source caption's shadow (offset for the caption's large font)
     // drew the small text a second time a few pixels away (boot ssc032-int-sf1, picture 1).
-    if banner.is_some() { clear_shadow(pane); }
+    if banner.is_some() { clear_shadow(pane); } else { pane[93] = 0; }
 }
 
 /// The txt1 flag word (beside ForceAssignTextLength, bit 1): bit 0 draws the text's shadow.
@@ -606,6 +621,26 @@ mod qr_tests {
         for (p, l) in strips(&panel).iter().zip(strips(&local)) {
             assert!(differ(p, &l).iter().all(|i| (100..102).contains(i)));
         }
+    }
+
+    /// Both lines of the host's code: on the Rooms List under the title (its lower edge 467 units
+    /// above the screen's centre) and above the Create a Room button (322), in the waiting room
+    /// under the game's own "Waiting..." (451). The code stands where the one line did.
+    #[test]
+    fn the_code_and_its_button_fit_between_the_games_own_parts() {
+        let lines = |list| { let (y, (_, font)) = screen_line(list, true); [y + font, y, y - font] };
+        let [top, _, bottom] = lines(true);
+        // A letter's ink ends at least 0.2 of the font above its cell's lower edge.
+        assert!(top <= 467.0 && bottom + 0.2 * 42.0 >= 322.0, "{top} {bottom}");
+        let [top, middle, _] = lines(false);
+        assert!(top <= 451.0);
+        assert_eq!((top + middle) / 2.0, screen_line(false, false).0);
+        // The largest writing on either line of text: larger than the line without a button.
+        for list in [true, false] {
+            let ((_, code), (_, plain)) = (screen_line(list, true), screen_line(list, false));
+            assert!(code.0 > plain.0 && code.1 > plain.1);
+        }
+        assert_eq!(screen_line(true, true).0, screen_line(true, false).0, "the sign-in's own move of this pane looks at its place");
     }
 
     #[test]

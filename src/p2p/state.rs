@@ -425,11 +425,12 @@ impl Shown {
         }
     }
 
-    /// The line on the game's own two screens, where `button` makes a new code: there the count
-    /// says in short whether somebody is in the room. None while there is no code to replace.
-    pub fn button_line(&self, room: Occupancy, button: &str) -> Option<String> {
+    /// The code on the game's own two screens, where the host refreshes it with `press`
+    /// ("Press L3"), which stands on a line of its own; the count says in short whether somebody
+    /// is in the room. None while there is no code to replace.
+    pub fn button_line(&self, room: Occupancy, press: &str) -> Option<String> {
         let Shown::Code(code, true, Some(seconds)) = *self else { return None };
-        Some(format!("Room code: {} · {}:{:02} · {room} · {button}: New code", super::code::shown(&code), seconds / 60, seconds % 60))
+        Some(format!("Room code: {} · {}:{:02} · {room} · {press}: New code", super::code::shown(&code), seconds / 60, seconds % 60))
     }
 
     /// The part of the line that may reach `events.log`: no digit, no seconds.
@@ -453,23 +454,30 @@ mod tests {
         assert!(LOOKING_FOR_VOLUNTEER.encode_utf16().count() <= 96);
     }
 
-    /// On the Rooms List and in the waiting room the host's line names the button.
+    /// On the Rooms List and in the waiting room the host's code stands first, and the line under
+    /// it says what to press.
     #[test]
     fn the_line_on_the_two_game_screens_names_the_button_and_fits_both_panes() {
+        use crate::game_integration::smash::new_code_input::RefreshButton;
         let code = *b"12345678";
         let (alone, two) = (Occupancy { members: 1, capacity: 4 }, Occupancy { members: 2, capacity: 4 });
         let live = Shown::Code(code, true, Some(252));
-        assert_eq!(live.button_line(alone, "L3").as_deref(), Some("Room code: 1234-5678 · 4:12 · 1/4 · L3: New code"));
-        assert_eq!(live.button_line(two, "Hold X+Y").as_deref(), Some("Room code: 1234-5678 · 4:12 · 2/4 · Hold X+Y: New code"));
+        assert_eq!(live.button_line(alone, "Press L3").as_deref(), Some("Room code: 1234-5678 · 4:12 · 1/4\nPress L3 to refresh code"));
+        assert_eq!(live.button_line(two, "Hold X+Y").as_deref(), Some("Room code: 1234-5678 · 4:12 · 2/4\nHold X+Y to refresh code"));
         for shown in [Shown::Refreshing, Shown::Code(code, false, Some(9)), Shown::Code(code, true, None)] {
-            assert_eq!(shown.button_line(two, "L3"), None, "no published code with a timer, no button");
+            assert_eq!(shown.button_line(two, "Press L3"), None, "no published code with a timer, no button");
         }
-        // It fits one line of both panes: the game's font takes at most 0.6 of its x size per
-        // letter (0.56 measured on both screens).
-        let longest = live.button_line(two, "Hold X+Y").unwrap();
-        assert!(longest.len() < 96);
-        for (width, font) in [crate::dashboard_layout::LIST_LINE, crate::dashboard_layout::WAITING_LINE] {
-            assert!(longest.chars().count() as f32 * 0.6 * font <= width, "{width} at {font}");
+        // Every choice fits both panes: the game's font takes at most 0.6 of its x size per letter
+        // (0.56 measured on both screens).
+        use crate::dashboard_layout::{screen_line, LIST_LINE, WAITING_LINE};
+        for press in RefreshButton::ALL.into_iter().flat_map(|b| [b.press(false), b.press(true)]).flatten() {
+            let text = live.button_line(two, press).unwrap();
+            assert!(text.len() < 96 && text.lines().count() == 2, "{text}");
+            assert!(text.lines().next().unwrap().chars().count() > text.lines().nth(1).unwrap().chars().count(), "the code's line is the longer one");
+            for (list, (width, _)) in [(true, LIST_LINE), (false, WAITING_LINE)] {
+                let (_, font) = screen_line(list, true);
+                for line in text.lines() { assert!(line.chars().count() as f32 * 0.6 * font.0 <= width, "{line} at {}", font.0); }
+            }
         }
     }
 
