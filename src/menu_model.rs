@@ -274,7 +274,7 @@ pub(crate) fn rows(page: Page, v: &View) -> Rows {
     let (connect, service, via, room_type) = (Row::ConnectBy, Row::Service, Row::SignInVia, Row::RoomType);
     match page {
         Page::Main => match v.connect {
-            ConnectBy::Code => Rows::of(&[connect, CreateRoom, JoinRoom, Volunteering, OnlineSettings]),
+            ConnectBy::Code => Rows::of(&[connect, CreateRoom, JoinRoom, Volunteering, Row::RefreshButton, OnlineSettings]),
             ConnectBy::Ip => Rows::of(&[connect, room_type, CreateRoom, JoinRoom, OnlineSettings]),
         },
         Page::Ip => {

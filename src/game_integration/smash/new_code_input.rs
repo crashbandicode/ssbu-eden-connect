@@ -30,7 +30,7 @@ impl RefreshButton {
         match (self, forward) {
             (Self::Off, _) if gamecube => Self::L3,
             _ if gamecube => Self::Off,
-            (Self::L3, true) | (Self::Both, false) => Self::L3,
+            (Self::L3, true) | (Self::Both, false) => Self::R3,
             (Self::R3, true) | (Self::Off, false) => Self::Both,
             (Self::Both, true) | (Self::L3, false) => Self::Off,
             (Self::Off, true) | (Self::R3, false) => Self::L3,
@@ -54,7 +54,7 @@ impl RefreshButton {
     /// What the line under the code tells the player to do; None for Off.
     pub const fn press(self, gamecube: bool) -> Option<&'static str> {
         match self {
-            Self::Off => Some("Press L3"),
+            Self::Off => None,
             _ if gamecube => Some("Hold X+Y"),
             Self::L3 => Some("Press L3"),
             Self::R3 => Some("Press R3"),
@@ -62,7 +62,7 @@ impl RefreshButton {
         }
     }
     const fn clicks(self) -> u64 {
-        match self { Self::R3 => L3, _ => L3 }
+        match self { Self::L3 => L3, Self::R3 => R3, Self::Both => L3 | R3, Self::Off => 0 }
     }
 }
 

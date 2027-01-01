@@ -430,7 +430,7 @@ impl Shown {
     /// is in the room. None while there is no code to replace.
     pub fn button_line(&self, room: Occupancy, press: &str) -> Option<String> {
         let Shown::Code(code, true, Some(seconds)) = *self else { return None };
-        Some(format!("Room code: {} · {}:{:02} · {room} · {press}: New code", super::code::shown(&code), seconds / 60, seconds % 60))
+        Some(format!("Room code: {} · {}:{:02} · {room}\n{press} to refresh code", super::code::shown(&code), seconds / 60, seconds % 60))
     }
 
     /// The part of the line that may reach `events.log`: no digit, no seconds.

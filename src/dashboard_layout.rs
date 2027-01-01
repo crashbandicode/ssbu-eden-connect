@@ -326,9 +326,9 @@ const WAITING_Y:f32=425.0;
 pub(crate) const fn screen_line(list:bool,code:bool)->(f32,(f32,f32)) {
     match (list,code) {
         (true,false)=>(LIST_Y,(LIST_LINE.1,38.0)),
-        (true,true)=>(LIST_Y,(LIST_LINE.1,38.0)),
+        (true,true)=>(LIST_Y,(28.0,42.0)),
         (false,false)=>(WAITING_Y,(WAITING_LINE.1,34.0)),
-        (false,true)=>(WAITING_Y,(WAITING_LINE.1,34.0)),
+        (false,true)=>(WAITING_Y-22.0,(30.0,44.0)),
     }
 }
 // A solid Picture can cover one horizontal run. Version 3 has at most

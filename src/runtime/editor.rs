@@ -125,7 +125,7 @@ pub(super) struct Labels {
 }
 static LABELS: Mutex<Option<Labels>> = Mutex::new(None);
 pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
-pub(super) fn labels() -> Option<Labels> { 
+pub(super) fn labels() -> Option<Labels> {
     // The pad can change under an open page: the row names the button of the one in use.
     LABELS.try_lock().ok().and_then(|v| *v).map(|mut labels| { labels.view.gamecube = NEW_CODE.gamecube(); labels })
 }
