@@ -16,7 +16,8 @@ fn release(tag: &str, test: bool) -> io::Result<Answer> {
     answer(200, "application/json; charset=utf-8",
         &format!(r#"{{"author":{{"tag_name":"v9.9.9"}},"tag_name":"{tag}","draft":false,"prerelease":{test},"assets":[{{"name":"a"}}],"body":"level 7 \u00e9"}}"#))
 }
-fn numbers(c: u16, simulation: u32, level: u16) -> Numbers { Numbers { version: [0, 6, c], simulation, level, protocols: [2, 3] } }
+fn numbers(c: u16, simulation: u32, level: u16) -> Numbers { of([0, 6, c], simulation, level) }
+fn of(version: [u16; 3], simulation: u32, level: u16) -> Numbers { Numbers { version, simulation, level, protocols: [2, 3] } }
 fn from_github(numbers: Numbers) -> Report { Report { numbers, source: Source::GitHub, ..Report::BUILT_IN } }
 
 /// A whole GitHub of one release; gives what a check found and the targets it asked for.
@@ -72,7 +73,7 @@ fn every_join_carries_the_followed_level_and_the_built_simulation_number() {
 }
 
 #[test]
-fn only_the_level_of_the_same_line_and_simulation_is_followed() {
+fn every_version_with_the_same_message_forms_is_followed() {
     for simulation_too in [false, true] {
         let follow = |reported| follow(&reported, simulation_too);
         assert_eq!(follow(BUILT), Ok((5, 3)));
@@ -82,14 +83,22 @@ fn only_the_level_of_the_same_line_and_simulation_is_followed() {
         assert_eq!(follow(numbers(8, 6, 4)), if simulation_too { Ok((6, 4)) } else { Err(Kept::Simulation) });
         assert_eq!(follow(numbers(8, 6, 3)), if simulation_too { Ok((6, 3)) } else { Err(Kept::Simulation) });
         assert_eq!(follow(numbers(8, 4, 4)), Err(Kept::Simulation));
-        // Everything else closes the way for both numbers.
-        for simulation in [5, 6] {
-            let of = |version, level, protocols| Numbers { version, simulation, level, protocols };
-            assert_eq!(follow(of([0, 6, 8], 4, [2, 4])), Err(Kept::Protocol));
-            assert_eq!(follow(of([0, 6, 8], 4, [3, 3])), Err(Kept::Protocol));
-            assert_eq!(follow(of([0, 7, 0], 3, [2, 3])), Err(Kept::Line));
-            assert_eq!(follow(of([1, 6, 9], 3, [2, 3])), Err(Kept::Line));
-            assert_eq!(follow(of([0, 6, 4], 3, [2, 3])), Err(Kept::Older));
+        // The version line does not matter, only the message forms do.
+        for version in [[0, 6, 8], [0, 7, 0], [0, 10, 0], [1, 0, 0], [1, 6, 9], [12, 34, 567]] {
+            assert_eq!(follow(of(version, 5, 3)), Ok((5, 3)));
+            assert_eq!(follow(of(version, 5, 4)), Ok((5, 4)));
+            assert_eq!(follow(of(version, 6, 4)), if simulation_too { Ok((6, 4)) } else { Err(Kept::Simulation) });
+            for protocols in [[2, 4], [3, 3], [1, 3], [3, 4]] {
+                for simulation in [5, 6] {
+                    assert_eq!(follow(Numbers { protocols, ..of(version, simulation, 4) }), Err(Kept::Protocol));
+                }
+            }
+            // A new line that counts from 1 again.
+            assert_eq!(follow(of(version, 1, 1)), Err(Kept::Simulation));
+            assert_eq!(follow(of(version, 5, 1)), Err(Kept::Level));
+        }
+        for version in [[0, 6, 4], [0, 5, 99], [0, 0, 70]] {
+            assert_eq!(follow(of(version, 5, 4)), Err(Kept::Older));
         }
         assert_eq!(follow(numbers(8, 5, 2)), Err(Kept::Level));
         assert_eq!(follow(numbers(8, 5, 100)), Err(Kept::Level));
@@ -118,9 +127,12 @@ fn a_followed_simulation_number_is_sent_logged_and_given_back() {
     let hand = Report::parse(b"version=0.6.8\nsimulation=7\nlevel=4\n").unwrap();
     assert_eq!(hand.adopt(true), "opensmash numbers version=0.6.8 simulation=7 level=4 source=hand \
         simulation_source=hand follow_simulation=on");
-    // Another line stays out also with the switch.
-    let line = github(&Report::BUILT_IN, Numbers { version: [0, 7, 0], simulation: 6, ..BUILT }).0.unwrap().unwrap();
-    assert!(line.adopt(true).ends_with("simulation_source=built-in follow_simulation=on not_followed=0.7.0/6/3/2/3 why=line"));
+    // In a new line the same, and the switch holds there too.
+    let line = github(&Report::BUILT_IN, of([0, 7, 0], 6, 3)).0.unwrap().unwrap();
+    assert_eq!(line.adopt(true), "opensmash numbers version=0.7.0 simulation=6 level=3 source=github \
+        simulation_source=github follow_simulation=on");
+    assert_eq!(numbers::used(), (6, 3));
+    assert!(line.adopt(false).ends_with("simulation_source=built-in follow_simulation=off not_followed=0.7.0/6/3/2/3 why=simulation"));
     assert_eq!(numbers::used(), (5, 3));
 }
 
@@ -158,11 +170,98 @@ fn another_simulation_number_is_kept_in_the_file_and_not_sent() {
     assert_eq!(left.adopt(false), "opensmash numbers version=0.6.8 simulation=5 level=4 source=github simulation_source=built-in follow_simulation=off not_followed=0.6.9/6/5/2/3 why=simulation");
     assert_eq!(numbers::level(), 4, "the old one is kept");
     assert_eq!(github(&left, numbers(9, 6, 5)).1.len(), 1, "known already");
-    let line = github(&Report::BUILT_IN, Numbers { version: [0, 7, 0], ..BUILT }).0.unwrap().unwrap().adopt(false);
-    assert_eq!(line, "opensmash numbers version=0.6.5 simulation=5 level=3 source=built-in simulation_source=built-in follow_simulation=off not_followed=0.7.0/5/3/2/3 why=line");
     // A file that an older SSC left behind, after an update to this one.
     let waiting = Report { newest: Some(numbers(9, 5, 5)), ..Report::BUILT_IN };
     assert_eq!(waiting.adopt(false), "opensmash numbers version=0.6.9 simulation=5 level=5 source=github simulation_source=built-in follow_simulation=off");
+}
+
+/// Every step up is taken, as numbers and not as text, and no step back.
+#[test]
+fn a_new_version_line_is_followed_upwards() {
+    let steps = [[0, 6, 8], [0, 6, 10], [0, 7, 0], [0, 9, 9], [0, 10, 0], [0, 10, 12], [0, 99, 0], [1, 0, 0], [1, 0, 1], [2, 0, 0], [10, 0, 0]];
+    let mut held = Report::BUILT_IN;
+    for (at, version) in steps.into_iter().enumerate() {
+        let latest = of(version, 5, 4);
+        let (found, asked) = github(&held, latest);
+        held = found.unwrap().unwrap();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(held, Report { date: "2026-12-31".into(), ..from_github(latest) });
+        // Also over a restart.
+        assert_eq!(Report::parse(held.render().as_bytes()).unwrap(), held);
+        let [a, b, c] = version;
+        assert_eq!(held.adopt(true), format!("opensmash numbers version={a}.{b}.{c} simulation=5 level=4 source=github \
+            simulation_source=built-in follow_simulation=on"));
+        assert_eq!(numbers::used(), (5, 4));
+        for older in &steps[..at] {
+            let (found, asked) = github(&held, of(*older, 5, 5));
+            assert!(found.unwrap().is_none() && asked.len() == 1, "{older:?} after {version:?}");
+        }
+    }
+    // The page that names the release when the API refuses, and the player's own file.
+    let mut held = Report::BUILT_IN;
+    assert!(github_by(&mut held, of([1, 10, 0], 5, 4), &mut |_| bare(403, "")).0.unwrap());
+    assert_eq!(held.numbers, of([1, 10, 0], 5, 4));
+    let hand = Report::parse(b"version=0.7.0\nsimulation=5\nlevel=4\n").unwrap();
+    assert_eq!(hand.adopt(true), "opensmash numbers version=0.7.0 simulation=5 level=4 source=hand simulation_source=built-in follow_simulation=on");
+    // What an SSC that stayed within 0.6 left in the file.
+    let waiting = Report { newest: Some(of([0, 7, 0], 5, 4)), ..from_github(numbers(8, 5, 3)) };
+    assert_eq!(waiting.adopt(true), "opensmash numbers version=0.7.0 simulation=5 level=4 source=github simulation_source=built-in follow_simulation=on");
+}
+
+#[test]
+fn a_new_line_with_other_message_forms_is_not_followed() {
+    let held = from_github(numbers(8, 5, 4));
+    for version in [[0, 7, 0], [1, 0, 0]] {
+        let latest = Numbers { protocols: [2, 4], ..of(version, 6, 5) };
+        let left = github(&held, latest).0.unwrap().unwrap();
+        assert_eq!((left.numbers, left.newest), (held.numbers, Some(latest)));
+        let [a, b, c] = version;
+        assert_eq!(left.adopt(true), format!("opensmash numbers version=0.6.8 simulation=5 level=4 source=github \
+            simulation_source=built-in follow_simulation=on not_followed={a}.{b}.{c}/6/5/2/4 why=protocol"));
+        assert_eq!(numbers::used(), (5, 4), "so the lobby's Update required is true");
+    }
+}
+
+/// A new line can have its sources in another place or under other names.
+#[test]
+fn a_moved_or_renamed_number_keeps_the_last_ones() {
+    let gone = || answer(404, "text/plain; charset=utf-8", "404: Not Found");
+    let text = |text: String| answer(200, "text/plain; charset=utf-8", &text);
+    let sim = || SIM_H.replace('@', "6");
+    let net = || NET_H.replace("@P", "2").replace("@Q", "3").replace("@L", "5");
+    let without = |source: String, name: &str| {
+        let renamed = source.replace(&format!("#define {name} "), &format!("#define NEW_{name} "));
+        assert_ne!(renamed, source, "{name}");
+        renamed
+    };
+    let held = Report { etag: MARK.into(), ..from_github(numbers(8, 5, 4)) };
+    for version in ["v0.7.0", "v1.0.0"] {
+        for case in 0..8 {
+            let mut now = held.clone();
+            let mut asked = 0;
+            let found = check(&mut now, "2027-01-01", |host, request| {
+                asked += 1;
+                if host == API { return bare_release(version, "\"new\""); }
+                let simulation = request.bytes().windows(14).any(|w| w == b"/sim_version.h");
+                match (case, simulation) {
+                    (0, true) | (1, false) => gone(),
+                    (2, true) => text(without(sim(), "SIM_VERSION")),
+                    (3, false) => text(without(net(), "NET_PROTOCOL")),
+                    (4, false) => text(without(net(), "NET_PROTOCOL_V3")),
+                    (5, false) => text(without(net(), "NET_CLIENT_LEVEL")),
+                    (6, false) => text(net().replace("NET_PROTOCOL_V3 3", "NET_PROTOCOL_V3 NET_PROTOCOL_NEW")),
+                    (_, true) => text(sim()),
+                    (_, false) => text(net()),
+                }
+            });
+            if case == 7 { assert!(found.unwrap() && now.newest == Some(of(version.strip_prefix('v').and_then(super::version).unwrap(), 6, 5))); continue; }
+            assert_eq!(found.unwrap_err().kind(), io::ErrorKind::InvalidData, "{version} {case}");
+            // Nor the mark: the next check reads the sources again.
+            assert!(now == held && asked == 3, "{version} {case}");
+            now.adopt(true);
+            assert_eq!(numbers::used(), (5, 4));
+        }
+    }
 }
 
 #[test]
@@ -179,12 +278,15 @@ fn an_older_wrong_or_oversized_answer_changes_nothing() {
     for found in [
         || release("v0.6.8-rc.1", false), || release("0.6.8", false), || release("v0.6", false), || release("v0.6.8.1", false),
         || release("v0.6.8", true), || release("v0.6.99999", false),
+        // No longer text either: three numbers, and no test version.
+        || release("v1.0", false), || release("v1.0.0.1", false), || release("v1.0.0-rc.1", false), || release("v0.7.0-beta", false),
+        || release("v1.0.0", true), || release("v65536.0.0", false), || release("v0.0000000010.0", false),
         || answer(403, "application/json", r#"{"message":"API rate limit exceeded"}"#),
         || answer(302, "application/json", ""), || answer(200, "text/html", "<html>"),
         || answer(200, "application/json", r#"{"tag_name":"v0.6.8","tag_name":"v0.6.9","draft":false,"prerelease":false}"#),
         || answer(200, "application/json", &"x".repeat(https::BODY_LIMIT + 1)),
         || Err(io::ErrorKind::TimedOut.into()),
-    ] as [fn() -> io::Result<Answer>; 12] {
+    ] as [fn() -> io::Result<Answer>; 19] {
         assert!(first(found).is_err());
     }
     // A source file without the number, with two of them, or with something else in its place.
@@ -341,7 +443,8 @@ fn the_file_keeps_what_was_read() {
     for report in [
         Report { checked: Some(1_798_761_600), ..Report::BUILT_IN },
         Report { check_minutes: 15, checked: Some(1_798_761_600), refused: Some(1_798_761_500), told: 999_999_999, etag: format!("W/\"{}\"", "e".repeat(124)),
-                 date: "2026-12-31".into(), newest: Some(numbers(65535, 999_999_999, 65535)), ..from_github(numbers(65535, 999_999_999, 65535)) },
+                 date: "2026-12-31".into(), newest: Some(Numbers { protocols: [999_999_999; 2], ..of([65535; 3], 999_999_999, 65535) }),
+                 ..from_github(of([65535; 3], 999_999_999, 65535)) },
         Report { date: "2026-12-31".into(), checked: Some(7), newest: Some(numbers(9, 6, 5)), ..from_github(numbers(8, 5, 4)) },
         Report { source: Source::Hand, ..from_github(numbers(8, 5, 4)) },
     ] {
@@ -423,6 +526,13 @@ fn an_untested_simulation_number_is_told_once_over_restarts() {
     let next = github(&file, numbers(10, 7, 5)).0.unwrap().unwrap();
     assert_eq!(next.told, 6);
     assert!(start(&next, true).take());
+    // A new version line is news by its number only, and none with other message forms.
+    let line = github(&file, of([1, 0, 0], 6, 6)).0.unwrap().unwrap();
+    assert!(!start(&line, true).waits() && numbers::used() == (6, 6));
+    let line = github(&file, of([1, 0, 0], 7, 6)).0.unwrap().unwrap();
+    assert!(start(&line, true).take() && numbers::used() == (7, 6));
+    let forms = github(&level, Numbers { protocols: [3, 3], ..of([1, 0, 0], 7, 6) }).0.unwrap().unwrap();
+    assert!(!start(&forms, true).waits() && numbers::used() == (5, 4));
     // An SSC that was tested with it says nothing.
     let notice = Untested::new();
     notice.used(7, 7, 0);
@@ -544,6 +654,7 @@ fn the_runtime_asks_from_the_account_helper_and_only_for_opensmash() {
     assert!(turns.contains("self.turns.occupy();"), "a sign-in waits for it");
     let side = include_str!("../../runtime/https_probe/numbers.rs");
     assert!(side.contains("crate::runtime::quickplay::opensmash_admitted()"));
+    assert_eq!(side.matches("failed(note.step.word(), &error)").count(), 1, "one line for a check that finds no numbers");
     assert!(!side.contains("login") && !side.contains("SDK_ORIGIN") && !side.contains("request_with_auth"));
     let editor = include_str!("../../runtime/editor.rs");
     assert!(editor.contains("if reason == 8 && super::quickplay::on_opensmash() { super::https_probe::numbers::refused(true); }"));
