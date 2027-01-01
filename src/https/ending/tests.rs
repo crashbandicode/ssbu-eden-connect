@@ -277,6 +277,10 @@ fn endings_run_one_at_a_time_on_the_accounts_helper_and_a_sign_in_waits_for_them
     assert_eq!(started, Some(9), "the last sign-in asked for");
     assert_eq!(*done.lock().unwrap(), [b"fixture-one", b"fixture-two"]);
     assert!(!turns.finished() && !turns.waiting());
+    // Another job without a result (`relay::releases`) holds a sign-in back in the same way.
+    turns.occupy();
+    assert!(turns.ending() && turns.hold(11).is_none() && turns.finished());
+    assert!(matches!(turns.next(), Next::SignIn(11)));
     // Sign Out drops a sign-in that waits.
     turns.queue().push(store::OpenSmash::ending(Scratch::concat(&[b"fixture-three"])));
     assert_eq!(turns.hold(10), None);

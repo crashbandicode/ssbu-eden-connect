@@ -217,6 +217,15 @@ pub(in crate::runtime) fn on_opensmash() -> bool {
     destination() == Some(ServiceId::OpenSmash)
 }
 
+/// OpenSmash's lobby let this console in, and it is at the main menu.
+pub(in crate::runtime) fn opensmash_admitted() -> bool { on_opensmash() && native_ready() && local_scene::main_menu() }
+
+/// "Update required" came first and a newer level is known now: the chosen service is taken up as
+/// after a sign-in. Editor only.
+pub(in crate::runtime) fn try_opensmash_again() {
+    if selection::selected() == Some(ServiceId::OpenSmash) { selection::SELECTION.request_take_up(); }
+}
+
 /// Pando is the selected service (its counts may stand in its banner, Ruling 987 C).
 pub(in crate::runtime) fn on_pando() -> bool {
     destination() == Some(ServiceId::Pando)
@@ -267,8 +276,16 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     }
 }
 
+/// OpenSmash is chosen, and the player has not been told about its new simulation number. Atomics only.
+pub(super) fn untested_waits() -> bool {
+    selection::selected() == Some(ServiceId::OpenSmash) && crate::service_notice::UNTESTED.waits()
+}
+
 /// Authorize the genuine Online decision before the Main script consumes it.
 pub(super) fn allow_online_decision(owns_input: bool) -> bool {
+    // Not before the panel about an untested simulation number, which comes up on the next frames.
+    // restriction: OPENSMASH-UNTESTED
+    if untested_waits() { return false; }
     let open = online_decision(owns_input);
     // R1319 a: a press that finds the chosen service not in charge is turned away (its texts as
     // before) and takes the choice up again. Never a fall back to Nintendo.
