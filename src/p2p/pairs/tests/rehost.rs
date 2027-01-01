@@ -430,7 +430,7 @@ impl Chain {
         let peer = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 10 + person as u8), 4_100 + self.joins);
         self.until(20_000, "the host's code", |chain| matches!(chain.host.worker.code_display(), CodeDisplay::Current { .. }));
         let CodeDisplay::Current { code, .. } = self.host.worker.code_display() else { unreachable!() };
-        let (code, route, outbound) = (RoomCode::parse(*code).unwrap(), self.host.worker.bound(), Sent::default());
+        let (code, typed, route, outbound) = (RoomCode::parse(*code).unwrap(), *code, self.host.worker.bound(), Sent::default());
         let (dht, input) = Rendezvous::with_ingress(GuestSocket(peer, outbound.clone()), &[SEED_NODE], true).unwrap();
         let mut seed = self.seed;
         let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
@@ -441,23 +441,34 @@ impl Chain {
         if self.plays[person] == Plays::Eden { assert!(guest.enable_hosts_eight(true)); }
         if self.plays[person] != Plays::Older { assert!(guest.enable_moves_again(true)); }
         self.seed = seed;
-        let mut admitted = None;
+        let (mut admitted, mut said) = (None, std::collections::BTreeMap::<String, usize>::new());
+        let mut count = |way: &str, packet: &[u8]| {
+            let kind = if packet.first() == Some(&b'd') { "dht".into() } else { format!("{} {:?}", String::from_utf8_lossy(&packet[..4]), &packet[4..packet.len().min(8)]) };
+            *said.entry(format!("{way} {kind} len {}", packet.len())).or_default() += 1;
+        };
         for _ in 0..400 {
             let (now, mut seed) = (self.now, self.seed);
             let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
             guest.tick(UTC + now / 1_000, now, &mut crypto).unwrap();
             self.seed = seed;
             for (to, packet) in std::mem::take(&mut *outbound.lock().unwrap()) {
+                count(if to == route { "to the host" } else { "elsewhere" }, &packet);
                 if to == route { self.host.input.ingest(peer, &packet); } else if let Some(reply) = krpc(to, &packet, Some(route)) { input.ingest(to, &reply); }
             }
             self.host.tick(now, &mut self.seed);
             let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.host.mail).into_iter().partition(|(to, _)| *to == peer);
             self.host.mail = rest;
-            for (_, packet) in mine { input.ingest(route, &packet); }
+            for (_, packet) in mine { count("from the host", &packet); input.ingest(route, &packet); }
             if let Some(handoff) = guest.take_handoff() { admitted = Some(handoff.authenticated); break; }
             self.run(20);
         }
-        let mut admitted = admitted.unwrap_or_else(|| panic!("player {person} did not get in"));
+        let mut admitted = admitted.unwrap_or_else(|| {
+            let (now, host) = (self.now, &mut self.host);
+            let (phase, seats) = (host.worker.availability(now), host.worker.occupancy(now).map(|seats| (seats.members, seats.capacity)));
+            let same = matches!(host.worker.code_display(), CodeDisplay::Current { code: shown, .. } if *shown == typed);
+            panic!("player {person} did not get in: now {now} host {} term {} {phase:?} seats {seats:?} code still shown {same} dispatch {} record seen {} full {} drops {:?} said {said:?}",
+                host.person, host.term, admission_dispatch_allowed(&mut host.worker, now), guest.progress().peer_record_seen, guest.guest_full(), host.input.drops());
+        });
         let (now, worker) = (self.now, &mut self.host.worker);
         let seat = worker.next_attachment().unwrap().seat;
         // No seat without the proof.
@@ -584,14 +595,16 @@ fn a_player_that_joined_through_somebody_else_moves_twice() {
         assert!(chain.host.worker.release(SeatId::from_raw(seat).unwrap()));
         chain.host.hub.released(seat);
         chain.join_by(3, true);
-        let mut moved = 0;
-        for _ in 0..6 {
+        // It may host itself in between: then it leaves, and what it did as a guest counts on.
+        let (mut moved, mut hosts) = (0, vec![0]);
+        while moved < 2 {
+            assert!(hosts.len() < 12, "it moved {moved} times: {hosts:?}");
             let left = chain.host.person;
-            if chain.change(Moment::InMatch) == 3 { break; }
-            moved += 1;
-            chain.join(left);
+            let next = chain.change(Moment::InMatch);
+            hosts.push(next);
+            if left != 3 && next != 3 { moved += 1; }
+            chain.join_by(left, left == 3);
         }
-        assert!(moved >= 2 || chain.host.person == 3, "it moved {moved} times");
     }
 }
 
