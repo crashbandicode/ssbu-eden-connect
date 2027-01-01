@@ -13,13 +13,17 @@ SSC creates the file on your first Pando visit, with the `[pando]` part. Add the
 platform = auto
 
 [opensmash]
-version_check = off
+version_check = on
+follow_simulation = off
 ```
 
 | Section | Key | Values | What it does |
 | --- | --- | --- | --- |
 | `[pando]` | `platform` | `auto` (default), `switch`, `eden_desktop`, `eden_android` | Which system SSC tells Pando you play on. Read each time you enter Pando. |
 | `[opensmash]` | `version_check` | `on` (default), `off` | Whether SSC looks up OpenSmash's newest version. Read before each look. |
+| `[opensmash]` | `follow_simulation` | `off` (default), `on` | Whether SSC also takes over OpenSmash's simulation number. Read when the game starts and at each look. |
+
+With `follow_simulation = on`, your matches can desync if OpenSmash changed how fights are computed.
 
 ## The OpenSmash version
 
@@ -31,7 +35,14 @@ simulation=5
 level=4
 ```
 
-SSC uses it only for OpenSmash 0.6, from 0.6.5 on, with simulation number 5. Otherwise, or if the file has a mistake, it uses its built-in numbers. A newer OpenSmash release replaces your lines. Delete the file to start over. `events.log` has the numbers in use: `opensmash numbers version=... source=...`.
+SSC uses it only for OpenSmash 0.6, from 0.6.5 on, with simulation number 5 (a higher one only with `follow_simulation = on`). Otherwise, or if the file has a mistake, it uses its built-in numbers. A newer OpenSmash release replaces your lines. Delete the file to start over.
+
+| Line in the file | What it is |
+| --- | --- |
+| `check_minutes=120` | The time between two looks. You can change it, from 15 minutes to 1440 (a day). Restart the game afterwards. |
+| `checked=...` | The time of the last look, in seconds since 1970. |
+
+`events.log` has the numbers in use and where they come from: `opensmash numbers version=... simulation=... level=... source=... simulation_source=... follow_simulation=...`.
 
 ## Other files you can create
 

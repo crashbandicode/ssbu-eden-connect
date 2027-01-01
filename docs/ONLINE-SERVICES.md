@@ -75,9 +75,9 @@ OpenSmash's lobby checks two numbers, not the version: the **online level** and 
 | --- | --- |
 | Neither number (0.6.5 to 0.6.7) | Nothing. You keep playing. |
 | Only the online level, within OpenSmash 0.6 | Reads the new level from OpenSmash's public GitHub releases, uses it and tries once more. |
-| The simulation number, as in 0.6.4 | Keeps its own. **Online** says **Update required** until you install a new SSC. |
+| The simulation number, as in 0.6.4 | Keeps its own. **Online** says **Update required** until you install a new SSC, or you [let SSC follow it](SETTINGS.md#the-opensmash-version). |
 
-SSC looks at most once in 12 hours while OpenSmash is connected, and at most once an hour after **Update required**. It sends no account data. You can [turn it off or enter the numbers yourself](SETTINGS.md#the-opensmash-version).
+SSC looks every two hours while OpenSmash is connected, and at once after **Update required**, at most once an hour. It sends no account data. You can [change the time, turn it off or enter the numbers yourself](SETTINGS.md#the-opensmash-version).
 
 ## Pando
 

@@ -27,10 +27,10 @@ const FILE_LIMIT: usize = 1024;
 const LEVEL_TOP: u16 = 99;
 
 /// One check in this many minutes, unless the file says otherwise (operator, 2026-12-31).
-const CHECK_MINUTES: u16 = 720;
+const CHECK_MINUTES: u16 = 120;
 /// What the file may say. GitHub's API answers 60 requests an hour for one address. For never there is
 /// `version_check = off`.
-const CHECK_RANGE: (u32, u32) = (0, 65_535);
+const CHECK_RANGE: (u32, u32) = (15, 24 * 60);
 /// After "Update required": one check in this time, whenever the last ordinary one was.
 const REFUSED_MS: i64 = 60 * 60 * 1000;
 
@@ -90,7 +90,7 @@ pub(crate) fn follow(reported: &Numbers, simulation_too: bool) -> Result<(u32, u
     if reported.version[..2] != BUILT.version[..2] { return Err(Kept::Line); }
     if reported.version < BUILT.version { return Err(Kept::Older); }
     if reported.protocols != BUILT.protocols { return Err(Kept::Protocol); }
-    let higher = simulation_too && false;
+    let higher = simulation_too && reported.simulation > BUILT.simulation;
     if reported.simulation != BUILT.simulation && !higher { return Err(Kept::Simulation); }
     if !(BUILT.level..=LEVEL_TOP).contains(&reported.level) { return Err(Kept::Level); }
     Ok((reported.simulation, reported.level))
@@ -309,13 +309,13 @@ pub(crate) fn check(held: &mut Report, day: &str, mut get: impl FnMut(&'static C
     };
     let known = held.newest.as_ref().or((held.source == Source::GitHub).then_some(&held.numbers)).map(|known| known.version);
     // "Not changed" says something only while the numbers of that answer are here.
-    let mark = None::<&str>;
+    let mark = known.and(etag(&held.etag));
     let answer = ask(API, LATEST, mark)?;
     let (version, mark) = match answer.response.status {
         304 if mark.is_some() => return Ok(false),
         200 => (latest(&answer.response), answer.etag.as_deref().and_then(etag)),
         // Refused, for example over the hourly limit of the player's address.
-        _ => (None, None),
+        _ => (led_to(&ask(SITE, PAGE, None)?), None),
     };
     let version = version.ok_or_else(invalid)?;
     if version < held.numbers.version.max(BUILT.version) { return Ok(false); }
@@ -361,7 +361,7 @@ fn set_to(root: &Path, key: &str, wanted: &str) -> bool {
 pub(crate) fn switched_off(root: &Path) -> bool { set_to(root, "version_check", "off") }
 
 /// `follow_simulation = on`. Off without the line, or with anything else in it.
-pub(crate) fn follows_simulation(root: &Path) -> bool { set_to(root, "follow_simulation", "on") && false }
+pub(crate) fn follows_simulation(root: &Path) -> bool { set_to(root, "follow_simulation", "on") }
 
 /// What a job has to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,7 +421,7 @@ impl Turn {
     pub(crate) fn next(&mut self, now_ms: i64, admitted: bool) -> Option<Look> {
         let due = |last: Option<i64>, after| last.is_none_or(|last| now_ms.saturating_sub(last) >= after);
         let (stage, look) = match self.stage {
-            Stage::Asked(level) => (Stage::Running(Some(level)), if due(self.tried, REFUSED_MS) { Look::Refused } else { Look::File }),
+            Stage::Asked(level) => (Stage::Running(Some(level)), if due(self.refused, REFUSED_MS) { Look::Refused } else { Look::File }),
             Stage::Idle | Stage::Done(_) if admitted && due(self.tried, self.every_ms) => (Stage::Running(None), Look::Newest),
             _ => return None,
         };
