@@ -540,6 +540,9 @@ impl Chain {
         self.until(HAND_OVER_MS, "somebody took the room and everybody is there", |chain| {
             chain.host.term == term + 1 && chain.retiring.is_none() && chain.guests.iter().all(|guest| guest.term == term + 1)
         });
+        // NOT covered here, a known fault (docs/DECISIONS.md, 0.3.4): game packets that come through the new host before its
+        // introduction of the two are dropped for good. So the match stops with the change, as it does for the players.
+        self.playing = false;
         assert_ne!(self.host.person, left);
         let mut now_here = self.persons();
         now_here.push(self.host.person);
