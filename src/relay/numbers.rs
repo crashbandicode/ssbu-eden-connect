@@ -5,36 +5,47 @@
 //!   refused with reason 8, "Update required".
 //!
 //! The constants are what this build was made and tested for: OpenSmash 0.6.5 (651a4cb6); 0.6.6 and
-//! 0.6.7 have the same. Only the level may move, upwards, by the rule in `releases::follow`.
-use std::sync::atomic::{AtomicU16, Ordering::Acquire};
+//! 0.6.7 have the same. Both may only move upwards, by the rule in `releases::follow`; the simulation
+//! number only if the player asked for it.
+use std::sync::atomic::{AtomicU64, Ordering::Acquire};
 
 pub(crate) const SIMULATION: u32 = 5;
 pub(crate) const BUILT_LEVEL: u16 = 3;
 
+/// Both in one value, so a JOIN never has the one from before a check and the other from after it.
+const fn pair(simulation: u32, level: u16) -> u64 { (simulation as u64) << 16 | level as u64 }
+
 #[cfg(not(test))]
-static LEVEL: AtomicU16 = AtomicU16::new(BUILT_LEVEL);
+static USED: AtomicU64 = AtomicU64::new(pair(SIMULATION, BUILT_LEVEL));
 // Host tests run side by side: each thread has its own.
 #[cfg(test)]
-thread_local! { static LEVEL: AtomicU16 = const { AtomicU16::new(BUILT_LEVEL) }; }
+thread_local! { static USED: AtomicU64 = const { AtomicU64::new(pair(SIMULATION, BUILT_LEVEL)) }; }
 
-fn with<T>(act: impl FnOnce(&AtomicU16) -> T) -> T {
+fn with<T>(act: impl FnOnce(&AtomicU64) -> T) -> T {
     #[cfg(not(test))]
-    return act(&LEVEL);
+    return act(&USED);
     #[cfg(test)]
-    LEVEL.with(act)
+    USED.with(act)
 }
 
-/// The online level the next JOIN carries.
-pub(crate) fn level() -> u16 { with(|level| level.load(Acquire)) }
+/// The simulation number and the online level the next JOIN carries.
+pub(crate) fn used() -> (u32, u16) {
+    let both = with(|used| used.load(Acquire));
+    ((both >> 16) as u32, both as u16)
+}
 
-/// Never below the level this build was made for.
 #[cfg(any(test, target_os = "switch"))]
-pub(super) fn set_level(level: u16) {
-    with(|held| held.store(level.max(BUILT_LEVEL), std::sync::atomic::Ordering::Release));
+pub(crate) fn level() -> u16 { used().1 }
+
+/// Never below the numbers this build was made for.
+#[cfg(any(test, target_os = "switch"))]
+pub(super) fn set(simulation: u32, level: u16) {
+    let both = pair(simulation.max(SIMULATION), level.max(BUILT_LEVEL));
+    with(|used| used.store(both, std::sync::atomic::Ordering::Release));
 }
 
 /// The end of every JOIN: `CV` and the online level.
-pub(crate) fn tail() -> [u8; 4] {
-    let [high, low] = level().to_be_bytes();
+pub(super) fn tail(level: u16) -> [u8; 4] {
+    let [high, low] = level.to_be_bytes();
     [b'C', b'V', high, low]
 }

@@ -357,6 +357,11 @@ fn field(line: &[u8]) -> io::Result<(&[u8], &[u8])> {
 }
 
 pub fn response(reader: impl Read) -> io::Result<Response> {
+    response_with(reader, &mut |_, _| ())
+}
+
+/// As `response`. `seen` gets the name and the value of each header.
+pub(crate) fn response_with(reader: impl Read, seen: &mut dyn FnMut(&[u8], &[u8])) -> io::Result<Response> {
     let mut input = Input {
         source: reader,
         buf: [0; 1024],
@@ -394,6 +399,7 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
             break;
         }
         let (key, val) = field(bytes)?;
+        seen(key, val);
         if key.eq_ignore_ascii_case(b"Content-Type") {
             json_content = Some(json_content.is_none() && is_json_type(val));
         } else if key.eq_ignore_ascii_case(b"Content-Length") {

@@ -47,8 +47,9 @@ pub fn join(nonce: Nonce, nick: Name) -> [u8; 127] {
     w[44..76].copy_from_slice(&nick);
     w[76..116].copy_from_slice(BUILD);
     w[116..118].copy_from_slice(b"WS");
-    w[118..122].copy_from_slice(&numbers::SIMULATION.to_be_bytes());
-    w[123..].copy_from_slice(&numbers::tail());
+    let (simulation, level) = numbers::used();
+    w[118..122].copy_from_slice(&simulation.to_be_bytes());
+    w[123..].copy_from_slice(&numbers::tail(level));
     w
 }
 pub enum Admission {
@@ -90,7 +91,7 @@ pub fn admission(w: &[u8]) -> Option<Admission> {
     if w.get(off..off + 2)? != b"CV" || w.len() != off + 4 {
         return None;
     }
-    if sim != numbers::SIMULATION.to_be_bytes() || count != 0 {
+    if sim != numbers::used().0.to_be_bytes() || count != 0 {
         return Some(Admission::Refuse(nonce, 6));
     }
     Some(Admission::Join(nonce, nick))

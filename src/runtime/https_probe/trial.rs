@@ -359,9 +359,9 @@ impl Trial {
             }) { self.turns.finished(); },
             Next::SignIn((visit, require_saved, file)) => self.start_in(Some(visit), require_saved, file),
             // No result to show either.
-            Next::Nothing => if let Some(ask) = super::numbers::due() {
+            Next::Nothing => if let Some(look) = super::numbers::due() {
                 if self.job.start("ssc-account", Some(96 * 1024), move || {
-                    super::numbers::run(ask);
+                    super::numbers::run(look);
                     Err(io::ErrorKind::Interrupted.into())
                 }) { self.turns.occupy(); } else { super::numbers::not_started(); }
             },

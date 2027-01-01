@@ -205,7 +205,7 @@ impl Region {
         }
         let mut base = namespace_join(nonce, nick, code.as_bytes())?;
         let len = (ticket.len() as u16).to_be_bytes();
-        let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, &super::numbers::tail()]);
+        let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, &base[123..]]);
         crate::https::wipe(&mut base);
         Ok(RegionalJoin {
             region: self,
