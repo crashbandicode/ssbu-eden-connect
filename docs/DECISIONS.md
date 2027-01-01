@@ -488,4 +488,5 @@ The operator wants the Rooms List of the same room after **OK** on the game's er
 - **When not.** No kept room, another level, or a parent that already leaves: the game's own way. After 15 seconds of black screen, without the room, or when the game asks for another scene: state 4, the main menu.
 - **New hook.** One slot more of the table SSC already patches: `LocalSequenceScene` +0x70 (`main+0x50b7ee8`, handler `main+0x2330ea0`). Guarded with the 64-byte windows of everything it relies on. If a guard fails, only this way is off.
 - **Words.** "Becoming host" and "Loading Rooms List" stand on the game's black picture, as "Searching for room" does. No new code hook.
+- **2027-01-01, review.** Also guard the level-3 state write itself, the link to the parent's scenes, the state bindings, the frame-counter reset and the fallback to state 2. A full-black fade while the lobby's own pages remain is not the way back: suppress the words there, using the same scene test that holds the timer.
 - The Smash lobby is not carried over. The new host chooses **Create a Room**.

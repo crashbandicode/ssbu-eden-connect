@@ -149,6 +149,8 @@ const AWAY: u64 = 2;
 const BACK: u64 = 3;
 /// The Rooms List is on its way: the parent is the game's again, the words are still up.
 const LANDING: u64 = 4;
+/// The lobby is still presenting its own pages, including full-black fades between them.
+const PAGES: u64 = 5;
 
 impl Direct {
     pub const fn new() -> Self { Self { word: AtomicU64::new(0), last: AtomicU64::new(0), told: AtomicU64::new(0) } }
@@ -163,7 +165,7 @@ impl Direct {
         }
         keeps
     }
-    pub fn active(&self) -> bool { matches!(self.word.load(SeqCst) & 7, CLOSING | AWAY | BACK) }
+    pub fn active(&self) -> bool { matches!(self.word.load(SeqCst) & 7, CLOSING | PAGES | AWAY | BACK) }
     /// One frame of the parent.
     pub fn step(&self, sight: Sight, now: u64) -> Step {
         let word = self.word.load(SeqCst);
@@ -172,12 +174,13 @@ impl Direct {
         // The time counts on the black screen: not while the game stands still under its error
         // window, and not while a page of the lobby, such as Results, waits for the player.
         let stood = now.saturating_sub(self.last.swap(now, SeqCst)) > GAP_MS;
-        let since = if stage == CLOSING && (stood || !sight.gone) { now } else { word >> 3 };
+        let since = if matches!(stage, CLOSING | PAGES) && (stood || !sight.gone) { now } else { word >> 3 };
         let took = now.saturating_sub(since);
         let (next, step) = match stage {
             _ if sight.called || took >= DIRECT_MS => (0, Step::Main),
-            CLOSING if sight.quiet => (AWAY, Step::Leave),
-            CLOSING => (CLOSING, Step::Wait),
+            CLOSING | PAGES if !sight.gone => (PAGES, Step::Wait),
+            CLOSING | PAGES if sight.quiet => (AWAY, Step::Leave),
+            CLOSING | PAGES => (CLOSING, Step::Wait),
             AWAY if sight.room != Phase::Kept => (0, Step::Main),
             AWAY if sight.ready => (BACK, Step::Enter),
             BACK if !sight.held && sight.admitted => (LANDING, Step::Rooms),
@@ -190,7 +193,7 @@ impl Direct {
     }
     /// Whether words belong on the game's black, from the lost lobby to the first frame of the
     /// Rooms List. They are drawn only where that black is full.
-    pub fn words(&self) -> bool { self.word.load(SeqCst) & 7 != 0 }
+    pub fn words(&self) -> bool { !matches!(self.word.load(SeqCst) & 7, 0 | PAGES) }
     /// The Rooms List is drawn.
     pub fn landed(&self) { if self.word.load(SeqCst) & 7 == LANDING { self.word.store(0, SeqCst); } }
     /// The parent ends.

@@ -299,10 +299,13 @@ pub(super) fn install() -> bool {
     let hash = |offset: usize| unsafe { std::slice::from_raw_parts((base + offset) as *const u8, 64) }
         .iter().fold(2166136261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16777619));
     let direct = unsafe { word(base + TABLE + 0x70) } == base + MESSAGE
-        && [(MESSAGE, 0xda52225d), (0x2330ee0, 0x67f9af01), (0x2330f20, 0xbeaa586b), // the handler and its two answers
-            (0x2330dac, 0x21e3ebe7), // the frame takes the wanted state of the depth
+        && [(MESSAGE, 0xda52225d), (0x2330ee0, 0x67f9af01), (0x2330f20, 0xbeaa586b),
+            (0x2330fb0, 0x508c976f), // level 3 writes state 4 and delegates
+            (0x2330a30, 0x19147e13), // the machine's link to the parent
+            (0x2330bb8, 0x5567ff9a), (0x2330bd8, 0x3f218b4e), // states 2 through 5
+            (0x2330dac, 0x21e3ebe7), (0x2330e0c, 0x37495b67), // the frame changes state and resets its counter
             (0x232d100, 0x69ebea67), (0x232d140, 0xd8fd87a4), (0x232d1d8, 0x34c8557e), // state 3
-            (0x232d220, 0x6f05012f), // state 4
+            (0x232d220, 0x6f05012f), (0x232d240, 0x47dc8fc0), // state 4 stops the network and selects state 2
             (0x232c728, 0xb589437a), (0x232c768, 0x944c8103), // state 2's tests
             (0x232b5b0, 0x4fd20db5), // state 1's wait for the network's reset
             (NETWORK_STOP, 0x7a3a5154), (SESSION_SEAT, 0x4e7119ff)]
