@@ -628,6 +628,24 @@ impl Room {
         self.register(id, generation, port.map(Some), false, true, class)
     }
 
+    /// The host's own address for the current code: without a broadcast nothing else leads a player in the same home to
+    /// it, so it does not wait behind searches that only help.
+    pub(crate) fn register_host_lan_word(&mut self, id: Id, generation: u64, port: u16) -> bool {
+        self.register(id, generation, Some(Some(port)), false, true, CLASS_RECOVERY)
+    }
+
+    /// A newer code is displayed: the LAN words of this one give their places to it.
+    pub(crate) fn retire_lan_words(&mut self, generation: u64) {
+        let beside = &self.beside;
+        let word = |id: Id, of: u64| of == generation && !beside.contains(&(id, of));
+        for target in self.targets.iter_mut().filter(|target| target.lan_word && word(target.id, target.generation)) {
+            target.class = CLASS_BACKGROUND;
+        }
+        for wanted in self.waiting.iter_mut().filter(|wanted| wanted.lan_word && word(wanted.id, wanted.generation)) {
+            wanted.class = CLASS_BACKGROUND;
+        }
+    }
+
     // The host supplies the remaining interval from its display clock. Bank
     // only what cannot refill before preparation. Never mint credit or change
     // the active main, peer lookups, or the eligibility of an ACK.

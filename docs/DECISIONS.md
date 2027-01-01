@@ -635,3 +635,10 @@ When the chosen service went away while the player was in Online, the game retur
 
 - A visit is in charge while it is selected or ready. Native alone is what an ended visit leaves; the request parks it and takes the choice up again. The park keeps all of its witnesses.
 - Seen in Eden with the OpenSmash mock stopped inside Online, build 16901407.
+- The next take-up does this by itself when **Online** is highlighted, or with L3.
+
+### 2027-01-01 · A new code is found at home at once
+
+Since nothing is broadcast, a player in the same home finds the host only by the address in the code's DHT record. After every new code, by the button or after five minutes, that address waited until the old code's 60 seconds were over: the core looks after 16 DHT keys at a time, and the old code's words kept their places. Seen in Eden at home on 2027-01-01, build 16901407: the first code 4 of 4 joined, a new one 0 of 3 within seconds, the same 2 of 2 after 70 seconds.
+
+- Core review/core-034-join4 453d0a4 (547206b and this change): the address of the present code goes before searches that only help, and the old code's words make room.

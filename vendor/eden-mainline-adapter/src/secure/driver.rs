@@ -2310,7 +2310,10 @@ impl SecureRendezvous {
         let mut ok = true;
         if !values.contains(&0) {
             for (id, port) in keys.lan_ids(side).into_iter().zip(values) {
-                ok &= dht.0.register_lan_word(id.into(), generation, Some(port));
+                ok &= match side {
+                    Side::Host => dht.0.register_host_lan_word(id.into(), generation, port),
+                    Side::Guest => dht.0.register_lan_word(id.into(), generation, Some(port)),
+                };
             }
         } else {
             // A masked word of zero cannot be told; the words of an earlier address must not stay alone.
@@ -2632,6 +2635,7 @@ impl SecureRendezvous {
             return Err(io::Error::other("room target budget exhausted"));
         }
         let primary = self.use_host_epoch(prepared.epoch, true);
+        self.dht.0.retire_lan_words(primary.generation);
         let expired = self.code.replace(prepared.code);
         let edge = rotation.edge.take();
         let until = rotation.current_invite_until(rotation.display_until.expect("departing display"));
@@ -4505,6 +4509,40 @@ mod tests {
             assert_eq!((eden_room_v3_request_new_code(handle), state()), (6, 1), "one renewal");
         }
         test_handle::free(handle);
+    }
+
+    /// A player at home finds the host by the address in the current code's LAN words alone, since nothing is broadcast.
+    /// The previous code's words must not hold their places until its grace ends: joins at home failed for a minute
+    /// after every new code (Eden, 2027-01-01).
+    #[test]
+    fn a_new_code_names_the_address_at_home_while_the_old_one_still_works() {
+        let start = 37_800;
+        let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let dht = Rendezvous(crate::room::Room::new(bind, &[], false).unwrap());
+        let lan = LanConfig::new(Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(255, 255, 255, 0)).map(LanConfig::without_broadcast);
+        let mut clock = WorkerClock::new(0);
+        clock.fixed = Some(0);
+        let mut host = SecureRendezvous::new_timed(dht, Side::Host, RoomCode::parse([b'1'; 8]).unwrap(), lan, start, clock, &mut random).unwrap();
+        assert!(host.enable_member_admission(true) && host.enable_volunteer_admission(true));
+        let named = |host: &SecureRendezvous| {
+            let ids = host.current.lan_ids(Side::Host).map(mainline::Id::from);
+            host.dht.0.fixture_targets().1.iter().filter(|(id, publish)| *publish && ids.contains(id)).count()
+        };
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(start, 0, &mut random).unwrap();
+        // What a creator's other searches take of the table: as many optional targets as find a place.
+        for n in 0..8 { host.dht.0.start_outside(mainline::Id::from([0xa0 + n; 20]), 1, false); }
+        host.clock.fixed = Some(100_000);
+        host.tick(start + 100, 100_000, &mut random).unwrap();
+        assert_eq!(named(&host), 3, "the first code's");
+        assert!(host.request_new_code());
+        let now = show_next_code(&mut host, start, 100_000);
+        for later in [1, 2, 3] {
+            host.clock.fixed = Some(now + later * 100);
+            host.tick(start + 101, now + later * 100, &mut random).unwrap();
+        }
+        assert!(host.rotation.as_ref().unwrap().grace.is_some(), "the old code still works");
+        assert_eq!(named(&host), 3, "the new code's, at once: {:?}", host.dht.0.fixture_targets().0);
     }
 
     /// The fullest target table: a symmetric host on a LAN with both hours at once. A request
