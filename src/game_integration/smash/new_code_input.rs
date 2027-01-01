@@ -66,6 +66,13 @@ impl RefreshButton {
     }
 }
 
+/// The chosen clicks since they were last all up: none down, some of them, all of them, or spoiled by
+/// another button, the stick or an earlier screen until they come up.
+const UP: u8 = 0;
+const PART: u8 = 1;
+const DOWN: u8 = 2;
+const SPENT: u8 = 3;
+
 /// The game's frame samples the pad while it draws one of the two screens, and the room
 /// worker takes the press: atomics only, no lock, so neither waits for the other.
 pub struct NewCode {
@@ -73,8 +80,8 @@ pub struct NewCode {
     choice: AtomicU8,
     /// The GameCube controller's hold.
     hold: ServiceButton,
-    /// The clicks asked or were spoiled: they must come up first.
-    spent: AtomicBool,
+    /// Where the chosen clicks are: `UP` to `SPENT`.
+    clicks: AtomicU8,
     gamecube: AtomicBool,
     last: AtomicU64,
     /// When a press asked and the worker has not taken it; 0 for none.
@@ -85,7 +92,7 @@ pub static NEW_CODE: NewCode = NewCode::new();
 
 impl NewCode {
     pub const fn new() -> Self {
-        Self { choice: AtomicU8::new(0), hold: ServiceButton::new(), spent: AtomicBool::new(true), gamecube: AtomicBool::new(false),
+        Self { choice: AtomicU8::new(0), hold: ServiceButton::new(), clicks: AtomicU8::new(SPENT), gamecube: AtomicBool::new(false),
             last: AtomicU64::new(0), asked: AtomicU64::new(0) }
     }
 
@@ -103,24 +110,35 @@ impl NewCode {
         let returned = now.saturating_sub(self.last.swap(now, Relaxed)) > GAP_MS;
         let clicks = self.choice().clicks();
         if returned || !offered || clicks == 0 {
-            self.spent.store(held & (L3 | R3) != 0, Relaxed);
+            self.clicks.store(if held & (L3 | R3) != 0 { SPENT } else { UP }, Relaxed);
             return self.hold.consume(held);
         }
         // Alone: a click with the stick pushed is the fighter's, and other plugins have chords.
         // X and Y only on the pad whose line names them: on any other they are two jump buttons.
-        let asked = if gamecube { self.hold.pressed(held, true, || held == X_Y) } else {
+        let asked = if gamecube {
+            self.clicks.store(SPENT, Relaxed);
+            self.hold.pressed(held, true, || held == X_Y)
+        } else {
             self.hold.consume(held);
             self.clicked(held, clicks)
         };
         if asked { self.asked.store(now.max(1), Relaxed); }
     }
 
-    /// `clicks` went down, alone, since they were last all up.
+    /// `clicks` came up again after they were down alone. Not when they go down: a click is also how
+    /// another plugin's chord begins (hold R3, press the D-pad) and the start of a fighter's move.
     fn clicked(&self, held: u64, clicks: u64) -> bool {
-        if held & clicks == 0 { self.spent.store(false, Relaxed); return false; }
+        if held & clicks == 0 { return self.clicks.swap(UP, Relaxed) == DOWN && held == 0; }
         // Two thumbs never land on one sample: the first of the two waits for the other.
-        let waits = held & !clicks == 0 && held != clicks;
-        !waits && !self.spent.swap(true, Relaxed) && held == clicks
+        let next = match self.clicks.load(Relaxed) {
+            SPENT => SPENT,
+            _ if held & !clicks != 0 => SPENT,
+            DOWN => DOWN,
+            _ if held == clicks => DOWN,
+            _ => PART,
+        };
+        self.clicks.store(next, Relaxed);
+        false
     }
 
     /// What the line tells the player to do, with the choice and the pad in use.
@@ -150,6 +168,11 @@ mod tests {
         frames_on(false, code, now, held, offered, frames)
     }
 
+    /// Down for 300 frames, up for 10.
+    fn click(code: &NewCode, now: &mut u64, held: u64) -> u32 {
+        frames(code, now, held, true, 300) + frames(code, now, 0, true, 10)
+    }
+
     fn frames_on(gamecube: bool, code: &NewCode, now: &mut u64, held: u64, offered: bool, frames: u32) -> u32 {
         (0..frames).map(|_| {
             *now += 16;
@@ -162,9 +185,9 @@ mod tests {
     fn a_click_of_the_left_stick_asks_once_however_long_it_is_held() {
         let (code, mut now) = (NewCode::new(), 1_000);
         assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
-        assert_eq!(frames(&code, &mut now, L3, true, 600), 1);
-        assert_eq!(frames(&code, &mut now, 0, true, 1), 0);
-        assert_eq!(frames(&code, &mut now, L3, true, 1), 1, "let go and pressed again");
+        assert_eq!(frames(&code, &mut now, L3, true, 600), 0);
+        assert_eq!(frames(&code, &mut now, 0, true, 60), 1, "as it comes up");
+        assert_eq!(click(&code, &mut now, L3), 1, "pressed again");
     }
 
     #[test]
@@ -173,7 +196,7 @@ mod tests {
         for other in [STICK_LEFT, B, 1, X_Y, 1 << 9] {
             assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
             assert_eq!(frames(&code, &mut now, L3 | other, true, 60), 0, "{other:#x}");
-            assert_eq!(frames(&code, &mut now, L3, true, 60), 0, "still the same press, {other:#x}");
+            assert_eq!(click(&code, &mut now, L3), 0, "still the same press, {other:#x}");
         }
     }
 
@@ -196,7 +219,7 @@ mod tests {
         assert_eq!(frames(&code, &mut now, X_Y, true, 10 * HOLD_SAMPLES), 0);
         assert_eq!(code.press(), Some("Press L3"));
         assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
-        assert_eq!(frames(&code, &mut now, L3, true, 1), 1);
+        assert_eq!(click(&code, &mut now, L3), 1);
     }
 
     #[test]
@@ -210,7 +233,9 @@ mod tests {
             assert_eq!(frames_on(gamecube, &code, &mut now, held, true, 60), 0, "held since before the code came: {held:#x}");
             assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
         }
-        assert_eq!(frames(&code, &mut now, L3, true, 1), 1);
+        assert_eq!(click(&code, &mut now, L3), 1);
+        // The code goes while the button is down.
+        assert_eq!(frames(&code, &mut now, L3, true, 3) + frames(&code, &mut now, L3, false, 3) + frames(&code, &mut now, 0, true, 3), 0);
     }
 
     #[test]
@@ -220,8 +245,9 @@ mod tests {
         now += 60_000;
         assert_eq!(frames(&code, &mut now, L3, true, 60), 0);
         frames(&code, &mut now, 0, true, 2);
+        frames(&code, &mut now, L3, true, 3);
         now += 16;
-        code.sample(L3, false, true, now);
+        code.sample(0, false, true, now);
         assert!(!code.take(now + TAKE_MS + 1));
         assert!(!code.take(now + 1));
     }
@@ -251,13 +277,13 @@ mod tests {
             for held in [L3, R3, L3 | R3] {
                 assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
                 let asks = u32::from(held == button.clicks());
-                assert_eq!(frames(&code, &mut now, held, true, 300), asks, "{button:?} {held:#x}");
+                assert_eq!(click(&code, &mut now, held), asks, "{button:?} {held:#x}");
             }
             // Alone here too: the stick pushed, a face button, the other click.
             for other in [STICK_LEFT, 1 << 20, B, 1 << 9] {
                 assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
                 assert_eq!(frames(&code, &mut now, button.clicks() | other, true, 60), 0, "{button:?} {other:#x}");
-                assert_eq!(frames(&code, &mut now, button.clicks(), true, 60), 0, "still the same press");
+                assert_eq!(click(&code, &mut now, button.clicks()), 0, "still the same press");
             }
         }
     }
@@ -289,12 +315,14 @@ mod tests {
             let (code, mut now) = chosen(RefreshButton::Both);
             assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
             assert_eq!(frames(&code, &mut now, first, true, 40), 0);
-            assert_eq!(frames(&code, &mut now, L3 | R3, true, 40), 1);
+            assert_eq!(frames(&code, &mut now, L3 | R3, true, 40), 0);
             // One of them let go and clicked again is still that press.
             assert_eq!(frames(&code, &mut now, first, true, 5), 0);
             assert_eq!(frames(&code, &mut now, L3 | R3, true, 40), 0);
-            assert_eq!(frames(&code, &mut now, 0, true, 1), 0);
-            assert_eq!(frames(&code, &mut now, L3 | R3, true, 40), 1);
+            assert_eq!(frames(&code, &mut now, 0, true, 40), 1);
+            // Only one of the two.
+            assert_eq!(click(&code, &mut now, first), 0);
+            assert_eq!(click(&code, &mut now, L3 | R3), 1);
         }
     }
 
@@ -347,7 +375,7 @@ mod tests {
             let held = if button == RefreshButton::Off { L3 } else { button.clicks() };
             frames(&code, &mut now, 0, true, 2);
             now += 20_000;
-            assert_eq!(frames(&code, &mut now, held, true, 60), 0, "{button:?}");
+            assert_eq!(click(&code, &mut now, held), 0, "{button:?}");
         }
     }
 
