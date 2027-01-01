@@ -205,6 +205,16 @@ impl Direct {
     }
 }
 
+/// The tick at which the game ended a lobby by its own error and stayed in Local Wireless. Written
+/// by the game's message handler, read by the room worker.
+#[derive(Default)]
+pub struct Broken(AtomicU64);
+impl Broken {
+    pub const fn new() -> Self { Self(AtomicU64::new(0)) }
+    pub fn message(&self, _level: u8, _tick: u64) {}
+    pub fn at(&self) -> u64 { self.0.load(SeqCst) }
+}
+
 /// Tells a lobby that was lost from one the player left: leaving goes by the Rooms List.
 #[derive(Default)]
 pub struct Lobby(u64);
@@ -213,6 +223,8 @@ impl Lobby {
     pub fn observe(&mut self, in_lobby: bool, now: u64, list: u64) {
         if in_lobby { self.0 = now; } else if list > self.0 { self.0 = 0; }
     }
+    /// Whether the game's own error ended this lobby, `broken` being the tick of the last one.
+    pub fn broke(&self, _broken: u64) -> bool { false }
     /// Whether a visit that ends now ends out of a lobby.
     pub fn lost(&self) -> bool { self.0 != 0 }
 }

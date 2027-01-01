@@ -1,4 +1,5 @@
 use super::*;
+use crate::ldn::State;
 use crate::local_mode::{LocalMode, NativeExit};
 use crate::model::CONTROL_MESSAGE;
 use eden_mainline_adapter::secure::wire_view::PairKind;
@@ -444,4 +445,46 @@ fn the_parent_takes_the_straight_way_by_these_rules() {
     // The seat is ready only while the worker holds this kept room, not from an earlier return.
     let turn = part(include_str!("../runtime/parked.rs"), "fn turn(", "\n}\n");
     assert!(turn.find("let Some(room) = kept.take()").unwrap() < turn.find("READY.store(false, Release);").unwrap());
+}
+
+/// 2026-12-31, on a Switch: a three-player match did not start, every console showed "A
+/// communication error has occurred.", and the host's Close closed its room by code for
+/// everybody. The game goes to the Rooms List after such an error, as after Leave, and the room
+/// took the one for the other.
+#[test]
+fn a_lobby_the_game_ends_by_an_error_is_not_left_by_its_player() {
+    let (host, guest) = ((26, State::Created), (12, State::Connected));
+    for (role, (import, state)) in [("host", host), ("guest", guest)] {
+        let (mut lobby, mut exit, broken) = (Lobby::default(), NativeExit::default(), Broken::new());
+        lobby.observe(true, 100, 50);
+        lobby.observe(true, 900, 50);
+        // The game gives the match up, tells its scenes, and after Close draws the Rooms List.
+        exit.observe(5, import, state, 1_000);
+        broken.message(2, 1_010);
+        lobby.observe(false, 1_020, 50);
+        assert!(!exit.left(true, 5, 50, false), "{role}: not before the list");
+        assert!(exit.left(true, 5, 2_000, false), "{role}: looks like a leaving");
+        assert!(lobby.broke(broken.at()), "{role}: but the game ended it");
+        // The next lobby of the same room, left by the player.
+        lobby.observe(false, 2_010, 2_000);
+        lobby.observe(true, 3_000, 2_900);
+        exit.observe(5, import, state, 4_000);
+        assert!(exit.left(true, 5, 5_000, false) && !lobby.broke(broken.at()), "{role}: a real leaving");
+    }
+    // The error that sends Local Wireless to the main menu is the kept room's.
+    let (mut lobby, broken) = (Lobby::default(), Broken::new());
+    lobby.observe(true, 100, 50);
+    broken.message(3, 200);
+    assert!(!lobby.broke(broken.at()));
+}
+
+#[test]
+fn the_runtime_asks_for_the_games_error_before_it_takes_a_leaving() {
+    let scene = include_str!("../runtime/local_scene.rs");
+    assert!(part(scene, "extern \"C\" fn message(", "\n}\n").contains("BROKEN.message(level, super::dashboard::tick());"));
+    let leave = part(include_str!("../runtime.rs"), "fn native_leave(", "\n}\n");
+    let asks = leave.find("lobby.broke(local_scene::BROKEN.at())").expect("asks");
+    assert!(asks < leave.find("search.exit(").unwrap() && asks < leave.find("should_leave(").unwrap());
+    // Only a room by code: one by address ends with its lobby, as before.
+    assert!(leave.contains("by_code()"));
 }
