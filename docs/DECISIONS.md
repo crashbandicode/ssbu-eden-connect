@@ -528,3 +528,16 @@ A player in the same home finds a room by the host's LAN address and port in its
 - **What the core does** (p23/core-034-lanmove). A change goes into the record with the next tick, further ones 10 s apart at the earliest. DHT nodes return the old address beside the new one, so a joiner now tries up to three addresses at home, and reads them again after 4 s without an answer.
 - `events.log` gets `p2p lan address changed`, never an address.
 - Players already in the room lose their connection when their own or the host's address at home changes, as before: the room connection belongs to the address it was made from. They join again with the code. This is another cause and is not changed here.
+
+### 2027-01-01 · A room by code takes a port of the system, and a joiner lets the host speak first
+
+Until 0.3.3 a host took UDP port 52362 and a guest 52363, and both broadcast on the home network. The joiner sent the first packet.
+
+- **The port.** The system picks one for every room (`p2p/ports.rs`). No port is fixed and nothing is broadcast, except one datagram that tells Eden's LAN Online network apart. Players at home find each other by the address in the room's masked DHT record.
+- **Who speaks first.** A router without a firewall of its own, or with an "exposed host", keeps a state for a packet nobody asked for, and then moves the host's packets to that joiner to another port. A joiner behind exact filtering never hears the host. So the joiner is silent for 6 s from the moment it knows the host's address, or until it hears the host.
+- **Short datagrams.** Meanwhile it opens its own router with datagrams that die after two hops. One that reaches the host's router does the harm, so there are no more hops than needed: a third after 1.2 s, for a second router at home; five and eight when the internet sees another port than the socket's, as behind a provider's NAT.
+- **It is an optimization.** Ordinary punching starts by itself after the wait, and the end of the join moves back by the same time. Behind a router with a port for each destination the joiner does not wait.
+- **The cost.** Where the host's router lets everybody in, a join used to take half a second. Now it takes until the host finds the joiner, 6.5 s at most.
+- **A socket that refuses the hop limit** speaks at once, as before. If the host, whose address it knows, stays silent for 12.5 s, it starts over once on a new port and lets the host speak first there (`p2p second_try`).
+- `events.log` gets `p2p order host_first=1 hops=2`, or `host_first=0` with the call that refused and its error number.
+- **Not known: the console.** No Switch has run this. FreeBSD's IP_TTL is option 4 at level 0; whether the console's `bsd` service lets a plugin set it is answered by that line in the log of the next join. Eden before 0.3.4 takes the option and ignores it; the read-back finds that.
