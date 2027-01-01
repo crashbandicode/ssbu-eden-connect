@@ -239,10 +239,10 @@ impl BoundUdp {
             Ok(n as usize)
         }
     }
-    /// One datagram that dies after `hops` routers. The value is read back before the send: an
-    /// emulator that only pretends to take it would send the datagram all the way. Where it
-    /// cannot be set nothing is sent. Only for a socket that this thread alone writes to.
-    fn write_short(&self, to: SocketAddrV4, bytes: &[u8], hops: u32) {
+    /// Runs `send` while this socket's datagrams die after `hops` routers. False, and nothing ran:
+    /// that cannot be set here. The value is read back first, for an emulator that only pretends
+    /// to take it. Only for a socket that this thread alone writes to.
+    fn short(&self, hops: u32, send: impl FnOnce()) -> bool {
         const LEVEL_IP: i32 = 0;
         const TTL: i32 = 4; // Horizon's sockets are FreeBSD's.
         let hops = hops as i32;
@@ -252,9 +252,11 @@ impl BoundUdp {
             (ok && value > 0).then_some(value)
         };
         let set = |value: i32| unsafe { libc::setsockopt(self.0, LEVEL_IP, TTL, (&value as *const i32).cast(), size_of::<i32>() as _) } == 0;
-        let Some(usual) = get() else { return };
-        if set(hops) && get() == Some(hops) { let _ = self.write_unlogged(to, bytes); }
+        let Some(usual) = get() else { return false };
+        let taken = set(hops) && get() == Some(hops);
+        if taken { send(); }
         set(usual);
+        taken
     }
     fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         self.read_unlogged(wire).map_err(|error| socket_failure("recvfrom", error))

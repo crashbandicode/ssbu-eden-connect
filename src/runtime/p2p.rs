@@ -596,7 +596,7 @@ impl DatagramSocket for Shim {
 
     fn send_short(&mut self, bytes: &[u8], to: SocketAddrV4, hops: u32) -> io::Result<()> {
         self.permitted()?;
-        self.0.write_short(to, bytes, hops);
+        self.0.short(hops, || { let _ = self.0.write_unlogged(to, bytes); });
         Ok(())
     }
 
@@ -1699,7 +1699,9 @@ impl Attempt {
             // A guest joins only a host that grants it a seat: before its first tick.
             SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill).map(|mut room| {
                 room.require_grant();
-                if self.tries == 1 { room.let_host_go_first(ports::HOST_FIRST_MS, Some(ports::OPENING_HOPS)); }
+                let short = self.tries == 1 && self.socket.short(ports::OPENING_HOPS, || ());
+                if short { room.let_host_go_first(ports::HOST_FIRST_MS, Some(ports::OPENING_HOPS)); }
+                event(&format!("p2p order host_first={}", u8::from(short)));
                 room
             })
         };
@@ -1866,7 +1868,7 @@ impl Attempt {
     #[inline(never)]
     fn retry(&mut self, now: u64) -> Result<bool, End> {
         let since = now.saturating_sub(self.accepted.saturating_add(self.marks.at(0)));
-        if self.host || !ports::retry_due(self.tries, self.view.peer_seen, self.marks.heard, since) { return Ok(false); }
+        if self.host || !ports::retry_due(self.tries, ports::TRIES, self.view.peer_seen, self.marks.heard, since) { return Ok(false); }
         // A carrier that is being asked keeps its flight: it knows this socket.
         if self.room.as_ref().is_none_or(|room| room.asks_a_carrier()) { return Ok(false); }
         self.tries += 1;
