@@ -31,7 +31,8 @@ enum Load {
     Word(u32, Id, Vec<u8>),
     Relayed(u32, Id, Id, Vec<u8>),
     Datagram(SocketAddrV4, SocketAddrV4, Vec<u8>),
-    Standby(Id, Id, Vec<u8>),
+    /// On the replacement connection, which is a new one at every change: nothing of it reaches the next.
+    Standby(u32, Id, Id, Vec<u8>),
 }
 
 #[derive(Default)]
@@ -203,8 +204,8 @@ impl Chain {
             self.step();
         }
         let terms: Vec<_> = self.guests.iter().map(|guest| (guest.person, guest.term)).collect();
-        panic!("not within {ms} ms: {what}; now {} host {} term {} over {:?} declined {:?} retiring {:?} guests {terms:?} loss {}",
-            self.now, self.host.person, self.host.term, self.host.over, self.host.hub.declined(), self.retiring.as_ref().map(|old| (old.person, old.done, old.over.clone())), self.net.loss);
+        panic!("not within {ms} ms: {what}; now {} host {} term {} over {:?} declined {:?} at {:?} retiring {:?} guests {terms:?} loss {}",
+            self.now, self.host.person, self.host.term, self.host.over, self.host.hub.declined(), self.host.hub.transfer.as_deref().map(Hub::stood), self.retiring.as_ref().map(|old| (old.person, old.done, old.over.clone())), self.net.loss);
     }
 
     /// One millisecond of everybody.
@@ -254,7 +255,7 @@ impl Chain {
             load => {
                 let at = self.guests.iter().position(|guest| match &load {
                     Load::Word(term, to, _) | Load::Relayed(term, _, to, _) => guest.term == *term && guest.member.id == *to,
-                    Load::Standby(_, to, _) => guest.member.id == *to,
+                    Load::Standby(term, _, to, _) => guest.term == *term && guest.member.id == *to,
                     Load::Datagram(_, to, _) => guest.member.socket == *to,
                     Load::Note(..) | Load::Relay(..) => false,
                 });
@@ -282,7 +283,8 @@ impl Chain {
         let (now, mut sent, mut seed, mut datagrams, mut standby) = (self.now, Vec::new(), self.seed, Vec::new(), Vec::new());
         let others: Vec<Ipv4Addr> = self.guests.iter().enumerate().filter(|(other, _)| *other != at).map(|(_, guest)| guest.member.room).collect();
         let playing = self.playing;
-        let Player { member, waiting, .. } = &mut self.guests[at];
+        let Player { member, waiting, term, .. } = &mut self.guests[at];
+        let term = *term;
         let Member { pairs, room, id, got, .. } = member;
         let mut keep = |path: Path<'_>, frame: &[u8]| { sent.push(wire_of(path, frame)); true };
         for load in std::mem::take(waiting) {
@@ -293,7 +295,7 @@ impl Chain {
                     got.extend(pairs.relayed(&body, now, &mut keep).map(<[u8]>::to_vec));
                 }
                 Load::Datagram(from, _, frame) => datagrams.push((from, frame)),
-                Load::Standby(from, _, frame) => standby.push((from, frame)),
+                Load::Standby(_, from, _, frame) => standby.push((from, frame)),
                 Load::Note(..) | Load::Relay(..) => {}
             }
         }
@@ -304,7 +306,7 @@ impl Chain {
         pairs.succeed(now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut keep);
         let stood = pairs.standing().is_some();
         let own = *id;
-        for (from, frame) in standby { if stood { pairs.standby(&from, &frame); } else { waiting.push(Load::Standby(from, own, frame)); } }
+        for (from, frame) in standby { if stood { pairs.standby(&from, &frame); } else { waiting.push(Load::Standby(term, from, own, frame)); } }
         let mut frames = Vec::new();
         pairs.carry(&mut |to, frame| {
             let (Carrier::Leg(to) | Carrier::Relay(to) | Carrier::Via(to)) = to;
@@ -325,7 +327,7 @@ impl Chain {
         assert_eq!(pairs.lapsed(now), None, "player {} lost its host", self.guests[at].person);
         self.seed = seed;
         self.dispatch(at, sent);
-        for (to, frame) in frames { self.net.reliable(now, (0, own, to, 2), Load::Standby(own, to, frame)); }
+        for (to, frame) in frames { self.net.reliable(now, (term, own, to, 2), Load::Standby(term, own, to, frame)); }
         match role {
             Some(Role::Host { successor, note, manifest, chair }) => self.take(at, *successor, note, manifest, chair),
             Some(Role::Guest { host, to }) => {
