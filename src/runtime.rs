@@ -106,8 +106,8 @@ pub(crate) fn room_queued(wire: &[u8]) {
     if wire.first() == Some(&6) { LDN_SENT.fetch_add(1,Relaxed); }
 }
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
-/// `.0` the descriptor, -1 once it is given up; `.2` the port it is bound to.
-struct BoundUdp(std::sync::atomic::AtomicI32, Option<crate::relay::park_transport::ManagedSocket<'static>>, std::sync::atomic::AtomicU16);
+/// `.0` the descriptor, -1 once it is given up; `.2` the port it is bound to; `.3` its hop limit.
+struct BoundUdp(std::sync::atomic::AtomicI32, Option<crate::relay::park_transport::ManagedSocket<'static>>, std::sync::atomic::AtomicU16, crate::p2p::ports::HopLimit);
 /// `.6`: 0.3.2 admission, a guest's room connection through a carrying member (its tunnel); §12,
 /// for a direct guest its room path (`GuestTunnel::plain`), which holds the seat's session.
 struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>, p2p::Gate, crate::p2p::gate::Budget, Option<Box<crate::p2p::tunnel::GuestTunnel>>);
@@ -115,6 +115,9 @@ unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
 }
+// Horizon's sockets are FreeBSD's.
+const LEVEL_IP: i32 = 0;
+const IP_TTL: i32 = 4;
 fn native(a: SocketAddrV4) -> libc::sockaddr_in {
     libc::sockaddr_in {
         sin_len: size_of::<libc::sockaddr_in>() as u8,
@@ -184,7 +187,7 @@ impl BoundUdp {
         let (fd, owner) = quickplay::park::open_socket(bound, || unsafe {
             libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0)
         }).map_err(|e| socket_failure("socket", e))?;
-        let sock = Self(fd.into(), owner, 0.into());
+        let sock = Self(fd.into(), owner, 0.into(), Default::default());
         let a = native(address);
         if unsafe {
             libc::bind(
@@ -245,33 +248,18 @@ impl BoundUdp {
             Ok(n as usize)
         }
     }
-    /// Runs `send` while this socket's datagrams die after `hops` routers, or says why it cannot and
-    /// runs nothing. The value is read back first, for an emulator that only pretends to take it.
-    /// Only for a socket that this thread alone writes to.
+    /// `HopLimit::short` on this socket. Only for a socket that this thread alone writes to.
     fn short(&self, hops: u32, send: impl FnOnce()) -> Result<(), crate::p2p::ports::Refused> {
-        use crate::p2p::ports::Refused;
-        const LEVEL_IP: i32 = 0;
-        const TTL: i32 = 4; // Horizon's sockets are FreeBSD's.
-        let hops = hops as i32;
-        let code = || errno().raw_os_error().unwrap_or(-1);
         let get = || {
             let (mut value, mut size) = (0i32, size_of::<i32>() as _);
-            let ok = unsafe { libc::getsockopt(self.fd(), LEVEL_IP, TTL, (&mut value as *mut i32).cast(), &mut size) } == 0;
-            if ok { Ok(value) } else { Err(code()) }
+            let ok = unsafe { libc::getsockopt(self.fd(), LEVEL_IP, IP_TTL, (&mut value as *mut i32).cast(), &mut size) } == 0;
+            if ok { Ok(value) } else { Err(errno().raw_os_error().unwrap_or(-1)) }
         };
-        let set = |value: i32| {
-            let ok = unsafe { libc::setsockopt(self.fd(), LEVEL_IP, TTL, (&value as *const i32).cast(), size_of::<i32>() as _) } == 0;
-            if ok { Ok(()) } else { Err(code()) }
-        };
-        let usual = get().map_err(Refused::Get)?;
-        // No number to go back to: leave the socket as it is.
-        if usual <= hops { return Err(Refused::Value(usual)); }
-        set(hops).map_err(Refused::Set)?;
-        let taken = get() == Ok(hops);
-        if taken { send(); }
-        // Left at a few hops the room would reach nobody: once more, then say so.
-        if set(usual).is_err() && set(usual).is_err() { return Err(Refused::Stuck); }
-        if taken { Ok(()) } else { Err(Refused::Ignored) }
+        self.3.short(hops as i32, get, |value| self.set_hops(value), send)
+    }
+    fn set_hops(&self, value: i32) -> Result<(), i32> {
+        let ok = unsafe { libc::setsockopt(self.fd(), LEVEL_IP, IP_TTL, (&value as *const i32).cast(), size_of::<i32>() as _) } == 0;
+        if ok { Ok(()) } else { Err(errno().raw_os_error().unwrap_or(-1)) }
     }
     fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         self.read_unlogged(wire).map_err(|error| socket_failure("recvfrom", error))

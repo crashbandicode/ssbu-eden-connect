@@ -32,6 +32,29 @@ pub const RETRY_AFTER_MS: u64 = 12_500;
 /// router, and the guest's first one is answered.
 pub const SECOND_TURN_MS: u64 = 4_000;
 
+/// The hop limit of one socket. Only the thread that writes to the socket uses it.
+#[derive(Default)]
+pub struct HopLimit;
+
+impl HopLimit {
+    /// Before an ordinary datagram. False: it would still die on the way.
+    pub fn restore(&self, _set: impl Fn(i32) -> Result<(), i32>) -> bool { true }
+
+    /// Runs `send` while the socket's datagrams die after `hops` routers, or says why it cannot and
+    /// runs nothing. The value is read back first, for an emulator that only pretends to take it.
+    pub fn short(&self, hops: i32, get: impl Fn() -> Result<i32, i32>, set: impl Fn(i32) -> Result<(), i32>, send: impl FnOnce()) -> Result<(), Refused> {
+        let usual = get().map_err(Refused::Get)?;
+        // No number to go back to: leave the socket as it is.
+        if usual <= hops { return Err(Refused::Value(usual)); }
+        set(hops).map_err(Refused::Set)?;
+        let taken = get() == Ok(hops);
+        if taken { send(); }
+        // Left at a few hops the room would reach nobody: once more, then say so.
+        if set(usual).is_err() && set(usual).is_err() { return Err(Refused::Stuck); }
+        if taken { Ok(()) } else { Err(Refused::Ignored) }
+    }
+}
+
 /// Whether a guest's join starts over on a new port now. `short`: the socket takes the hop limit.
 /// `heard`: the host answered on this socket. `since`: milliseconds since the join began.
 pub fn retry_due(short: bool, tries: u8, peer_seen: bool, heard: bool, since: u64) -> bool {
@@ -76,6 +99,56 @@ mod tests {
         assert!(!retry_due(true, 1, true, false, 60_000));
         // Nobody to reach yet, or somebody who answers: a new port would lose the exchange.
         assert!(!retry_due(false, 1, false, false, 60_000) && !retry_due(false, 1, true, true, 60_000));
+    }
+
+    /// A socket whose limit reads `value`; `refuse` of its next changes fail after `after` more went through.
+    struct Socket { value: std::cell::Cell<i32>, after: std::cell::Cell<usize>, refuse: std::cell::Cell<usize>, ignores: bool }
+    impl Socket {
+        fn new(after: usize, refuse: usize) -> Self { Self { value: 64.into(), after: after.into(), refuse: refuse.into(), ignores: false } }
+        fn set(&self, value: i32) -> Result<(), i32> {
+            if let Some(left) = self.after.get().checked_sub(1) { self.after.set(left); }
+            else if let Some(left) = self.refuse.get().checked_sub(1) { self.refuse.set(left); return Err(55); }
+            if !self.ignores { self.value.set(value); }
+            Ok(())
+        }
+        fn short(&self, limit: &HopLimit) -> (Result<(), Refused>, Option<i32>) {
+            let sent = std::cell::Cell::new(None);
+            (limit.short(2, || Ok(self.value.get()), |value| self.set(value), || sent.set(Some(self.value.get()))), sent.get())
+        }
+    }
+
+    /// The DHT, the room and the game use the same socket: no way out of `short` leaves it at a few hops.
+    #[test]
+    fn the_usual_hop_limit_is_back_before_the_next_ordinary_datagram() {
+        let limit = HopLimit::default();
+        let socket = Socket::new(0, 0);
+        assert_eq!((socket.short(&limit), socket.value.get()), ((Ok(()), Some(2)), 64));
+        // Refused, or accepted and ignored: nothing short is sent and nothing changed.
+        let socket = Socket::new(0, 1);
+        assert_eq!((socket.short(&limit), socket.value.get()), ((Err(Refused::Set(55)), None), 64));
+        let socket = Socket { ignores: true, ..Socket::new(0, 0) };
+        assert_eq!((socket.short(&limit), socket.value.get()), ((Err(Refused::Ignored), None), 64));
+        // One refusal on the way back is made good at once.
+        let socket = Socket::new(1, 1);
+        assert_eq!((socket.short(&limit).0, socket.value.get()), (Ok(()), 64));
+        // More of them: the next datagram sets it back first, and no short one goes before that.
+        let socket = Socket::new(1, 4);
+        assert_eq!((socket.short(&limit).0, socket.value.get()), (Err(Refused::Stuck), 2));
+        assert_eq!((socket.short(&limit), socket.value.get()), ((Err(Refused::Stuck), None), 2));
+        assert!(!limit.restore(|value| socket.set(value)) && socket.value.get() == 2);
+        assert!(limit.restore(|value| socket.set(value)));
+        assert_eq!(socket.value.get(), 64);
+        assert_eq!(socket.short(&limit), (Ok(()), Some(2)));
+        assert!(limit.restore(|_| panic!("nothing is owed")));
+    }
+
+    /// Every ordinary datagram of the socket, whoever writes it, goes through that.
+    #[test]
+    fn every_ordinary_datagram_sets_an_owed_hop_limit_back_first() {
+        let runtime = include_str!("../runtime.rs");
+        let write = &runtime[runtime.find("fn write_if<").unwrap()..];
+        let write = &write[..write.find("\n    }\n").unwrap()];
+        assert!(write.find("self.restore_hops()").expect("before the datagram") < write.find("libc::sendto(").unwrap());
     }
 
     /// The next run on a console reads the answer from this line.

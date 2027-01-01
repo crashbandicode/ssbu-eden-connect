@@ -175,3 +175,18 @@ fn a_rooms_end_reason_has_a_line_of_its_own() {
         assert!(!part(editor, writer, "\n    }\n").contains("room_status::"), "{writer}");
     }
 }
+
+/// A service that connects again renews the form under the open page. The typed code is for the next
+/// **Join Room** there: only leaving the page forgets it, as the room or the main menu does below.
+#[test]
+fn a_service_that_connects_again_keeps_the_typed_code() {
+    let editor = include_str!("../runtime/editor.rs");
+    let renewed = part(editor, "if self.visit!=visit {", "\n        }\n");
+    let (every, left) = renewed.split_once("_ if LEAVE.swap(false, Ordering::AcqRel) => {").expect("the page is left");
+    let (left, kept) = left.split_once("Form::Settings =>").unwrap();
+    assert!(!every.contains("self.tried"), "a renewed form keeps the code");
+    assert!(left.contains("erase(&mut self.tried);"), "leaving the page forgets it");
+    assert!(!kept.contains("self.tried"));
+    assert!(every.contains("erase(&mut self.password);"), "no password outlives its form");
+    assert!(editor.contains("if !self.submitted && !self.tried.is_empty() && BACK.idle() { erase(&mut self.tried); }"));
+}

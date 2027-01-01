@@ -48,6 +48,23 @@ impl DatagramSocket for GuestSocket {
 
 pub(super) const UTC: u64 = 24 * 3600 + 900;
 
+std::thread_local! {
+    /// The machine stands still for this long in the next join, between two of its steps.
+    static STALL: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+fn stall() { if let Some(time) = STALL.take() { std::thread::sleep(time); } }
+
+/// A busy machine can leave a test for seconds between two steps of a join. The host ends an exchange
+/// after five seconds; those of the test must not run out meanwhile.
+#[test]
+fn the_secure_room_is_built_however_long_the_machine_stands_still() {
+    for routing in [0, 1] {
+        STALL.set(Some(std::time::Duration::from_millis(5_100)));
+        let room = Room::secure_with_routing(1, &[], routing);
+        assert!(STALL.get().is_none() && room.members.len() == 1);
+    }
+}
+
 /// 0.3.2 admission: the observed address a carrier reported for a tunneled guest.
 pub(super) const TUNNELED_HINT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 40_007);
 
@@ -231,7 +248,8 @@ impl Room {
                 if creator & (1 << (number - 1)) != 0 { assert!(guest.enable_creator_links(true)); }
                 if admission & (1 << (number - 1)) != 0 { assert!(guest.enable_member_admission(true)); }
                 let mut complete = None;
-                for _ in 0..100 {
+                for step in 0..100 {
+                    if step == 2 { stall(); }
                     guest.tick(UTC, now, &mut crypto).unwrap();
                     for (to, packet) in std::mem::take(&mut *outbound.lock().unwrap()) {
                         if to == route {
@@ -267,7 +285,7 @@ impl Room {
                 let mut guest = Guest::new(route, &invite, now, &mut crypto).unwrap();
                 for flight in 0..3 {
                     let packet = *guest.outbound(now).unwrap();
-                    if flight == 2 { guest.note_sent(); }
+                    if flight == 2 { stall(); guest.note_sent(); }
                     ingress.ingest(peer, &packet);
                     worker.tick(UTC, now, &mut crypto).unwrap();
                     let replies: Vec<_> = {
