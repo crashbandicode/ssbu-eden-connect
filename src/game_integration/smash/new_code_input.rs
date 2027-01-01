@@ -379,6 +379,22 @@ mod tests {
         }
     }
 
+    /// Green is faint on the waiting room's picture. The host's code is black there whether or not a
+    /// button is named under it, and stays so while it is renewed or the room cannot be found.
+    #[test]
+    fn the_hosts_line_is_black_with_the_button_off_too() {
+        let status = include_str!("../../runtime/room_status.rs");
+        let line = status.split_once("fn screen_line(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(line.contains("matches!(guard.0, Status::ByCode(Some(_), _, true))"));
+        assert!(include_str!("../../runtime/dashboard.rs").contains("paint_text(pane,text,list || black)"));
+    }
+
+    /// A second refresh ends the code before the last one at once: the core keeps one old code.
+    #[test]
+    fn the_text_says_when_the_old_code_ends() {
+        assert!(SETTING_TEXT.contains("The old code works for 60 more seconds, or until you refresh again."));
+    }
+
     /// The frame samples the pad only where the line is drawn, and the worker asks the adapter's
     /// own renewal, for a host whose code is on screen.
     #[test]
