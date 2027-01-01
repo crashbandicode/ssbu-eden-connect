@@ -1871,8 +1871,8 @@ impl SecureRendezvous {
         Ok(true)
     }
 
-    /// A member of the room, or a volunteer, is being asked to carry this join.
-    pub fn asks_a_carrier(&self) -> bool { self.admission_visit.is_some() || self.progress().volunteer_search }
+    /// A member of the room, or a volunteer, is being asked to carry this join right now. It knows this socket.
+    pub fn asks_a_carrier(&self) -> bool { self.admission_visit.is_some() || self.asks_a_volunteer() }
 
     /// Select the persistent-room contract before the guest's first tick.
     /// A missing capacity must never select the one-shot handshake path.

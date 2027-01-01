@@ -6,8 +6,8 @@
 //! address and port each puts into the room's DHT records, masked with the code's keys.
 //!
 //! The second try of a join is the adapter's: after the host's turn ordinary punching runs until
-//! the join ends, on the same socket, with what is known and with new addresses first. A second
-//! port joined nobody more in the ports rig and would cost another record and a new search.
+//! the join ends, on the same socket, with what is known and with new addresses first. Only a
+//! socket that takes no hop limit needs another port for it (`retry_due`).
 
 /// The old search on the home network: the fixed ports and the broadcasts to them.
 pub const LAN_SEARCH: bool = false;
@@ -21,6 +21,21 @@ pub const HOST_FIRST_MS: u64 = 6_000;
 /// Meanwhile the guest opens its own router with datagrams that live this many hops, and two more
 /// every 1.5 s: past its own router and a provider's, as late as possible as far as the host's.
 pub const OPENING_HOPS: u32 = 4;
+
+/// A guest whose socket takes no hop limit speaks at once. When the host, whose address it knows,
+/// stays silent this long, it starts over once: on a new port, of which the host's router knows
+/// nothing yet, and there the host speaks first. Not sooner: until 0.3.3 a join was over after
+/// 12 s, and one that works late must not be cut off.
+pub const RETRY_AFTER_MS: u64 = 12_500;
+/// How long the host may speak first then. Its packet cannot get in yet; it opens the host's own
+/// router, and the guest's first one is answered.
+pub const SECOND_TURN_MS: u64 = 4_000;
+
+/// Whether a guest's join starts over on a new port now. `short`: the socket takes the hop limit.
+/// `heard`: the host answered on this socket. `since`: milliseconds since the join began.
+pub fn retry_due(short: bool, tries: u8, peer_seen: bool, heard: bool, since: u64) -> bool {
+    !short && tries == 1 && peer_seen && !heard && since >= RETRY_AFTER_MS
+}
 
 /// Why this socket cannot send a datagram that dies on the way (the IP_TTL option), with the error number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +66,16 @@ pub fn order_line(short: Result<(), Refused>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guest_starts_over_once_and_only_on_a_socket_without_a_hop_limit() {
+        assert!(retry_due(false, 1, true, false, RETRY_AFTER_MS));
+        assert!(!retry_due(false, 1, true, false, RETRY_AFTER_MS - 1) && !retry_due(false, 2, true, false, 60_000));
+        // The host spoke first already.
+        assert!(!retry_due(true, 1, true, false, 60_000));
+        // Nobody to reach yet, or somebody who answers: a new port would lose the exchange.
+        assert!(!retry_due(false, 1, false, false, 60_000) && !retry_due(false, 1, true, true, 60_000));
+    }
 
     /// The next run on a console reads the answer from this line.
     #[test]

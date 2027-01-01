@@ -718,6 +718,10 @@ impl SecureRendezvous {
         })
     }
 
+    pub(super) fn asks_a_volunteer(&self) -> bool {
+        self.outside_guest.as_ref().is_some_and(|join| join.visit.is_some())
+    }
+
     /// The outside join's state, for test diagnostics.
     #[cfg(test)]
     pub(super) fn outside_view(&self) -> String {
