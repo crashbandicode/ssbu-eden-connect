@@ -529,3 +529,12 @@ On the console, one of three hand-overs from an Eden host left the Switch behind
 - **One old code.** The replaced code keeps its 60 s. A code replaced before that ends, as the core holds one previous code and its lookup table is sized for one.
 - `events.log` gets `p2p new_code requested` for a request that was taken, then the marks of every renewal. No new hook: the frame hook that draws the line reads the pad.
 - **Live in Eden, 2026-12-31**, build 98fa1cbc, two seats: the host pressed L3 on the Rooms List and in the waiting room, a guest joined with the new code each time. The new code was on screen 4.4 and 3.2 s after the press, and eight more presses right after it made no second renewal. A guest's press did nothing. A click with the stick pushed did nothing. After a hand-over the new host had the button. With Eden's GameCube controller the line read "Hold X+Y" and the hold worked in the waiting room, also in handheld mode. Not run: that hold on the Rooms List, and a real console.
+
+### 2026-12-31 · The log outlasts a long evening
+
+A player's `events.log` held the last 105 seconds of a match and not the failed join before it. The file started over from nothing at 256 KiB, and three counters lines every five seconds filled it in 44 minutes. This replaces two points of the entry of 2026-12-20 (Ruling 501): the file that starts over, and counters every 5 s for rooms and links.
+
+- A full file becomes `events.previous.log`, never more than two files. The card's rename does not replace a file, so the older one is removed first; without power in between, the full file is there under one of its names.
+- The counters are cumulative. They come once a minute, at once when a count of trouble rises, and at the end of the link or room. While trouble lasts, the wait doubles from 5 s to 60 s, so a bad connection cannot fill the log either.
+- A host names the players it missed, by reason only (`p2p joiner missed`). It reads the kind of the join frames on its own socket; the core is unchanged. Its own LAN search is no joiner: ignore the limited and subnet broadcasts, not every address ending in 255.
+- Not changed: the Quickplay lines (`net …`), which have their own pace.

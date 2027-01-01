@@ -15,6 +15,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - The Online tile no longer stays on **Parking and switching...** after you leave **Online** and change a setting.
 - After a new sign-in the tile no longer says that there is no account.
 - In an emulator, the message **No network. Turn off Airplane or Offline mode.** now also says where Eden's **Airplane Mode** is, on a PC and on Android.
+- The log on the SD card now keeps a whole evening. When `events.log` is full it becomes `events.previous.log`; please send both if you report a problem.
 
 ## v0.3.3
 

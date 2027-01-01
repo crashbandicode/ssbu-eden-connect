@@ -66,6 +66,8 @@ mod menu_model;
 mod service_notice;
 pub mod relay;
 #[cfg(any(test, target_os = "switch"))]
+mod log_pace;
+#[cfg(any(test, target_os = "switch"))]
 mod p2p;
 /// The Bridge's take exports: their pure half (Ruling 1328).
 #[cfg(any(test, target_os = "switch"))]

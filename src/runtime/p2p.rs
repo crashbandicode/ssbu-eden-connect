@@ -38,8 +38,14 @@ use crate::p2p::pairs::{standby::StandbyHost, Announced, Chair, Departure, Hando
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
 use crate::p2p::admission::{self, AdmissionScene};
 use crate::p2p::member_dht::{DhtGate, MemberDht};
+use crate::p2p::missed::{self as joins, Door, Missed};
 use super::dashboard::Scene;
 use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Ballot, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors, RoomFullObservation};
+
+/// The players this console's room by code missed. Room worker only, so the lock is never
+/// waited for.
+static MISSED: std::sync::Mutex<Missed> = std::sync::Mutex::new(Missed::new());
+fn missed(turn: impl FnOnce(&mut Missed)) { if let Ok(mut held) = MISSED.try_lock() { turn(&mut held); } }
 
 /// What the room transport lets through on this socket.
 pub(super) enum Gate {
@@ -138,6 +144,8 @@ impl Gate {
     /// member's address does not exempt its discovery traffic, and no room transport
     /// datagram starts like one.
     pub(super) fn discovery(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        // Seen here because a paused or closed room drops a join unread.
+        if joins::kind(datagram).is_some() && matches!(self, Self::Hub { .. }) { missed(|missed| missed.heard(from, datagram, now_ms())); }
         match self {
             // 0.3.2 outside admission: a tunnel datagram that may be an outside seat's route is
             // the carried queue's (`pair_or_relay`), also while admission is paused.
@@ -309,6 +317,11 @@ pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: N
     if let Some(queue) = kept.as_ref().map(|(_, queue)| queue.clone()).or(seat_gate) { pairs.inbox().keep_dht(queue, mainline::is_krpc_datagram); }
     let dht = kept.map(|(worker, queue)| MemberDht::new(worker, queue));
     Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0, forwarded: (0, 0, 0), unrouted: 0, admission: Default::default(), dht, lost: [0; 5] })
+}
+
+/// The room is over for this guest, on the room worker: the counts not written yet.
+impl Drop for GuestLinks {
+    fn drop(&mut self) { self.pairs.ack_trace_end(&mut |line| event(line)); }
 }
 
 impl GuestLinks {
@@ -592,7 +605,11 @@ impl DatagramSocket for Shim {
             if crate::p2p::lan_online::signature(self.2, *to.ip(), error.raw_os_error()) { crate::p2p::lan_online::seen(self.1); }
         })?;
         match written {
-            n if n == bytes.len() => Ok(()),
+            n if n == bytes.len() => {
+                // Only a host sends a Ready, a Challenge or a confirmation of its own.
+                if joins::kind(bytes).is_some() { missed(|missed| missed.sent(to, bytes, now_ms())); }
+                Ok(())
+            }
             _ => Err(io::ErrorKind::WouldBlock.into()),
         }
     }
@@ -1147,14 +1164,21 @@ pub(super) struct Attempt {
     hosted: bool,
 }
 
+/// The room is over, on the room worker: the joiners it missed that have no line yet.
+impl Drop for Attempt {
+    fn drop(&mut self) { if self.host { missed(|missed| missed.end(now_ms(), &mut |line| event(line))); } }
+}
+
 /// The LAN the room socket may broadcast on.
-fn lan_of(socket: &BoundUdp) -> (Option<LanConfig>, Option<Ipv4Addr>) {
+fn lan_of(socket: &BoundUdp, host: bool) -> (Option<LanConfig>, Option<Ipv4Addr>) {
     let on: i32 = 1;
     let broadcast = unsafe {
         libc::setsockopt(socket.0, libc::SOL_SOCKET, libc::SO_BROADCAST, (&on as *const i32).cast(), size_of::<i32>() as _)
     } == 0;
     let Some(config) = ip_config().filter(|_| broadcast) else { return (None, None) };
-    (LanConfig::new(config[0], config[1]), crate::p2p::lan_online::watched(config))
+    let lan = LanConfig::new(config[0], config[1]);
+    if host && lan.is_some() { missed(|missed| missed.lan(config[0], config[1])); }
+    (lan, crate::p2p::lan_online::watched(config))
 }
 
 /// The counts as the tail of a log line.
@@ -1182,7 +1206,7 @@ impl Attempt {
             Ok(socket) => (socket, "lan"),
             Err(_) => (BoundUdp::bind_socket(0).map_err(|_| fail(End::Socket))?, "os"),
         };
-        let (lan, watch) = lan_of(&socket);
+        let (lan, watch) = lan_of(&socket, host);
         // For this console's draws only: see `entropy::bound`.
         crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
         Ok(Box::new(Self {
@@ -1206,7 +1230,7 @@ impl Attempt {
         let Taking { successor, proof, member, manifest, chair } = *taking;
         let now = now_ms();
         if !normal_io() || !local_scene::MODE.permits(Some(visit)) { return Err("visit"); }
-        let (lan, _) = lan_of(&socket);
+        let (lan, _) = lan_of(&socket, true);
         let mut utc = Utc::default();
         // Without the wall clock the room's code is not carried over; the room is.
         let utc_ms = utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
@@ -1370,6 +1394,7 @@ impl Attempt {
             // No held place or no local address: the core is told, as on the direct path.
             let (Some(slot), Some(local)) = (slot, carried.attach(attachment.seat.get(), attachment.observed, slot.is_some(), true)) else { room.release(attachment.seat); continue };
             held[slot] = Some((attachment.seat, local));
+            missed(|missed| missed.seated(now));
         }
         // Ruling 1284: a room with no carrier and no carried seat makes the calls of 0.3.1 and
         // the one outside attachment poll above, and no others. A carried seat comes only
@@ -1385,6 +1410,7 @@ impl Attempt {
             // No held place or no local address: the core is told, as on the direct path.
             let (Some(slot), Some(local)) = (slot, carried.attach(attachment.seat.get(), attachment.observed, slot.is_some(), false)) else { room.release(attachment.seat); continue };
             held[slot] = Some((attachment.seat, local));
+            missed(|missed| missed.seated(now));
         }
         let (socket, visit) = (socket.clone(), *visit);
         carried.queues.pump(room, now, &mut |to, wire| normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, wire).is_ok_and(|n| n == wire.len()));
@@ -1642,6 +1668,11 @@ impl Attempt {
         let observed = self.permit.sample(word, visit, tick);
         let wanted = observed && self.leaving.is_none() && !self.hub.restored() && !self.stopped
             && !room.occupancy(now_ms()).is_some_and(|seats| crate::p2p::handover::taken_full((seats.members, seats.capacity), self.capacity));
+        missed(|missed| missed.door(match (self.paused.is_some(), wanted, observed) {
+            (false, true, _) => Door::Open,
+            (false, false, true) => Door::Handover,
+            _ => Door::Screen,
+        }));
         if wanted == self.eligible { return wanted; }
         let now = now_ms();
         let eligible = room.set_waiting_eligible(wanted, now) && wanted;
@@ -1821,7 +1852,11 @@ impl Attempt {
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
         if self.host && self.leaving.is_none() { self.screen_gate(screen, now); }
         // Before the tick dispatches anything: publication, handshakes and grants.
-        if self.host { self.may_admit(); self.new_code(now); }
+        if self.host {
+            self.may_admit();
+            self.new_code(now);
+            missed(|missed| missed.service(now, &mut |line| event(line)));
+        }
         match self.tick(utc, now, routing, code_screen) {
             Ok(Some(done)) => Outcome::Connected(done),
             Ok(None) => {
@@ -2068,7 +2103,7 @@ impl Attempt {
             while let Some(arrival) = room.next_attachment() {
                 match self.held.iter_mut().find(|slot| slot.is_none()) {
                     // A room that was taken over seats nobody new, whatever reached it.
-                    Some(slot) if self.leaving.is_none() && !self.hub.restored() => { *slot = Some((arrival.seat, arrival.peer)); connected(arrival.peer); }
+                    Some(slot) if self.leaving.is_none() && !self.hub.restored() => { *slot = Some((arrival.seat, arrival.peer)); missed(|missed| missed.seated(now)); connected(arrival.peer); }
                     _ => { room.release(arrival.seat); }
                 }
             }

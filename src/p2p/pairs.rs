@@ -2864,6 +2864,8 @@ pub(crate) struct Pairs {
     /// Ruling 1002 C6: the copies to the creator and to members without a link, and the
     /// broadcasts sent once through the hub.
     stream: StreamTrace,
+    /// The last counts lines of links that went, until the next `ack_trace`.
+    last_counts: Vec<String>,
     /// Ruling 1250 Goal A: the room connection's remote address, the only candidate of this
     /// guest's link to the creator. None: such a link stays on the hub path.
     host: Option<SocketAddrV4>,
@@ -3238,9 +3240,19 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
     map.iter().find(|(known, _)| known == member).map(|(_, address)| *address)
 }
 
+/// The links `gone` picks are about to go: their counts not written yet, for the next `ack_trace`.
+fn links_end(links: &mut [Link], inbox: &Inbox, last_counts: &mut Vec<String>, gone: impl Fn(&Link) -> bool) {
+    let mut keep = |text: &str| last_counts.push(text.to_owned());
+    for (index, link) in links.iter_mut().enumerate().filter(|(_, link)| gone(link)) {
+        link.trace.last(index, inbox.drops(), &mut keep);
+        link.stream.counts.holds = u32::try_from(link.session.stream_holds()).unwrap_or(u32::MAX);
+        link.stream.last(Some(index), &mut keep);
+    }
+}
+
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), host: None, tunneled: false, creator_room: [None; PAIR_CANDIDATES_MAX], #[cfg(feature = "test-block-direct")] blocked: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, stream: StreamTrace::default(), last_counts: Vec::new(), host: None, tunneled: false, creator_room: [None; PAIR_CANDIDATES_MAX], #[cfg(feature = "test-block-direct")] blocked: None }
     }
 
     /// Ruling 1250 Goal A: where this guest's room connection reaches the creator.
@@ -3305,6 +3317,7 @@ impl Pairs {
 
     /// R828 ACK-path trace: each link's due lines (see `ack_trace`). Worker only.
     pub(crate) fn ack_trace(&mut self, now: u64, line: &mut dyn FnMut(&str)) {
+        for text in self.last_counts.drain(..) { line(&text); }
         let inbox = self.inbox.drops();
         for (index, link) in self.links.iter_mut().enumerate() {
             link.trace.lines(index, inbox, now, line);
@@ -3312,6 +3325,14 @@ impl Pairs {
             link.stream.line(Some(index), now, line);
         }
         self.stream.line(None, now, line);
+    }
+
+    /// The room is over for this guest: the counts of each link not written yet.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn ack_trace_end(&mut self, line: &mut dyn FnMut(&str)) {
+        links_end(&mut self.links, &self.inbox, &mut self.last_counts, |_| true);
+        for text in self.last_counts.drain(..) { line(&text); }
+        self.stream.last(None, line);
     }
 
     /// Ruling 1006 B8: this guest's forwarder's stream counts (forwarded, over the allowance,
@@ -3405,6 +3426,7 @@ impl Pairs {
         if frame.starts_with(ROSTER_HEADER) && self.succession.as_deref().is_some_and(|s| s.retired && !s.settled) { return Ok(()); }
         if let Some(roster) = self.control.open_roster(frame) {
             self.left(roster.members());
+            links_end(&mut self.links, &self.inbox, &mut self.last_counts, |link| !roster.members().contains(&link.member));
             self.links.retain(|link| roster.members().contains(&link.member));
             self.roster = Some(roster);
             // A member of the room takes part in its relay consent (step S3); a snapshot
@@ -3635,6 +3657,7 @@ impl Pairs {
         // The host introduces a pair once and the other guest has its end by now.
         let mut challenge = [0; 16];
         let Some(session) = entropy(&mut challenge).then(|| introduction.into_session(now, challenge)).flatten() else { return Err("link_setup") };
+        links_end(&mut self.links, &self.inbox, &mut self.last_counts, |link| link.member == member);
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
@@ -4070,7 +4093,7 @@ impl Pairs {
     #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn succession(&mut self, now: u64, utc_ms: u64) -> Option<Role> {
-        let Self { control, links, elector: held, succession, state, outbox, witness, .. } = self;
+        let Self { control, links, elector: held, succession, state, outbox, witness, inbox, last_counts, .. } = self;
         let (elector, succession, state) = (held.as_mut()?, succession.as_mut()?, state.as_ref()?);
         // Installed on the replacement transport can trail the certificate on the
         // old one. Keep the result until every leg confirms or the attempt lapses.
@@ -4114,6 +4137,7 @@ impl Pairs {
             // the room ends here, its entry in the retained set included. That member is this
             // guest's host from now on; a packet for it is an ordinary room packet.
             stage.removed(host);
+            links_end(links, inbox, last_counts, |link| link.member == host);
             links.retain(|link| link.member != host);
             self.retained = None;
             next
@@ -4135,7 +4159,10 @@ impl Pairs {
         self.map.clear();
         self.roster = None;
         // The links its retained set adopted live on under the next term (Ruling 730).
-        if !kept { links.clear(); }
+        if !kept {
+            links_end(links, inbox, last_counts, |_| true);
+            links.clear();
+        }
         outbox.clear();
         // Relay consent said on the creator's control does not carry to the new one.
         if let Some(party) = self.participant.as_deref_mut() { party.member.clear(); }

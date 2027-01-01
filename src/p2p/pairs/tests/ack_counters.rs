@@ -3,7 +3,8 @@
 //! hedge then recovery, and a fallback; the gate's two drop counts; and the lines.
 
 use super::*;
-use super::super::ack_trace::{wait_line, AckCounts, AckWait, ACK_TRACE_MS};
+use super::super::ack_trace::{wait_line, AckCounts, AckWait};
+use crate::log_pace::WORSE_MS;
 
 fn counts(room: &Room, member: usize) -> AckCounts { room.members[member].pairs.links[0].trace.counts }
 
@@ -124,7 +125,7 @@ fn a_dead_route_hedges_then_falls_back_with_one_wait_line_each() {
     room.members[0].pairs.ack_trace(room.now, &mut |line| lines.push(line.to_owned()));
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0], wait_line(0, &fallback));
-    room.members[0].pairs.ack_trace(room.now + ACK_TRACE_MS, &mut |line| lines.push(line.to_owned()));
+    room.members[0].pairs.ack_trace(room.now + WORSE_MS, &mut |line| lines.push(line.to_owned()));
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines[1].starts_with("p2p links ack link=0 data_out="), "{}", lines[1]);
     assert!(lines[1].ends_with(&format!("hedges={} fallbacks={} window_streamed={} window_dropped={}", now.hedges, now.fallbacks, now.window_streamed, now.window_dropped)), "{}", lines[1]);
@@ -147,4 +148,44 @@ fn the_gate_counts_a_full_pass_and_a_taken_lock_on_every_link_line() {
     let mut lines = Vec::new();
     room.members[1].pairs.ack_trace(room.now, &mut |line| lines.push(line.to_owned()));
     assert!(lines.iter().any(|line| line.contains(" inbox_busy=1 inbox_full=3 ")), "{lines:?}");
+}
+
+fn trace(room: &mut Room, member: usize) -> Vec<String> {
+    let (now, mut lines) = (room.now, Vec::new());
+    room.members[member].pairs.ack_trace(now, &mut |line| lines.push(line.to_owned()));
+    lines
+}
+
+#[test]
+fn the_last_counts_of_a_link_are_written_when_its_room_or_its_player_goes() {
+    let mut room = Room::of(3);
+    room.settle();
+    let talk = |room: &mut Room| {
+        for to in [1, 2] {
+            let packet = room.packet(0, to, b"late");
+            assert!(room.send(0, &packet));
+        }
+        room.settle();
+    };
+    talk(&mut room);
+    assert_eq!(trace(&mut room, 0).len(), 2, "the first line of each link comes at once");
+    talk(&mut room);
+    assert_eq!(trace(&mut room, 0), [""; 0], "nothing got worse and the minute is not over");
+    // The player of link 1 leaves: its counts, once, on the next turn.
+    let gone = room.members[0].pairs.links.iter().position(|link| link.member == room.members[2].id).unwrap();
+    room.leave(2);
+    let lines = trace(&mut room, 0);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with(&format!("p2p links ack link={gone} data_out=")), "{lines:?}");
+    assert!(trace(&mut room, 0).is_empty());
+    // The room ends for this guest: the other link, once.
+    let end = |room: &mut Room| {
+        let mut lines = Vec::new();
+        room.members[0].pairs.ack_trace_end(&mut |line| lines.push(line.to_owned()));
+        lines
+    };
+    let lines = end(&mut room);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("p2p links ack link=0 data_out="), "{lines:?}");
+    assert!(end(&mut room).is_empty());
 }
