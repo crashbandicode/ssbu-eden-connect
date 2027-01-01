@@ -519,3 +519,12 @@ The operator switched the network off and the code with its timer stayed. The ad
 - Live in Eden 0.3.4 on the public DHT, build 46856f66: the line changed 5.2 to 5.5 s after the network was cut (link down, silent loss, UDP blocked) and the code was back 1 to 3 s after it returned, one line in `events.log` each way. In 330 s without a fault, with one change of code, it never changed. An answer of 104 cost nothing, alone and with a member inside; a descriptor that answered EBADF was replaced and the same code let a player in.
 - Only host tests cover "not confirmed": no live run had a DHT that talks and confirms nothing.
 - No change in the core. It recovers by itself: after 10 s and 120 s without a network, 30 s of silent loss and 60 s without UDP, the same code let a player in 3 to 6 s after the network was back, also from another home with another public address. One gap stays there: the LAN address in the room's record is the one from when the room was made. After a change of it, a player in the same home network that hears no broadcast did not get in within 150 s.
+
+### 2026-12-31 · A room by code follows the LAN address of the console
+
+A player in the same home finds a room by the host's LAN address and port in its DHT record, masked with keys that only the code gives. The core took that address once, when the room was made. After a change of network the record went on naming the old one.
+
+- **What SSC does** (`p2p/lan_look.rs`, `Attempt::look_at_lan`). On the room worker, before the adapter's tick, it reads the address and mask the same way as at the start, every 3 s, and gives them to the adapter (`lan_now`). A joiner does it while it searches. A host does it only on a screen that admits players, so never beside a match; back on such a screen the first look is at once. Without an address nothing is called and the last one stays.
+- **What the core does** (p23/core-034-lanmove). A change goes into the record with the next tick, further ones 10 s apart at the earliest. DHT nodes return the old address beside the new one, so a joiner now tries up to three addresses at home, and reads them again after 4 s without an answer.
+- `events.log` gets `p2p lan address changed`, never an address.
+- Players already in the room lose their connection when their own or the host's address at home changes, as before: the room connection belongs to the address it was made from. They join again with the code. This is another cause and is not changed here.

@@ -14,6 +14,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - After a new sign-in the tile no longer says that there is no account.
 - **The host sees a room code only while others can find the room.** If your network goes away, the line says **Players can't find the room. Reconnecting…** after about five seconds. The code comes back by itself.
 - A network error no longer closes a room. In Eden on Windows, one refused packet could do that.
+- **The same code still works at home after the host changes its network**, for example from Wi-Fi to cable. Before, a player in the same home often could not find the room any more. Players already in the room have to join again.
 - In an emulator, the message **No network. Turn off Airplane or Offline mode.** now also says where Eden's **Airplane Mode** is, on a PC and on Android.
 
 ## v0.3.3
