@@ -24,6 +24,9 @@ use super::{
 };
 use crate::{Rendezvous, room::public};
 
+/// Every joiner and every volunteer uses the same four public keys: one round through them takes this long at least.
+const DIRECTORY_MS: u64 = 5_000;
+
 #[derive(Default)]
 pub(super) struct OutsideJoin {
     schedule: Join,
@@ -37,8 +40,8 @@ pub(super) struct OutsideJoin {
     directory: [Option<Target>; CANDIDATES],
     /// Rig co14n: directory ordinals already looked up (stopped once finished, so they free their lookup place).
     directory_done: [bool; CANDIDATES],
-    /// Rig co14n: directory rounds that ended with no volunteer found.
-    directory_rounds: u8,
+    /// When the round through the directory that runs now began.
+    round_since: u64,
     own: Vec<SocketAddrV4>,
     /// Ruling 1409: the names in `own` that failed this player (silent or busy, or no grant in their visit), oldest
     /// first. Unlike `passed` never cleared for a new turn, so a new name can always take a failed one's place. True: it
@@ -470,10 +473,10 @@ impl SecureRendezvous {
         // whose own NAT took the knock nowhere). Once every volunteer named was passed, the directory is read again
         // (finding volunteers that came or got free); when that round has finished, the passed ones are asked again.
         // The lookup paces it; nothing new waits.
-        if room_seen && outside.directory_done.iter().all(|&done| done) {
+        if room_seen && outside.directory_done.iter().all(|&done| done) && now.saturating_sub(outside.round_since) >= DIRECTORY_MS {
             // The directory goes on in the background: it adds names that came or got free.
             outside.directory_done = [false; CANDIDATES];
-            outside.directory_rounds = outside.directory_rounds.saturating_add(1);
+            outside.round_since = now;
         }
         // Ruling 1407: announce under the keys of the volunteers named (at most CANDIDATES) at once, so each restricted
         // one can find this player before it is asked; kept until the stage ends. Again on every pass (a full table
@@ -528,7 +531,7 @@ impl SecureRendezvous {
         // R1366 row 7: the volunteer stage starts on evidence that nothing inside the room can still help: the creator
         // and every nominated member had a Hello at least the schedule's third step old with no answer (a member's
         // begin refusal, row 3, will count the same). A path still answering, a named member not yet visited, a
-        // queued candidate or an unfinished member lookup holds it. The 6 s point stays only as the latest start.
+        // queued candidate or an unfinished member lookup holds it. The 3 s point stays only as the latest start.
         let tried = self
             .candidates
             .iter()
@@ -544,7 +547,8 @@ impl SecureRendezvous {
             .chain(
                 (!self.admission_hints.is_empty() && !self.admission_tried).then_some(false),
             )
-            .chain(self.queued.front().map(|_| false))
+            // One that had its turn already and is named again holds nothing.
+            .chain(self.queued.iter().any(|(route, _)| !self.tried.contains(route)).then_some(false))
             .chain(std::iter::once(members_known));
         let complete = tried.count() != 0 && evidence.all(|done| done);
         if outside.schedule.poll(self.started, now, [complete], reply) == Action::Cancel {
@@ -555,6 +559,7 @@ impl SecureRendezvous {
         }
         // Ruling 1407: the LAN tries are over; the room's scheduler lets the stage's lookups take those places.
         self.dht.0.demote_lan_words();
+        let creator = self.creator_named();
         let Some(outside) = &mut self.outside_guest else {
             return Ok(());
         };
@@ -596,11 +601,6 @@ impl SecureRendezvous {
                 }
             }
         }
-        let creator = self
-            .creator_room
-            .as_ref()
-            .filter(|(generation, _)| *generation == self.generation)
-            .and_then(|(_, endpoints)| endpoints.first().copied());
         if !outside.issued && live + usize::from(self.admission_visit.is_some()) < CANDIDATES {
             if let Some((peer, id, epoch)) = outside.hint.take() {
                 if let Some(keys) = (self.current.epoch() == epoch).then_some(&self.current) {
@@ -717,6 +717,10 @@ impl SecureRendezvous {
         })
     }
 
+    pub(super) fn asks_a_volunteer(&self) -> bool {
+        self.outside_guest.as_ref().is_some_and(|join| join.visit.is_some())
+    }
+
     /// The outside join's state, for test diagnostics.
     #[cfg(test)]
     pub(super) fn outside_view(&self) -> String {
@@ -794,7 +798,7 @@ impl SecureRendezvous {
         if allowed && room_open {
             match state.wanted {
                 Some(target) if target == wanted => {
-                    if target.complete(&self.dht) {
+                    if target.due(&self.dht) {
                         target.stop(&mut self.dht);
                         target.start(&mut self.dht, false);
                     }

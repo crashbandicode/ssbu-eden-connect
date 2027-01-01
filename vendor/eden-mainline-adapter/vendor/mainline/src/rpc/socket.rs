@@ -1,6 +1,8 @@
 //! UDP socket layer managing incoming/outgoing requests and responses.
 
 mod inflight_requests;
+#[cfg(feature = "eden")]
+mod limits;
 
 #[cfg(feature = "eden")]
 use std::collections::VecDeque;
@@ -45,6 +47,8 @@ pub struct KrpcSocket {
     #[cfg(feature = "eden")]
     eden_krpc_window: VecDeque<(Instant, std::net::Ipv4Addr)>,
     #[cfg(feature = "eden")]
+    eden_limits: limits::Limits,
+    #[cfg(feature = "eden")]
     received_datagram: bool,
     #[cfg(feature = "eden")]
     eden_visit_order: u64,
@@ -79,6 +83,27 @@ fn eden_destination(to: SocketAddrV4, offline: bool, private_lan: bool) -> bool 
         && !(a == 198 && (b == 18 || b == 19))
 }
 
+/// Windows reports a datagram of ours that died on the way as an error of the next read (WSAENETRESET), also to who
+/// reads the socket after us. Here such datagrams are meant to die.
+#[cfg(all(windows, feature = "eden"))]
+fn ignore_expired_datagrams(socket: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            socket: usize, code: u32, input: *const u32, input_bytes: u32, output: *mut u8, output_bytes: u32,
+            returned: *mut u32, overlapped: *mut u8, completion: *mut u8,
+        ) -> i32;
+    }
+    const SIO_UDP_NETRESET: u32 = 0x9800_000F;
+    let (off, mut returned) = (0u32, 0u32);
+    // SAFETY: an open socket of ours, four readable bytes, no output and no overlapped call. A refusal changes nothing.
+    unsafe {
+        WSAIoctl(socket.as_raw_socket() as usize, SIO_UDP_NETRESET, &off, 4, std::ptr::null_mut(), 0, &mut returned,
+            std::ptr::null_mut(), std::ptr::null_mut());
+    }
+}
+
 #[derive(Debug)]
 enum Transport {
     Native(UdpSocket),
@@ -97,6 +122,35 @@ impl Transport {
             }
             #[cfg(feature = "eden")]
             Self::Caller(socket) => socket.send_to(bytes, to),
+        }
+    }
+
+    #[cfg(feature = "eden")]
+    fn send_short(&mut self, bytes: &[u8], to: SocketAddrV4, hops: u32) -> std::io::Result<()> {
+        match self {
+            Self::Native(socket) => {
+                let usual = socket.ttl()?;
+                socket.set_ttl(hops)?;
+                let sent = socket.send_to(bytes, to);
+                socket.set_ttl(usual)?;
+                sent.map(|_| ())
+            }
+            Self::Caller(socket) => socket.send_short(bytes, to, hops),
+        }
+    }
+
+    /// Set, read back and set back: an operating system may refuse it, or only pretend.
+    #[cfg(feature = "eden")]
+    fn can_send_short(&mut self, hops: u32) -> bool {
+        match self {
+            Self::Native(socket) => {
+                let Ok(usual) = socket.ttl() else { return false };
+                let taken = socket.set_ttl(hops).is_ok() && socket.ttl().is_ok_and(|now| now == hops);
+                #[cfg(windows)]
+                if taken { ignore_expired_datagrams(socket); }
+                socket.set_ttl(usual).is_ok() && taken
+            }
+            Self::Caller(socket) => socket.can_send_short(hops),
         }
     }
 
@@ -167,6 +221,8 @@ impl KrpcSocket {
             eden_packet: None,
             #[cfg(feature = "eden")]
             eden_krpc_window: VecDeque::new(),
+            #[cfg(feature = "eden")]
+            eden_limits: limits::Limits::new(crate::eden_now()),
             #[cfg(feature = "eden")]
             received_datagram: false,
             #[cfg(feature = "eden")]
@@ -290,12 +346,25 @@ impl KrpcSocket {
         {
             return (tid, Err(std::io::Error::from(ErrorKind::WouldBlock)));
         }
+        // An announce, or a question to a node that holds a room's record. Everything else is a search.
+        #[cfg(feature = "eden")]
+        let for_room = _fast || target.is_none();
+        #[cfg(feature = "eden")]
+        if self.eden {
+            if self.inflight_requests.ran_out_at(&address) { self.cleanup(crate::eden_now()); }
+            match self.eden_limits.check(*address.ip(), crate::eden_now(), for_room) {
+                Ok(()) => {}
+                Err(limits::Refusal::Until(_)) => return (tid, Err(ErrorKind::WouldBlock.into())),
+                Err(limits::Refusal::Silent) => return (tid, Err(ErrorKind::HostUnreachable.into())),
+            }
+        }
 
         let result = self.send(address, message);
         if result.is_ok() {
             self.inflight_requests.add(tid, address);
             #[cfg(feature = "eden")]
             if self.eden {
+                self.eden_limits.sent(*address.ip(), crate::eden_now());
                 if let Some(target) = target {
                     self.inflight_requests.mark_get_peers(tid, target, _fast);
                 }
@@ -390,13 +459,13 @@ impl KrpcSocket {
             let mut destination = live.filter(|(_, ip)| *ip == *address.ip());
             destination.next().and_then(|(sent, _)| {
                 (destination.count() + 1 >= EDEN_KRPC_PER_IP_SECOND).then_some(*sent + window)
-            })
+            }).max(self.eden_limits.node_ready_at(*address.ip(), now))
         }
     }
 
     #[cfg(feature = "eden")]
-    pub(super) fn eden_global_limit(&self) -> bool {
-        self.inflight_requests.len() >= 256
+    pub(super) fn eden_global_limit(&mut self) -> bool {
+        self.eden_limits.minute_spent(crate::eden_now()) || self.inflight_requests.len() >= 256
             || (self.eden_krpc_window.len() >= EDEN_KRPC_PER_SECOND
                 && self.eden_krpc_window.front().is_some_and(|(at, _)| crate::eden_now().saturating_duration_since(*at) < Duration::from_secs(1)))
     }
@@ -425,6 +494,18 @@ impl KrpcSocket {
         self.socket.send_to(bytes, to)
     }
 
+    /// The same check for a datagram that only opens this side's own router, to a public address.
+    #[cfg(feature = "eden")]
+    pub(super) fn send_room_opening(&mut self, to: SocketAddrV4, bytes: &[u8], hops: u32) -> std::io::Result<()> {
+        if !outbound_room_shape(bytes) || !eden_destination(to, self.local_addr.ip().is_loopback(), false) {
+            return Err(std::io::Error::from(ErrorKind::InvalidInput));
+        }
+        self.socket.send_short(bytes, to, hops)
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn can_send_short(&mut self, hops: u32) -> bool { self.socket.can_send_short(hops) }
+
     /// Send a response to the given address.
     pub fn response(
         &mut self,
@@ -448,6 +529,14 @@ impl KrpcSocket {
         });
     }
 
+    fn cleanup(&mut self, now: Instant) {
+        self.last_cleanup = now;
+        self.inflight_requests.cleanup(|_to, _sent_at| {
+            #[cfg(feature = "eden")]
+            self.eden_limits.ran_out(*_to.ip(), _sent_at, now);
+        });
+    }
+
     /// Receives a single krpc message on the socket.
     /// On success, returns the dht message and the origin.
     pub fn recv_from(&mut self) -> Option<(Message, SocketAddrV4)> {
@@ -459,8 +548,7 @@ impl KrpcSocket {
 
         let now = crate::eden_now();
         if now.duration_since(self.last_cleanup) > INFLIGHT_CLEANUP_INTERVAL {
-            self.last_cleanup = now;
-            self.inflight_requests.cleanup();
+            self.cleanup(now);
         }
 
         match self.socket.recv_from(&mut buf) {
@@ -558,6 +646,9 @@ impl KrpcSocket {
     // === Private Methods ===
 
     fn is_expected_response(&mut self, message: &mut Message, from: &SocketAddrV4) -> bool {
+        // Also one that comes too late shows that the node is there.
+        #[cfg(feature = "eden")]
+        self.eden_limits.answered(*from.ip(), crate::eden_now());
         // Find and remove the matching inflight request
         if let Some(_request) = self.inflight_requests.remove(message.transaction_id, from) {
             #[cfg(feature = "eden")]

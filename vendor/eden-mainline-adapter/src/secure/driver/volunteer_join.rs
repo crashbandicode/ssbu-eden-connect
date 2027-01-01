@@ -1,8 +1,10 @@
 //! One outside attempt, sharing the existing deadline with the preferred paths.
 
-use super::{JOIN_WINDOW_MS, VOLUNTEER_STAGE_MS};
+use super::{JOIN_WINDOW_MS, SEARCH_MS, VOLUNTEER_STAGE_MS};
 
-const SILENT_FALLBACK_MS: u64 = 6_000;
+/// The latest start of the search beside the direct tries. Nineteen in twenty direct joins are done by 2.4 s (find rig);
+/// a direct path that opens later still wins.
+const SILENT_FALLBACK_MS: u64 = 3_000;
 
 #[derive(Clone, Copy)]
 pub(super) enum Path {
@@ -65,13 +67,15 @@ impl Join {
         self.active() && self.room_seen
     }
 
-    /// The end of the join: JOIN_WINDOW_MS after its start, or VOLUNTEER_STAGE_MS after the volunteer stage started
-    /// once the room's record was seen.
+    /// The end of the join: VOLUNTEER_STAGE_MS after the volunteer stage started once the room's record was seen;
+    /// SEARCH_MS after the join's start while it was not.
     pub(super) fn deadline(&self, start: u64) -> u64 {
         if self.searching() {
             self.stage_start.saturating_add(VOLUNTEER_STAGE_MS)
-        } else {
+        } else if self.room_seen {
             start.saturating_add(JOIN_WINDOW_MS)
+        } else {
+            start.saturating_add(SEARCH_MS)
         }
     }
 

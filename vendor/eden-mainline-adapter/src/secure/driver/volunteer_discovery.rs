@@ -41,6 +41,11 @@ impl Target {
     pub(super) fn matches(self, event: &RendezvousEvent) -> bool {
         event.generation == self.generation && event.target == Some(self.id.into())
     }
+    /// Complete, and begun long enough ago that it may begin again. The search for a seat that lost its path does not
+    /// wait for this: the game stands still meanwhile.
+    pub(super) fn due(self, dht: &Rendezvous) -> bool {
+        self.complete(dht) && dht.0.outside_due(self.id.into(), self.generation)
+    }
     pub(super) fn complete(self, dht: &Rendezvous) -> bool {
         dht.0.outside_live(self.id.into(), self.generation)
             && dht.0.lookup_finished(self.id.into(), self.generation)

@@ -245,6 +245,34 @@ impl BoundUdp {
             Ok(n as usize)
         }
     }
+    /// Runs `send` while this socket's datagrams die after `hops` routers, or says why it cannot and
+    /// runs nothing. The value is read back first, for an emulator that only pretends to take it.
+    /// Only for a socket that this thread alone writes to.
+    fn short(&self, hops: u32, send: impl FnOnce()) -> Result<(), crate::p2p::ports::Refused> {
+        use crate::p2p::ports::Refused;
+        const LEVEL_IP: i32 = 0;
+        const TTL: i32 = 4; // Horizon's sockets are FreeBSD's.
+        let hops = hops as i32;
+        let code = || errno().raw_os_error().unwrap_or(-1);
+        let get = || {
+            let (mut value, mut size) = (0i32, size_of::<i32>() as _);
+            let ok = unsafe { libc::getsockopt(self.fd(), LEVEL_IP, TTL, (&mut value as *mut i32).cast(), &mut size) } == 0;
+            if ok { Ok(value) } else { Err(code()) }
+        };
+        let set = |value: i32| {
+            let ok = unsafe { libc::setsockopt(self.fd(), LEVEL_IP, TTL, (&value as *const i32).cast(), size_of::<i32>() as _) } == 0;
+            if ok { Ok(()) } else { Err(code()) }
+        };
+        let usual = get().map_err(Refused::Get)?;
+        // No number to go back to: leave the socket as it is.
+        if usual <= hops { return Err(Refused::Value(usual)); }
+        set(hops).map_err(Refused::Set)?;
+        let taken = get() == Ok(hops);
+        if taken { send(); }
+        // Left at a few hops the room would reach nobody: once more, then say so.
+        if set(usual).is_err() && set(usual).is_err() { return Err(Refused::Stuck); }
+        if taken { Ok(()) } else { Err(Refused::Ignored) }
+    }
     fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         self.read_unlogged(wire).map_err(|error| socket_failure("recvfrom", error))
     }

@@ -177,6 +177,7 @@ fn matrix_row(filters: [Filter; 2], order: [u8; 2]) {
     let mut seats = [Gateway::new(filters[0], order[0]), Gateway::new(filters[1], order[1])];
     let observed = seats.each_mut().map(|seat| seat.egress(external(1, 9_000)));
     let second = seats.each_mut().map(|seat| seat.egress(external(2, 9_000)));
+    let third = seats.each_mut().map(|seat| seat.egress(external(3, 9_000)));
     let network = Arc::new(Mutex::new(Network {
         seats,
         counts: Counts {
@@ -202,7 +203,7 @@ fn matrix_row(filters: [Filter; 2], order: [u8; 2]) {
     // Inject observations and values at the matched-reply boundary. Let
     // the real driver choose its publication namespace on both seats.
     for (i, room) in rooms.iter_mut().enumerate() {
-        for (issuer, value) in [(1, observed[i]), (2, second[i])] {
+        for (issuer, value) in [(1, observed[i]), (2, second[i]), (3, third[i])] {
             room.observe(&RendezvousEvent {
                 address: Some(external(issuer, 9_000)), observed: Some(value),
                 ..RendezvousEvent::default()

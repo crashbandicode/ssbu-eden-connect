@@ -342,7 +342,8 @@ fn search_targets(guest: &SecureRendezvous) -> usize {
 /// a working set: failed ones make room for new ones, and the player is in within the volunteer stage's 30 s.
 fn joins_through_the_last_of_twenty(set_up: impl FnOnce(&mut Fabric, usize)) {
     let _restore = RestoreClock;
-    let (mut room, free, start) = open_room();
+    // Eight nodes would not be enough: each is asked ninety times a minute at most.
+    let (mut room, free, start) = open_room_over(48);
     {
         let mut wire = room.fabric.lock().unwrap();
         wire.list_silent(17);
@@ -438,7 +439,7 @@ fn the_directory_is_read_before_the_stage(full: bool) {
     advance(&room.fabric, room.began, start);
     let mut guest_rng = rng(81);
     let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
-    let (mut filled, mut stage_at, mut known, mut named_early) = (false, None, 0, 0);
+    let (mut filled, mut stage_at, mut known) = (false, None, 0);
     let took = (start..start + JOIN_WINDOW_MS + VOLUNTEER_STAGE_MS).step_by(STEP as usize).find_map(|now| {
         room.tick(now);
         turn(&mut guest, now, &mut guest_rng);
@@ -462,7 +463,6 @@ fn the_directory_is_read_before_the_stage(full: bool) {
         }
         if stage_at.is_none() {
             let wire = room.fabric.lock().unwrap();
-            named_early += usize::from(guest.search_sizes()[0] != 0);
             assert_eq!(wire.volunteer_join_packets, 0, "a datagram to a volunteer {} ms into the join", now - start);
             assert_eq!(guest.search_sizes()[1..], [0, 0], "announced or asked {} ms into the join", now - start);
             for seat in [V1, V2, V3] {
@@ -477,8 +477,9 @@ fn the_directory_is_read_before_the_stage(full: bool) {
     let asked = wire.first_volunteer_hello.map(|at| at - start);
     eprintln!("early read, full table {full}: stage at {stage_at} ms, {known} names known, first asked at {asked:?}, joined after {took:?} ms");
     assert!(took.is_some(), "never joined through actor {free}; outside join {:#?}", room.views);
-    assert!(named_early != 0 && known == 3, "the stage began with {known} of three volunteers known");
-    assert!(asked.is_some_and(|at| at <= stage_at + STEP), "the first one asked at {asked:?} ms, the stage at {stage_at} ms");
+    // Every DHT answer takes half a second here. The stage began at 6 s until 0.3.4, with the names known; now they come
+    // while it runs, and the first volunteer is asked as soon as one is named.
+    assert!(stage_at <= 3_000 + STEP && asked.is_some_and(|at| at < 6_000), "the first one asked at {asked:?} ms, the stage at {stage_at} ms");
 }
 
 /// Ruling 1409: a join that ended leaves nothing of the volunteer search behind: admitted directly, and out of time.
@@ -552,4 +553,29 @@ fn a_direct_join_takes_the_same_time_with_a_full_directory() {
     });
     eprintln!("direct join: {took:?} ms without and with a full directory");
     assert!(took[0].is_some() && took[0] == took[1], "direct join {took:?} ms");
+}
+
+/// Rig, 2026-12-31: where every node near a key answers at once, its lookup was over in a third of a second and began
+/// again at once: 170 requests a minute to one node, 3,400 in all, for as long as the code was shown. The same for the
+/// public directory, whose nodes every joiner asks.
+#[test]
+fn a_lookup_that_is_over_at_once_waits_before_it_begins_again() {
+    let _restore = RestoreClock;
+    let (mut room, _, start) = open_room_over(48);
+    room.fabric.lock().unwrap().searches.clear();
+    advance(&room.fabric, room.began, start);
+    let mut guest_rng = rng(81);
+    for seat in [V1, V2, V3] { room.fabric.lock().unwrap().pair_blocked.insert((GUEST, seat)); }
+    let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
+    for now in (start..start + 20_000).step_by(STEP as usize) {
+        room.tick(now);
+        turn(&mut guest, now, &mut guest_rng);
+        assert!(guest.take_handoff().is_none(), "nobody can help this player");
+    }
+    let wire = room.fabric.lock().unwrap();
+    let most = |seat, key| wire.searches.iter().filter(|((from, id, _), _)| (*from, *id) == (seat, key)).map(|(_, n)| *n).max();
+    let wanted = most(HOST, crate::secure::volunteer_ticket::wanted_id(room.readiness));
+    let listed = (0..CANDIDATES as u8).filter_map(|ordinal| most(GUEST, super::super::volunteer_discovery::directory(ordinal))).max();
+    eprintln!("twenty seconds, most to one node: the host for its room {wanted:?}, the player for the directory {listed:?}");
+    assert!(wanted.is_some_and(|n| (5..=11).contains(&n)) && listed.is_some_and(|n| (2..=5).contains(&n)), "{wanted:?} {listed:?}");
 }

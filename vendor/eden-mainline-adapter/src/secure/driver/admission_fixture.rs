@@ -433,6 +433,28 @@ mod tests {
         assert_eq!(guest.creator_room, Some((2, vec![at(9)])));
     }
 
+    /// Everybody in the room writes the room's record, not only the creator. A volunteer told of a member opens its
+    /// router for that one, and the creator's registration never gets in (mesh rig, a creator behind a symmetric NAT,
+    /// whose record is the second one looked up: the one knock went to the member in 4 rows of 4).
+    #[test]
+    fn a_volunteer_is_told_of_the_creator_and_not_of_a_member_or_this_players_own_ports() {
+        let mut guest = worker(Side::Guest, 0, 0x61, true);
+        let at = |host, port| SocketAddrV4::new(Ipv4Addr::new(23, 1, 1, host), port);
+        let (creator, member, own) = (at(1, 24_488), at(2, 24_001), at(3, 24_165));
+        guest.observed = Some(own);
+        let (main, symmetric) = (guest.routes.peer, guest.routes.peer_symmetric);
+        let (members, generation) = (guest.current.member_admission_id(), guest.generation);
+        let mut answer = |target: [u8; 20], values: Vec<SocketAddrV4>| {
+            guest.offer_values(RendezvousEvent { generation, target: Some(target.into()), values, ..Default::default() }, 0);
+            guest.creator_named()
+        };
+        assert_eq!(answer(main, vec![member]), Some(member), "no other is known yet");
+        // This player's own ports come back from the same record and take no place from the creator.
+        answer(symmetric, vec![at(3, 24_246), at(3, 24_434), at(3, 24_703), at(3, 24_704)]);
+        answer(symmetric, vec![creator]);
+        assert_eq!(answer(members, vec![member]), Some(creator));
+    }
+
     #[test]
     fn exported_carried_join_has_a_live_seat_and_three_worker_sockets() {
         let mut room = carried_join();

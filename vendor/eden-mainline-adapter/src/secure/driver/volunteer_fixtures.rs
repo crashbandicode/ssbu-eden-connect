@@ -128,6 +128,8 @@ struct Fabric {
     asked_listed: BTreeMap<SocketAddrV4, u64>,
     /// Ruling 1409: the newcomer has a home network of its own, so its join also has LAN words.
     guest_lan: Option<LanConfig>,
+    /// How often each seat asked each DHT node for each key.
+    searches: BTreeMap<(usize, [u8; 20], SocketAddrV4), usize>,
 }
 
 /// A volunteer the directory lists that never answers anybody.
@@ -292,6 +294,7 @@ impl Fabric {
                     values.insert(actor(seat));
                 }
             } else {
+                *self.searches.entry((seat, target, to)).or_insert(0) += 1;
                 self.tokens.insert((bucket, seat));
                 if values.is_empty() {
                     reply.extend(b"5:nodes0:");
@@ -708,7 +711,7 @@ fn join_with_ready_volunteer(order: RouteOrder) {
         assert!(wire.volunteer_join_packets != 0);
         assert!(wire
             .first_readiness_query
-            .is_some_and(|at| at <= join_start + 6_000 + STEP));
+            .is_some_and(|at| at <= join_start + 3_000 + 4 * STEP));
     }
     if order == RouteOrder::OutsideBeforeDirect {
         fabric.lock().unwrap().restore_direct();
@@ -804,7 +807,7 @@ fn join_past_silent_routes_and_members(routes: usize) {
             turn(&mut volunteer, now, &mut volunteer_rng);
             most_candidates = most_candidates.max(guest.candidates.len());
             visit_seen |= guest.admission_visit.is_some();
-            if now == join_start + 6_000 {
+            if now == join_start + 3_000 {
                 held_at_fallback = Some((
                     guest.candidates.len(),
                     guest.admission_visit.is_some(),
@@ -827,7 +830,7 @@ fn join_past_silent_routes_and_members(routes: usize) {
     let Some((now, mut admitted)) = admitted else {
         panic!(
             "{routes} silent routes: no admission in the Join window; most candidates \
-             {most_candidates}, visit {visit_seen}, held at 6 s {held_at_fallback:?}, \
+             {most_candidates}, visit {visit_seen}, held at 3 s {held_at_fallback:?}, \
              readiness query at {readiness:?} ms, first Hello to the volunteer at \
              {first_hello:?} ms, hint held {hint_held} turns"
         );
@@ -836,7 +839,7 @@ fn join_past_silent_routes_and_members(routes: usize) {
     assert!(
         hint_held <= 1,
         "{routes} silent routes: the volunteer's hint waited {hint_held} turns for a place; most \
-         candidates {most_candidates}, visit {visit_seen}, held at 6 s {held_at_fallback:?}, \
+         candidates {most_candidates}, visit {visit_seen}, held at 3 s {held_at_fallback:?}, \
          first Hello to the volunteer at {first_hello:?} ms"
     );
     let attach = host
@@ -891,11 +894,11 @@ fn join_past_silent_routes_and_members(routes: usize) {
 
     let wire = fabric.lock().unwrap();
     assert!(wire.direct_drops != 0);
-    assert!(readiness.is_some_and(|at| at <= 6_000 + STEP));
+    assert!(readiness.is_some_and(|at| at <= 3_000 + STEP));
 }
 
 /// R1366 row 7: the volunteer stage opens as soon as the creator and every nominated member left their first Hello
-/// unanswered for the schedule's third step (450 ms), not at the 6 s fallback and not only at the end of the
+/// unanswered for the schedule's third step (450 ms), not at the 3 s fallback and not only at the end of the
 /// members' Hello schedule. Two nominated members and the creator stay silent.
 #[test]
 fn the_volunteer_stage_opens_once_every_member_and_the_creator_left_a_hello_unanswered() {

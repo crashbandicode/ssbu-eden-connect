@@ -17,6 +17,9 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - **The host sees a room code only while others can find the room.** If your network goes away, the line says **Players can't find the room. Reconnecting…** after about five seconds. The code comes back by itself.
 - A network error no longer closes a room. In Eden on Windows, one refused packet could do that.
 - After an OpenSmash update SSC looks up the new numbers by itself, so most updates need no new SSC. If the update can change how fights are computed, SSC tells you once at the main menu: you can play, but your matches may desync until SSC is updated. If OpenSmash changed more than that, the tile still says **Update required**. [How it works](docs/ONLINE-SERVICES.md#when-opensmash-updates)
+- **The same code still works at home after the host changes its network**, for example from Wi-Fi to cable. Before, a player in the same home often could not find the room any more. Players already in the room have to join again.
+- **Room codes connect through more home routers.** Some routers, for example with a console set as "exposed host" or "DMZ", let nobody join a room hosted behind them. The player who joins needs this version.
+- Two consoles or emulators at home no longer use the same network port for a room.
 - In an emulator, the message **No network. Turn off Airplane or Offline mode.** now also says where Eden's **Airplane Mode** is, on a PC and on Android.
 - The log on the SD card now keeps a whole evening. When `events.log` is full it becomes `events.previous.log`; please send both if you report a problem.
 

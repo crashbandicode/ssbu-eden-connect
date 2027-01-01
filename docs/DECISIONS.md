@@ -593,3 +593,26 @@ Later the same day the operator ordered a check every two hours, with the time i
 - `[opensmash] follow_simulation`, on by default. A higher simulation number is sent too, still only within 0.6 and with both message forms of the build. If OpenSmash changed the fight, matches desync. With `off` SSC goes back to the last numbers without an untested one; the file keeps them. Rooms by address admit the same number that is sent.
 - The notice is the panel over the main menu, once for each number above the build's own, with OpenSmash chosen. A press of Online waits for it (`OPENSMASH-UNTESTED`). The file keeps the number (`told`), so a restart does not say it again. A new level alone says nothing.
 - Certificates: the three hosts end at ISRG Root X1. The Switch's store has it since 10.1.0, and Pando's server, on the same root, answers a real console. Eden uses the system's store or its own list, which has it; an imported root would do nothing there (`ImportServerPki` is a stub). So SSC brings no root of its own. Not yet seen: GitHub's own hosts from a console or Eden.
+
+### 2026-12-31 · A room by code follows the LAN address of the console
+
+A player in the same home finds a room by the host's LAN address and port in its DHT record, masked with keys that only the code gives. The core took that address once, when the room was made. After a change of network the record went on naming the old one.
+
+- **What SSC does** (`p2p/lan_look.rs`, `Attempt::look_at_lan`). On the room worker, before the adapter's tick, it reads the address and mask the same way as at the start, every 3 s, and gives them to the adapter (`lan_now`). A joiner does it while it searches. A host does it only on a screen that admits players, so never beside a match; back on such a screen the first look is at once. Without an address nothing is called and the last one stays.
+- **What the core does** (p23/core-034-lanmove). A change goes into the record with the next tick, further ones 10 s apart at the earliest. DHT nodes return the old address beside the new one, so a joiner now tries up to three addresses at home, and reads them again after 4 s without an answer.
+- `events.log` gets `p2p lan address changed`, never an address.
+- Players already in the room lose their connection when their own or the host's address at home changes, as before: the room connection belongs to the address it was made from. They join again with the code. This is another cause and is not changed here.
+
+### 2027-01-01 · A room by code takes a port of the system, and a joiner lets the host speak first
+
+Until 0.3.3 a host took UDP port 52362 and a guest 52363, and both broadcast on the home network. The joiner sent the first packet.
+
+- **The port.** The system picks one for every room (`p2p/ports.rs`). No port is fixed and nothing is broadcast, except one datagram that tells Eden's LAN Online network apart. Players at home find each other by the address in the room's masked DHT record.
+- **Who speaks first.** A router without a firewall of its own, or with an "exposed host", keeps a state for a packet nobody asked for, and then moves the host's packets to that joiner to another port. A joiner behind exact filtering never hears the host. So the joiner is silent for 6 s from the moment it knows the host's address, or until it hears the host.
+- **Short datagrams.** Meanwhile it opens its own routers with datagrams that die on the way: after three hops, for one or two routers at home. When the internet sees another port than the socket's, as behind a provider's NAT, it is twelve, and after two seconds for everybody. One that reaches the host's router does the harm. So behind a provider's NAT, a host with an open router within twelve hops is not joined, as until 0.3.3.
+- **It is an optimization.** Ordinary punching starts by itself after the wait, and the end of the join moves back by the same time. Behind a router with a port for each destination the joiner does not wait.
+- **Nothing found.** A search that sees no room goes through the DHT again after 6 and 16 s and ends after 18 s (12 s before). The core asks the DHT 3,600 times a minute at most.
+- **The cost.** Where the host's router lets everybody in, a join used to take half a second. Now it takes until the host finds the joiner, 6.5 s at most.
+- **A socket that refuses the hop limit** speaks at once, as before. If the host, whose address it knows, stays silent for 12.5 s, it starts over once on a new port and lets the host speak first there (`p2p second_try`).
+- `events.log` gets `p2p order host_first=1 hops=2`, or `host_first=0` with the call that refused and its error number.
+- **Not known: the console.** No Switch has run this. FreeBSD's IP_TTL is option 4 at level 0; whether the console's `bsd` service lets a plugin set it is answered by that line in the log of the next join. Eden before 0.3.4 takes the option and ignores it; the read-back finds that.

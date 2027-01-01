@@ -12,6 +12,7 @@ With a room code, one player creates a room, the others type the code, and nobod
 | Different homes, ordinary routers | Usually | Use a room code. |
 | One player uses a VPN | It did in the tests below | Use a room code. |
 | One player is on mobile data | It did in the tests below, with one carrier | Use a room code. |
+| Your own router is behind a second one: your provider's box, or a provider that shares one address between customers (carrier-grade NAT) | Usually, in a simulation. See [two routers in a row](#two-routers-in-a-row) | Use a room code. |
 | Two strict routers ("symmetric" on one side, "symmetric" or "port-restricted" on the other) | Not directly. It works if a player in the room or a volunteer can reach both. | Ask a friend who can reach the creator to join first, or use [a room by address](ROOMS.md#rooms-by-address) with a forwarded port. |
 | You want to host by address and your provider shares one address between customers (carrier-grade NAT) | Friends may not be able to reach you | Use a room code, or let a friend host. |
 
@@ -45,6 +46,30 @@ These are the v0.2.6 runs of December 23, 2026, with two players per room. Each 
 | Stock upstream Eden v0.2.1 for Linux | See below | All connected |
 
 **Stock upstream Eden.** v0.2.6 was tested on stock upstream Eden v0.2.1 for Linux on December 23, 2026, with Skyline, ARCropolis and this plugin only: upstream on a VPN exit with upstream on the home network, upstream with a Nintendo Switch, and upstream with a phone on mobile data. The maintainer confirmed all three connections by hand, without timing them. Upstream Eden's own room window has no room codes; the codes come from this plugin.
+
+### Two routers in a row
+
+Until 0.3.3, our simulated joins by code gave each player one router. Two routers in a row had only been simulated for two players who were already in a room, once per case, and the router at home always let everybody in.
+
+For 0.3.4, joins by code were **simulated** with one or two routers on each side (January 1, 2027; the room connection code without the game, network namespaces on one Linux computer, four test DHT nodes, no packet loss). Unless it says otherwise, each row is 50 joins per case and nobody could help: no volunteer, no other player.
+
+| Routers | 0.3.3 | 0.3.4 |
+| --- | --- | --- |
+| Every router keeps one outside port for everybody and lets in only the exact address and port it sent to: at home and at the provider, on one side or on both, each hosting | All joined directly, usually in 1.6 to 1.8 s | All joined directly, usually in 1.6 to 1.8 s |
+| One router of one side uses a new port for each destination (“symmetric”), at home or at the provider. The other side lets in everybody, or every port of an address it sent to | All joined directly, except 3 of 50 in each of two of the eight cases | All joined directly |
+| The same, but a router on the other side lets in only the exact address and port | Not directly, apart from 5 lucky guesses in 1,000 joins | The same (3 in 1,000) |
+| The host's own router accepts packets nobody asked for, and the joiner's side is strict | None joined | Joined when the host finds the joiner within about five seconds and its router is not too near: the fourth router from the joiner or later, and the thirteenth or later when a router on the joiner's side changes the port number. Otherwise none, as before |
+| Both players behind the same provider's NAT, one port for everybody, and the provider sends packets back inside | All joined directly | All joined directly |
+| The same, but the provider does not send them back | None directly | None directly |
+| A second router at home behind the provider's box, both keeping one port; the other player in another home | All joined directly | All joined directly |
+| One player on the provider's box, the other behind their own router plugged into it | Only if the box sends packets back inside | The same |
+
+- Which of the two routers is the strict one makes no difference. One “symmetric” router anywhere on a side makes that side symmetric.
+- Joining takes longer than with 0.3.3 in some cases: about 1.7 s instead of 0.3 s when the host's router lets everybody in; 1.5 to 2.3 s instead of 0.1 s in the same home; 3.8 s instead of 1.8 s behind a provider that keeps your port number and is some routers away; 6.3 s instead of 1.8 s when the provider's NAT is the twelfth router from the joiner or later.
+- **With help** (10 joins per case, test builds on the way to 0.3.4 with the room code of our Eden fork, without the game): where the routers allow no direct path, another player in the room carried the join each time, after 4 to 7 s, and a volunteer each time, after 10 to 14 s. Before a repair in 0.3.4 the volunteer failed every time (0 of 30) when the room's creator had the symmetric router and the volunteer's own router was not fully open. A player with a symmetric router got in neither way (0 of 10) when both the other player and the volunteer were behind strict routers.
+- Not simulated: a provider that runs out of ports, packet loss with two routers, the time limits of real providers other than 30 and 120 seconds.
+
+**On a real provider** there are only the joins with phones on mobile data in the tables on this page. What kind of NAT that provider uses, and whether it was one router or two, was not measured. Nobody has tried a home router behind a provider's shared address for real.
 
 **0.3.2** (December 30, 2026; the first row with the first released files, the others on earlier test builds)
 
@@ -99,7 +124,7 @@ Joining through another player or a volunteer was tested on a simulated network,
 **Not covered, or not measured**
 
 - Without a player or volunteer in between, joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
-- Port-restricted NAT on both sides was not measured.
+- Port-restricted NAT on both sides was not measured before 0.3.4, and since then only simulated.
 - The v0.2.6 table above has no 0.3.0 runs; those are in their own table.
 - The phone carrier's NAT type was not measured.
 - On one of our test computers, two emulator windows running on that same computer did not connect to each other (4 of 4). This is that one machine: players on the same network connect, as the table shows, and two windows on another computer did too.
