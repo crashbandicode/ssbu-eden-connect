@@ -726,6 +726,13 @@ pub unsafe extern "C" fn eden_room_v3_display(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_request_new_code(handle: *mut c_void) -> u32 {
+    call(handle, |handle| {
+        if handle.room.as_mut().is_some_and(|room| room.request_new_code()) { OK } else { NO_RESULT }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_v3_tick(
     handle: *mut c_void,
     utc_seconds: u64,
@@ -1073,6 +1080,18 @@ pub unsafe extern "C" fn eden_room_v3_bound(handle: *mut c_void, out: *mut Endpo
     })
 }
 
+/// The local address the socket uses now. OK: a change, NO_RESULT: nothing new.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_lan_now(
+    handle: *mut c_void, ipv4: *const [u8; 4], mask: *const [u8; 4],
+) -> u32 {
+    let (Some(ipv4), Some(mask)) = (unsafe { ipv4.as_ref() }, unsafe { mask.as_ref() }) else { return INVALID; };
+    let Some(lan) = LanConfig::new(Ipv4Addr::from(*ipv4), Ipv4Addr::from(*mask)) else { return INVALID; };
+    call(handle, |handle| {
+        if handle.room.as_mut().is_some_and(|room| room.lan_now(lan)) { OK } else { NO_RESULT }
+    })
+}
+
 /// Tests only: a room handle around a fixture's rendezvous (and its taken guest), so a test drives the C calls on
 /// the same objects the fixture ticks.
 #[cfg(test)]
@@ -1167,5 +1186,43 @@ mod code_tests {
             eden_room_v3_open(&config, ptr::null(), 0, &[b'U'; 8], &mut reserved, 0, 0, &mut handle)
         }, INVALID);
         assert!(handle.is_null() && reserved == [0; 8]);
+    }
+
+    unsafe extern "C" fn counting_entropy(_: *mut c_void, out: *mut u8, len: usize) -> u32 {
+        for at in 0..len { unsafe { out.add(at).write(at as u8 + 1) }; }
+        0
+    }
+
+    #[test]
+    fn the_address_of_now_is_taken_once_and_only_a_private_one() {
+        for use_lan in [0, 1, 2] {
+            let config = SecureConfig {
+                version: VERSION,
+                size: std::mem::size_of::<SecureConfig>() as u32,
+                bind: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+                host: 1,
+                use_lan,
+                lan_ipv4: [192, 168, 12, 10],
+                lan_mask: [255, 255, 255, 0],
+                entropy: Some(counting_entropy),
+                entropy_context: ptr::null_mut(),
+            };
+            let mut handle = ptr::null_mut::<c_void>();
+            assert_eq!(unsafe {
+                eden_room_v3_open(&config, ptr::null(), 0, ptr::null(), ptr::null_mut(), 37_800, 0, &mut handle)
+            }, OK);
+            let now = |ip: [u8; 4], mask: [u8; 4]| unsafe { eden_room_v3_lan_now(handle, &ip, &mask) };
+            let mask = [255, 255, 255, 0];
+            assert_eq!(now(config.lan_ipv4, mask), if use_lan == 0 { OK } else { NO_RESULT });
+            assert_eq!(now([192, 168, 12, 11], mask), OK);
+            assert_eq!(now([192, 168, 12, 11], mask), NO_RESULT);
+            for (ip, mask) in [([0; 4], mask), ([23, 1, 1, 1], mask), ([169, 254, 3, 4], mask), ([192, 168, 12, 12], [0; 4])] {
+                assert_eq!(now(ip, mask), INVALID);
+            }
+            assert_eq!(now([192, 168, 12, 11], mask), NO_RESULT, "a refused address changes nothing");
+            assert_eq!(unsafe { eden_room_v3_lan_now(handle, ptr::null(), &mask) }, INVALID);
+            assert_eq!(unsafe { eden_room_v3_lan_now(ptr::null_mut(), &mask, &mask) }, INVALID);
+            assert_eq!(unsafe { eden_room_v3_stop(&mut handle) }, OK);
+        }
     }
 }

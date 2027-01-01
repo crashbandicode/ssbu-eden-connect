@@ -2,7 +2,9 @@
 
 use super::{JOIN_WINDOW_MS, VOLUNTEER_STAGE_MS};
 
-const SILENT_FALLBACK_MS: u64 = 6_000;
+/// The latest start of the search beside the direct tries. Nineteen in twenty direct joins are done by 2.4 s (find rig);
+/// a direct path that opens later still wins.
+const SILENT_FALLBACK_MS: u64 = 3_000;
 
 #[derive(Clone, Copy)]
 pub(super) enum Path {

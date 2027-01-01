@@ -3,6 +3,9 @@ use super::*;
 use crate::DatagramSocket;
 use std::sync::{Arc, Mutex};
 
+#[path = "ports_fixture/lan_move.rs"]
+mod lan_move;
+
 const UTC: u64 = 37_800;
 const EGRESS: Ipv4Addr = Ipv4Addr::new(23, 1, 1, 1);
 
@@ -250,4 +253,24 @@ fn a_host_whose_router_the_guest_spoke_to_first_is_reached_only_when_it_goes_fir
         assert_eq!(openings.is_empty(), hops.is_none());
         assert!(openings.len() <= 6, "{openings:?}");
     }
+}
+
+/// More addresses than places, and the public ones must wait for the host: they take no place from the one at home.
+#[test]
+fn an_address_at_home_keeps_its_turns_while_the_public_ones_wait_for_the_host() {
+    let host = SocketAddrV4::new(Ipv4Addr::new(192, 168, 12, 10), 41_007);
+    let wire = Arc::new(Mutex::new(Wire { from: [Some(host), Some(host)], ..Wire::default() }));
+    let mut entropy = entropy();
+    let mut guest = room(&wire, 1, 50_913, quiet(1), &mut entropy);
+    assert!(guest.let_host_go_first(4_000, Some(4)));
+    let epoch = guest.current.epoch();
+    guest.offer(host, epoch, 0);
+    for n in 1..=5 { guest.offer(SocketAddrV4::new(Ipv4Addr::new(23, 1, 1, n), 41_007), epoch, 0); }
+    for now in (0..4_000).step_by(10) {
+        wire.lock().unwrap().now = now;
+        guest.tick(UTC, now, &mut entropy).unwrap();
+    }
+    let sends = guest_sends(&wire);
+    // Its Hellos of one try, each after twice the time of the one before.
+    assert!(sends.last().is_some_and(|&at| at > 2_000), "{sends:?}");
 }

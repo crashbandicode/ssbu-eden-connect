@@ -120,6 +120,53 @@ fn the_volunteering_text_fits_the_message_box_whole() {
     assert!(crate::dashboard_layout::message_layout(rows, shown.len()).is_some(), "{} lines fit under Main", shown.len());
 }
 
+/// The no-network text with where to turn it off in an emulator: each place on its own line, whole,
+/// under the rows of every page the message can stand on, and in the panel over the main menu.
+#[test]
+fn the_airplane_mode_tip_fits_every_place_whole() {
+    use crate::{dashboard_layout::{message_layout, notice_layout, HELP_BAR_TOP, MESSAGE_LINES}, https::failure::NO_NETWORK_EMULATOR_TEXT as TEXT, service_notice::{Notice, PANEL_EM}};
+    assert_eq!(TEXT.lines().count(), 3);
+    assert!(TEXT.lines().nth(1).unwrap().contains("Emulation > Configure > System > Network"), "the PC first");
+    assert!(TEXT.encode_utf16().count() <= MESSAGE_UNITS);
+    // The lines as they are drawn, one pane each: nothing is cut and no two places share a line.
+    let drawn = |text: &str, em: u32| {
+        let mut out = [0; 2 * MESSAGE_UNITS];
+        let (wrapped, lines) = crate::signin_page::wrap(text, em, &mut out);
+        let shown: Vec<String> = message_lines(wrapped).iter().map_while(|line| line.map(str::to_owned)).collect();
+        assert_eq!(shown.len(), lines);
+        assert!(lines <= MESSAGE_LINES);
+        assert_eq!(shown.join(" "), text.replace('\n', " "), "every word, in order");
+        for line in &shown { assert!(crate::signin_page::width(line.trim_end()) <= em, "{line}"); }
+        for part in text.lines() { assert!(shown.iter().any(|line| part.starts_with(line.trim_end())), "{part}"); }
+        lines
+    };
+    let mut v = view();
+    v.message = TEXT;
+    v.signed_in = false;
+    for service in [Service::Pando, Service::OpenSmash] {
+        for via in [SignInVia::Qr, SignInVia::Email] {
+            for connect in [ConnectBy::Code, ConnectBy::Ip] {
+                for page in [Page::Settings, Page::Main, Page::Ip] {
+                    (v.service, v.via, v.connect) = (service, via, connect);
+                    let rows = rows(page, &v).len();
+                    let text = message(page, None, &v);
+                    assert_eq!(text, TEXT);
+                    let (y, height, _) = message_layout(rows, drawn(text, STATUS_EM)).expect("room under the rows");
+                    assert!(y - height / 2.0 >= HELP_BAR_TOP, "{page:?}");
+                }
+            }
+        }
+    }
+    let notice = Notice::own(TEXT);
+    assert_eq!(notice.as_str(), TEXT);
+    assert!(-notice_layout(drawn(notice.as_str(), PANEL_EM)).height / 2.0 > HELP_BAR_TOP);
+    // The QR page: its frames hide the message box and never paint it.
+    let frame = include_str!("../runtime/dashboard.rs");
+    let signing = &frame[frame.find("        if signing {\n            // A frame that finds the line busy").unwrap()..];
+    let signing = &signing[..signing.find("return draw_rows(root, nav, &labels, true);").unwrap()];
+    assert!(signing.contains("hide_message(root);") && !signing.contains("paint_status("));
+}
+
 /// Finding D: the idle texts and the other messages fit the box on every page they show on.
 #[test]
 fn every_message_fits_its_box() {

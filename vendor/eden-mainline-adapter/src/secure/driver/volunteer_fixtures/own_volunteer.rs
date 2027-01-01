@@ -438,7 +438,7 @@ fn the_directory_is_read_before_the_stage(full: bool) {
     advance(&room.fabric, room.began, start);
     let mut guest_rng = rng(81);
     let mut guest = worker(&room.fabric, GUEST, start, &mut guest_rng);
-    let (mut filled, mut stage_at, mut known, mut named_early) = (false, None, 0, 0);
+    let (mut filled, mut stage_at, mut known) = (false, None, 0);
     let took = (start..start + JOIN_WINDOW_MS + VOLUNTEER_STAGE_MS).step_by(STEP as usize).find_map(|now| {
         room.tick(now);
         turn(&mut guest, now, &mut guest_rng);
@@ -462,7 +462,6 @@ fn the_directory_is_read_before_the_stage(full: bool) {
         }
         if stage_at.is_none() {
             let wire = room.fabric.lock().unwrap();
-            named_early += usize::from(guest.search_sizes()[0] != 0);
             assert_eq!(wire.volunteer_join_packets, 0, "a datagram to a volunteer {} ms into the join", now - start);
             assert_eq!(guest.search_sizes()[1..], [0, 0], "announced or asked {} ms into the join", now - start);
             for seat in [V1, V2, V3] {
@@ -477,8 +476,9 @@ fn the_directory_is_read_before_the_stage(full: bool) {
     let asked = wire.first_volunteer_hello.map(|at| at - start);
     eprintln!("early read, full table {full}: stage at {stage_at} ms, {known} names known, first asked at {asked:?}, joined after {took:?} ms");
     assert!(took.is_some(), "never joined through actor {free}; outside join {:#?}", room.views);
-    assert!(named_early != 0 && known == 3, "the stage began with {known} of three volunteers known");
-    assert!(asked.is_some_and(|at| at <= stage_at + STEP), "the first one asked at {asked:?} ms, the stage at {stage_at} ms");
+    // Every DHT answer takes half a second here. The stage began at 6 s until 0.3.4, with the names known; now they come
+    // while it runs, and the first volunteer is asked as soon as one is named.
+    assert!(stage_at <= 3_000 + STEP && asked.is_some_and(|at| at < 6_000), "the first one asked at {asked:?} ms, the stage at {stage_at} ms");
 }
 
 /// Ruling 1409: a join that ended leaves nothing of the volunteer search behind: admitted directly, and out of time.

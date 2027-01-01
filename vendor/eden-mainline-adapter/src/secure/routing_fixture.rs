@@ -1,6 +1,6 @@
 use super::{decode, encode, Contact, RoutingStart, ROUTING_CACHE_MAX};
 use crate::{
-    secure::{RoomCode, SecureRendezvous, Side},
+    secure::{clock::StillTime, RoomCode, SecureRendezvous, Side},
     DatagramSocket, Rendezvous,
 };
 use mainline::Id;
@@ -162,6 +162,7 @@ fn assert_export(room: &SecureRendezvous, expected: &[Contact]) {
 
 #[test]
 fn cold_switch_and_invalid_files_follow_the_uncached_path() {
+    let _still = StillTime::new();
     let seed = peer(1);
     let cached = peer(2);
     let good = blob(&[cached]);
@@ -204,6 +205,7 @@ fn cold_switch_and_invalid_files_follow_the_uncached_path() {
 
 #[test]
 fn partial_outage_and_network_change_do_not_block_live_bootstrap() {
+    let _still = StillTime::new();
     let online = peer(1);
     let offline = peer(2);
     let cached_offline = peer(3);
@@ -249,6 +251,7 @@ fn partial_outage_and_network_change_do_not_block_live_bootstrap() {
 
 #[test]
 fn complete_dns_outage_waits_for_a_live_cached_reply_on_both_sides() {
+    let _still = StillTime::new();
     let contact = peer(1);
     let deadline = mainline::DEFAULT_REQUEST_TIMEOUT;
     let deadline_ms = u64::try_from(deadline.as_millis()).unwrap();
@@ -317,6 +320,7 @@ const INITIAL_TARGETS: usize = 2;
 
 #[test]
 fn dns_inserts_into_existing_cache_traversal_and_merges_duplicates() {
+    let _still = StillTime::new();
     let duplicate = peer(1);
     let online = peer(2);
     let (mut room, wire) = room(Side::Host, &[]);
@@ -342,6 +346,7 @@ fn dns_inserts_into_existing_cache_traversal_and_merges_duplicates() {
 
 #[test]
 fn dead_cache_candidate_does_not_suppress_later_numeric_bootstrap() {
+    let _still = StillTime::new();
     let cached = peer(1);
     let online = peer(2);
     let (mut room, wire) = room(Side::Host, &[]);
@@ -367,6 +372,7 @@ fn dead_cache_candidate_does_not_suppress_later_numeric_bootstrap() {
 
 #[test]
 fn fully_blackholed_snapshot_leaves_late_bootstrap_unblocked() {
+    let _still = StillTime::new();
     let dead: Vec<_> = (1..=48).map(peer).collect();
     let online = peer(49);
     let (mut room, wire) = room(Side::Host, &[]);
@@ -404,6 +410,7 @@ fn fully_blackholed_snapshot_leaves_late_bootstrap_unblocked() {
 
 #[test]
 fn live_referral_promotes_an_outstanding_hint_to_an_ordinary_flight() {
+    let _still = StillTime::new();
     for referred in [false, true] {
         let cached = peer(1);
         let seed = peer(2);
@@ -429,6 +436,7 @@ fn live_referral_promotes_an_outstanding_hint_to_an_ordinary_flight() {
 
 #[test]
 fn quiet_numeric_bootstrap_does_not_block_reachable_cache_replies() {
+    let _still = StillTime::new();
     let seeds = [peer(12), peer(13)];
     let addresses = seeds.map(|seed| seed.address);
     for live_cache_count in [0, 1, 8] {
@@ -458,6 +466,7 @@ fn quiet_numeric_bootstrap_does_not_block_reachable_cache_replies() {
 
 #[test]
 fn weeks_old_contacts_are_probed_with_or_without_live_bootstrap() {
+    let _still = StillTime::new();
     let seed = peer(1);
     for hours in [25, 7 * 24, 30 * 24] {
         for bootstrap_reachable in [false, true] {
@@ -486,6 +495,7 @@ fn weeks_old_contacts_are_probed_with_or_without_live_bootstrap() {
 
 #[test]
 fn partial_export_retains_checked_file_and_rejected_file_exports_empty_envelope() {
+    let _still = StillTime::new();
     let contacts: Vec<_> = (1..=28).map(peer).collect();
     let good = blob(&contacts);
     let mut corrupt = good.clone();
@@ -539,6 +549,7 @@ fn saved_cache(room: &SecureRendezvous, now: u64) -> Vec<u8> {
 
 #[test]
 fn unanswered_cache_probes_demote_once_per_completed_start_and_recovery_resets() {
+    let _still = StillTime::new();
     let original = peer(1);
     let began = Instant::now();
     let deadline = mainline::DEFAULT_REQUEST_TIMEOUT;
@@ -589,6 +600,7 @@ fn unanswered_cache_probes_demote_once_per_completed_start_and_recovery_resets()
 
 #[test]
 fn only_the_lowest_priority_saved_contact_yields_to_a_new_verified_reply() {
+    let _still = StillTime::new();
     let online = peer(49);
     let mut saved: Vec<_> = (1..=48).map(peer).collect();
     saved[0].misses = 2;
@@ -608,6 +620,7 @@ fn only_the_lowest_priority_saved_contact_yields_to_a_new_verified_reply() {
 
 #[test]
 fn routing_v1_valid_checksum_is_rejected_whole() {
+    let _still = StillTime::new();
     // An empty v1 envelope cannot detect accidental v1 import. Start with a
     // valid eligible contact, remove only its v2 miss byte and restore v1.
     let mut legacy = blob(&[peer(1)]);
@@ -680,6 +693,7 @@ fn old_dead_cache_probes_each_contact_once_and_keeps_the_join_deadline() {
 
 #[test]
 fn late_ordinary_reply_resets_an_earlier_cache_probe_miss() {
+    let _still = StillTime::new();
     let saved = Contact { misses: 2, ..peer(1) };
     let seed = peer(2);
     let began = Instant::now();

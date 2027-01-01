@@ -24,20 +24,54 @@ pub const OPENING_HOPS: u32 = 4;
 /// writes one more record into the DHT.
 pub const TRIES: u8 = 1;
 
+/// Why this socket cannot send a datagram that dies on the way (the IP_TTL option), with the error number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The number could not be read, or not be set.
+    Get(i32),
+    Set(i32),
+    /// It reads as this, which is no number to go back to.
+    Value(i32),
+    /// Set without an error and read back unchanged: an emulator that passes it on to nobody.
+    Ignored,
+    /// Set, and not set back.
+    Stuck,
+}
+
+/// One line in `events.log` for every join as a guest: who speaks first, and if not the host, why.
+pub fn order_line(short: Result<(), Refused>) -> String {
+    match short {
+        Ok(()) => format!("p2p order host_first=1 hops={OPENING_HOPS}"),
+        Err(Refused::Get(code)) => format!("p2p order host_first=0 hop_limit refused at=get errno={code}"),
+        Err(Refused::Set(code)) => format!("p2p order host_first=0 hop_limit refused at=set errno={code}"),
+        Err(Refused::Value(value)) => format!("p2p order host_first=0 hop_limit refused at=value value={value}"),
+        Err(Refused::Ignored) => "p2p order host_first=0 hop_limit refused at=readback".into(),
+        Err(Refused::Stuck) => "p2p order host_first=0 hop_limit stuck".into(),
+    }
+}
+
 /// Whether a guest's join starts over on a new port now, `tries` of `most` being used. `peer_seen`:
 /// the room's record named the host. `heard`: the host answered on this socket. `since`: milliseconds on this socket.
 pub fn retry_due(tries: u8, most: u8, peer_seen: bool, heard: bool, since: u64) -> bool {
     tries < most && peer_seen && !heard && since >= RETRY_AFTER_MS
 }
 
-/// An error a UDP socket gives for an earlier datagram that nobody took: the socket is fine and
-/// what is queued behind it still counts. Windows reports each such refusal on the next read
-/// (WSAECONNRESET), and Eden passes it on as errno 104; 111 is the same word from Linux.
-pub fn refused_elsewhere(code: Option<i32>) -> bool { matches!(code, Some(104 | 111)) }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The next run on a console reads the answer from this line.
+    #[test]
+    fn the_log_says_whether_the_host_speaks_first_and_why_not() {
+        assert_eq!(order_line(Ok(())), "p2p order host_first=1 hops=4");
+        for (why, line) in [
+            (Refused::Get(42), "at=get errno=42"), (Refused::Set(22), "at=set errno=22"), (Refused::Value(0), "at=value value=0"),
+            (Refused::Ignored, "at=readback"), (Refused::Stuck, "hop_limit stuck"),
+        ] {
+            let text = order_line(Err(why));
+            assert!(text.starts_with("p2p order host_first=0 ") && text.ends_with(line), "{text}");
+        }
+    }
 
     #[test]
     fn a_guest_tries_once_more_and_only_when_a_known_host_is_silent() {
@@ -48,11 +82,5 @@ mod tests {
         assert!(!retry_due(2, 2, true, false, 60_000));
         // Switched off in the plugin.
         assert!(!retry_due(1, TRIES, true, false, 60_000));
-    }
-
-    #[test]
-    fn only_a_refused_earlier_datagram_is_passed_over() {
-        assert!(refused_elsewhere(Some(104)) && refused_elsewhere(Some(111)));
-        for code in [None, Some(9), Some(11), Some(32), Some(101), Some(107)] { assert!(!refused_elsewhere(code)); }
     }
 }

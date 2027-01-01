@@ -348,6 +348,12 @@ Smash opens nnSdk's socket library on the way into a network mode and closes it 
 
 When the sign-in page cannot open because the network is down (errno 100, or 107 under Eden's Airplane Mode) or the console has no address, Pando and OpenSmash show "No network. Turn off Airplane or Offline mode." instead of "Pando sign-in ended" and "Sign-in ended". The operator approved the wording on 2026-12-30, about 21:10 EST. The event line stays. A network that goes away later in a sign-in keeps the text of before.
 
+### 2026-12-31 · In an emulator the no-network text names Eden's setting
+
+Operator, 2026-12-31: "when ssc/eden detects airplane mode can we give a tip for eden users". Where a fact read says emulator, two lines follow the message, with the names on Eden's screens: "In Eden go to: Emulation > Configure > System > Network and untick Enable Airplane Mode." and "On Android: Settings > Advanced settings > Applets and turn off Airplane Mode." A real Switch keeps the one line. Both ways show, because nothing SSC reads tells a PC from a phone for certain: `ctr_el0` tells Eden's translating CPU from its native one, an Android player can choose the translating one, and Eden on an ARM Linux computer uses the native one. events.log keeps the first line only.
+
+A room by code says nothing about Airplane Mode. Eden refuses only connections (TCP) in it and still gives its address, so the room's UDP socket opens and SSC sees no difference there.
+
 ### 2026-12-30 · A service's own words when it does not let an account play
 
 Operator order of 2026-12-30: when Pando does not let an account play online, SSC shows Pando's message in full. Before, the player read "Pando sign-in ended" or "Pando unreachable".
@@ -490,3 +496,35 @@ Three seats in Eden, two of them with SSC, build c835944e: the kept room ended b
 - **The good-bye.** After its search ended, a creator's last messages waited in a queue nobody emptied. Its players read "Connection lost" many seconds later. They now go out directly. A carried seat's local slot is never a UDP destination: after its queue is gone, its messages are dropped without interrupting the other players' sends. That player still notices only by the lost connection.
 - **Still open, in Eden.** An Eden player cannot take over a room made with SSC: Eden asks its core for a room of eight, the room holds four, and the core refuses ("successor not restored rc=1", build 69f488853c). By then the creator has retired, so everyone loses the room. Eden 0.3.2 and 0.3.3 read the same way.
 - Diagnostic builds write the scene and selector calls to events.log (`scene ...`). A cancelled hand-over says `at=reports` when a player never answered, and `at=reachability` when nobody reaches everybody.
+
+### 2026-12-31 · A follower no longer loses the new host to the old host's roster
+
+On the console, one of three hand-overs from an Eden host left the Switch behind ("p2p standby ended dropped=0", then "succession role=none reason=votes").
+
+- **Cause.** The new host sends its invitation (the lease certificate) once its room stands, on the same turn as its note to the old host. Eden answers that note by letting the new host go and telling the others a roster without it. A worker pass reads the room connection before the members' datagrams, so when both arrive between two passes the roster came first. SSC then dropped the pair with the new host, and the invitation had nowhere to arrive.
+- **The follower.** Between the creator's verified retirement and this guest's own move, a roster from the creator is not read. The new host tells its own.
+- **The new host.** The invitation was one datagram, sent once. The same sealed bytes now also go through the old host, as Eden's successor has done, and straight again every 100 ms, ten times at most, until the member is back. An SSC creator that left Local Wireless forwards nothing between members; there the repeats count.
+- No new message, no change in the core and none in who may take a room: the pair opens the invitation once, and only the plan's successor can send it.
+- Simulated hand-overs with a real election and an in-memory network: `handover_order.rs`.
+
+### 2026-12-31 · The host's line shows a code only while the room can be found, and a socket error ends no room
+
+The operator switched the network off and the code with its timer stayed. The adapter calls a code current once a close DHT node acknowledged the room's record, and keeps it so for the five minutes of its timer.
+
+- **When the code goes** (`p2p/findable.rs`). Nothing came from the DHT for 5 s, or the record was not confirmed for 45 s. On the public DHT a host reads about 40 datagrams a second, never more than 0.4 s apart in 120 s; the adapter renews a confirmation after 30 s. Time in which the worker did not run counts for neither.
+- **When it comes back.** With the next confirmation. After a silence so short that a node still holds one from the last 30 s, once the DHT has talked for 2 s again: another address is noticed by the adapter in that time, and it withdraws the code itself until the new record is confirmed.
+- **The text.** "Players can't find the room. Reconnecting…", with the count of players behind it when somebody is inside. "Refreshing code…" is about the next code, and "No network. …" is wrong when only the DHT is out of reach. New text, the operator's word is open. `events.log` gets the status line it always got for a change, with the class: "Room not findable, no answer" or "Room not findable, not confirmed"; back is "Room code". A code that comes back writes no second `p2p code_shown`.
+- **Errors** (`socket_loss.rs`). Any numbered error of the room socket's read or send costs that datagram. Eden 0.2.0 on Windows hands on Winsock's 10054 after a refused datagram as 104. Live in Eden with 0.3.3, one such answer ended the host's room, alone and with a member in it ("Room connection failed", and the game's own "A communication error has occurred."). ENet's own timeouts still end a connection that is really gone. The end of the visit is an error without a number and ends the room as before.
+- **A dead descriptor** (EBADF, ENOTSOCK) is replaced in place, at most once a second, under the same port where that is free. The adapter keeps the room, its record and its code; `room socket replaced` stands in the log. The old number is not closed: by then it may be somebody else's.
+- Live in Eden 0.3.4 on the public DHT, build 46856f66: the line changed 5.2 to 5.5 s after the network was cut (link down, silent loss, UDP blocked) and the code was back 1 to 3 s after it returned, one line in `events.log` each way. In 330 s without a fault, with one change of code, it never changed. An answer of 104 cost nothing, alone and with a member inside; a descriptor that answered EBADF was replaced and the same code let a player in.
+- Only host tests cover "not confirmed": no live run had a DHT that talks and confirms nothing.
+- No change in the core. It recovers by itself: after 10 s and 120 s without a network, 30 s of silent loss and 60 s without UDP, the same code let a player in 3 to 6 s after the network was back, also from another home with another public address. One gap stays there: the LAN address in the room's record is the one from when the room was made. After a change of it, a player in the same home network that hears no broadcast did not get in within 150 s.
+
+### 2026-12-31 · A room by code follows the LAN address of the console
+
+A player in the same home finds a room by the host's LAN address and port in its DHT record, masked with keys that only the code gives. The core took that address once, when the room was made. After a change of network the record went on naming the old one.
+
+- **What SSC does** (`p2p/lan_look.rs`, `Attempt::look_at_lan`). On the room worker, before the adapter's tick, it reads the address and mask the same way as at the start, every 3 s, and gives them to the adapter (`lan_now`). A joiner does it while it searches. A host does it only on a screen that admits players, so never beside a match; back on such a screen the first look is at once. Without an address nothing is called and the last one stays.
+- **What the core does** (p23/core-034-lanmove). A change goes into the record with the next tick, further ones 10 s apart at the earliest. DHT nodes return the old address beside the new one, so a joiner now tries up to three addresses at home, and reads them again after 4 s without an answer.
+- `events.log` gets `p2p lan address changed`, never an address.
+- Players already in the room lose their connection when their own or the host's address at home changes, as before: the room connection belongs to the address it was made from. They join again with the code. This is another cause and is not changed here.

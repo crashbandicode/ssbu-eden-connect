@@ -22,6 +22,7 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 | How do I type it? | Capitals and the hyphen are optional. O counts as 0, I and L as 1. The letter U is not used. |
 | How long does it last? | A new one appears every 5 minutes. The old one still works for 60 seconds. |
 | What is **Refreshing code…**? | The next code is not ready yet. |
+| What is **Players can't find the room. Reconnecting…**? | Your network is away, or the public network behind room codes does not answer. The code comes back by itself when it works again. Players already in the room stay. |
 | Can I stop a search? | Press **B** while it reads **Searching for room**. That lasts up to 12 seconds, or up to 42 seconds when it needs a volunteer. |
 
 <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/83d3d4d6d838316e3f93683ee2718bbb48635190" autoplay muted loop playsinline controls></video><br>[New code](media/ssc-031-new-code.mp4)

@@ -48,6 +48,8 @@ pub mod local_mode;
 
 pub mod closing;
 #[cfg(any(test, target_os = "switch"))]
+mod socket_loss;
+#[cfg(any(test, target_os = "switch"))]
 mod last_session;
 #[cfg(any(test, target_os = "switch"))]
 mod account;

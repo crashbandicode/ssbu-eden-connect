@@ -72,11 +72,13 @@ enum PlannedFault {
 
 #[test]
 fn unarmed_frozen_chair_retires_before_successor_without_an_extra_vote_hold() {
+    let _still = crate::secure::clock::StillTime::new();
     unarmed_boundary(PlannedFault::CompletionAckMissing);
 }
 
 #[test]
 fn no_direct_qualifier_cancels_the_collection_and_preserves_live_seats() {
+    let _still = crate::secure::clock::StillTime::new();
     use crate::secure::{
         authority_control::{Message, REACHABILITY_REPORT},
         planned_handover::{Disposition, Manifest},
@@ -122,6 +124,7 @@ fn no_direct_qualifier_cancels_the_collection_and_preserves_live_seats() {
 
 #[test]
 fn only_the_live_frozen_collection_can_authorize_direct_proof() {
+    let _still = crate::secure::clock::StillTime::new();
     use crate::secure::{planned_handover::Manifest, reachability::Collection};
 
     let mut room = PrivateRoom::new(super::super::TransferPolicy::Strict);
@@ -162,6 +165,7 @@ fn only_the_live_frozen_collection_can_authorize_direct_proof() {
 
 #[test]
 fn planned_retirement_faults_leave_at_most_one_admitting_coordinator() {
+    let _still = crate::secure::clock::StillTime::new();
     for fault in [
         PlannedFault::WithdrawBeforeRetire,
         PlannedFault::SceneRevokedBeforeRetire,
@@ -334,6 +338,7 @@ fn unarmed_boundary(fault: PlannedFault) {
 
 #[test]
 fn planned_two_to_one_is_single_use_and_no_longer_needs_a_lease() {
+    let _still = crate::secure::clock::StillTime::new();
     let mut first = Voter::new(ROOM, [2; 16], &mut entropy(2)).unwrap();
     let mut next = Voter::new(ROOM, [3; 16], &mut entropy(3)).unwrap();
     let old = AuthorityRoster::new(ROOM, GENERATION, &[first.identity(), next.identity()]).unwrap();
@@ -588,6 +593,7 @@ fn planned_two_to_one_is_single_use_and_no_longer_needs_a_lease() {
 
 #[test]
 fn expired_admission_reopen_is_coalesced_and_checks_scene_at_dispatch() {
+    let _still = crate::secure::clock::StillTime::new();
     let mut worker = persistent();
     assert!(worker.set_waiting_eligible(false, 1));
     assert!(!worker.automatic_reopen_due(600_001));
@@ -611,6 +617,7 @@ fn expired_admission_reopen_is_coalesced_and_checks_scene_at_dispatch() {
 
 #[test]
 fn waiting_check_keeps_live_publication_and_consumes_the_entry_edge() {
+    let _still = crate::secure::clock::StillTime::new();
     let mut worker = persistent();
     assert!(worker.set_waiting_eligible(false, 1));
     assert!(!worker.admission_dispatch_allowed(2));
@@ -624,6 +631,7 @@ fn waiting_check_keeps_live_publication_and_consumes_the_entry_edge() {
 
 #[test]
 fn returning_work_cannot_cross_between_room_workers() {
+    let _still = crate::secure::clock::StillTime::new();
     let mut retired = persistent();
     let mut current = persistent();
     let now = 600_001;
@@ -639,6 +647,7 @@ fn returning_work_cannot_cross_between_room_workers() {
 
 #[test]
 fn planned_stay_reproves_former_chair_before_fencing_and_preserves_its_seat() {
+    let _still = crate::secure::clock::StillTime::new();
     use crate::secure::{
         member_control::RosterAddresses,
         planned_handover::{Disposition, Manifest, Preparation, PREPARE_MESSAGE_BYTES},
@@ -803,6 +812,7 @@ fn planned_stay_reproves_former_chair_before_fencing_and_preserves_its_seat() {
 
 #[test]
 fn staying_chair_uses_a_proved_participant_relay_or_keeps_the_room() {
+    let _still = crate::secure::clock::StillTime::new();
     for failure in [None, Some(StayRelayFailure::LegLost), Some(StayRelayFailure::ConsentRevoked), Some(StayRelayFailure::Expired)] {
         staying_chair_relay_fixture(failure);
     }
@@ -1350,6 +1360,7 @@ fn exchange_certification(
 
 #[test]
 fn cancelled_unarmed_proposal_is_not_a_restored_certificate() {
+    let _still = crate::secure::clock::StillTime::new();
     let mut room = persistent();
     publish_for_cohort_fixture(&mut room, 0);
     let id = room.certification_genesis_room().unwrap();
@@ -1368,6 +1379,7 @@ fn cancelled_unarmed_proposal_is_not_a_restored_certificate() {
 
 #[test]
 fn proactive_certification_does_not_gate_real_admissions_at_capacity() {
+    let _still = crate::secure::clock::StillTime::new();
     for capacity in [4, 8] {
         for enabled in [false, true] {
             let mut room = persistent_with_capacity(capacity);
@@ -1501,6 +1513,7 @@ fn handover_one_guest(
 
 #[test]
 fn planned_successor_admits_then_transfers_again_after_certified_churn() {
+    let _still = crate::secure::clock::StillTime::new();
     for leave in [false, true] {
         let mut first = persistent();
         publish_for_cohort_fixture(&mut first, 0);
@@ -1546,6 +1559,7 @@ fn planned_successor_admits_then_transfers_again_after_certified_churn() {
 
 #[test]
 fn proactive_certification_survives_repeat_planned_transfer_through_real_admission() {
+    let _still = crate::secure::clock::StillTime::new();
     let mut first = persistent();
     publish_for_cohort_fixture(&mut first, 0);
     let room = first.host.as_ref().unwrap().room_id();
@@ -1708,6 +1722,7 @@ impl PrivateVisit {
 
 #[test]
 fn private_transfer_declines_for_strict_policy_and_available_certified_majority() {
+    let _still = crate::secure::clock::StillTime::new();
     use super::super::TransferPolicy::{PrivateVoluntary, Strict};
     for policy in [Strict, PrivateVoluntary] {
         let mut source = PrivateRoom::new(policy);
@@ -1726,11 +1741,13 @@ fn private_transfer_declines_for_strict_policy_and_available_certified_majority(
 
 #[test]
 fn private_transfer_repeats_a_to_b_to_c_to_rejoining_a_after_real_admissions() {
+    let _still = crate::secure::clock::StillTime::new();
     use super::super::TransferPolicy::PrivateVoluntary;
     let mut host = PrivateRoom::new(PrivateVoluntary);
     let original_chair = host.voter.identity().member;
     let mut retired_workers = Vec::new();
-    for (stage, (now, label)) in [(0, 3), (610_000, 6), (1_220_000, 9)].into_iter().enumerate() {
+    // Each stage starts when the code handed over in the one before has run out: ten minutes after its last admission.
+    for (stage, (now, label)) in [(0, 3), (640_000, 6), (1_280_000, 9)].into_iter().enumerate() {
         let [guest, lost_one, lost_two] = host.admit_and_certify(now, label);
         let now = now + PrivateRoom::AFTER_LAST_ADMISSION;
         assert!(host.worker.release(lost_one.seat));
@@ -1770,7 +1787,7 @@ fn private_transfer_repeats_a_to_b_to_c_to_rejoining_a_after_real_admissions() {
         retired_workers.push(host.worker);
         host = PrivateRoom { worker: successor, voter: visit.guest.voter };
     }
-    let now = 1_250_000;
+    let now = 1_310_000;
     for mut retired in retired_workers {
         retired.suspend_authority(now);
         assert!(!retired.set_waiting_eligible(true, now + 1));
@@ -1781,6 +1798,7 @@ fn private_transfer_repeats_a_to_b_to_c_to_rejoining_a_after_real_admissions() {
 
 #[test]
 fn private_transfer_faults_respect_the_retirement_fence_and_attempt_lifetime() {
+    let _still = crate::secure::clock::StillTime::new();
     use super::super::TransferPolicy::PrivateVoluntary;
     enum Fault { SceneBefore, EdgeBefore, SuspendBefore, LoseControl, LateReceipt, SceneAfter, EdgeAfter, SuspendAfter, Restart }
     for fault in [Fault::SceneBefore, Fault::EdgeBefore, Fault::SuspendBefore, Fault::LoseControl, Fault::LateReceipt,
@@ -1860,6 +1878,7 @@ fn private_transfer_faults_respect_the_retirement_fence_and_attempt_lifetime() {
 
 #[test]
 fn private_staying_requires_both_votes_and_the_reproved_chair_route() {
+    let _still = crate::secure::clock::StillTime::new();
     use super::super::{TransferPolicy::PrivateVoluntary, shadow_control::{SHADOW_FRAME_BYTES, ShadowPhase}};
     let mut source = PrivateRoom::new(PrivateVoluntary);
     let [guest, lost_one, lost_two] = source.admit_and_certify(0, 3);

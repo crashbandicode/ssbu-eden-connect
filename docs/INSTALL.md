@@ -44,10 +44,12 @@ Eden 0.3.1 and newer start with it off; older Eden builds start with it on. Whil
 
 | Eden on | Where |
 | --- | --- |
-| PC | **Emulation → Configure... → Network → Enable Airplane Mode** |
+| PC | **Emulation → Configure... → System → Network → Enable Airplane Mode** |
 | Android | **Settings → Advanced settings → Applets → Airplane Mode** |
 
 In Jadyx on Xbox and similar Eden ports, the setting is called **Offline mode**. It must be off too.
+
+In an emulator, SSC names both places when a sign-in page cannot open without a network.
 
 ## Build it yourself
 

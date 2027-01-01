@@ -355,6 +355,11 @@ impl EdenRpc {
         })
     }
 
+    /// Room datagrams may go to private addresses from now on.
+    pub fn allow_lan(&mut self) -> io::Result<()> {
+        self.rpc.socket.enable_eden(true)
+    }
+
     /// Bootstrap addresses are supplied by the caller after DNS resolution.
     pub fn new(bind: SocketAddrV4, bootstrap: Vec<SocketAddrV4>, lan: bool) -> io::Result<Self> {
         let mut rpc = Rpc::new(Config {

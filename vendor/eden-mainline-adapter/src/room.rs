@@ -46,8 +46,17 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const TOKEN_AGE: Duration = Duration::from_secs(30);
 pub(crate) const PUBLICATION_REFRESH: Duration = Duration::from_secs(TOKEN_AGE.as_secs() - TIMEOUT.as_secs());
 const LOOKUP_RECOVERY: Duration = Duration::from_secs(2);
+/// A host asks for new players at its own record this often, all nodes once around. It runs only while the room takes
+/// players; the player's record lands within a second of the join, so this is most of the wait behind a filtering router.
+const HOST_LOOKUP: Duration = Duration::from_secs(1);
+/// After this long with nobody new it goes back to LOOKUP_RECOVERY. Public nodes drop who asks too often.
+const HOST_EAGER: Duration = Duration::from_secs(180);
+/// A search for a player on the home network that found nobody for LAN_EAGER is repeated this often. That player finds
+/// the host's own words in its first search, so the host's search only helps it.
+const LAN_EAGER: Duration = Duration::from_secs(30);
+const LAN_RECOVERY: Duration = Duration::from_secs(8);
 const PEER_LOOKUP_COUNT: usize = 2;
-const ORDINARY_QUERIES_PER_SECOND: usize = 8;
+const ORDINARY_QUERIES_PER_SECOND: usize = 12;
 const FAST_LOOKUP_START: Duration = Duration::from_millis(500);
 const FAST_LOOKUP_BACKOFF_MAX: Duration = Duration::from_secs(2);
 const FAST_LOOKUP_WINDOW: Duration = Duration::from_secs(6);
@@ -109,6 +118,8 @@ struct Candidate {
     lookup_misses: u8,
     peer_token: Option<Instant>,
     written: bool,
+    /// The port this node saw us at in its last answer.
+    reported: Option<u16>,
 }
 
 struct Target {
@@ -226,6 +237,8 @@ struct Pending {
     issuer: Id,
     expires: Instant,
     refresh: bool,
+    /// The port named in an announce; None lets the node take the packet's.
+    port: Option<u16>,
 }
 
 pub struct Room {
@@ -256,6 +269,9 @@ pub struct Room {
     prefer_peer_issuers: bool,
     publication_enabled: bool,
     own_mapping: Option<(SocketAddrV4, Instant)>,
+    public_port: Option<u16>,
+    /// When the room last began to take players.
+    eager_since: Instant,
 }
 
 impl Room {
@@ -290,10 +306,19 @@ impl Room {
             prefer_peer_issuers: false,
             publication_enabled: true,
             own_mapping: None,
+            public_port: None,
+            eager_since: created,
         }
     }
 
     pub fn bound(&self) -> SocketAddrV4 { self.rpc.local_addr() }
+
+    /// A room opened without a local network has one now.
+    pub(crate) fn allow_lan(&mut self) -> io::Result<()> {
+        self.rpc.allow_lan()?;
+        self.lan = true;
+        Ok(())
+    }
 
     pub(crate) fn prefer_peer_issuers(&mut self) {
         self.prefer_peer_issuers = true;
@@ -301,6 +326,25 @@ impl Room {
 
     pub(crate) fn set_own_mapping(&mut self, endpoint: Option<SocketAddrV4>) {
         self.own_mapping = endpoint.map(|address| (address, mainline::eden_now()));
+    }
+
+    /// The port a new peer finds us at, while some nodes saw another one. Announces name it then, because a node would
+    /// otherwise store the port of its own packet, where nobody else may reach us. What was announced to a node that
+    /// saw another port, or did not say, is said again.
+    pub(crate) fn set_public_port(&mut self, port: Option<u16>) {
+        let before = std::mem::replace(&mut self.public_port, port);
+        if before == port || port.is_none() {
+            return;
+        }
+        for target in &mut self.targets {
+            let Some(publication) = target.publish.as_mut().filter(|publication| publication.port.is_none()) else { continue; };
+            for candidate in target.candidates.iter_mut().filter(|candidate| before.is_some() || candidate.reported != port) {
+                candidate.ack = None;
+                candidate.attempts = 0;
+                candidate.cooldown = None;
+                publication.sent_once.retain(|sent| *sent != (candidate.address, candidate.id));
+            }
+        }
     }
 
     pub(crate) fn own_mapping(&self) -> Option<SocketAddrV4> {
@@ -337,6 +381,19 @@ impl Room {
     #[cfg(test)]
     pub(crate) fn fixture_wanted(&self, id: Id) -> bool {
         self.targets.iter().any(|target| target.id == id) || self.waiting.iter().any(|wanted| wanted.id == id)
+    }
+
+    /// Whether a lookup was asked to run once more.
+    #[cfg(test)]
+    pub(crate) fn fixture_asked_again(&mut self, id: Id) -> bool {
+        self.targets.iter_mut().find(|target| target.id == id).is_some_and(|target| std::mem::take(&mut target.requested))
+    }
+
+    /// The port a live publication carries.
+    #[cfg(test)]
+    pub(crate) fn fixture_publication_port(&self, id: Id, generation: u64) -> Option<Option<u16>> {
+        self.targets.iter().find(|target| target.id == id && target.generation == generation)
+            .and_then(|target| target.publish.as_ref()).map(|publication| publication.port)
     }
 
     #[cfg(test)]
@@ -791,7 +848,8 @@ impl Room {
             // Outside readers take one bounded sample on explicit start.
             // Optional publications use the normal token refresh lifecycle.
             let recovery = (!target.outside || target.publish.is_some()) && missing
-                && now.duration_since(target.queried) >= LOOKUP_RECOVERY
+                && now.duration_since(target.queried) >= if target.lan_word && target.publish.is_none()
+                    && now.saturating_duration_since(target.since) >= LAN_EAGER { LAN_RECOVERY } else { LOOKUP_RECOVERY }
                 && main_first_pass.is_none_or(|id| id == target.id);
             let refresh_publication = !missing && target.publish.is_some()
                 && now.duration_since(target.queried) >= PUBLICATION_REFRESH;
@@ -1205,6 +1263,7 @@ impl Room {
             return 0;
         }
         let host_publication = self.shared_host_publication();
+        let eager = now.saturating_duration_since(self.eager_since) < HOST_EAGER;
         let target = &mut self.targets[index];
         let prioritize_acks = host_publication == Some((target.id, target.generation))
             && target.shared_reader();
@@ -1215,8 +1274,9 @@ impl Room {
         if ordinary.foreground && now < ordinary.next_send {
             return 0;
         }
+        let around = if prioritize_acks { host_round(target.id, eager) } else { LOOKUP_RECOVERY };
         let round_due = now >= ordinary.next_round
-            && (!ordinary.foreground || self.last_ordinary_round.is_none_or(
+            && (!ordinary.foreground || prioritize_acks || self.last_ordinary_round.is_none_or(
                 |last| now.duration_since(last) >= Duration::from_secs(1)
             ))
             && !(self.fast_remaining > 0 && target.fast.as_ref().is_some_and(|fast| fast.active(now)));
@@ -1249,10 +1309,10 @@ impl Room {
                 .filter(|node| node.lookup_ready(now))
                 .map(|node| (node.address, node.id)));
             if ordinary.waiting.len() > queued {
-                if ordinary.foreground {
+                if ordinary.foreground && !prioritize_acks {
                     self.last_ordinary_round = Some(now);
                 }
-                ordinary.next_round = now + LOOKUP_RECOVERY;
+                ordinary.next_round = now + around;
             }
         }
         let mut sent = 0;
@@ -1274,7 +1334,7 @@ impl Room {
                     });
                     sent += 1;
                     if ordinary.foreground {
-                        ordinary.next_send = now + LOOKUP_RECOVERY / REPLICAS as u32;
+                        ordinary.next_send = now + around / REPLICAS as u32;
                         break;
                     }
                 }
@@ -1322,7 +1382,12 @@ impl Room {
                 if let Some(publication) = &mut target.publish {
                     publication.acks = publication.acks.saturating_add(1);
                 }
-                if let Some(candidate) = target.candidates.iter_mut().find(|c| c.address == pending.address && c.id == pending.issuer) {
+                let public_port = self.public_port;
+                if let Some(candidate) = target.candidates.iter_mut().find(|c| c.address == pending.address && c.id == pending.issuer)
+                    // Sent before the port was known: the node holds another one. Say it again.
+                    .filter(|c| pending.port.is_some_and(|port| public_port.is_none_or(|now| now == port))
+                        || pending.port.is_none() && (public_port.is_none() || c.reported == public_port))
+                {
                     candidate.ack = Some(now);
                     candidate.attempts = 0;
                     candidate.cooldown = None;
@@ -1357,8 +1422,12 @@ impl Room {
             return;
         }
         let generation = target.generation;
+        let reported = reply.observed.filter(|address| public(*address)).map(|address| address.port());
         let new_token = EdenRpc::eligible_issuer(issuer, reply.from)
             && target.record(reply.from, issuer, reply.token, now, reply.traversal);
+        if let (Some(port), Some(candidate)) = (reported, target.lookup_node(reply.from, issuer)) {
+            candidate.reported = Some(port);
+        }
         if self.prefer_peer_issuers && new_token && target.shared_reader() {
             if let Some(candidate) = target.lookup_node(reply.from, issuer) {
                 let peer_bearing = reply.values.iter().copied().any(|value|
@@ -1424,6 +1493,7 @@ impl Room {
     }
 
     pub(crate) fn set_publication_enabled(&mut self, enabled: bool) {
+        if enabled && !self.publication_enabled { self.eager_since = mainline::eden_now(); }
         self.publication_enabled = enabled;
     }
 
@@ -1564,10 +1634,11 @@ impl Room {
             let issuer = c.id;
             let id = target.id;
             let generation = target.generation;
+            let port = publication.port.or(self.public_port);
             let result = if refresh {
                 self.rpc.direct_get_peers(address, id)
             } else {
-                self.rpc.announce(address, id, publication.port, c.token.clone().into_boxed_slice())
+                self.rpc.announce(address, id, port, c.token.clone().into_boxed_slice())
             };
             if result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
                 paced.push((id, address));
@@ -1605,7 +1676,7 @@ impl Room {
                         };
                     }
                     self.pending.insert(transaction, Pending {
-                        target: id, generation, address, issuer, expires: now + TIMEOUT, refresh,
+                        target: id, generation, address, issuer, expires: now + TIMEOUT, refresh, port,
                     });
                     if !refresh {
                         publication.announce_sent = true;
@@ -1663,6 +1734,13 @@ fn known_close(
         return rank < REPLICAS;
     }
     full_set(ids.clone(), &[]) && !outside_replicas(ids, target, issuer, nearer)
+}
+
+/// How long a host takes once around the nodes that hold its record. A share of up to a quarter more comes from the key
+/// (a hash), so that hosts which started together do not go on asking together.
+fn host_round(key: Id, eager: bool) -> Duration {
+    let round = if eager { HOST_LOOKUP } else { LOOKUP_RECOVERY };
+    round + round * u32::from(key.as_bytes()[0]) / 1_024
 }
 
 fn merge_due_responders<T: Copy + Eq>(
@@ -1775,6 +1853,7 @@ impl Target {
             ack: None, attempts: 0, reacquired: false, cooldown: None, lookup_misses: 0,
             peer_token: None,
             written: false,
+            reported: None,
         });
         token_at.is_some()
     }
@@ -2245,7 +2324,7 @@ mod tests {
         let (from, issuer, _, _) = transactions[0];
         let ack = room.rpc.announce(from, target, None, vec![1].into()).expect("fixture announce");
         room.pending.insert(ack, Pending {
-            address: from, target, generation: 1, issuer, expires: now + TIMEOUT, refresh: false,
+            address: from, target, generation: 1, issuer, expires: now + TIMEOUT, refresh: false, port: None,
         });
         inbox.lock().unwrap().extend([
             (from, response(ack, issuer, observed, None)),
@@ -3245,7 +3324,9 @@ mod tests {
             }
         }
         let due = now + LOOKUP_RECOVERY;
-        let spacing = LOOKUP_RECOVERY / REPLICAS as u32;
+        // Once around all of them every second while a code is shown.
+        let around = Duration::from_secs(1);
+        let spacing = around / REPLICAS as u32;
         for step in 0..REPLICAS as u32 {
             let time = due + spacing * step;
             assert_eq!(room.maintain_peer_lookups(time, &[]), 1);
@@ -3258,11 +3339,99 @@ mod tests {
         assert_eq!(round, (9..=15).chain([1]).map(endpoint).collect::<Vec<_>>());
 
         for (step, label) in [16, 17, 18, 2].into_iter().enumerate() {
-            assert_eq!(room.maintain_peer_lookups(due + LOOKUP_RECOVERY + spacing * step as u32, &[]), 1);
+            assert_eq!(room.maintain_peer_lookups(due + around + spacing * step as u32, &[]), 1);
             let (actual, query) = sent.lock().unwrap().pop_front().unwrap();
             assert_eq!(actual, endpoint(label));
             assert!(sent_get(&query, key));
         }
+    }
+
+    /// Public DHT nodes drop or ban who asks too often (libtorrent: 50 packets in ten seconds). Ten minutes of a host
+    /// that waits with its code shown, its record held by ten nodes that answer and one that went silent.
+    #[test]
+    fn a_waiting_host_keeps_the_request_limits_and_slows_down() {
+        struct NativeClock;
+        impl Drop for NativeClock {
+            fn drop(&mut self) { mainline::eden_set_test_time(None); }
+        }
+        let _native = NativeClock;
+        let now = Instant::now();
+        mainline::eden_set_test_time(Some(now));
+        let (sent, receive) = (DatagramQueue::default(), DatagramQueue::default());
+        let mut room = Room::with_datagram(ContendedSocket {
+            receive: receive.clone(), sent: sent.clone(),
+            blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            busy_ip: Ipv4Addr::UNSPECIFIED,
+        }, &[], true).unwrap();
+        let endpoint = |last| SocketAddrV4::new(Ipv4Addr::new(127, 10, 0, last), 1);
+        let key = Id::from([0; 20]);
+        assert!(room.start(key, 1, Some(None)));
+        room.sustain_lookup(key, 1);
+        room.start_traversals(now, &[], None);
+        room.rpc.cancel(key);
+        room.fast_remaining = 0;
+        for label in 1..=11 {
+            assert!(room.targets[0].record(endpoint(label), Id::from([label; 20]), Some(vec![label]), now, true));
+        }
+        let silent = endpoint(11);
+        let mut asked: Vec<(u64, SocketAddrV4)> = Vec::new();
+        for ms in (0..600_000u64).step_by(25) {
+            let at = now + Duration::from_millis(ms);
+            mainline::eden_set_test_time(Some(at));
+            while let (true, packet) = room.rpc.poll() {
+                if let Some(EdenPacket::Reply(reply)) = packet { room.reply(reply); }
+            }
+            room.events.clear();
+            for node in room.targets[0].candidates.iter_mut().filter(|node| node.address != silent) {
+                (node.responded_at, node.ack) = (at, Some(at));
+            }
+            room.lookup_more(at, &[], false);
+            room.maintain_peer_lookups(at, &[]);
+            for (to, query) in sent.lock().unwrap().drain(..) {
+                asked.push((ms, to));
+                if to != silent {
+                    let id = Id::from([to.ip().octets()[3]; 20]);
+                    receive.lock().unwrap().push_back((to, response(query_transaction(&query), id, endpoint(99), Some(endpoint(98)))));
+                }
+            }
+        }
+        let minute = |n: u64| asked.iter().filter(|(ms, _)| ms / 60_000 == n).count();
+        assert!((400..=480).contains(&minute(0)) && minute(2) <= 480, "{} then {}", minute(0), minute(2));
+        for n in 3..10 { assert!((200..=240).contains(&minute(n)), "minute {n}: {}", minute(n)); }
+        for label in 1..=11 {
+            let times: Vec<_> = asked.iter().filter(|(_, to)| *to == endpoint(label)).map(|(ms, _)| *ms).collect();
+            assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= 900), "node {label} asked again too soon");
+        }
+        assert!(asked.iter().filter(|(_, to)| *to == silent).count() <= 2, "a silent node is left alone");
+    }
+
+    /// Hosts do not ask in step: the round of each is longer by a share its own key gives.
+    #[test]
+    fn two_codes_do_not_ask_in_step() {
+        assert_eq!(host_round(Id::from([0; 20]), true), HOST_LOOKUP);
+        let other = host_round(Id::from([255; 20]), true);
+        assert!(other > HOST_LOOKUP && other < HOST_LOOKUP * 5 / 4);
+        assert!(host_round(Id::from([255; 20]), false) >= LOOKUP_RECOVERY);
+    }
+
+    /// Nobody at home: the three searches for a player on the home network were over half of a waiting host's requests.
+    #[test]
+    fn a_home_search_that_finds_nobody_slows_down() {
+        let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let mut room = Room::with_datagram(BufferedSocket(DatagramQueue::default()), &[seed], true).unwrap();
+        let word = Id::from([3; 20]);
+        assert!(room.register_lan_word(word, 1, None));
+        let now = mainline::eden_now();
+        let mut searches = Vec::new();
+        for ms in (0..300_000u64).step_by(100) {
+            let before = room.targets[0].queried;
+            room.start_traversals(now + Duration::from_millis(ms), &[], None);
+            if room.targets[0].queried != before { searches.push(ms); }
+            room.rpc.cancel(word);
+        }
+        let between = |from: u64, to: u64| searches.iter().filter(|ms| (from..to).contains(*ms)).count();
+        assert!(between(0, 16_000) >= 7, "quick while somebody may just be joining: {searches:?}");
+        assert!((6..=8).contains(&between(120_000, 180_000)), "then every eight seconds: {searches:?}");
     }
 
     #[test]
@@ -3633,6 +3802,7 @@ mod tests {
                 ack: None, attempts: 0, reacquired: index < 8, cooldown: None, lookup_misses: 0,
                 peer_token: None,
                 written: false,
+                reported: None,
             };
             room.targets[0].candidates.push(candidate);
         }
@@ -3646,6 +3816,52 @@ mod tests {
         room.last_credit = Instant::now();
         room.publish();
         assert!(room.pending.is_empty());
+    }
+
+    /// One port holds for everybody but a few nodes: it is announced by number, and a node that may hold another one
+    /// is told again. Until some node disagrees the announce stays what it was.
+    #[test]
+    fn a_known_public_port_is_announced_and_told_again_where_another_one_may_be_held() {
+        let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let mut room = Room::new(bind, &[], true).expect("bind a loopback transport");
+        assert!(room.start(Id::from([0; 20]), 1, Some(None)));
+        room.targets[0].publish.as_mut().unwrap().traversal_completed = true;
+        let nodes: Vec<_> = [Some(1300), Some(1301), None].into_iter().enumerate().map(|(index, reported)| {
+            let listener = private_fixture_receiver(index as u8 + 1);
+            listener.set_nonblocking(true).unwrap();
+            let now = Instant::now();
+            room.targets[0].candidates.push(Candidate {
+                address: loopback_address(&listener), id: Id::from([index as u8 + 1; 20]), token: vec![1], token_at: Some(now),
+                responded_at: now, ack: None, attempts: 0, reacquired: false, cooldown: None, lookup_misses: 0,
+                peer_token: None, written: false, reported,
+            });
+            listener
+        }).collect();
+        let announces = |nodes: &[UdpSocket]| nodes.iter().map(|node| {
+            let mut bytes = [0; 512];
+            node.recv(&mut bytes).ok().map(|n| {
+                let has = |field: &[u8]| bytes[..n].windows(field.len()).any(|part| part == field);
+                (has(b"13:announce_peer"), has(b"12:implied_porti1e"), has(b"4:porti1300e"))
+            })
+        }).collect::<Vec<_>>();
+        let acked = |room: &mut Room| {
+            for (_, sent) in room.pending.drain() {
+                let node = room.targets[0].candidates.iter_mut().find(|node| node.address == sent.address).unwrap();
+                node.ack = Some(Instant::now());
+            }
+        };
+        room.publish();
+        assert_eq!(announces(&nodes), [Some((true, true, false)); 3]);
+        acked(&mut room);
+        room.publish();
+        assert_eq!(announces(&nodes), [None; 3]);
+        room.set_public_port(Some(1300));
+        room.publish();
+        assert_eq!(announces(&nodes), [None, Some((true, false, true)), Some((true, false, true))]);
+        acked(&mut room);
+        room.set_public_port(Some(1300));
+        room.publish();
+        assert_eq!(announces(&nodes), [None; 3]);
     }
 
     #[test]

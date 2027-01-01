@@ -10,6 +10,10 @@ use super::wire::{capacity, join_group, Context, Frame, JoinGroup, Message, Nonc
 
 pub(super) const MAX_STEP_SENDS: u8 = 6;
 const HELLO_SPACING_MS: u64 = 150;
+/// The round for the code before this one: its five sends, and time for an answer. Most rooms do not answer it.
+const PREVIOUS_MS: u64 = 2_600;
+/// An exchange the host answered may go on this long.
+const ANSWERED_MS: u64 = 2_600;
 /// R1366 row 7: a Hello counts as unanswered once it is as old as the schedule's third send (0, 150, 450 ms), so a
 /// distant member still has time to answer; no timing of its own.
 pub(super) const UNANSWERED_AFTER_MS: u64 = HELLO_SPACING_MS + (HELLO_SPACING_MS << 1);
@@ -103,7 +107,7 @@ impl Guest {
             admitted: None,
             control: None,
             full: false,
-            until: now_ms.saturating_add(CONFIRM_MS),
+            until: now_ms.saturating_add(if slot == super::wire::PREVIOUS { PREVIOUS_MS } else { CONFIRM_MS }),
             next_send: now_ms,
             sends: 0,
             sent_any: false,
@@ -192,7 +196,7 @@ impl Guest {
             admitted: None,
             control: None,
             full: false,
-            until: self.until,
+            until: self.until.max(now.saturating_add(ANSWERED_MS)),
             next_send: now,
             sends: 0,
             sent_any: false,
@@ -232,11 +236,15 @@ impl Guest {
     /// R1366 row 7, read only: still waiting for the Challenge and the first Hello is at least `UNANSWERED_AFTER_MS`
     /// old. A guest that has an answer, or whose first Hello is younger, still counts as able to help.
     pub(super) fn hello_unanswered(&self, now: u64) -> bool {
+        self.hello_unanswered_for(now, UNANSWERED_AFTER_MS)
+    }
+
+    pub(super) fn hello_unanswered_for(&self, now: u64, age: u64) -> bool {
         self.waiting_for_challenge()
             && self.sent_any
             && self
                 .first_send
-                .is_some_and(|at| now.saturating_sub(at) >= UNANSWERED_AFTER_MS)
+                .is_some_and(|at| now.saturating_sub(at) >= age)
     }
 
     pub(super) fn verified_session_key(&self, now: u64) -> Option<&[u8; 32]> {
@@ -423,6 +431,7 @@ impl Guest {
             }
             let (share, state) = start_guest(keys, frame.context, entropy)?;
             self.context = frame.context;
+            self.until = self.until.max(now_ms.saturating_add(ANSWERED_MS));
             self.prepare(
                 Step::HostShare(Box::new(state)),
                 Message::GuestShare,

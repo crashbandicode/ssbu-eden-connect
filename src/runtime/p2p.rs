@@ -15,6 +15,7 @@
 use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, BoundUdp};
 use crate::p2p::{
     code::Code,
+    findable::{Findable, Seen},
     gate::{Admitted, Standby, MAX},
     routing_cache::{Cache, Routing, RoutingAdapter, RoutingStart},
     state::{self, End, Marks, Shown, State, Step, Tally, View, P2P},
@@ -30,7 +31,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     num::NonZeroU64,
     path::Path,
-    sync::{atomic::{AtomicU32, Ordering::Relaxed}, Arc},
+    sync::{atomic::{AtomicU32, AtomicU64, Ordering::Relaxed}, Arc},
 };
 use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
@@ -145,7 +146,12 @@ impl Gate {
             Self::Hub { carried: Some(carried), .. } if datagram.starts_with(b"EDRA") && carried.outside_from(from) => false,
             // §12: a volunteer lane's sealed tunnel datagram for a seat that resumed there.
             Self::Hub { carried: Some(carried), .. } if carried.lane_data(datagram) => false,
-            Self::Hub { ingress, paused: false, .. } => ingress.ingest(from, datagram) != Ingress::NotMine,
+            Self::Hub { ingress, paused: false, .. } => {
+                let mine = ingress.ingest(from, datagram) != Ingress::NotMine;
+                // The DHT's own datagrams are bencoded dictionaries; a player's never are.
+                if mine && datagram.starts_with(b"d") { DHT_HEARD.fetch_add(1, Relaxed); }
+                mine
+            }
             // Core b949ac1: a paused creator (a match is on) still serves its volunteer lanes, so a
             // held seat's switch to its spare reaches the core; volunteer datagrams only.
             Self::Hub { ingress, paused: true, .. } if crate::p2p::admission::reaches_core_while_paused(datagram) => ingress.ingest(from, datagram) != Ingress::NotMine,
@@ -529,6 +535,10 @@ impl crate::client::Links for GuestLinks {
         pairs.report(&mut carry)
     }
 
+    fn invited(&mut self) -> Vec<crate::p2p::pairs::Invitation> {
+        self.pairs.invited()
+    }
+
     fn leave(&mut self) -> bool {
         // R1270 A5: nothing left published, the worker's gate shut.
         if let Some(dht) = self.dht.as_mut() { dht.leave(); }
@@ -596,7 +606,7 @@ impl DatagramSocket for Shim {
 
     fn send_short(&mut self, bytes: &[u8], to: SocketAddrV4, hops: u32) -> io::Result<()> {
         self.permitted()?;
-        self.0.short(hops, || { let _ = self.0.write_unlogged(to, bytes); });
+        let _ = self.0.short(hops, || { let _ = self.0.write_unlogged(to, bytes); });
         Ok(())
     }
 
@@ -604,7 +614,7 @@ impl DatagramSocket for Shim {
         self.permitted()?;
         // R1270 A: after the join the room transport is the socket's only reader.
         if self.3.kept() { return Ok(self.3.take(bytes)); }
-        self.0.read_unlogged(bytes)
+        self.0.ride(bytes)
     }
 }
 
@@ -1033,6 +1043,8 @@ pub(super) type Keys = Runner<Prepared>;
 /// Datagrams on a room by code's socket that were neither discovery's nor from an address
 /// that proved the code, since the count was last logged. Room worker only.
 pub(super) static PASSED_OVER: AtomicU32 = AtomicU32::new(0);
+/// DHT datagrams a host's room socket has read. Room worker only.
+static DHT_HEARD: AtomicU64 = AtomicU64::new(0);
 
 const KEYS_THREAD: &str = "ssc-p2p-keys";
 /// The room worker derives keys on a stack of this size.
@@ -1076,6 +1088,7 @@ pub(super) struct Attempt {
     lan: Option<LanConfig>,
     /// The guest broadcast to observe, only for the automatic LAN Online profile.
     watch: Option<Ipv4Addr>,
+    look: crate::p2p::lan_look::LanLook,
     port: &'static str,
     /// Built on the first worker pass, never in `start`: the keys and the 4 MiB workspace.
     room: Option<Box<SecureRendezvous>>,
@@ -1151,15 +1164,19 @@ pub(super) struct Attempt {
     /// A guest held a seat in this room at some point: when it empties after its code
     /// expired, away from the lobby, the room stays and renews when its host is back.
     hosted: bool,
+    /// Whether a new player can find this host's room now: its line shows the code only then.
+    findable: Findable,
+}
+
+pub(super) fn allow_broadcast(socket: &BoundUdp) -> bool {
+    let on: i32 = 1;
+    unsafe { libc::setsockopt(socket.fd(), libc::SOL_SOCKET, libc::SO_BROADCAST, (&on as *const i32).cast(), size_of::<i32>() as _) == 0 }
 }
 
 /// The LAN whose address goes into the room's masked records, and which the room socket may
 /// broadcast on where `ports::LAN_SEARCH` says so.
 fn lan_of(socket: &BoundUdp) -> (Option<LanConfig>, Option<Ipv4Addr>) {
-    let on: i32 = 1;
-    let broadcast = unsafe {
-        libc::setsockopt(socket.0, libc::SOL_SOCKET, libc::SO_BROADCAST, (&on as *const i32).cast(), size_of::<i32>() as _)
-    } == 0;
+    let broadcast = allow_broadcast(socket);
     let Some(config) = ip_config().filter(|_| broadcast) else { return (None, None) };
     let lan = LanConfig::new(config[0], config[1]).map(|lan| if ports::LAN_SEARCH { lan } else { lan.without_broadcast() });
     (lan, crate::p2p::lan_online::watched(config))
@@ -1205,12 +1222,12 @@ impl Attempt {
         // For this console's draws only: see `entropy::bound`.
         crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
         Ok(Box::new(Self {
-            visit, socket: Arc::new(socket), host, typed: code, again: code, tries: 1, lan, watch, port, room: None,
+            visit, socket: Arc::new(socket), host, typed: code, again: code, tries: 1, lan, watch, look: Default::default(), port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
             own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), outside_errors: 0, dht: DhtGate::default(),
-            permit: Default::default(), eligible: true, hosted: false,
+            permit: Default::default(), eligible: true, hosted: false, findable: Findable::default(),
         }))
     }
 
@@ -1262,12 +1279,12 @@ impl Attempt {
         let mut showing = Showing::default();
         showing.set(Notice::Hosting, now);
         Ok(Box::new(Self {
-            visit, socket, host: true, typed: None, again: None, tries: 1, lan, watch: None, port: "kept", room: Some(room),
+            visit, socket, host: true, typed: None, again: None, tries: 1, lan, watch: None, look: Default::default(), port: "kept", room: Some(room),
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
             own, capacity, showing, began: 0, exit: false, own_out: Vec::new(), carried: crate::p2p::carried::CarriedSeats::default(), lost: [0; 5], tunnel_logged: Default::default(), outside_errors: 0, dht: DhtGate::default(),
-            permit, eligible, hosted: true,
+            permit, eligible, hosted: true, findable: Findable::default(),
         }))
     }
 
@@ -1276,7 +1293,9 @@ impl Attempt {
 
     #[inline(never)]
     pub(super) fn report(&mut self, mut client: super::Client<super::Udp>, elapsed: u64) {
-        if client.part() {
+        let told = client.part();
+        if let Some(links) = client.links.as_mut() { self.hub.invite(links.invited(), now_ms()); }
+        if told {
             self.parting = Some(Box::new(Parting { client, until: now_ms() + 1_000, elapsed }));
         } else {
             event(&format!("p2p succession role=host told=0 ms={elapsed}"));
@@ -1699,9 +1718,11 @@ impl Attempt {
             // A guest joins only a host that grants it a seat: before its first tick.
             SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill).map(|mut room| {
                 room.require_grant();
-                let short = self.tries == 1 && self.socket.short(ports::OPENING_HOPS, || ());
-                if short { room.let_host_go_first(ports::HOST_FIRST_MS, Some(ports::OPENING_HOPS)); }
-                event(&format!("p2p order host_first={}", u8::from(short)));
+                if self.tries == 1 {
+                    let short = self.socket.short(ports::OPENING_HOPS, || ());
+                    if short.is_ok() { room.let_host_go_first(ports::HOST_FIRST_MS, Some(ports::OPENING_HOPS)); }
+                    event(&ports::order_line(short));
+                }
                 room
             })
         };
@@ -1828,6 +1849,8 @@ impl Attempt {
         }
         if !self.host || (code_screen && !self.frozen()) { self.bootstrap(resolver); }
         let now = now_ms();
+        let Self { hub, socket, visit, .. } = self;
+        hub.invite_again(now, &mut |to, frame| if normal_io() && local_scene::MODE.permits(Some(*visit)) { let _ = socket.write_unlogged(to, frame); });
         if self.room.is_none() {
             if let Err(end) = self.open(now) { return self.failed(end, now_ms(), routing); }
             let opened = now_ms();
@@ -2059,11 +2082,23 @@ impl Attempt {
         }
     }
 
+    /// The LAN address of now, for the record a player in the same home finds this side by. Without one the
+    /// adapter keeps the last. The log gets no address.
+    #[inline(never)]
+    fn look_at_lan(&mut self) {
+        let Some(lan) = ip_config().and_then(|config| LanConfig::new(config[0], config[1])) else { return };
+        if self.room.as_mut().is_some_and(|room| room.lan_now(lan)) {
+            self.lan = Some(lan);
+            event("p2p lan address changed");
+        }
+    }
+
     /// One adapter tick in its own frame, then the snapshot SSC shows, counts and marks.
     #[inline(never)]
     fn tick(&mut self, utc: u64, now: u64, routing: &mut Routing, code_screen: bool) -> Result<Option<Box<Connected>>, End> {
         let screen = code_screen && !self.frozen();
         let admitting = screen && self.eligible;
+        if self.look.due(now, !self.host || admitting) { self.look_at_lan(); }
         let room = self.room.as_mut().ok_or(End::Stopped)?;
         let mut fill = entropy;
         let ticked = room.tick(utc, now, &mut fill);
@@ -2092,6 +2127,9 @@ impl Attempt {
             },
         };
         let stats = room.publications();
+        // The adapter keeps a code current long after the network went away.
+        let seen = Seen { current: self.host && matches!(self.view.display, state::Display::Current(..)), acks: stats.acks, fresh: stats.published, heard: DHT_HEARD.load(Relaxed) };
+        if let Some(why) = self.findable.pass(now, seen) { self.view.display = state::Display::Lost(why); }
         let (held, deferrals) = (room.stats().traversal_refusals, room.stats().send_deferrals);
         let tally = Tally::new(stats.acks, stats.published, held, progress.peer_record_seen, progress.symmetric_peer_seen, room.incompatible_frames());
         let availability = match room.availability(now) {

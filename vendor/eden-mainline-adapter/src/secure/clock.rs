@@ -15,7 +15,7 @@ pub(crate) struct WorkerClock {
 
 impl WorkerClock {
     pub(crate) fn new(base: u64) -> Self {
-        Self::new_at(base, Instant::now())
+        Self::new_at(base, mainline::eden_now())
     }
 
     fn new_at(base: u64, anchor: Instant) -> Self {
@@ -36,7 +36,7 @@ impl WorkerClock {
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.now_with(Instant::now)
+        self.now_with(mainline::eden_now)
     }
 
     fn now_with(&self, sample: impl FnOnce() -> Instant) -> u64 {
@@ -54,7 +54,7 @@ impl WorkerClock {
     }
 
     pub(super) fn observe(&mut self, supplied: u64) -> u64 {
-        self.observe_with(supplied, Instant::now)
+        self.observe_with(supplied, mainline::eden_now)
     }
 
     fn observe_with(&mut self, supplied: u64, mut sample: impl FnMut() -> Instant) -> u64 {
@@ -66,6 +66,24 @@ impl WorkerClock {
         }
         supplied.max(measured)
     }
+}
+
+/// The thread's time stands still until the test moves it, for the room's clock and the DHT requests alike:
+/// the key derivations of a debug build on a busy machine must not use up a request's two seconds or a lease.
+#[cfg(test)]
+pub(crate) struct StillTime;
+
+#[cfg(test)]
+impl StillTime {
+    pub(crate) fn new() -> Self {
+        mainline::eden_set_test_time(Some(Instant::now()));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for StillTime {
+    fn drop(&mut self) { mainline::eden_set_test_time(None); }
 }
 
 #[cfg(test)]

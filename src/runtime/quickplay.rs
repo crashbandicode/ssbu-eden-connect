@@ -57,6 +57,8 @@ pub(super) static PRIVATE_BOOT: AtomicBool = AtomicBool::new(false);
 /// before its first pass; out of line so the worker loop's frame stays as it was.
 #[inline(never)]
 pub(in crate::runtime) fn publish_store_host() { platform_facts::publish(platform_facts::read_host()); }
+/// Whether a read of the platform facts said emulator (one relaxed load).
+pub(in crate::runtime) fn emulator() -> bool { platform_facts::emulator() }
 
 #[inline]
 pub(in crate::runtime) fn private_selected_this_boot() -> bool {

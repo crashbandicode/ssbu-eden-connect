@@ -3,35 +3,35 @@ use crate::secure::driver::{JOIN_WINDOW_MS, VOLUNTEER_STAGE_MS};
 
 #[test]
 /// The search's own limit needs the room's record: a mistyped or dead code asks no volunteer, so its join ends at
-/// the join's window as before, not thirty seconds after the six-second point.
+/// the join's window as before, not thirty seconds after the three-second point.
 fn a_join_that_never_saw_the_room_ends_at_the_join_window() {
     let mut join = Join::default();
-    assert_eq!(join.poll(0, 6_000, [], Reply::None), Action::Start);
+    assert_eq!(join.poll(0, 3_000, [], Reply::None), Action::Start);
     assert_eq!(join.deadline(0), JOIN_WINDOW_MS, "no record of the room, no longer wait");
     assert!(!join.searching());
     assert_eq!(join.poll(0, JOIN_WINDOW_MS - 1, [], Reply::None), Action::None);
     assert_eq!(join.poll(0, JOIN_WINDOW_MS, [], Reply::None), Action::Cancel);
     // Seen late, inside the window: the search then has its own limit.
     let mut join = Join::default();
-    assert_eq!(join.poll(0, 6_000, [], Reply::None), Action::Start);
+    assert_eq!(join.poll(0, 3_000, [], Reply::None), Action::Start);
     join.room_seen();
     assert!(join.searching());
     assert_eq!(join.poll(0, JOIN_WINDOW_MS, [], Reply::None), Action::None);
-    assert_eq!(join.poll(0, 6_000 + VOLUNTEER_STAGE_MS, [], Reply::None), Action::Cancel);
+    assert_eq!(join.poll(0, 3_000 + VOLUNTEER_STAGE_MS, [], Reply::None), Action::Cancel);
 }
 
 #[test]
 /// Ruling 1407: the volunteer search then has its own limit, from the start of the stage.
-fn silent_cold_join_opens_at_six_seconds_and_the_search_has_its_own_limit() {
+fn silent_cold_join_opens_at_three_seconds_and_the_search_has_its_own_limit() {
     let mut join = Join::default();
     join.room_seen();
     assert_eq!(join.poll(0, 0, [], Reply::None), Action::None);
-    assert_eq!(join.poll(0, 5_999, [], Reply::None), Action::None);
-    assert_eq!(join.poll(0, 6_000, [], Reply::None), Action::Start);
-    assert_eq!(join.poll(0, 6_100, [], Reply::None), Action::None);
-    assert_eq!(join.poll(0, 6_000 + VOLUNTEER_STAGE_MS - 1, [], Reply::None), Action::None);
-    assert_eq!(join.poll(0, 6_000 + VOLUNTEER_STAGE_MS, [], Reply::None), Action::Cancel);
-    assert_eq!(join.poll(0, 6_000 + VOLUNTEER_STAGE_MS + 1, [], Reply::OutsideConfirmed), Action::None);
+    assert_eq!(join.poll(0, 2_999, [], Reply::None), Action::None);
+    assert_eq!(join.poll(0, 3_000, [], Reply::None), Action::Start);
+    assert_eq!(join.poll(0, 3_100, [], Reply::None), Action::None);
+    assert_eq!(join.poll(0, 3_000 + VOLUNTEER_STAGE_MS - 1, [], Reply::None), Action::None);
+    assert_eq!(join.poll(0, 3_000 + VOLUNTEER_STAGE_MS, [], Reply::None), Action::Cancel);
+    assert_eq!(join.poll(0, 3_000 + VOLUNTEER_STAGE_MS + 1, [], Reply::OutsideConfirmed), Action::None);
 }
 
 #[test]
@@ -39,8 +39,8 @@ fn healthy_direct_or_member_stops_without_outside_work() {
     for path in [Path::Direct, Path::Member] {
         let mut join = Join::default();
         assert_eq!(join.poll(0, 2_000, [], Reply::None), Action::None);
-        assert_eq!(join.poll(0, 5_900, [false], Reply::None), Action::None);
-        assert_eq!(join.poll(0, 5_950, [false], Reply::Preferred(path)), Action::None);
+        assert_eq!(join.poll(0, 2_900, [false], Reply::None), Action::None);
+        assert_eq!(join.poll(0, 2_950, [false], Reply::Preferred(path)), Action::None);
         assert_eq!(join.poll(0, 6_000, [true], Reply::None), Action::None);
     }
 }
@@ -48,8 +48,8 @@ fn healthy_direct_or_member_stops_without_outside_work() {
 #[test]
 fn preferred_path_cancels_the_live_outside_attempt_exactly_once() {
     let mut join = Join::default();
-    assert_eq!(join.poll(0, 3_450, [true, false], Reply::None), Action::None);
-    assert_eq!(join.poll(0, 3_850, [true, true], Reply::None), Action::Start);
+    assert_eq!(join.poll(0, 2_450, [true, false], Reply::None), Action::None);
+    assert_eq!(join.poll(0, 2_850, [true, true], Reply::None), Action::Start);
     assert_eq!(join.poll(0, 4_100, [true, true], Reply::Preferred(Path::Direct)), Action::Cancel);
     assert_eq!(join.poll(0, 4_300, [], Reply::OutsideConfirmed), Action::None);
 

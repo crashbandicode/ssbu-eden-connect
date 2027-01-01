@@ -118,9 +118,20 @@ uint32_t eden_room_v3_next_mark(eden_room_v3_handle*, eden_room_v3_mark*);
 uint32_t eden_room_v3_next_room_full(eden_room_v3_handle*, eden_room_v3_room_full*);
 /* Read a local snapshot after tick. Only CURRENT carries a code and countdown. */
 uint32_t eden_room_v3_display(eden_room_v3_handle*, eden_room_v3_display_state*);
+/* 0.3.4, the host asks for a new code before the timer. OK: the display is REFRESHING from now on, the next code
+   follows as at a timed renewal, and the replaced code works for 60 s more. NO_RESULT, and nothing changes: no code
+   is displayed, it has been displayed for less than 10 s, or somebody is joining with it (ask again). */
+uint32_t eden_room_v3_request_new_code(eden_room_v3_handle*);
 /* Read the port after binding, or exchange current numeric routing contacts. */
 uint32_t eden_room_v3_bound(eden_room_v3_handle*, eden_dht_endpoint*);
 uint32_t eden_room_v3_seed(eden_room_v3_handle*, const eden_dht_endpoint*, uint32_t);
+/* 0.3.4: the local address and mask the room's socket uses now, chosen as for lan_ipv4 and lan_mask at open. Call
+   it on the handle's worker for a room or a search, every 2 to 5 s; not per tick, not on a game thread, not for a
+   volunteer-only handle. The core publishes a change with the next tick, a further one 10 s later at the earliest;
+   the code and use_lan's 1 or 2 stay. Without a local address now, do not call.
+   OK: a change. NO_RESULT: nothing new, or no room left. INVALID: no address a room can use; nothing changed.
+   Optional: a caller that never calls it keeps the address of open. */
+uint32_t eden_room_v3_lan_now(eden_room_v3_handle*, const uint8_t (*ipv4)[4], const uint8_t (*mask)[4]);
 /* Opt in before the first tick. Omit to leave persistence disabled.
    ROUTING_COLD permanently disables import and export. The input is borrowed
    for this call only. Invalid cache bytes fall back to ordinary bootstrap. */

@@ -24,6 +24,7 @@ use crate::{
 mod admission_guest;
 mod admission_paths;
 mod knock;
+mod lan_move;
 mod lan_words;
 mod resume_step;
 pub use resume_step::ResumeStep;
@@ -49,6 +50,14 @@ const READY_TTL_MS: u64 = 4_000;
 const HINT_TTL_MS: u64 = 8_000;
 const AUTH_RECOVERY_MS: u64 = 2_000;
 pub(super) const JOIN_WINDOW_MS: u64 = 12_000;
+/// DHT nodes whose report of our port is kept, in the order of the first contact.
+const PORT_REPORTS: usize = 256;
+/// The newest of them say which port somebody new sees.
+const NEWEST_REPORTS: usize = 4;
+/// Addresses remembered as tried without an answer.
+const TRIED: usize = 64;
+/// How long an address keeps its place without an answer while others wait: four Hellos.
+const HELLO_TURN_MS: u64 = 1_000;
 /// Ruling 1407 (operator, 12-30: "30s is fine"): the volunteer search, counted from the start of the volunteer stage.
 /// Direct and members keep JOIN_WINDOW_MS from the start of the join.
 pub(super) const VOLUNTEER_STAGE_MS: u64 = 30_000;
@@ -56,6 +65,8 @@ const READY_MS: u64 = 600;
 pub(super) const DISPLAY_MS: u64 = 300_000;
 const PREVIEW_MS: u64 = 8_000;
 pub(super) const GRACE_MS: u64 = 60_000;
+/// A code stays this long before the host's own request may replace it.
+const NEW_CODE_GAP_MS: u64 = 10_000;
 const HOST_LAN_PORT: u16 = 52_362;
 const GUEST_LAN_PORT: u16 = 52_363;
 
@@ -66,7 +77,7 @@ pub fn preferred_lan_port(side: Side) -> u16 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LanConfig {
     own: Ipv4Addr,
     mask: u32,
@@ -419,15 +430,20 @@ pub struct SecureRendezvous {
     advertised: bool,
     routes: Routes,
     lan: Option<LanConfig>,
+    lan_move: lan_move::LanMove,
     observed: Option<SocketAddrV4>,
     first_issuer: Option<Ipv4Addr>,
     changed_egress: Option<(SocketAddrV4, Ipv4Addr)>,
     qualified_egress: bool,
     symmetric: bool,
+    /// The port each node saw us at, at the current public address, in the order of the first contact.
+    reports: VecDeque<(Ipv4Addr, u16)>,
     candidates: Vec<Candidate>,
     provisional_used: bool,
     ready_turn: Option<ReadyTurn>,
     queued: VecDeque<(Route, u64)>,
+    /// Addresses that had their turn and did not answer, the latest ones: a new one goes before them.
+    tried: VecDeque<Route>,
     selected: Option<Route>,
     pub(crate) observer: Observer,
     progress: Progress,
@@ -849,12 +865,15 @@ impl SecureRendezvous {
             advertised: false,
             routes,
             lan,
+            lan_move: lan_move::LanMove::default(),
             observed: None,
             first_issuer: None,
             changed_egress: None,
             qualified_egress: false,
             symmetric: false,
+            reports: VecDeque::new(),
             candidates,
+            tried: VecDeque::new(),
             provisional_used: false,
             ready_turn: None,
             queued,
@@ -932,6 +951,34 @@ impl SecureRendezvous {
     /// Drain after each tick. Log the copied values outside the room worker's locks.
     pub fn next_room_full(&mut self) -> Option<RoomFullObservation> {
         self.observer.pop_room_full()
+    }
+
+    /// The host asks for a new code now. From here on it is the timer's own renewal, brought
+    /// forward: this code leaves the display and keeps its grace, and the next one appears once
+    /// it is published. Only the replaced code keeps grace; one replaced before it ends.
+    /// False, and nothing changes, while no code is displayed (a renewal is running), during
+    /// NEW_CODE_GAP_MS after a code appeared, and while a guest's exchange is open.
+    pub fn request_new_code(&mut self) -> bool {
+        let now = self.sample();
+        if !matches!(self.code_display(), CodeDisplay::Current { .. })
+            || self.host.as_ref().is_none_or(|host| host.exchange_deadline().is_some())
+        {
+            return false;
+        }
+        let Some(mut rotation) = self.rotation.take() else { return false; };
+        let taken = rotation.display_until.is_some_and(|until| until.saturating_sub(now) <= DISPLAY_MS - NEW_CODE_GAP_MS);
+        if taken {
+            // A timed renewal starts with no grace left, and the target table is sized for that.
+            // Only a successor's first renewal carries the grace it was handed.
+            if rotation.transferred_until.is_none() {
+                for old in rotation.grace.take().into_iter().chain(rotation.inherited_grace.take().map(|old| *old)) {
+                    self.drop_grace(old);
+                }
+            }
+            rotation.display_until = Some(now);
+        }
+        self.rotation = Some(rotation);
+        taken
     }
 
     pub fn code_display(&self) -> CodeDisplay<'_> {
@@ -1828,8 +1875,6 @@ impl SecureRendezvous {
         Ok(true)
     }
 
-    /// Select the persistent-room contract before the guest's first tick.
-    /// A missing capacity must never select the one-shot handshake path.
     /// Say nothing to a public address of the host for `wait_ms`, so that the host's own first
     /// packet opens its router: a router that is spoken to first from outside can move the host's
     /// packets to another port for good. The host's Ready ends the wait. An address on this LAN
@@ -1845,6 +1890,8 @@ impl SecureRendezvous {
     /// A member of the room, or a volunteer, is being asked to carry this join.
     pub fn asks_a_carrier(&self) -> bool { self.admission_visit.is_some() || self.progress().volunteer_search }
 
+    /// Select the persistent-room contract before the guest's first tick.
+    /// A missing capacity must never select the one-shot handshake path.
     pub fn require_grant(&mut self) {
         self.grant_required = true;
     }
@@ -2088,6 +2135,7 @@ impl SecureRendezvous {
             self.prepare_host_rotation(epoch, utc_seconds, now, entropy)?;
         }
         self.update_admission(now);
+        self.follow_lan(now);
         if let Some(rotation) = &self.rotation {
             let preview = rotation.prepared.as_ref()
                 .map(|next| (next.epoch.routes.main.into(), next.epoch.generation));
@@ -2251,6 +2299,11 @@ impl SecureRendezvous {
         if !values.contains(&0) {
             for (id, port) in keys.lan_ids(side).into_iter().zip(values) {
                 ok &= dht.0.register_lan_word(id.into(), generation, Some(port));
+            }
+        } else {
+            // A masked word of zero cannot be told; the words of an earlier address must not stay alone.
+            for id in keys.lan_ids(side) {
+                dht.0.stop_target(id.into(), generation);
             }
         }
         ok
@@ -2720,6 +2773,7 @@ impl SecureRendezvous {
         let (Some(first), Some(first_issuer)) = (self.observed, self.first_issuer) else {
             self.observed = Some(observed);
             self.first_issuer = Some(issuer);
+            self.reports.push_back((issuer, observed.port()));
             return Ok(());
         };
         let was_qualified = self.qualified_egress;
@@ -2727,12 +2781,8 @@ impl SecureRendezvous {
         if observed.ip() == first.ip() {
             if issuer != first_issuer {
                 self.qualified_egress = true;
-                self.dht.0.set_own_mapping((!self.symmetric && first == observed).then_some(first));
-                if first.port() != observed.port() && !self.symmetric {
-                    self.symmetric = true;
-                    changed = true;
-                }
             }
+            changed = self.report_port(issuer, observed);
         } else if let Some((candidate, candidate_issuer)) = self.changed_egress.filter(|(candidate, _)| {
             candidate.ip() == observed.ip()
         }) {
@@ -2740,8 +2790,9 @@ impl SecureRendezvous {
                 self.observed = Some(candidate);
                 self.first_issuer = Some(candidate_issuer);
                 self.qualified_egress = true;
-                self.symmetric = candidate.port() != observed.port();
-                self.dht.0.set_own_mapping((!self.symmetric).then_some(candidate));
+                self.symmetric = false;
+                self.reports = VecDeque::from([(candidate_issuer, candidate.port())]);
+                self.report_port(issuer, observed);
                 self.changed_egress = None;
                 changed = true;
             }
@@ -2802,6 +2853,47 @@ impl SecureRendezvous {
         Ok(())
     }
 
+    /// One node's report of our port, at the known public address. True when the router's class changed.
+    /// A home router keeps our port until another device at home uses the same one with the same node. That node then
+    /// sees another port, and so does everybody we speak to for the first time afterwards, the other player too, while
+    /// the nodes from before keep the old one (measured on a home router, 2026-12-31). So the newest first contacts
+    /// say where a new peer finds us, and a few different ports do not make the router symmetric. A symmetric one
+    /// gives each of them its own port.
+    fn report_port(&mut self, issuer: Ipv4Addr, observed: SocketAddrV4) -> bool {
+        let report = (issuer, observed.port());
+        if !self.reports.contains(&report) {
+            self.reports.retain(|(node, _)| *node != issuer);
+            if self.reports.len() == PORT_REPORTS { self.reports.pop_front(); }
+            self.reports.push_back(report);
+        }
+        let newest = || self.reports.iter().rev().take(NEWEST_REPORTS).map(|(_, port)| *port);
+        let votes = |port| newest().filter(|seen| *seen == port).count();
+        // The last of the equals wins, so the newest goes last.
+        let port = newest().collect::<Vec<_>>().into_iter().rev().max_by_key(|port| votes(*port))
+            .filter(|port| votes(*port) >= if self.symmetric { NEWEST_REPORTS - 1 } else { 2 });
+        let (was, known) = (self.symmetric, self.reports.len());
+        if let Some(port) = port {
+            let mixed = self.reports.iter().any(|(_, seen)| *seen != port);
+            let here = SocketAddrV4::new(*observed.ip(), port);
+            self.symmetric = false;
+            self.observed = Some(here);
+            self.first_issuer = self.reports.iter().find(|(_, seen)| *seen == port).map(|(node, _)| *node);
+            self.dht.0.set_public_port(mixed.then_some(port));
+            self.dht.0.set_own_mapping(Some(here));
+        } else if known > 1 {
+            self.symmetric |= known > 2;
+            self.dht.0.set_public_port(None);
+            self.dht.0.set_own_mapping(None);
+        }
+        was != self.symmetric
+    }
+
+    /// Our own record at an earlier port: two nodes saw us there. One node's word alone suppresses nothing.
+    fn earlier_own_port(&self, value: SocketAddrV4) -> bool {
+        self.observed.is_some_and(|own| own.ip() == value.ip())
+            && self.reports.iter().filter(|(_, port)| *port == value.port()).count() > 1
+    }
+
     fn clear_lan_words(&mut self) {
         self.routes.lan_values = None;
         if let Some(grace) = self.rotation.as_mut().and_then(|rotation| rotation.grace.as_mut()) {
@@ -2815,17 +2907,26 @@ impl SecureRendezvous {
         let replay = |routes: &mut Routes, keys: &EpochSecret| {
             let words = routes.lan_values.as_mut()?;
             words.keep_verified(verified);
-            words.endpoint(verified, lan, keys, other, now)
-                .map(|endpoint| (endpoint, keys.epoch(), keys.room_tag()))
+            Some((words.endpoints(verified, lan, keys, other, now), keys.epoch(), keys.room_tag()))
         };
         let current = replay(&mut self.routes, &self.current);
         let grace = self.rotation.as_mut().and_then(|rotation| rotation.grace.as_mut())
             .filter(|grace| now < grace.until)
             .and_then(|grace| replay(&mut grace.primary.routes, &grace.primary.keys));
-        for (endpoint, epoch, room_tag) in [current, grace].into_iter().flatten() {
-            self.progress.peer_record_seen = true;
-            self.offer_tagged(endpoint, epoch, room_tag, now);
+        for (endpoints, epoch, room_tag) in [current, grace].into_iter().flatten() {
+            for endpoint in endpoints.into_iter().flatten() {
+                self.progress.peer_record_seen = true;
+                self.offer_tagged(endpoint, epoch, room_tag, now);
+            }
         }
+    }
+
+    /// The other side in this home, as far as its record tells now.
+    fn home_endpoints(&self, now: u64) -> [Option<SocketAddrV4>; lan_words::VALUES] {
+        let (Some(lan), Some(observed), Some(words)) =
+            (self.lan, self.observed.filter(|_| self.qualified_egress), &self.routes.lan_values)
+        else { return [None; lan_words::VALUES]; };
+        words.endpoints(*observed.ip(), lan, &self.current, self.other_side(), now)
     }
 
     fn other_side(&self) -> Side {
@@ -2893,7 +2994,8 @@ impl SecureRendezvous {
                 if self.first_issuer == Some(issuer) { self.observed }
                 else { self.changed_egress.filter(|(_, source)| *source == issuer).map(|(value, _)| value) }
             });
-            for value in event.values {
+            let values: Vec<_> = event.values.into_iter().filter(|value| !self.earlier_own_port(*value)).collect();
+            for value in values {
                 // Exact local tuples are definite echoes. A public report
                 // matching the issuer's own observation is ambiguous and
                 // cannot suppress this endpoint in any other issuer's reply.
@@ -2914,9 +3016,9 @@ impl SecureRendezvous {
             let observed = self.observed.map(|address| *address.ip());
             let words = routes.lan_values.get_or_insert_with(Box::default);
             words.remember(index, &event.values, observed, self.qualified_egress, now);
-            if let Some(endpoint) = observed.filter(|_| self.qualified_egress)
-                .and_then(|egress| words.endpoint(egress, lan, keys, other, now))
-            {
+            let found = observed.filter(|_| self.qualified_egress)
+                .map(|egress| words.endpoints(egress, lan, keys, other, now));
+            for endpoint in found.into_iter().flatten().flatten() {
                 self.progress.peer_record_seen = true;
                 self.offer_tagged(endpoint, epoch, room_tag, now);
             }
@@ -2983,12 +3085,26 @@ impl SecureRendezvous {
         {
             return;
         }
+        // One that never had its turn goes before those that did and stayed silent.
+        let first_tried = self.queued.iter().position(|(queued, _)| self.tried.contains(queued));
+        let fresh = !self.tried.contains(&route);
         if self.queued.len() >= QUEUED_HINTS {
-            self.queued.pop_front();
+            match first_tried {
+                Some(_) => { self.queued.pop_back(); }
+                None if fresh => { self.queued.pop_front(); }
+                None => return,
+            }
         }
-        self.queued
-            .push_back((route, now.saturating_add(HINT_TTL_MS)));
+        let place = first_tried.filter(|_| fresh).unwrap_or(self.queued.len()).min(self.queued.len());
+        self.queued.insert(place, (route, now.saturating_add(HINT_TTL_MS)));
         self.discovered = true;
+    }
+
+    fn note_tried(tried: &mut VecDeque<Route>, route: Route) {
+        if !tried.contains(&route) {
+            if tried.len() == TRIED { tried.pop_front(); }
+            tried.push_back(route);
+        }
     }
 
     // A tagged Ready can move one unfamiliar route ahead of lookup hints.
@@ -2997,7 +3113,7 @@ impl SecureRendezvous {
         &mut self, route: Route, now: u64, entropy: &mut impl Entropy,
     ) -> io::Result<bool> {
         if self.ready_turn.is_some() || self.selected.is_some() || self.provisional_used
-            || now.saturating_sub(self.started) >= JOIN_WINDOW_MS
+            || now >= self.join_deadline()
             || self.candidates.len() < CANDIDATES - usize::from(!self.provisional_used)
         {
             return Ok(false);
@@ -3134,6 +3250,7 @@ impl SecureRendezvous {
             match outcome {
                 Ok(Some(reply)) => {
                     if frame.kind == Message::Hello {
+                        self.tried.retain(|route| route.endpoint != source);
                         self.observer.push(mark::PUNCH_RECEIVED, now);
                         let after_ready = self.candidates.iter().any(|candidate| {
                             candidate.ready_sent && candidate.route.endpoint == source
@@ -3204,7 +3321,13 @@ impl SecureRendezvous {
                     self.observer.push(mark::HELLO_RETRY_ADVANCED, now);
                 }
             } else if !self.promote_guest_ready(route, now, entropy)? {
+                // It reached us, so it is the address to try next.
+                self.tried.retain(|tried| *tried != route);
                 self.offer_tagged(source, route.epoch, room_tag, now);
+                if let Some(index) = self.queued.iter().position(|(queued, _)| *queued == route) {
+                    let heard = self.queued.remove(index).expect("found position");
+                    self.queued.push_front(heard);
+                }
             }
             return Ok(());
         }
@@ -3340,7 +3463,7 @@ impl SecureRendezvous {
     }
 
     fn guest_result(&mut self, route: Route, admitted: Option<Authenticated>, full: bool) {
-        if self.selected != Some(route) || self.sample().saturating_sub(self.started) >= JOIN_WINDOW_MS {
+        if self.selected != Some(route) || self.sample() >= self.join_deadline() {
             return;
         }
         if let Some(authenticated) = admitted {
@@ -3386,7 +3509,7 @@ impl SecureRendezvous {
                 window.accepts(route.epoch) && guest_keys(route).is_some()
             }
         };
-        if self.host.is_none() && now.saturating_sub(self.started) < JOIN_WINDOW_MS {
+        if self.host.is_none() && now < self.join_deadline() {
             // Prefer the selected exchange when its confirmation timed out.
             // While the host refreshes, even the real current-slot Hello can
             // be silent. Probe the previous slot fairly for those routes too.
@@ -3419,13 +3542,15 @@ impl SecureRendezvous {
                 }
             }
         }
+        let tried = &mut self.tried;
         self.candidates.retain(|candidate| {
-            accepts(candidate.route)
-                && if let Some(guest) = &candidate.guest {
-                    !guest.expired(now)
-                } else {
-                    candidate.sent < MAX_READY_SENDS && now < candidate.until
-                }
+            let live = if let Some(guest) = &candidate.guest {
+                !guest.expired(now)
+            } else {
+                candidate.sent < MAX_READY_SENDS && now < candidate.until
+            };
+            if !live { Self::note_tried(tried, candidate.route); }
+            live && accepts(candidate.route)
         });
         if self.selected.is_some_and(|selected| {
             !self
@@ -3445,7 +3570,10 @@ impl SecureRendezvous {
         let limit = CANDIDATES - usize::from(self.host.is_none() && !self.provisional_used && outside_slot == 0)
             - outside_slot
             - usize::from(self.admission_visit.is_some());
-        let mut demand = self.queued.len().min(limit)
+        // While the host goes first a public address takes no place, and none from an address at home.
+        let host_first = now < self.host_first_until;
+        let may_go = self.queued.iter().filter(|(route, _)| !host_first || route.endpoint.ip().is_private()).count();
+        let mut demand = may_go.min(limit)
             .saturating_sub(limit.saturating_sub(self.candidates.len()));
         if demand > 0 {
             self.candidates.retain(|c| {
@@ -3465,10 +3593,28 @@ impl SecureRendezvous {
                 false
             });
         }
+        // More addresses than places: those that had a turn and did not answer make room. The lookups name them again,
+        // so every address keeps its turns, at the packet rate of the places.
+        let mut waiting = may_go.saturating_sub(limit.saturating_sub(self.candidates.len()));
+        if self.host.is_some() {
+            // The host keeps them until the next Ready may go out, so that a new address takes that one.
+            waiting = waiting.min(self.ready_slots.iter().filter(|slot| now >= **slot).count());
+        }
+        let (selected, tried) = (self.selected, &mut self.tried);
+        self.candidates.retain(|candidate| {
+            let silent = match &candidate.guest {
+                None => candidate.sent != 0,
+                Some(guest) => !candidate.route.provisional && selected != Some(candidate.route)
+                    && candidate.ready_retry != ReadyRetry::Pending && guest.hello_unanswered_for(now, HELLO_TURN_MS),
+            };
+            if waiting == 0 || !silent { return true; }
+            waiting -= 1;
+            Self::note_tried(tried, candidate.route);
+            false
+        });
         while self.candidates.len() < limit {
-            let waiting = now < self.host_first_until;
             let Some((route, expiry)) = self.queued.iter()
-                .position(|(route, _)| !waiting || route.endpoint.ip().is_private())
+                .position(|(route, _)| !host_first || route.endpoint.ip().is_private())
                 .and_then(|index| self.queued.remove(index))
             else {
                 break;
@@ -3692,6 +3838,8 @@ mod tests {
 
     #[test]
     fn elected_successor_keeps_the_room_routes_and_original_invite_windows() {
+        // The lease runs for four seconds, and the keys of two codes are derived while it does.
+        let _still = crate::secure::clock::StillTime::new();
         use super::super::authority::{AuthorityRoster, LeaseAttempt, Voter};
         use super::super::migration::{MemberRoute, MigrationInvite, MigrationState};
         use super::super::pair_session::PairSession;
@@ -4219,6 +4367,170 @@ mod tests {
         }
     }
 
+    /// Ticks the host to its next displayed code by acknowledging what it staged; the time then.
+    fn show_next_code(host: &mut SecureRendezvous, start: u64, now: u64) -> u64 {
+        host.tick(start + now / 1_000, now, &mut random).unwrap();
+        let next = host.rotation.as_ref().unwrap().prepared.as_ref().expect("the next code is prepared at once");
+        let (key, generation) = (next.epoch.routes.main, next.epoch.generation);
+        host.dht.0.fixture_ack(key.into(), generation);
+        let shown = now + 1_000;
+        host.clock.fixed = Some(shown);
+        host.tick(start + shown / 1_000, shown, &mut random).unwrap();
+        shown
+    }
+
+    fn displayed(host: &SecureRendezvous) -> Option<([u8; 8], u32)> {
+        match host.code_display() {
+            CodeDisplay::Current { code, remaining_seconds } => Some((*code, remaining_seconds)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_requested_code_is_the_timers_renewal_brought_forward() {
+        let start = 37_800;
+        let window = EpochWindow::at(start);
+        let mut host = setup(Side::Host, start);
+        assert!(!host.request_new_code(), "no code is displayed yet");
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(start, 0, &mut random).unwrap();
+        let (first, _) = displayed(&host).unwrap();
+        host.clock.fixed = Some(100_000);
+        host.tick(start + 100, 100_000, &mut random).unwrap();
+        assert!(host.request_new_code());
+        assert!(matches!(host.code_display(), CodeDisplay::Refreshing), "the code leaves the display at once");
+        // Held or hammered: one renewal.
+        for _ in 0..50 { assert!(!host.request_new_code()); }
+        assert_eq!(show_next_code(&mut host, start, 100_000), 101_000);
+        let (second, left) = displayed(&host).unwrap();
+        assert_eq!(left, 300);
+        assert_ne!(first, second);
+        // The old code keeps the grace of a timed renewal, counted from the request.
+        for (now, good) in [(101_000, true), (100_000 + GRACE_MS - 1, true), (100_000 + GRACE_MS, false)] {
+            let invites = SecureRendezvous::host_invites(host.rotation.as_deref(), &host.current, window.current, window, now);
+            assert!(invites[0].is_some());
+            assert_eq!(invites[1].is_some(), good, "{now}");
+        }
+        let steps: Vec<_> = std::iter::from_fn(|| host.next_mark()).map(|m| m.step).collect();
+        for step in [mark::NEXT_PREPARED, mark::REFRESHING, mark::NEXT_ACK, mark::NEXT_READY] {
+            assert_eq!(steps.iter().filter(|s| **s == step).count(), 1, "{step}");
+        }
+        // The timer goes on from the new code.
+        host.clock.fixed = Some(101_000 + DISPLAY_MS);
+        assert!(matches!(host.code_display(), CodeDisplay::Refreshing));
+    }
+
+    #[test]
+    fn a_requested_code_waits_for_the_gap_and_for_an_open_exchange_and_is_the_hosts_alone() {
+        let start = 37_800;
+        let mut host = setup(Side::Host, start);
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(start, 0, &mut random).unwrap();
+        for now in [0, 1, NEW_CODE_GAP_MS - 1] {
+            host.clock.fixed = Some(now);
+            assert!(!host.request_new_code(), "{now}");
+        }
+        assert_eq!(displayed(&host).unwrap().1, 291);
+
+        // A guest between its Hello and the end of its exchange.
+        let now = 20_000;
+        host.clock.fixed = Some(now);
+        host.tick(start + 20, now, &mut random).unwrap();
+        let window = EpochWindow::at(start + 20);
+        let (host_addr, guest_addr) = (host.bound(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2));
+        let mut guest = Guest::new(host_addr, &host.current, now, &mut random).unwrap();
+        for _ in 0..2 {
+            let frame = *guest.outbound(now).unwrap();
+            let invites = SecureRendezvous::host_invites(host.rotation.as_deref(), &host.current, window.current, window, now);
+            let answer = host.host.as_mut().unwrap()
+                .receive_invites(guest_addr, &frame, invites, now, &mut random).unwrap().unwrap();
+            guest.receive(host_addr, &answer, &host.current, now, &mut random).unwrap();
+        }
+        let until = host.host.as_ref().unwrap().exchange_deadline().expect("an open exchange");
+        assert!(!host.request_new_code());
+        assert!(displayed(&host).is_some(), "the refused request changed nothing");
+        host.clock.fixed = Some(until);
+        host.tick(start + until.div_ceil(1_000), until, &mut random).unwrap();
+        assert!(host.host.as_ref().unwrap().exchange_deadline().is_none());
+        assert!(host.request_new_code());
+
+        let mut guest = setup(Side::Guest, start);
+        guest.tick(start, 0, &mut random).unwrap();
+        guest.clock.fixed = Some(6_000);
+        assert!(!guest.request_new_code());
+    }
+
+    /// The C call: 0 taken, 6 refused, 1 without a handle; the display call shows the renewal at once.
+    #[test]
+    fn the_c_call_for_a_new_code_gives_the_answer_of_the_request() {
+        use crate::secure_ffi::{SecureDisplay, eden_room_v3_display, eden_room_v3_request_new_code, test_handle};
+        let start = 37_800;
+        let mut host = setup(Side::Host, start);
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(start, 0, &mut random).unwrap();
+        let handle = test_handle::wrap(host, None);
+        let state = || {
+            let mut shown = SecureDisplay::default();
+            assert_eq!(unsafe { eden_room_v3_display(handle, &mut shown) }, 0);
+            shown.state
+        };
+        unsafe {
+            assert_eq!(eden_room_v3_request_new_code(std::ptr::null_mut()), 1);
+            assert_eq!((eden_room_v3_request_new_code(handle), state()), (6, 2), "the code is new");
+            test_handle::room(handle).clock.fixed = Some(NEW_CODE_GAP_MS);
+            assert_eq!((eden_room_v3_request_new_code(handle), state()), (0, 1));
+            assert_eq!((eden_room_v3_request_new_code(handle), state()), (6, 1), "one renewal");
+        }
+        test_handle::free(handle);
+    }
+
+    /// The fullest target table: a symmetric host on a LAN with both hours at once. A request
+    /// whenever one is taken leaves the room running, with one displayed and one previous code.
+    #[test]
+    fn requests_one_after_another_at_the_hour_keep_the_room_within_its_targets() {
+        let start = 39_300;
+        let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let dht = Rendezvous(crate::room::Room::new(bind, &[], false).unwrap());
+        let lan = LanConfig::new(Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(255, 255, 255, 0));
+        assert!(lan.is_some());
+        let mut clock = WorkerClock::new(0);
+        clock.fixed = Some(0);
+        // Every code differs, as from a real source.
+        let mut seed = 1u32;
+        let mut entropy = move |out: &mut [u8]| {
+            for byte in out {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = (seed >> 24) as u8;
+            }
+            Ok(())
+        };
+        let code = RoomCode::parse([b'1'; 8]).unwrap();
+        let mut host = SecureRendezvous::new_timed(dht, Side::Host, code, lan, start, clock, &mut entropy).unwrap();
+        host.symmetric = true;
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(start, 0, &mut entropy).unwrap();
+        let (mut now, mut renewals, mut codes) = (0, 0u64, vec![displayed(&host).unwrap().0]);
+        while now < 900_000 {
+            now += 500;
+            host.clock.fixed = Some(now);
+            host.activity(now);
+            renewals += u64::from(host.request_new_code());
+            host.tick(start + now / 1_000, now, &mut entropy).expect("the room goes on");
+            let next = host.rotation.as_ref().unwrap().prepared.as_ref()
+                .map(|next| (next.epoch.routes.main, next.epoch.generation));
+            for (key, generation) in next.into_iter().chain([(host.routes.main, host.generation)]) {
+                host.dht.0.fixture_ack(key.into(), generation);
+            }
+            assert!(host.rotation.as_ref().unwrap().aliases().count() <= 1);
+            if let Some((code, _)) = displayed(&host) {
+                if codes.last() != Some(&code) { codes.push(code); }
+            }
+        }
+        // At most one in a gap: a button held down or hammered is no flood.
+        assert!((60..=900_000 / NEW_CODE_GAP_MS).contains(&renewals), "{renewals}");
+        assert!(codes.len() as u64 >= renewals, "{} codes from {renewals} requests", codes.len());
+    }
+
     #[test]
     fn before_rollover_cookie_survives_promotion_but_final_obeys_grace() {
         let time = 37_800;
@@ -4621,7 +4933,8 @@ mod tests {
             guest.send_probes(window, now, &mut random).unwrap();
             assert!(guest.candidates.len() < CANDIDATES);
             for sent in sink.0.lock().unwrap().drain(..) {
-                if now < 5_000 {
+                // One Ready goes at once. Another source has to wait for the end of a turn.
+                if now < HELLO_TURN_MS {
                     if sent == displaced || sent == live {
                         moved_slot_sends.push(now);
                     }
@@ -4859,6 +5172,8 @@ mod tests {
         assert_eq!(host.dht.0.own_mapping(), Some(moved));
         let other_port = observed(2, 1301);
         observe(&mut host, 2, other_port, 6);
+        assert!(!host.symmetric, "one node against one");
+        observe(&mut host, 3, observed(2, 1302), 6);
         assert!(host.symmetric);
         assert_eq!(host.dht.0.own_mapping(), None);
         host.offer_values(RendezvousEvent {
@@ -4904,7 +5219,7 @@ mod tests {
         assert_eq!(state(&host, symmetric), Some((true, false)));
         host.dht.0.fixture_ack(normal, generation);
         host.tick(utc, 0, &mut random).unwrap();
-        for n in [1, 2] {
+        for n in [1, 2, 3] {
             host.observe(&RendezvousEvent {
                 observed: Some(SocketAddrV4::new(Ipv4Addr::new(127, 2, 0, 1), 1300 + u16::from(n))),
                 address: Some(SocketAddrV4::new(Ipv4Addr::new(127, 3, 0, n), 1)),
@@ -5121,6 +5436,9 @@ mod lan_fixture;
 #[cfg(test)]
 #[path = "driver/ports_fixture.rs"]
 mod ports_fixture;
+#[cfg(test)]
+#[path = "driver/find_fixture.rs"]
+mod find_fixture;
 #[cfg(test)]
 mod cross_room_fixture;
 

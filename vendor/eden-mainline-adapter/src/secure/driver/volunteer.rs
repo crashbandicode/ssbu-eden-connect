@@ -528,7 +528,7 @@ impl SecureRendezvous {
         // R1366 row 7: the volunteer stage starts on evidence that nothing inside the room can still help: the creator
         // and every nominated member had a Hello at least the schedule's third step old with no answer (a member's
         // begin refusal, row 3, will count the same). A path still answering, a named member not yet visited, a
-        // queued candidate or an unfinished member lookup holds it. The 6 s point stays only as the latest start.
+        // queued candidate or an unfinished member lookup holds it. The 3 s point stays only as the latest start.
         let tried = self
             .candidates
             .iter()
@@ -544,7 +544,8 @@ impl SecureRendezvous {
             .chain(
                 (!self.admission_hints.is_empty() && !self.admission_tried).then_some(false),
             )
-            .chain(self.queued.front().map(|_| false))
+            // One that had its turn already and is named again holds nothing.
+            .chain(self.queued.iter().any(|(route, _)| !self.tried.contains(route)).then_some(false))
             .chain(std::iter::once(members_known));
         let complete = tried.count() != 0 && evidence.all(|done| done);
         if outside.schedule.poll(self.started, now, [complete], reply) == Action::Cancel {

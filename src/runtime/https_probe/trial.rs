@@ -309,7 +309,7 @@ impl Trial {
             use crate::relay::quickplay::service::switching::Cause;
             let result = self.job.join();
             // The console's date (approved text, 2026-12-29) or no network, otherwise today's text.
-            let failed = match &result { Some(Err(error)) => https::failure::shown("Sign-in ended", error), _ => "Sign-in ended" };
+            let failed = match &result { Some(Err(error)) => https::failure::shown("Sign-in ended", error, crate::runtime::quickplay::emulator()), _ => "Sign-in ended" };
             let ended = match &result {
                 Some(Ok(_)) => None,
                 Some(Err(error)) => Some(Cause::of_sign_in(Some(error.kind()))),

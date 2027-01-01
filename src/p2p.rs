@@ -5,10 +5,12 @@
 pub(crate) mod addressing;
 pub(crate) mod cancel;
 pub(crate) mod code;
+pub(crate) mod findable;
 pub(crate) mod admission;
 pub(crate) mod authority;
 pub(crate) mod gate;
 pub(crate) mod handover;
+pub(crate) mod lan_look;
 pub(crate) mod lan_online;
 // The worker that reads it is built for the Switch only.
 #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
