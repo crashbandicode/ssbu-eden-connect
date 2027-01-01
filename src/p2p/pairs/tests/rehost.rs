@@ -36,7 +36,12 @@ enum Load {
 }
 
 #[derive(Default)]
-struct Net { on_way: Vec<(u64, u64, Load)>, last: Vec<((u32, Id, Id, u8), u64)>, count: u64, loss: u32, dice: u32 }
+struct Net {
+    on_way: Vec<(u64, u64, Load)>, last: Vec<((u32, Id, Id, u8), u64)>, count: u64, loss: u32, dice: u32,
+    /// What the host of this term tells this player comes this much later, from its first word on:
+    /// the roster, the addresses and the introductions, which share one ENet channel.
+    late: Option<(u32, Id, u64)>,
+}
 
 impl Net {
     fn roll(&mut self, below: u32) -> u32 {
@@ -55,6 +60,7 @@ impl Net {
     fn reliable(&mut self, now: u64, lane: (u32, Id, Id, u8), load: Load) {
         let (mut at, mut again) = (now + 1 + u64::from(self.roll(3)), 50);
         while self.lost() { at += again; again *= 2; }
+        if let Some((.., ms)) = self.late.filter(|(term, to, _)| lane == (*term, NOBODY, *to, 1)) { (at, self.late) = (at + ms, None); }
         if let Some(held) = self.last.iter_mut().find(|held| held.0 == lane) { at = at.max(held.1); held.1 = at; } else { self.last.push((lane, at)); }
         self.put(at, load);
     }
@@ -101,6 +107,9 @@ struct Chain {
     seed: u32,
     joins: u16,
     playing: bool,
+    /// The match: how many packets went from one player to another, and the first of them on the
+    /// pair the two have now.
+    match_sent: std::collections::BTreeMap<(usize, usize), ([u8; 16], u32, u32)>,
     time: TestTime,
 }
 
@@ -190,7 +199,7 @@ impl Chain {
         let mut host = Seated { person: 0, term: 1, hub: Hub::new(), worker, input, sent, mail: Vec::new(), room: address(0), done: None, told: false, over: None };
         assert!(host.hub.certify_genesis(&mut driver!(host, 0), &mut |bytes| { fill(&mut seed, bytes); true }));
         let net = Net { loss, dice: dice.wrapping_mul(0x9e37_79b9) | 1, ..Net::default() };
-        let mut chain = Self { plays, host, retiring: None, old: Vec::new(), guests: Vec::new(), taking: None, net, now: 0, seed, joins: 0, playing: false, time };
+        let mut chain = Self { plays, host, retiring: None, old: Vec::new(), guests: Vec::new(), taking: None, net, now: 0, seed, joins: 0, playing: false, match_sent: Default::default(), time };
         chain.until(2_000, "the code is out", |chain| chain.host.worker.progress().first_close_ack_ms.is_some());
         for person in 1..4 { chain.join(person); }
         chain
@@ -289,9 +298,9 @@ impl Chain {
     /// the replacement carrier, the game, then the move.
     fn guest_pass(&mut self, at: usize) {
         let (now, mut sent, mut seed, mut datagrams, mut standby) = (self.now, Vec::new(), self.seed, Vec::new(), Vec::new());
-        let others: Vec<Ipv4Addr> = self.guests.iter().enumerate().filter(|(other, _)| *other != at).map(|(_, guest)| guest.member.room).collect();
+        let others: Vec<(usize, Ipv4Addr)> = self.guests.iter().enumerate().filter(|(other, _)| *other != at).map(|(_, guest)| (guest.person, guest.member.room)).collect();
         let playing = self.playing;
-        let Player { member, waiting, term, .. } = &mut self.guests[at];
+        let Player { member, waiting, term, person } = &mut self.guests[at];
         let term = *term;
         let Member { pairs, room, id, got, .. } = member;
         let mut keep = |path: Path<'_>, frame: &[u8]| { sent.push(wire_of(path, frame)); true };
@@ -322,13 +331,17 @@ impl Chain {
             true
         });
         if playing && now % 14 < 7 {
-            for to in &others {
+            for (whom, to) in &others {
                 let route = Route { from: SocketAddrV4::new(*room, 30_000), to: SocketAddrV4::new(*to, 30_000), broadcast: false };
                 // As the runtime: a drain holds the game's packets for that member where they are.
                 if pairs.holds(route) { continue; }
                 let mut wire = [0; 2_048];
-                let n = route.encode(b"a frame of the match", &mut wire).unwrap();
-                pairs.route(&wire[..n], now, &mut keep);
+                // Each packet says the how manyth it is.
+                let Some(pair) = pairs.links.iter().find(|link| link.address == Some(*to)).map(|link| link.session.identity().pair) else { continue };
+                let (on, first, count) = self.match_sent.entry((*person, *whom)).or_insert((pair, 0, 0));
+                if *on != pair { (*on, *first) = (pair, *count); }
+                let n = route.encode(&[b"match"[..].to_vec(), count.to_be_bytes().to_vec()].concat(), &mut wire).unwrap();
+                if pairs.route(&wire[..n], now, &mut keep) == Some(true) { *count += 1; }
             }
         }
         let role = pairs.succession(now, UTC * 1_000 + now);
@@ -517,10 +530,6 @@ impl Chain {
 
     /// The host leaves, and somebody of those who stay hosts. Who.
     fn change(&mut self, moment: Moment) -> usize {
-        // A match starts once everybody is connected. (A packet that comes through the host before its introduction is
-        // dropped, which is an old fault of its own: the two are on different ENet channels.)
-        self.until(30_000, "every pair direct", |chain| chain.guests.iter().all(|guest| guest.member.pairs.links.len() == chain.guests.len() - 1
-            && guest.member.pairs.links.iter().all(|link| link.direct)));
         self.playing = true;
         self.until(30_000, "every pair direct and the room certified", |chain| chain.settled());
         if moment != Moment::InMatch {
@@ -540,15 +549,31 @@ impl Chain {
         self.until(HAND_OVER_MS, "somebody took the room and everybody is there", |chain| {
             chain.host.term == term + 1 && chain.retiring.is_none() && chain.guests.iter().all(|guest| guest.term == term + 1)
         });
-        // NOT covered here, a known fault (docs/DECISIONS.md, 0.3.4): game packets that come through the new host before its
-        // introduction of the two are dropped for good. So the match stops with the change, as it does for the players.
-        self.playing = false;
         assert_ne!(self.host.person, left);
         let mut now_here = self.persons();
         now_here.push(self.host.person);
         now_here.sort_unstable();
         assert_eq!(now_here, stay, "nobody got lost");
         self.host.person
+    }
+
+    /// The match ends and everything on its way lands: what each guest had from each other one on the
+    /// pair they have now came once, in order, and nothing is missing.
+    fn nothing_missing(&mut self, what: &str) {
+        self.playing = false;
+        self.run(1_500);
+        for to in &self.guests {
+            for from in self.guests.iter().filter(|from| from.person != to.person) {
+                let Some((pair, first, count)) = self.match_sent.get(&(from.person, to.person)) else { panic!("{what}: {} sent {} nothing", from.person, to.person) };
+                assert!(from.member.pairs.links.iter().any(|link| link.member == to.member.id && link.session.identity().pair == *pair) && count > first, "{what}");
+                let got: Vec<u32> = to.member.got.iter().filter_map(|packet| {
+                    let (route, body) = Route::read(packet)?;
+                    (*route.from.ip() == from.member.room).then(|| u32::from_be_bytes(body.strip_prefix(b"match")?.try_into().ok()?).into())?
+                }).filter(|number| number >= first).collect();
+                assert_eq!((got.len(), got.first(), got.is_sorted_by(|a, b| a + 1 == *b)), ((count - first) as usize, Some(first), true),
+                    "{what}: from {} to {}, {first} to {count}", from.person, to.person);
+            }
+        }
     }
 
     fn persons(&self) -> Vec<usize> {
@@ -588,7 +613,8 @@ const MIXED: [Plays; 4] = [Plays::Ssc, Plays::Eden, Plays::Ssc, Plays::Eden];
 fn the_same_four_players_change_the_host_three_times_and_the_first_one_hosts_again() {
     for plays in [SSC, MIXED, EDEN] {
         for moment in [Moment::RoomsList, Moment::AfterMatch, Moment::InMatch] {
-            for loss in [0, 10] { assert!(changes(plays, moment, loss, 7) >= 3); }
+            assert!(changes(plays, moment, 0, 7) >= 3);
+            for dice in [7, 8, 9] { assert!(changes(plays, moment, 10, dice) >= 3); }
         }
     }
 }
@@ -651,4 +677,49 @@ fn a_room_that_was_taken_over_is_not_handed_on_while_somebody_cannot_move_again(
     chain.host.hub.released(seat);
     assert!(chain.hands_on());
     chain.change(Moment::InMatch);
+}
+
+/// How late the host's word comes: one, two and three losses in a row.
+const LATE: [u64; 3] = [50, 300, 900];
+
+#[test]
+fn what_comes_before_the_introduction_after_a_join_is_not_lost() {
+    for ms in LATE {
+        // The newcomer hears late who is there, or somebody who is there hears late of it.
+        for late in [3, 1] {
+            let mut chain = Chain::open(SSC, 0, 7);
+            let at = chain.guests.iter().position(|guest| guest.person == 3).unwrap();
+            let seat = chain.host.hub.seats.iter().find(|seat| seat.member == chain.guests[at].member.id).unwrap().seat;
+            chain.guests.remove(at);
+            assert!(chain.host.worker.release(SeatId::from_raw(seat).unwrap()));
+            chain.host.hub.released(seat);
+            chain.playing = true;
+            chain.run(200);
+            chain.join(3);
+            let id = chain.guests.iter().find(|guest| guest.person == late).unwrap().member.id;
+            chain.net.late = Some((chain.host.term, id, ms));
+            chain.run(3_000);
+            chain.nothing_missing(&format!("player {late} hears of it {ms} ms late"));
+            chain.change(Moment::InMatch);
+        }
+    }
+}
+
+#[test]
+fn what_comes_before_the_introduction_after_a_change_of_the_host_is_not_lost() {
+    for plays in [SSC, EDEN] {
+        for ms in LATE {
+            for late in 1..4 {
+                let mut chain = Chain::open(plays, 0, 7);
+                let id = chain.guests.iter().find(|guest| guest.person == late).unwrap().member.id;
+                // The old pair is still there when the packets of the new one come.
+                chain.net.late = Some((chain.host.term + 1, id, ms));
+                if chain.change(Moment::InMatch) == late { continue; }
+                chain.run(3_000);
+                chain.nothing_missing(&format!("{plays:?}: player {late} hears the new host {ms} ms late"));
+                chain.join(0);
+                chain.change(Moment::InMatch);
+            }
+        }
+    }
 }
