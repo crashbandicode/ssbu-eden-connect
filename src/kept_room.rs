@@ -188,8 +188,8 @@ impl Direct {
         self.word.store(if next == 0 { 0 } else { since << 3 | next }, SeqCst);
         step
     }
-    /// Whether the words are up, with the game's black over the lobby (they are its children and
-    /// share its fade), to the first frame of the Rooms List.
+    /// Whether words belong on the game's black, from the lost lobby to the first frame of the
+    /// Rooms List. They are drawn only where that black is full.
     pub fn words(&self) -> bool { self.word.load(SeqCst) & 7 != 0 }
     /// The Rooms List is drawn.
     pub fn landed(&self) { if self.word.load(SeqCst) & 7 == LANDING { self.word.store(0, SeqCst); } }

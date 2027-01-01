@@ -1078,6 +1078,9 @@ const SEARCH_DOTS: [&CStr; crate::dashboard_layout::search::DOTS] = [c"ssc_searc
 /// The words on the game's black screen, one line of them or none. Atomics and pane
 /// flags only. Without SSC's panes in the layout nothing is drawn.
 unsafe fn draw_search(root: *mut Pane, words: Option<usize>) {
+    // The pictures do not take the alpha of the game's fade: they wait for the full black.
+    let black = find(root, c"fade").is_some_and(|fade| crate::dashboard_layout::search::black((*fade).alpha));
+    let words = words.filter(|_| black);
     let mut up_now = None;
     for (i, name) in WORDS.into_iter().enumerate() {
         let Some(group) = find(root, name) else { return; };
