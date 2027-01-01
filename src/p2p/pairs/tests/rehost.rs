@@ -7,7 +7,7 @@ use super::secure_room::{krpc, Capture, GuestSocket, Sent, TestTime, CARRIER, TU
 use super::*;
 use crate::p2p::chair::Leaving;
 use crate::reliable::Budget;
-use eden_mainline_adapter::{secure::{CodeDisplay, Side}, IngressQueue};
+use eden_mainline_adapter::{secure::{private_transfer_fixture::admission_dispatch_allowed, CodeDisplay, Side}, IngressQueue};
 
 /// What a player runs: who may take the room first, and how it behaves as a host that left.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -157,7 +157,7 @@ impl Seated {
 
     /// The invariant of an old host: nobody gets in there, whatever it is asked.
     fn shut_out(&mut self, now: u64) {
-        assert!(!self.worker.admission_dispatch_allowed(now));
+        assert!(!admission_dispatch_allowed(&mut self.worker, now));
         assert!(!self.worker.set_waiting_eligible(true, now));
         assert!(!matches!(self.worker.code_display(), CodeDisplay::Current { .. }));
     }
@@ -332,7 +332,7 @@ impl Chain {
         let restored = SecureRendezvous::new_successor(dht, successor, None, (now, UTC * 1_000 + now), &mut crypto).unwrap();
         let mut worker = restored.driver;
         worker.enable_room_routing();
-        assert!(!worker.admission_dispatch_allowed(now));
+        assert!(!admission_dispatch_allowed(&mut worker, now));
         let (mut hub, mut installed) = (Hub::taken(id, note, chair, now), Vec::new());
         for seat in restored.seats.into_iter().flatten() {
             hub.kept(seat.seat.get(), seat.route.endpoint, seat.route.member.virtual_ip, seat.route.control).unwrap();
