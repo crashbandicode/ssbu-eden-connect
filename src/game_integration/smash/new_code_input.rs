@@ -64,9 +64,13 @@ mod tests {
 
     /// `frames` frames of `held` from `*now` on; how many presses the worker took meanwhile.
     fn frames(code: &NewCode, now: &mut u64, held: u64, offered: bool, frames: u32) -> u32 {
+        frames_on(false, code, now, held, offered, frames)
+    }
+
+    fn frames_on(gamecube: bool, code: &NewCode, now: &mut u64, held: u64, offered: bool, frames: u32) -> u32 {
         (0..frames).map(|_| {
             *now += 16;
-            code.sample(held, false, offered, *now);
+            code.sample(held, gamecube, offered, *now);
             u32::from(code.take(*now))
         }).sum()
     }
@@ -93,12 +97,23 @@ mod tests {
     #[test]
     fn a_gamecube_controller_asks_with_x_and_y_held_for_half_a_second() {
         let (code, mut now) = (NewCode::new(), 1_000);
-        frames(&code, &mut now, 0, true, 2);
+        frames_on(true, &code, &mut now, 0, true, 2);
         // The two jump buttons together are a short hop there.
-        assert_eq!(frames(&code, &mut now, X_Y, true, 12), 0);
+        assert_eq!(frames_on(true, &code, &mut now, X_Y, true, 12), 0);
+        assert_eq!(frames_on(true, &code, &mut now, 0, true, 2), 0);
+        assert_eq!(frames_on(true, &code, &mut now, X_Y, true, HOLD_SAMPLES), 1);
+        assert_eq!(frames_on(true, &code, &mut now, X_Y, true, 600), 0, "once per hold");
+    }
+
+    /// X and Y are the two jump buttons. A pad with a stick click is told L3, so there they stay the fighter’s.
+    #[test]
+    fn x_and_y_held_on_a_pad_whose_line_names_l3_ask_nothing() {
+        let (code, mut now) = (NewCode::new(), 1_000);
+        frames(&code, &mut now, 0, true, 2);
+        assert_eq!(frames(&code, &mut now, X_Y, true, 10 * HOLD_SAMPLES), 0);
+        assert_eq!(code.name(), "L3");
         assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
-        assert_eq!(frames(&code, &mut now, X_Y, true, HOLD_SAMPLES), 1);
-        assert_eq!(frames(&code, &mut now, X_Y, true, 600), 0, "once per hold");
+        assert_eq!(frames(&code, &mut now, L3, true, 1), 1);
     }
 
     #[test]
@@ -107,8 +122,9 @@ mod tests {
         // A guest's line, a full room or a code being refreshed.
         assert_eq!(frames(&code, &mut now, 0, false, 2), 0);
         for held in [L3, X_Y] {
-            assert_eq!(frames(&code, &mut now, held, false, 60), 0);
-            assert_eq!(frames(&code, &mut now, held, true, 60), 0, "held since before the code came: {held:#x}");
+            let gamecube = held == X_Y;
+            assert_eq!(frames_on(gamecube, &code, &mut now, held, false, 60), 0);
+            assert_eq!(frames_on(gamecube, &code, &mut now, held, true, 60), 0, "held since before the code came: {held:#x}");
             assert_eq!(frames(&code, &mut now, 0, true, 2), 0);
         }
         assert_eq!(frames(&code, &mut now, L3, true, 1), 1);
