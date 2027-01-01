@@ -927,9 +927,16 @@ fn retired_turn(retired: &mut Option<Box<Retired>>, superseded: bool, routing: &
 /// except a room by code that its creator leaves with a guest inside. That one is handed
 /// over first, and the creator's leaving waits for the end of the hand-over. Some when the
 /// room ends now, with the hand-over's last text if its leaving waited on one.
+/// A lobby of a room by code that the game itself ended by an error is no leaving: the player is
+/// at the Rooms List of the same room, as a creator with its code there.
 #[inline(never)]
-fn native_leave(exit: &mut crate::local_mode::NativeExit, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>, admitted: bool, epoch: u64, official: bool) -> Option<Option<crate::p2p::handover::Notice>> {
+fn native_leave(exit: &mut crate::local_mode::NativeExit, lobby: &crate::kept_room::Lobby, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>, admitted: bool, epoch: u64, official: bool) -> Option<Option<crate::p2p::handover::Notice>> {
     let list = dashboard::list_tick();
+    if !exit.held() && lobby.broke(local_scene::BROKEN.at()) && session.as_mut().is_some_and(Session::by_code) && exit.left(admitted, epoch, list, official) {
+        exit.clear();
+        event("p2p room stays cause=lobby_error");
+        return None;
+    }
     if let (Some(Session::Host(server, _)), Some(search)) = (session.as_mut(), attempt.as_deref_mut()) {
         let left = exit.left(admitted, epoch, list, official);
         let guests = server.member_count() > 1;
@@ -1918,7 +1925,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         // The epoch is the last admitted room's until the next room is admitted, so a room
         // that is not in yet must not be asked with it.
         let admitted = session.as_ref().is_some_and(|room| matches!(room.state(), State::Joined(_)));
-        if let Some(kept) = native_leave(&mut native_exit, &mut session, &mut attempt, admitted, epoch.into(), official) {
+        if let Some(kept) = native_leave(&mut native_exit, &lobby, &mut session, &mut attempt, admitted, epoch.into(), official) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
             // What the hand-over came to stays in the line of a creator whose leaving waited on it.
             if let Some(notice) = kept { room_status::publish(Status::Handed(notice)); }

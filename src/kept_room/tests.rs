@@ -486,5 +486,5 @@ fn the_runtime_asks_for_the_games_error_before_it_takes_a_leaving() {
     let asks = leave.find("lobby.broke(local_scene::BROKEN.at())").expect("asks");
     assert!(asks < leave.find("search.exit(").unwrap() && asks < leave.find("should_leave(").unwrap());
     // Only a room by code: one by address ends with its lobby, as before.
-    assert!(leave.contains("by_code()"));
+    assert!(leave.contains("Session::by_code"));
 }

@@ -454,6 +454,14 @@ PLAN-034, packages D and F. This supersedes the entry of 2026-12-27 where it say
 - Volunteer packets now reach the networking core while a player is seated and while the creator is in a match. So a player whose volunteer disappears can go on through a second one. Networking core 75be94b.
 - Not yet tested: a live game, an emulator or a console.
 
+### 2027-01-01 · A lobby that the game ends by an error is not left by its player
+
+Seen on a Switch on December 31: a three-player match did not start, and the host's **Close** closed the room by code for everyone.
+
+- **Cause.** The game answers an error of level 2 by closing the lobby and opening the Rooms List, the same way as after Leave. The worker takes an ended lobby followed by a Rooms List frame for a leaving (`NativeExit`). A guest then left the room. A creator handed it over, and a host that had itself taken the room over closed it, because a room is handed over once.
+- **Rule.** The parent's message handler (hooked already for the way straight back) notes the tick of a level 2 error. If that is later than the beginning of the lobby that ended, a room by code stays and the exit is forgotten. An error of level 3 still goes the kept room's way.
+- **Not changed.** Leave in the waiting room, rooms by address, and the one hand-over per room: a second host that really leaves still closes it.
+
 ### 2026-12-31 · A join that is cancelled or fails goes back to the panel
 
 Operator's order for 0.3.4: "when the user cancels joining the room code it should go back to smash connect not enter an empty wireless room". This replaces the end of the R592 entry (B returned to the Rooms List with "Cancelled").

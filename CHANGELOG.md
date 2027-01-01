@@ -15,6 +15,7 @@ Earlier versions are described on their [release pages](https://git.syntaxbyexam
 - The Online tile no longer stays on **Parking and switching...** after you leave **Online** and change a setting.
 - After a new sign-in the tile no longer says that there is no account.
 - **The host sees a room code only while others can find the room.** If your network goes away, the line says **Players can't find the room. Reconnecting…** after about five seconds. The code comes back by itself.
+- **A match that fails to start no longer costs you the room.** After **A communication error has occurred.**, **Close** counted as leaving: a guest left the room by code, and a host that had taken the room over closed it for everyone. Now everybody stays in it.
 - A network error no longer closes a room. In Eden on Windows, one refused packet could do that.
 - In an emulator, the message **No network. Turn off Airplane or Offline mode.** now also says where Eden's **Airplane Mode** is, on a PC and on Android.
 - The log on the SD card now keeps a whole evening. When `events.log` is full it becomes `events.previous.log`; please send both if you report a problem.
