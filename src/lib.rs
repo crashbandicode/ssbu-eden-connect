@@ -44,6 +44,7 @@ mod form_state;
 #[cfg(any(target_os = "switch", test))]
 mod lan_qr;
 pub mod kept_room;
+pub mod turn_back;
 pub mod local_mode;
 
 pub mod closing;

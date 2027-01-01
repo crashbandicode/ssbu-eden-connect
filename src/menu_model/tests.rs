@@ -726,3 +726,22 @@ mod admitted_at_main {
         assert_eq!(EDITOR.matches("PAGES.answer(generation, Answer::Opened);").count(), 2, "the IP page and Online Settings");
     }
 }
+
+/// 0.3.4: a join that failed says why on the page it came from, in the words of the Rooms List.
+#[test]
+fn the_reason_of_a_failed_room_fits_every_page_it_can_come_from() {
+    let source = include_str!("../runtime/room_status.rs").split_once("fn failure_text(").unwrap().1.split_once("\n}\n").unwrap().0;
+    let texts: Vec<&str> = source.lines().filter_map(|line| line.split_once("=> \"")?.1.strip_suffix("\",")).collect();
+    assert!(texts.len() > 25 && texts.contains(&"Cancelled") && texts.contains(&"Room connection failed"));
+    let mut v = view();
+    for text in texts {
+        for page in [Page::Main, Page::Ip, Page::Settings] {
+            for form in [IpForm::Create, IpForm::Join] {
+                v.form = form;
+                assert!(fits_under(page, text, &v), "{page:?} {text}");
+            }
+        }
+        v.message = text;
+        assert_eq!(message(Page::Main, Some(Row::JoinRoom), &v), text);
+    }
+}

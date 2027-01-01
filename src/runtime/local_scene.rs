@@ -150,9 +150,25 @@ unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
     if sequence >> 24 == 7 { MODE.kept.silence(); }
     super::quickplay::main_transition(sequence);
     if super::editor::command_pending(){super::editor::close();}
+    super::editor::BACK.left_main();
     IN_MAIN.store(false,Release);
     super::dashboard::retire_service_button();
     super::dashboard::clear_main_row();
+}
+
+/// The parent's state machine is [scene+0xe8]: the wanted state of each depth at +0x140, the depth
+/// at +0x18c, the running state at +0x190. State 2 opens the main menu; the game goes there from
+/// its first state too (0x232b360), with neither network nor scene started.
+const MENU_STATE: u32 = 2;
+unsafe fn leave_unstarted(scene: usize) {
+    unsafe {
+        let machine = ((scene + 0xe8) as *const usize).read();
+        let half = |offset: usize| ((machine + offset) as *const u32).read();
+        if machine != 0 && half(0x190) == u32::MAX && half(0x18c) == 0
+            && ((machine + 0x50) as *const usize).read() == BASE.load(Acquire) + 0x232c700 {
+            ((machine + 0x140) as *mut u32).write(MENU_STATE);
+        } else { super::editor::BACK.left_main(); }
+    }
 }
 
 // Native frames keep running. Only this parent's first state-machine step is
@@ -161,9 +177,14 @@ unsafe extern "C" fn frame(scene:usize, context:usize) {
     if OWNER.load(Acquire)==scene {
         if let Some(visit)=MODE.visit() {
             if super::editor::awaiting_admission(visit) {
-                // A guest that looks for a room by code: B ends the search. Atomics only.
-                crate::p2p::cancel::CANCEL.poll(visit.get(), super::dashboard::b_down);
-                return;
+                if !super::editor::BACK.take(visit.get()) {
+                    // A guest that looks for a room by code: B ends the search. Atomics only.
+                    crate::p2p::cancel::CANCEL.poll(visit.get(), super::dashboard::b_down);
+                    return;
+                }
+                // No room, and nothing of the attempt is left: the main menu, not the Rooms List.
+                super::editor::release_native();
+                unsafe { leave_unstarted(scene) };
             }
         }
     }
@@ -194,6 +215,14 @@ pub(super) fn install() -> bool {
                 bytes.iter().fold(2166136261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16777619)) == expected
             }) {return false;}
     BASE.store(base,Release);
+    // The way back to the panel: state 2 and the frame that takes the wanted state.
+    if ![(0x232c700, 0x27a5d74a), (0x232c768, 0x944c8103), (0x2330dac, 0x21e3ebe7)].into_iter().all(|(offset, expected)| {
+        let bytes = unsafe { std::slice::from_raw_parts((base + offset) as *const u8, 64) };
+        bytes.iter().fold(2166136261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16777619)) == expected
+    }) {
+        super::editor::BACK.disable();
+        super::event("room entry back=rooms_list cause=guard");
+    }
     if Patch::in_text(TABLE+0x50).data(enter as *const () as usize).is_err(){return false;}
     if Patch::in_text(TABLE+0x58).data(exit as *const () as usize).is_err(){
         let _=Patch::in_text(TABLE+0x50).data(base+INITIALIZE);

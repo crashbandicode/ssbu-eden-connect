@@ -90,44 +90,53 @@ fn text(value: Status) -> String {
         Status::Handed(notice) => notice.text().into(),
         Status::Relaying(1, _) => "Routing for 1 player in this room".into(),
         Status::Relaying(players, _) => format!("Routing for {players} players in this room"),
-        Status::Failed(reason) => match reason {
-            // restriction: LW-SCOPE
-            "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
-            crate::relay::official::MOD_MISMATCH | crate::relay::official::UPDATE_NEEDED => reason,
-            "wrong_password" => "Wrong password",
-            "unreachable" => "Host unreachable",
-            "admission_timeout" => "Host did not answer the join request",
-            // restriction: NATIVE-GUARD
-            "unavailable: guard" => "Unavailable: guard",
-            "room_closed" => "Room closed",
-            "disconnected" => "Connection lost",
-            "room_full" => "Room full",
-            "name_collision" => "Name already in use",
-            "ip_collision" => "Room address already in use",
-            "version_mismatch" => "Room version mismatch",
-            "kicked" => "Removed from the room",
-            // restriction: ROOM-ADMISSION
-            "banned" => "Join refused by the host",
-            "socket_open" => "Could not open the room socket",
-            // Also what an outdated build on either side ends with: the two never meet.
-            "p2p_no_room" => "Room not found. Check code and version.",
-            "p2p_code_expired" => "Room expired",
-            "p2p_stopped" => "Room by code stopped",
-            // The host answered and the exchange still did not finish.
-            "p2p_no_direct_path" => "No direct path to a player",
-            // A record under the code and no answer from a host: a wrong code, or a right one between networks that pass nothing.
-            "p2p_unverified" => "Could not connect. Check code, version and network.",
-            "p2p_dht_unreachable" => "Could not reach the DHT",
-            // Rulings 761/772: only on the exact signature in p2p::lan_online.
-            "p2p_lan_online" => "LAN Online is on. Turn it off in Eden's settings and restart Eden to use a room code.",
-            // restriction: ROOM-ADMISSION
-            "p2p_room_full" => "Room full",
-            // restriction: CODE-ROOM-VERSION
-            "p2p_update_needed" => "Update required",
-            "p2p_cancelled" => "Cancelled",
-            "p2p_memory" => "Not enough memory for a room by code",
-            _ => "Room connection failed",
-        }.into(),
+        Status::Failed(reason) => failure_text(reason).into(),
+    }
+}
+
+/// Why the last room or attempt ended; empty when it did not fail.
+pub(super) fn failure() -> &'static str {
+    match LINE.lock().unwrap_or_else(|poison| poison.into_inner()).0 { Status::Failed(reason) => failure_text(reason), _ => "" }
+}
+
+fn failure_text(reason: &'static str) -> &'static str {
+    match reason {
+        // restriction: LW-SCOPE
+        "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
+        crate::relay::official::MOD_MISMATCH | crate::relay::official::UPDATE_NEEDED => reason,
+        "wrong_password" => "Wrong password",
+        "unreachable" => "Host unreachable",
+        "admission_timeout" => "Host did not answer the join request",
+        // restriction: NATIVE-GUARD
+        "unavailable: guard" => "Unavailable: guard",
+        "room_closed" => "Room closed",
+        "disconnected" => "Connection lost",
+        "room_full" => "Room full",
+        "name_collision" => "Name already in use",
+        "ip_collision" => "Room address already in use",
+        "version_mismatch" => "Room version mismatch",
+        "kicked" => "Removed from the room",
+        // restriction: ROOM-ADMISSION
+        "banned" => "Join refused by the host",
+        "socket_open" => "Could not open the room socket",
+        // Also what an outdated build on either side ends with: the two never meet.
+        "p2p_no_room" => "Room not found. Check code and version.",
+        "p2p_code_expired" => "Room expired",
+        "p2p_stopped" => "Room by code stopped",
+        // The host answered and the exchange still did not finish.
+        "p2p_no_direct_path" => "No direct path to a player",
+        // A record under the code and no answer from a host: a wrong code, or a right one between networks that pass nothing.
+        "p2p_unverified" => "Could not connect. Check code, version and network.",
+        "p2p_dht_unreachable" => "Could not reach the DHT",
+        // Rulings 761/772: only on the exact signature in p2p::lan_online.
+        "p2p_lan_online" => "LAN Online is on. Turn it off in Eden's settings and restart Eden to use a room code.",
+        // restriction: ROOM-ADMISSION
+        "p2p_room_full" => "Room full",
+        // restriction: CODE-ROOM-VERSION
+        "p2p_update_needed" => "Update required",
+        "p2p_cancelled" => "Cancelled",
+        "p2p_memory" => "Not enough memory for a room by code",
+        _ => "Room connection failed",
     }
 }
 

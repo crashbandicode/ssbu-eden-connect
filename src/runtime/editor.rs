@@ -66,15 +66,26 @@ pub(super) fn searching(visit: Option<std::num::NonZeroU64>) -> bool {
 /// A visit that takes a kept room waits for it (`parked`).
 pub(super) fn hold_native(visit: std::num::NonZeroU64) { ADMITTING.store(visit.get(), Ordering::Release); }
 
+/// An entry of the panel that comes to nothing goes back to the panel.
+pub(super) static BACK: crate::turn_back::TurnBack = crate::turn_back::TurnBack::new();
+
 pub(super) fn release_native() {
     // The held parent goes on: a search by code can no longer be cancelled from it.
     crate::p2p::cancel::CANCEL.disarm();
+    BACK.release();
     ADMITTING.store(0, Ordering::Release);
+}
+
+/// Worker: no room for the held parent. An entry of the panel leaves for the main menu once the
+/// attempt is closed (`Editor::turn_back`); any other goes on.
+pub(super) fn refuse_native() {
+    if BACK.refuse() { crate::p2p::cancel::CANCEL.disarm(); } else { release_native(); }
 }
 
 pub(super) fn entered_local(visit: std::num::NonZeroU64) {
     let generation = DEPARTING.swap(0, Ordering::AcqRel);
     if generation != 0 && generation == VISIT.load(Ordering::Acquire) {
+        BACK.hold(visit.get());
         ADMITTING.store(visit.get(), Ordering::Release);
         ENTERED.store(visit.get(), Ordering::Release);
     }
@@ -178,6 +189,9 @@ pub(super) struct Editor {
     port: u16,
     seats: RoomSeats,
     password: String,
+    /// The room code of the last join while it is under way or came to nothing: the keyboard of
+    /// the next one starts with it. In memory only.
+    tried: String,
     pending: Option<(u32, Field)>,
     keyboard: Helper<(Field, String), KeyboardResult>,
 }
@@ -208,7 +222,7 @@ impl Editor {
             form:Form::None,menu:Menu::default(),settings_loaded:false,join_after_code:false,picker_stamp:0,
             trial:Default::default(),online:None,preparing_region:None,switching:None,waiting:None,unowned:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
-            ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None,keyboard:Helper::new("eden-keyboard",None,show)}
+            ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),tried:String::new(),pending:None,keyboard:Helper::new("eden-keyboard",None,show)}
     }
 
     fn initialize_account(&mut self) {
@@ -277,7 +291,8 @@ impl Editor {
         let initial=match field {
             Field::Address => self.ip.map(|ip| ip.to_string()).unwrap_or_default(),
             Field::Port => self.port.to_string(),
-            Field::Password | Field::AccountPassword | Field::Email | Field::Code => String::new(),
+            Field::Code => self.tried.clone(),
+            Field::Password | Field::AccountPassword | Field::Email => String::new(),
         };
         // The applet runs on the one keyboard helper: no thread starts or ends per field.
         if self.keyboard.post((field,initial)) {
@@ -626,6 +641,15 @@ impl Editor {
         SUBMITTED.store(visit, Ordering::Release);
     }
 
+    /// Worker, once nothing of an entry's attempt is left: the panel says why it ended, and the
+    /// parent leaves for the main menu. False: no entry waits for this.
+    pub(super) fn turn_back(&mut self) -> bool {
+        if !BACK.refused() { return false; }
+        self.set_labels(room_status::failure());
+        BACK.settle();
+        true
+    }
+
     /// A room by code: the editor's state for it (Create Room starts, Join Room types first).
     fn open_code(&mut self, create: bool) {
         erase(&mut self.password);
@@ -825,7 +849,7 @@ impl Editor {
         }
         let visit=VISIT.load(Ordering::Acquire);
         if self.visit!=visit {
-            erase(&mut self.password); self.visit=visit; self.submitted=false; self.join_after_code = false;
+            erase(&mut self.password); erase(&mut self.tried); self.visit=visit; self.submitted=false; self.join_after_code = false;
             // Ruling 1330 B: a switch renewed the generation under an open page: every page stays
             // and reads its rows again; only leaving it (B, the panel closing) forgets it.
             match self.form {
@@ -838,10 +862,13 @@ impl Editor {
                 Form::Main | Form::None => { self.code = None; self.publish(""); }
             }
         }
+        // The room came about, or the main menu was left.
+        if !self.submitted && !self.tried.is_empty() && BACK.idle() { erase(&mut self.tried); }
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
                     if let Some(create) = self.code {
+                        if !create { erase(&mut self.tried); self.tried.push_str(&self.password); }
                         dispatch(if create { Command::CodeHost } else { Command::CodeJoin(&self.password) }, Profile::Eden);
                     } else if let Some(region) = self.official {
                         dispatch(Command::OfficialJoin(region, &self.password), Profile::OpenSmash);
