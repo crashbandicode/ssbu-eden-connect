@@ -1078,6 +1078,7 @@ pub(super) struct Attempt {
     lan: Option<LanConfig>,
     /// The guest broadcast to observe, only for the automatic LAN Online profile.
     watch: Option<Ipv4Addr>,
+    look: crate::p2p::lan_look::LanLook,
     port: &'static str,
     /// Built on the first worker pass, never in `start`: the keys and the 4 MiB workspace.
     room: Option<Box<SecureRendezvous>>,
@@ -1198,7 +1199,7 @@ impl Attempt {
         // For this console's draws only: see `entropy::bound`.
         crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
         Ok(Box::new(Self {
-            visit, socket: Arc::new(socket), host, typed: code, lan, watch, port, room: None,
+            visit, socket: Arc::new(socket), host, typed: code, lan, watch, look: Default::default(), port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
@@ -1255,7 +1256,7 @@ impl Attempt {
         let mut showing = Showing::default();
         showing.set(Notice::Hosting, now);
         Ok(Box::new(Self {
-            visit, socket, host: true, typed: None, lan, watch: None, port: "kept", room: Some(room),
+            visit, socket, host: true, typed: None, lan, watch: None, look: Default::default(), port: "kept", room: Some(room),
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
@@ -2018,11 +2019,23 @@ impl Attempt {
         }
     }
 
+    /// The LAN address of now, for the record a player in the same home finds this side by. Without one the
+    /// adapter keeps the last. The log gets no address.
+    #[inline(never)]
+    fn look_at_lan(&mut self) {
+        let Some(lan) = ip_config().and_then(|config| LanConfig::new(config[0], config[1])) else { return };
+        if self.room.as_mut().is_some_and(|room| room.lan_now(lan)) {
+            self.lan = Some(lan);
+            event("p2p lan address changed");
+        }
+    }
+
     /// One adapter tick in its own frame, then the snapshot SSC shows, counts and marks.
     #[inline(never)]
     fn tick(&mut self, utc: u64, now: u64, routing: &mut Routing, code_screen: bool) -> Result<Option<Box<Connected>>, End> {
         let screen = code_screen && !self.frozen();
         let admitting = screen && self.eligible;
+        if self.look.due(now, !self.host || admitting) { self.look_at_lan(); }
         let room = self.room.as_mut().ok_or(End::Stopped)?;
         let mut fill = entropy;
         let ticked = room.tick(utc, now, &mut fill);
