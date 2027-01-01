@@ -2357,6 +2357,20 @@ impl Link {
         }
     }
 
+    /// During a drain: what went straight and is unacknowledged also goes through the host, once,
+    /// oldest first. Nothing new is sealed then, so a packet that was lost would be missing for
+    /// good, and the drain, which ends with the last packet of the match, would never end. The
+    /// route stays and no strike counts. What the host's queue does not take is tried again.
+    fn send_rest(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        let (delivered, floor) = (self.delivered, self.delivered.max(self.hedged));
+        self.sent.retain(|kept| sequence_of(kept) > delivered);
+        for kept in self.sent.iter().filter(|kept| sequence_of(kept) > floor) {
+            if !send(Path::Hub(&self.member), &kept[..]) { break; }
+            self.hedged = sequence_of(kept);
+        }
+        self.waiting = None;
+    }
+
     /// Ruling 1004 A4: a hand-over that installs or cancels starts the strikes over.
     pub(super) fn clear_strike(&mut self) {
         (self.strikes, self.hedged, self.struck, self.waiting) = (0, 0, 0, None);
@@ -2488,7 +2502,9 @@ impl Link {
         // The drain owns delivery progress until install or cancellation, ahead of all of
         // the above (Ruling 1004 A4). Keep acknowledging old data, but a delayed ACK
         // cannot revoke its route.
-        if on_host || !straight || (link.strikes == 0 && !link.session.awaiting_delivery()) || draining {
+        if draining && !on_host && link.session.awaiting_delivery() {
+            if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS { link.send_rest(send); }
+        } else if on_host || !straight || (link.strikes == 0 && !link.session.awaiting_delivery()) || draining {
             link.waiting = None;
         } else if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS {
             // Pair-direct-hold (Ruling 828): the last timeout of ACK_STRIKES gives the
@@ -10808,6 +10824,29 @@ mod tests {
         assert!(room.members[0].pairs.links[0].session.successor_route().is_some());
         room.turn(1);
         assert!(!room.members[0].pairs.links[0].session.awaiting_delivery());
+        assert_eq!(room.links(), [(1, 1), (1, 1)]);
+    }
+
+    #[test]
+    fn a_packet_lost_right_before_the_drain_reaches_the_member_through_the_host() {
+        let (mut room, _) = Room::staged(2, true, None);
+        let mut driver = Driver::default();
+        let (packet, got) = (room.packet(0, 1, b"the last one of the match"), room.members[1].got.len());
+        room.captured = Some(Vec::new());
+        assert!(room.send(0, &packet));
+        room.captured = None; // lost
+        assert!(room.hand_over(&mut driver));
+        room.step(&mut driver, &[]);
+        room.turn(0);
+        assert_eq!(room.members[1].got.len(), got);
+        room.now += ACK_WAIT_MS + 1;
+        room.turn(0);
+        assert_eq!(room.members[1].got[got..], [packet]);
+        // Once, and the route the hand-over needs stays.
+        room.now += ACK_WAIT_MS + 1;
+        room.turn(0);
+        assert_eq!(room.members[1].got.len(), got + 1);
+        assert!(room.members[0].pairs.links[0].session.successor_route().is_some());
         assert_eq!(room.links(), [(1, 1), (1, 1)]);
     }
 
