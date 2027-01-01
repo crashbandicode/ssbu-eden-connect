@@ -259,12 +259,13 @@ pub(crate) fn read_override(root: &Path) -> Option<Place> {
         }
         Err(_) => return None,
     }
-    platform_override(&read_ini(root)?)
+    platform_override(&ini_text(fs::File::open(&path).ok()?)?)
 }
 
 /// The text of `root`'s `config.ini`; None when it is missing, unreadable or too long.
-pub(crate) fn read_ini(root: &Path) -> Option<Vec<u8>> {
-    let mut file = fs::File::open(root.join(INI)).ok()?;
+pub(crate) fn read_ini(root: &Path) -> Option<Vec<u8>> { ini_text(fs::File::open(root.join(INI)).ok()?) }
+
+fn ini_text(mut file: fs::File) -> Option<Vec<u8>> {
     let mut text = Vec::with_capacity(INI_LIMIT + 1);
     io::Read::read_to_end(&mut io::Read::take(&mut file, INI_LIMIT as u64 + 1), &mut text).ok()?;
     (text.len() <= INI_LIMIT).then_some(text)
