@@ -314,6 +314,8 @@ impl Chain {
         if playing && now % 14 < 7 {
             for to in &others {
                 let route = Route { from: SocketAddrV4::new(*room, 30_000), to: SocketAddrV4::new(*to, 30_000), broadcast: false };
+                // As the runtime: a drain holds the game's packets for that member where they are.
+                if pairs.holds(route) { continue; }
                 let mut wire = [0; 2_048];
                 let n = route.encode(b"a frame of the match", &mut wire).unwrap();
                 pairs.route(&wire[..n], now, &mut keep);
