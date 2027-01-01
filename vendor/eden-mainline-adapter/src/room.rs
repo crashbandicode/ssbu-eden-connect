@@ -74,6 +74,8 @@ const CREDIT: Duration = Duration::from_secs(1);
 const CAPACITY: Duration = Duration::from_secs(12);
 const EARLY_PUBLISH_CREDITS: u8 = 4;
 const SETTLED_PUBLISH_RESERVE: Duration = Duration::from_secs(8);
+/// So many announces of each of the three words that name the address at home go before the renewals of other keys.
+const HOME_FIRST: u32 = 2;
 const RETRY_RESERVE: Duration = Duration::from_secs(4);
 
 pub const OBSERVED: u32 = 1;
@@ -1633,6 +1635,9 @@ impl Room {
                 if !guest_target && (early_limit || ready_peer_writes_only) {
                     continue;
                 }
+                // The present code's address at home, its first nodes: renewals alone can use up every credit.
+                let home = target.lan_word && publication.port.is_some() && publication.spent < HOME_FIRST
+                    && self.main.is_some_and(|(_, main)| main == target.generation);
                 for (rank, (index, c)) in target.live_ranked(now).enumerate() {
                     if rank >= REPLICAS && !guest_target { break; }
                     if c.cooldown.is_some_and(|t| t > now) || paced.contains(&(target.id, c.address)) { continue; }
@@ -1669,7 +1674,7 @@ impl Room {
                     let refresh = c.token.is_empty() || now.duration_since(token_at) >= TOKEN_AGE;
                     if refresh && c.reacquired { continue; }
                     if pending || (c.ack.is_some() && !due) { continue; }
-                    let priority = if c.attempts != 0 { 2 } else if due { 0 } else { 1 };
+                    let priority = if c.attempts != 0 { 2 } else if due || home { 0 } else { 1 };
                     if priority == 2 && self.credit < RETRY_RESERVE + CREDIT { continue; }
                     // A complete LAN hint needs all three words. Share equal-
                     // priority sends among auxiliaries before repeating any one
@@ -2907,6 +2912,36 @@ mod tests {
         assert!(room.targets[0].publish.as_ref().unwrap().traversal_completed);
         assert_eq!(room.pending.len(), 1, "settled replica can spend the reserve");
         assert!(!room.publication_close_acked(id, 2), "still requires a real ACK");
+    }
+
+    /// With an old code in its grace, and near the full hour with two keys for each code, the renewals of the other keys
+    /// take every announce there is, one a second. The address at home of the code on the screen goes out first.
+    #[test]
+    fn the_present_codes_address_at_home_goes_out_before_renewals_of_other_keys() {
+        let (mut room, _) = buffered_room();
+        let main = Id::from([1; 20]);
+        assert!(room.start(main, 1, Some(None)));
+        room.fixture_ack(main, 1);
+        for n in 0..3 { assert!(room.stage_publication(Id::from([0x10 + n; 20]), 2 + u64::from(n))); }
+        let words = [0x20, 0x21, 0x22].map(|n| Id::from([n; 20]));
+        for id in words { assert!(room.register_host_lan_word(id, 1, 5)); }
+        let now = Instant::now();
+        let long_ago = now.checked_sub(TOKEN_AGE).expect("a machine that is up for half a minute");
+        for target in &mut room.targets[1..] {
+            target.publish.as_mut().unwrap().traversal_completed = true;
+            for n in 1..=8 {
+                target.record(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 2), Id::from([n; 20]), Some(vec![1]), now, true);
+            }
+            if !target.lan_word {
+                target.publish.as_mut().unwrap().spent = 8;
+                for candidate in &mut target.candidates { candidate.ack = Some(long_ago); }
+            }
+        }
+        (room.credit, room.last_credit) = (CREDIT * 7, now);
+        room.publish();
+        let sent = |id| room.pending.values().filter(|pending| pending.target == id).count();
+        assert_eq!(words.map(sent), [2, 2, 2], "two nodes for each of the three words");
+        assert!(room.pending.len() >= 7, "then the renewals go on");
     }
 
     #[test]
