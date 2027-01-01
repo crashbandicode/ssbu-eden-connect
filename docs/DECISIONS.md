@@ -625,6 +625,14 @@ Later the same day the operator ordered a check every two hours, with the time i
 - The notice is the panel over the main menu, once for each number above the build's own, with OpenSmash chosen. A press of Online waits for it (`OPENSMASH-UNTESTED`). The file keeps the number (`told`), so a restart does not say it again. A new level alone says nothing.
 - Certificates: the three hosts end at ISRG Root X1. The Switch's store has it since 10.1.0, and Pando's server, on the same root, answers a real console. Eden uses the system's store or its own list, which has it; an imported root would do nothing there (`ImportServerPki` is a stub). So SSC brings no root of its own. Not yet seen: GitHub's own hosts from a console or Eden.
 
+On 2027-01-01 the operator lifted the limit to OpenSmash 0.6. This replaces "within 0.6" in the two lists above; the rest stays.
+
+- SSC follows 0.7, 0.10, 1.0 and every later version while `NET_PROTOCOL` and `NET_PROTOCOL_V3` are the ones of the build. An entry by hand too. `why=line` is gone from `events.log`.
+- Versions are compared as three numbers: 0.10 is above 0.9, and 1.0 above 0.99. Anything else, such as `v1.0`, four numbers or a test version, is no version.
+- If a new version moved or renamed one of the four constants, nothing is taken over and the check ends with one line, `opensmash numbers check=failed ... kind=InvalidData`. The last numbers stay, and the next check reads the files again.
+- A version that counts its numbers from 1 again is not followed: neither number goes below the build's.
+- What the two format numbers do not show: 0.5.0 added the ticket and the online level to the JOIN and left both at 2 and 3. From 0.5.9 to 0.6.0, `runtime/net_relay.c` did not change and only the level went up. An addition like the one in 0.5.0 would be followed, in any version line, and the lobby may then refuse SSC for another reason than "Update required".
+
 ### 2026-12-31 · A room by code follows the LAN address of the console
 
 A player in the same home finds a room by the host's LAN address and port in its DHT record, masked with keys that only the code gives. The core took that address once, when the room was made. After a change of network the record went on naming the old one.

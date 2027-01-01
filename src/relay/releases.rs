@@ -67,13 +67,12 @@ impl Numbers {
 
 /// Why a reported version is not followed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kept { Older, Line, Protocol, Simulation, Level }
+pub(crate) enum Kept { Older, Protocol, Simulation, Level }
 
 impl Kept {
     fn class(self) -> &'static str {
         match self {
             Self::Older => "older",
-            Self::Line => "line",
             Self::Protocol => "protocol",
             Self::Simulation => "simulation",
             Self::Level => "level",
@@ -81,13 +80,12 @@ impl Kept {
     }
 }
 
-/// The simulation number and the level to send for a reported version. Only inside the line this
-/// build was made for, and only with its message forms. A higher simulation number says that fights
+/// The simulation number and the level to send for a reported version. Any version from this build's
+/// on, but only with its message forms. A higher simulation number says that fights
 /// may be computed in another way, which SSC was not tested with: the player is told once
 /// (`service_notice::Untested`) and can switch it off (`simulation_too`). Then, and with other message
 /// forms, SSC keeps its own numbers, and the lobby's "Update required" is true.
 pub(crate) fn follow(reported: &Numbers, simulation_too: bool) -> Result<(u32, u16), Kept> {
-    if reported.version[..2] != BUILT.version[..2] { return Err(Kept::Line); }
     if reported.version < BUILT.version { return Err(Kept::Older); }
     if reported.protocols != BUILT.protocols { return Err(Kept::Protocol); }
     let higher = simulation_too && reported.simulation > BUILT.simulation;
