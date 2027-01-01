@@ -308,6 +308,35 @@ fn the_runtime_keeps_the_room_by_these_rules() {
 fn sight(room: Phase) -> Sight { Sight { gone: true, quiet: true, called: false, room, ready: true, held: false, admitted: true } }
 
 #[test]
+fn direct_guards_cover_the_native_decision_and_restart() {
+    let scene = include_str!("../runtime/local_scene.rs");
+    let guards = part(scene, "let direct = ", ".into_iter()");
+    let offsets: Vec<_> = guards.split("(0x").skip(1).map(|entry|
+        usize::from_str_radix(entry.split_once(',').unwrap().0, 16).unwrap()).collect();
+    for site in [0x2330fc0, 0x2330fc4, 0x2330a4c, 0x2330bb8, 0x2330bf4, 0x2330c0c, 0x2330e0c, 0x232d258, 0x232d270] {
+        assert!(offsets.iter().any(|&start| (start..start + 64).contains(&site)), "unguarded native decision at {site:#x}");
+    }
+    assert!(guards.contains("TABLE + 0x70") && guards.contains("base + MESSAGE"));
+}
+
+#[test]
+fn direct_words_stay_off_between_lobby_pages() {
+    let way = Direct::new();
+    assert!(way.takes(3, false, true, 0));
+    let pages = Sight { gone: false, quiet: false, ..sight(Phase::Free) };
+    for now in [16, 32, 8_000, 20_000] {
+        assert_eq!(way.step(pages, now), Step::Wait);
+        assert!(!way.words(), "a fully black fade between two Results pages is not the return");
+    }
+    assert_eq!(way.step(Sight { quiet: false, ..sight(Phase::Free) }, 20_016), Step::Wait);
+    assert!(way.words(), "the lobby has gone; the session may still be closing");
+    assert_eq!(way.step(sight(Phase::Free), 20_032), Step::Leave);
+    assert!(way.words());
+    way.cancel();
+    assert!(!way.words());
+}
+
+#[test]
 fn a_lost_lobby_goes_straight_back_to_the_rooms_list() {
     let way = Direct::new();
     assert_eq!(way.step(sight(Phase::Free), 0), Step::Stock);
