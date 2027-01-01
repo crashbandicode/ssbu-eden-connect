@@ -295,6 +295,13 @@ impl Room {
 
     pub fn bound(&self) -> SocketAddrV4 { self.rpc.local_addr() }
 
+    /// A room opened without a local network has one now.
+    pub(crate) fn allow_lan(&mut self) -> io::Result<()> {
+        self.rpc.allow_lan()?;
+        self.lan = true;
+        Ok(())
+    }
+
     pub(crate) fn prefer_peer_issuers(&mut self) {
         self.prefer_peer_issuers = true;
     }
@@ -337,6 +344,13 @@ impl Room {
     #[cfg(test)]
     pub(crate) fn fixture_wanted(&self, id: Id) -> bool {
         self.targets.iter().any(|target| target.id == id) || self.waiting.iter().any(|wanted| wanted.id == id)
+    }
+
+    /// The port a live publication carries.
+    #[cfg(test)]
+    pub(crate) fn fixture_publication_port(&self, id: Id, generation: u64) -> Option<Option<u16>> {
+        self.targets.iter().find(|target| target.id == id && target.generation == generation)
+            .and_then(|target| target.publish.as_ref()).map(|publication| publication.port)
     }
 
     #[cfg(test)]
@@ -900,6 +914,10 @@ impl Room {
                 && target.generation == generation
                 && target.publish.as_ref().is_some_and(|publication| publication.close_ack)
         })
+    }
+
+    pub fn send_opening(&mut self, to: SocketAddrV4, data: &[u8], hops: u32) -> io::Result<()> {
+        self.rpc.send_opening(to, data, hops)
     }
 
     pub fn send_raw(&mut self, to: SocketAddrV4, data: &[u8]) -> io::Result<()> {

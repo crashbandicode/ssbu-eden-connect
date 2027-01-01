@@ -100,6 +100,20 @@ impl Transport {
         }
     }
 
+    #[cfg(feature = "eden")]
+    fn send_short(&mut self, bytes: &[u8], to: SocketAddrV4, hops: u32) -> std::io::Result<()> {
+        match self {
+            Self::Native(socket) => {
+                let usual = socket.ttl()?;
+                socket.set_ttl(hops)?;
+                let sent = socket.send_to(bytes, to);
+                socket.set_ttl(usual)?;
+                sent.map(|_| ())
+            }
+            Self::Caller(socket) => socket.send_short(bytes, to, hops),
+        }
+    }
+
     fn recv_from(&mut self, bytes: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
         match self {
             Self::Native(socket) => socket.recv_from(bytes).map(Some),
@@ -423,6 +437,15 @@ impl KrpcSocket {
             return Err(std::io::Error::from(ErrorKind::InvalidInput));
         }
         self.socket.send_to(bytes, to)
+    }
+
+    /// The same check for a datagram that only opens this side's own router, to a public address.
+    #[cfg(feature = "eden")]
+    pub(super) fn send_room_opening(&mut self, to: SocketAddrV4, bytes: &[u8], hops: u32) -> std::io::Result<()> {
+        if !outbound_room_shape(bytes) || !eden_destination(to, self.local_addr.ip().is_loopback(), false) {
+            return Err(std::io::Error::from(ErrorKind::InvalidInput));
+        }
+        self.socket.send_short(bytes, to, hops)
     }
 
     /// Send a response to the given address.

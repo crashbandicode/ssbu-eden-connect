@@ -142,6 +142,10 @@ impl<S: DatagramSocket> DatagramSocket for PushSocket<S> {
         self.socket.send_to(bytes, to)
     }
 
+    fn send_short(&mut self, bytes: &[u8], to: SocketAddrV4, hops: u32) -> io::Result<()> {
+        self.socket.send_short(bytes, to, hops)
+    }
+
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         self.ingress.receive(bytes)
     }

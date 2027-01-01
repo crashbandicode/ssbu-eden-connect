@@ -24,6 +24,7 @@ use crate::{
 mod admission_guest;
 mod admission_paths;
 mod knock;
+mod lan_move;
 mod lan_words;
 mod resume_step;
 pub use resume_step::ResumeStep;
@@ -66,10 +67,12 @@ pub fn preferred_lan_port(side: Side) -> u16 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LanConfig {
     own: Ipv4Addr,
     mask: u32,
+    /// Look for the peer on the LAN itself, by broadcast to the two fixed ports.
+    broadcast: bool,
 }
 
 impl LanConfig {
@@ -82,7 +85,14 @@ impl LanConfig {
             && mask.leading_ones() == mask.count_ones()
             && host != 0
             && host != !mask)
-            .then_some(Self { own, mask })
+            .then_some(Self { own, mask, broadcast: true })
+    }
+
+    /// No search on the LAN itself: nothing goes to a broadcast address and no port is fixed.
+    /// A peer behind the same router still learns this side's address and port from the room's
+    /// DHT records, masked with keys only the room code gives.
+    pub fn without_broadcast(self) -> Self {
+        Self { broadcast: false, ..self }
     }
 
     fn broadcast(self) -> Ipv4Addr {
@@ -410,6 +420,7 @@ pub struct SecureRendezvous {
     advertised: bool,
     routes: Routes,
     lan: Option<LanConfig>,
+    lan_move: lan_move::LanMove,
     observed: Option<SocketAddrV4>,
     first_issuer: Option<Ipv4Addr>,
     changed_egress: Option<(SocketAddrV4, Ipv4Addr)>,
@@ -426,6 +437,10 @@ pub struct SecureRendezvous {
     next_lan_ready: u64,
     lan_solicit: Option<Box<Guest>>,
     lan_solicit_available: bool,
+    /// A guest's first Hello waits until this time, or until the host's Ready arrives.
+    host_first_until: u64,
+    opening_hops: Option<u32>,
+    next_opening: u64,
     ready_slots: [u64; CANDIDATES],
     clock: WorkerClock,
     started: u64,
@@ -836,6 +851,7 @@ impl SecureRendezvous {
             advertised: false,
             routes,
             lan,
+            lan_move: lan_move::LanMove::default(),
             observed: None,
             first_issuer: None,
             changed_egress: None,
@@ -852,6 +868,9 @@ impl SecureRendezvous {
             next_lan_ready: now_ms,
             lan_solicit: None,
             lan_solicit_available: true,
+            host_first_until: 0,
+            opening_hops: None,
+            next_opening: 0,
             ready_slots: [now_ms; CANDIDATES],
             clock,
             started: now_ms,
@@ -1814,6 +1833,21 @@ impl SecureRendezvous {
 
     /// Select the persistent-room contract before the guest's first tick.
     /// A missing capacity must never select the one-shot handshake path.
+    /// Say nothing to a public address of the host for `wait_ms`, so that the host's own first
+    /// packet opens its router: a router that is spoken to first from outside can move the host's
+    /// packets to another port for good. The host's Ready ends the wait. An address on this LAN
+    /// never waits. `hops`: meanwhile open this side's own router with datagrams that die after
+    /// so many hops, so that the Ready gets in. False: not a guest, or already ticked.
+    pub fn let_host_go_first(&mut self, wait_ms: u64, hops: Option<u32>) -> bool {
+        if self.ticked || self.host.is_some() { return false; }
+        self.host_first_until = self.started.saturating_add(wait_ms);
+        self.opening_hops = hops;
+        true
+    }
+
+    /// A member of the room, or a volunteer, is being asked to carry this join.
+    pub fn asks_a_carrier(&self) -> bool { self.admission_visit.is_some() || self.progress().volunteer_search }
+
     pub fn require_grant(&mut self) {
         self.grant_required = true;
     }
@@ -2057,6 +2091,7 @@ impl SecureRendezvous {
             self.prepare_host_rotation(epoch, utc_seconds, now, entropy)?;
         }
         self.update_admission(now);
+        self.follow_lan(now);
         if let Some(rotation) = &self.rotation {
             let preview = rotation.prepared.as_ref()
                 .map(|next| (next.epoch.routes.main.into(), next.epoch.generation));
@@ -2220,6 +2255,11 @@ impl SecureRendezvous {
         if !values.contains(&0) {
             for (id, port) in keys.lan_ids(side).into_iter().zip(values) {
                 ok &= dht.0.register_lan_word(id.into(), generation, Some(port));
+            }
+        } else {
+            // A masked word of zero cannot be told; the words of an earlier address must not stay alone.
+            for id in keys.lan_ids(side) {
+                dht.0.stop_target(id.into(), generation);
             }
         }
         ok
@@ -2784,17 +2824,26 @@ impl SecureRendezvous {
         let replay = |routes: &mut Routes, keys: &EpochSecret| {
             let words = routes.lan_values.as_mut()?;
             words.keep_verified(verified);
-            words.endpoint(verified, lan, keys, other, now)
-                .map(|endpoint| (endpoint, keys.epoch(), keys.room_tag()))
+            Some((words.endpoints(verified, lan, keys, other, now), keys.epoch(), keys.room_tag()))
         };
         let current = replay(&mut self.routes, &self.current);
         let grace = self.rotation.as_mut().and_then(|rotation| rotation.grace.as_mut())
             .filter(|grace| now < grace.until)
             .and_then(|grace| replay(&mut grace.primary.routes, &grace.primary.keys));
-        for (endpoint, epoch, room_tag) in [current, grace].into_iter().flatten() {
-            self.progress.peer_record_seen = true;
-            self.offer_tagged(endpoint, epoch, room_tag, now);
+        for (endpoints, epoch, room_tag) in [current, grace].into_iter().flatten() {
+            for endpoint in endpoints.into_iter().flatten() {
+                self.progress.peer_record_seen = true;
+                self.offer_tagged(endpoint, epoch, room_tag, now);
+            }
         }
+    }
+
+    /// The other side in this home, as far as its record tells now.
+    fn home_endpoints(&self, now: u64) -> [Option<SocketAddrV4>; lan_words::VALUES] {
+        let (Some(lan), Some(observed), Some(words)) =
+            (self.lan, self.observed.filter(|_| self.qualified_egress), &self.routes.lan_values)
+        else { return [None; lan_words::VALUES]; };
+        words.endpoints(*observed.ip(), lan, &self.current, self.other_side(), now)
     }
 
     fn other_side(&self) -> Side {
@@ -2883,9 +2932,9 @@ impl SecureRendezvous {
             let observed = self.observed.map(|address| *address.ip());
             let words = routes.lan_values.get_or_insert_with(Box::default);
             words.remember(index, &event.values, observed, self.qualified_egress, now);
-            if let Some(endpoint) = observed.filter(|_| self.qualified_egress)
-                .and_then(|egress| words.endpoint(egress, lan, keys, other, now))
-            {
+            let found = observed.filter(|_| self.qualified_egress)
+                .map(|egress| words.endpoints(egress, lan, keys, other, now));
+            for endpoint in found.into_iter().flatten().flatten() {
                 self.progress.peer_record_seen = true;
                 self.offer_tagged(endpoint, epoch, room_tag, now);
             }
@@ -3162,6 +3211,8 @@ impl SecureRendezvous {
             return Ok(());
         }
         if frame.kind == Message::Ready {
+            // Whoever sent this has the code: the host spoke, so the guest may.
+            self.host_first_until = 0;
             self.observer.push(mark::READY_RECEIVED, now);
             if let Some(candidate) = self.candidates.iter_mut().find(|candidate| candidate.route == route) {
                 if candidate.ready_retry == ReadyRetry::Unused
@@ -3329,6 +3380,7 @@ impl SecureRendezvous {
         now: u64,
         entropy: &mut impl Entropy,
     ) -> io::Result<()> {
+        self.open_own_router(now);
         let optional_offer = self.optional_offer();
         let current = self.current.epoch();
         let adjacent = self.guest_edge.as_ref().map(|edge| &edge.keys);
@@ -3432,7 +3484,11 @@ impl SecureRendezvous {
             });
         }
         while self.candidates.len() < limit {
-            let Some((route, expiry)) = self.queued.pop_front() else {
+            let waiting = now < self.host_first_until;
+            let Some((route, expiry)) = self.queued.iter()
+                .position(|(route, _)| !waiting || route.endpoint.ip().is_private())
+                .and_then(|index| self.queued.remove(index))
+            else {
                 break;
             };
             if now >= expiry || !accepts(route) {
@@ -3449,7 +3505,7 @@ impl SecureRendezvous {
         }
         if self.host.is_some() {
             self.send_ready(now);
-            if let Some(lan) = self.lan.filter(|_| window.accepts(current) && now >= self.next_lan_ready) {
+            if let Some(lan) = self.lan.filter(|lan| lan.broadcast && window.accepts(current) && now >= self.next_lan_ready) {
                 self.next_lan_ready = now.saturating_add(READY_MS);
                 let hint = Context::fresh(current, [0; 16]).packet(Message::Ready, &self.current.room_tag());
                 // Different LAN backends deliver different broadcast scopes.
@@ -3527,6 +3583,18 @@ impl SecureRendezvous {
         Ok(())
     }
 
+    /// While the host goes first: this side's own router lets its Ready in. The datagram carries
+    /// what a host's Ready does; a host passes over one that reaches it all the same.
+    fn open_own_router(&mut self, now: u64) {
+        let Some(hops) = self.opening_hops.filter(|_| now < self.host_first_until && now >= self.next_opening) else { return };
+        let mut opened = 0;
+        for (route, _) in self.queued.iter().filter(|(route, _)| !route.endpoint.ip().is_private()).take(CANDIDATES) {
+            let packet = Context::fresh(route.epoch, [0; 16]).packet(Message::Ready, &route.room_tag);
+            opened += u8::from(self.dht.0.send_opening(route.endpoint, &packet, hops).is_ok());
+        }
+        if opened != 0 { self.next_opening = now.saturating_add(READY_MS); }
+    }
+
     #[inline(never)]
     fn send_lan_solicit(
         &mut self,
@@ -3543,7 +3611,7 @@ impl SecureRendezvous {
             return Ok(());
         }
         let epoch = self.current.epoch();
-        let Some(lan) = self.lan.filter(|_| window.accepts(epoch)) else { return Ok(()); };
+        let Some(lan) = self.lan.filter(|lan| lan.broadcast && window.accepts(epoch)) else { return Ok(()); };
         let destination = SocketAddrV4::new(lan.broadcast(), HOST_LAN_PORT);
         if self.lan_solicit_available {
             self.lan_solicit_available = false;
@@ -5068,6 +5136,9 @@ mod nat_fixture;
 #[cfg(test)]
 #[path = "driver/lan_fixture.rs"]
 mod lan_fixture;
+#[cfg(test)]
+#[path = "driver/ports_fixture.rs"]
+mod ports_fixture;
 #[cfg(test)]
 mod cross_room_fixture;
 
