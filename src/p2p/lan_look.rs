@@ -39,7 +39,7 @@ mod tests {
     fn the_room_worker_tells_the_adapter_the_address_of_now() {
         let p2p = include_str!("../runtime/p2p.rs");
         let part = |from: &str| { let at = p2p.find(from).expect(from); &p2p[at..at + p2p[at..].find("\n    }").unwrap()] };
-        let tick = part("fn tick(&mut self, utc: u64");
+        let tick = part("fn tick(&mut self, utc: u64, now: u64, routing: &mut Routing");
         let (asks, ticks) = (tick.find("self.look.due(now, !self.host || admitting)"), tick.find("room.tick("));
         assert!(asks.is_some() && asks < ticks);
         let look = part("fn look_at_lan(&mut self)");
