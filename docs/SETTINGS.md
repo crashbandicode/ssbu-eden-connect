@@ -35,7 +35,7 @@ simulation=5
 level=4
 ```
 
-SSC uses it only for OpenSmash 0.6, from 0.6.5 on, with simulation number 5 or, unless `follow_simulation = off`, a higher one. Otherwise, or if the file has a mistake, it uses its built-in numbers. A newer OpenSmash release replaces your lines. Delete the file to start over.
+SSC uses it for OpenSmash 0.6.5 and every later version, with simulation number 5 or, unless `follow_simulation = off`, a higher one. Otherwise, or if the file has a mistake, it uses its built-in numbers. A newer OpenSmash release replaces your lines. Delete the file to start over.
 
 | Line in the file | What it is |
 | --- | --- |
