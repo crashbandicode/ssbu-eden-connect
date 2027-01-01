@@ -139,7 +139,8 @@ fn the_runtime_goes_back_by_these_rules() {
 /// The Bridge can end a search whose parent is held. Nothing else would let that parent go.
 #[test]
 fn a_search_ended_by_the_take_export_lets_the_held_parent_go() {
-    let take = part(include_str!("../runtime.rs"), "fn take_op(", "\n}\n");
-    let leave = part(take, "Op::Leave =>", "Err(result)");
-    assert!(leave.find("dispatch(Command::Leave);").unwrap() < leave.find("editor::refuse_native();").expect("the parent goes back"));
+    let take = part(include_str!("../runtime.rs"), "crate::take::MAILBOX.take() {", "\n        }\n");
+    assert!(take.contains("let search = matches!(op, crate::take::Op::Leave) && facts.room == crate::take::Room::CodeSearch;"));
+    let back = take.find("if search && attempt.is_none() { editor::refuse_native(); }").expect("the parent goes back");
+    assert!(take.find("take_op(op,").unwrap() < back);
 }
