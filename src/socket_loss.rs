@@ -171,5 +171,7 @@ mod tests {
         let p2p = include_str!("runtime/p2p.rs");
         let shim = &p2p[p2p.find("impl DatagramSocket for Shim").unwrap()..];
         assert!(shim[..shim.find("\n}\n").unwrap()].contains("self.0.ride(bytes)"));
+        // The core's questions from other ports (a host whose router opens late) need all three.
+        for call in ["fn send_aside(", "fn recv_aside(", "fn close_aside("] { assert!(shim[..shim.find("\n}\n").unwrap()].contains(call), "{call}"); }
     }
 }

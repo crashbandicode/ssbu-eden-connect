@@ -587,7 +587,10 @@ pub(super) struct Taking {
 /// The adapter's view of the room socket. It holds the socket only while the DHT node lives.
 /// The room socket of one visit, and the broadcast that tells LAN Online apart (p2p::lan_online).
 /// `.3`: 0.3.2 admission, the kept worker's queue; once kept, the only thing the worker reads.
-struct Shim(Arc<BoundUdp>, NonZeroU64, Option<Ipv4Addr>, DhtGate);
+/// `.4`: a join's other ports (core `DatagramSocket::send_aside`), one for each address asked from there.
+struct Shim(Arc<BoundUdp>, NonZeroU64, Option<Ipv4Addr>, DhtGate, Vec<(SocketAddrV4, BoundUdp)>);
+/// The core asks at most this many addresses from other ports, for at most 17 s of a join.
+const ASIDES: usize = 4;
 
 impl std::fmt::Debug for Shim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("room socket") }
@@ -626,6 +629,39 @@ impl DatagramSocket for Shim {
         let _ = self.0.short(hops, || { let _ = self.0.write_unlogged(to, bytes); });
         Ok(())
     }
+
+    fn send_aside(&mut self, bytes: &[u8], to: SocketAddrV4, hops: Option<u32>) -> io::Result<()> {
+        self.permitted()?;
+        let index = match self.4.iter().position(|(peer, _)| *peer == to) {
+            Some(index) => index,
+            None if self.4.len() == ASIDES => return Err(io::ErrorKind::Unsupported.into()),
+            None => {
+                let socket = BoundUdp::bind_socket(0)?;
+                socket.connect(to)?;
+                self.4.push((to, socket));
+                self.4.len() - 1
+            }
+        };
+        let socket = &self.4[index].1;
+        let Some(hops) = hops else { return socket.send_connected(bytes) };
+        let mut sent = Ok(());
+        socket.short(hops, || sent = socket.send_connected(bytes)).map_err(|_| io::ErrorKind::Unsupported)?;
+        sent
+    }
+
+    fn recv_aside(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        self.permitted()?;
+        for (peer, socket) in &self.4 {
+            match socket.recv_connected(bytes) {
+                Ok(Some(count)) => return Ok(Some((*peer, count))),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn close_aside(&mut self) { self.4.clear(); }
 
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         self.permitted()?;
@@ -831,7 +867,7 @@ pub(super) fn open_volunteer(visit: NonZeroU64, routing: &mut Routing) -> Option
     let socket = Arc::new(BoundUdp::bind_socket(0).ok()?);
     // R1270 A trap: a default (never kept) gate, so the core's sends pass the visit check and
     // nothing is read through the shim: this worker reads the socket and fills the ingress.
-    let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit, None, DhtGate::default()), &[], false).ok()?;
+    let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit, None, DhtGate::default(), Vec::new()), &[], false).ok()?;
     let mut utc = Utc::default();
     let now = now_ms();
     let seconds = utc.at(now)?;
@@ -1156,7 +1192,7 @@ impl Attempt {
         let mut utc = Utc::default();
         // Without the wall clock the room's code is not carried over; the room is.
         let utc_ms = utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
-        let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit, None, DhtGate::default()), &[], lan.is_some()).map_err(|_| "socket")?;
+        let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit, None, DhtGate::default(), Vec::new()), &[], lan.is_some()).map_err(|_| "socket")?;
         let mut fill = entropy;
         let RestoredHost { driver: mut room, seats } = SecureRendezvous::new_successor(dht, *successor, lan, (now, utc_ms), &mut fill).map_err(|_| "restore")?;
         room.enable_room_routing();
@@ -1621,7 +1657,7 @@ impl Attempt {
     #[inline(never)]
     fn open(&mut self, now: u64) -> Result<(), End> {
         let utc = self.utc.at(now).ok_or(End::Stopped)?;
-        let shim = Shim(self.socket.clone(), self.visit, self.watch, self.dht.clone());
+        let shim = Shim(self.socket.clone(), self.visit, self.watch, self.dht.clone(), Vec::new());
         // A host's room transport is the socket's only reader and feeds the adapter's queue;
         // a guest's adapter reads the socket itself until it hands it on.
         let dht = if self.host {

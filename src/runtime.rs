@@ -260,6 +260,31 @@ impl BoundUdp {
     }
     /// One load, unless the hop limit could not be set back after a short datagram.
     fn restore_hops(&self) { let _ = self.3.restore(|value| self.set_hops(value)); }
+    /// From now on this socket speaks to `to` alone, and is told when nobody listens there.
+    fn connect(&self, to: SocketAddrV4) -> io::Result<()> {
+        let a = native(to);
+        let ok = unsafe { libc::connect(self.fd(), (&a as *const libc::sockaddr_in).cast(), size_of::<libc::sockaddr_in>() as _) } == 0;
+        if ok { Ok(()) } else { Err(errno()) }
+    }
+    /// One datagram to the address of `connect`, and one from it. `ConnectionRefused`: nobody listens there.
+    fn send_connected(&self, bytes: &[u8]) -> io::Result<()> {
+        let n = unsafe { libc::send(self.fd(), bytes.as_ptr().cast(), bytes.len(), NONBLOCK) };
+        if n as usize == bytes.len() { Ok(()) } else if n < 0 { Err(Self::connected_error()) } else { Err(io::ErrorKind::WouldBlock.into()) }
+    }
+    fn recv_connected(&self, wire: &mut [u8]) -> io::Result<Option<usize>> {
+        let n = unsafe { libc::recv(self.fd(), wire.as_mut_ptr().cast(), wire.len(), NONBLOCK) };
+        if n >= 0 { return Ok(Some(n as usize)); }
+        match Self::connected_error() {
+            error if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            error => Err(error),
+        }
+    }
+    fn connected_error() -> io::Error {
+        let error = errno();
+        if model::would_block(error.raw_os_error()) { io::ErrorKind::WouldBlock.into() }
+        else if model::refused(error.raw_os_error()) { io::ErrorKind::ConnectionRefused.into() }
+        else { error }
+    }
     fn set_hops(&self, value: i32) -> Result<(), i32> {
         let ok = unsafe { libc::setsockopt(self.fd(), LEVEL_IP, IP_TTL, (&value as *const i32).cast(), size_of::<i32>() as _) } == 0;
         if ok { Ok(()) } else { Err(errno().raw_os_error().unwrap_or(-1)) }

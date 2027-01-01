@@ -18,6 +18,8 @@ pub const SUPPORTED_VERSION: &str = "13.0.5";
 /// Eden's guest BSD service translates Network::Errno::AGAIN to 11; physical BSD uses 35.
 /// Same mapping as ssbu-hw-bridge's nonblocking send path.
 pub fn would_block(code: Option<i32>) -> bool { matches!(code, Some(11 | 35)) }
+/// A connected UDP socket was told that nobody listens at the port it sent to: 111 in Eden, 61 on physical BSD.
+pub fn refused(code: Option<i32>) -> bool { matches!(code, Some(61 | 111)) }
 
 /// nn::fs result: FS module (2), PathNotFound description (1). Other failures stay errors.
 pub fn entry_present(result:u32)->io::Result<bool>{ match result {0=>Ok(true),0x202=>Ok(false),r=>Err(io::Error::from_raw_os_error(r as i32))} }
