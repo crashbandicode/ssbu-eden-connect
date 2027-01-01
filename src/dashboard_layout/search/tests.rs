@@ -142,6 +142,18 @@ fn the_words_are_up_from_the_departure_to_the_end_of_a_search_by_code_only() {
     assert!(!searching(0, 0, 0, false, false));
 }
 
+/// The game fades its black in and out by the alpha of the pane `fade`, over up to 30 frames. The
+/// words do not take that alpha: seen live, they stood over the character select for a second.
+#[test]
+fn the_words_wait_for_the_full_black() {
+    assert!([0, 2, 128, 246].iter().all(|alpha| !black(*alpha)));
+    // The last key is 255.0; the curve may end a rounding step below.
+    assert!(black(254) && black(255));
+    let frame = include_str!("../../runtime/dashboard.rs");
+    let draw = &frame[frame.find("unsafe fn draw_search(").unwrap()..];
+    assert!(draw.find("find(root, c\"fade\")").unwrap() < draw.find("show(group, up)").unwrap());
+}
+
 #[test]
 fn the_dots_move_twice_a_second() {
     assert_eq!([0, 499, 500, 1000, 1500, 1999, 2000].map(dots), [0, 0, 1, 2, 3, 3, 0]);

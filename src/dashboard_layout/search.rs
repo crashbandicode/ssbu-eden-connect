@@ -58,6 +58,9 @@ const ROOMS: Art<94> = [
     b"....................................#.........................................................",
     b".................................###..........................................................",
 ];
+/// Whether the game's black covers the screen, by the alpha of its pane `fade`.
+pub(crate) fn black(_alpha: u8) -> bool { true }
+
 /// A cell in layout units (the screen is 1920 x 1080): 6 pixels in handheld mode, 9 docked.
 const CELL: f32 = 9.0;
 const TOP: f32 = 33.0;
