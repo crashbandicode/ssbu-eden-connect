@@ -556,6 +556,7 @@ impl SecureRendezvous {
         }
         // Ruling 1407: the LAN tries are over; the room's scheduler lets the stage's lookups take those places.
         self.dht.0.demote_lan_words();
+        let creator = self.creator_named();
         let Some(outside) = &mut self.outside_guest else {
             return Ok(());
         };
@@ -597,11 +598,6 @@ impl SecureRendezvous {
                 }
             }
         }
-        let creator = self
-            .creator_room
-            .as_ref()
-            .filter(|(generation, _)| *generation == self.generation)
-            .and_then(|(_, endpoints)| endpoints.first().copied());
         if !outside.issued && live + usize::from(self.admission_visit.is_some()) < CANDIDATES {
             if let Some((peer, id, epoch)) = outside.hint.take() {
                 if let Some(keys) = (self.current.epoch() == epoch).then_some(&self.current) {

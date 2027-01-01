@@ -5,10 +5,13 @@
 use super::{Context, Message, SecureRendezvous, CANDIDATES, READY_MS};
 use std::io;
 
-/// The short datagrams go further with time: past a provider's NAT that is some routers away, and as late as possible
-/// as far as the host's own router.
-const FURTHER_MS: u64 = 1_500;
-const FURTHER_HOPS: u32 = 2;
+/// The port others see is the socket's own behind most home routers. Then one router is to be opened, and a little later
+/// a second one at home; a host may be as near as the third router, and an opening that reaches it is the fault this
+/// order avoids (CGNAT rig: four hops joined 0 of 50 there).
+const SECOND_AT_HOME: (u64, u32) = (2 * READY_MS, 1);
+/// Another port may be a provider's NAT, some routers away. Counted from when this side's own record is in the DHT: no
+/// host can speak before that.
+const PROVIDER: [(u64, u32); 2] = [(0, 3), (READY_MS, 6)];
 
 #[derive(Default)]
 pub(super) struct HostFirst {
@@ -19,6 +22,8 @@ pub(super) struct HostFirst {
     from: Option<u64>,
     heard: bool,
     next: u64,
+    /// How far the last ones went.
+    opened: u32,
 }
 
 impl HostFirst {
@@ -41,7 +46,7 @@ impl HostFirst {
 impl SecureRendezvous {
     /// Say nothing to a public address of the host for `wait_ms` from the moment it is known, or until the host is
     /// heard. An address on this LAN never waits. `hops`: meanwhile open this side's own router with datagrams that die
-    /// after so many routers, and after two more every one and a half seconds, so that the host's Ready gets in.
+    /// after so many routers (2: just past it), and some more later, so that the host's Ready gets in.
     /// False: not a guest, or already ticked.
     pub fn let_host_go_first(&mut self, wait_ms: u64, hops: Option<u32>) -> bool {
         if self.ticked || self.host.is_some() { return false; }
@@ -60,14 +65,25 @@ impl SecureRendezvous {
         let known: Vec<_> = known.map(|(route, _)| *route).collect();
         if known.is_empty() { return; }
         let from = *self.host_first.from.get_or_insert(now);
-        let Some(hops) = self.host_first.hops.filter(|_| now >= self.host_first.next) else { return };
-        let hops = hops.saturating_add(FURTHER_HOPS * ((now - from) / FURTHER_MS) as u32);
-        self.host_first.next = now.saturating_add(READY_MS);
+        let Some(hops) = self.host_first.hops else { return };
+        let hops = hops.saturating_add(self.further(now, from));
+        if now < self.host_first.next && hops <= self.host_first.opened { return; }
+        (self.host_first.next, self.host_first.opened) = (now.saturating_add(READY_MS), hops);
         for route in known {
             let packet = Context::fresh(route.epoch, [0; 16]).packet(Message::Ready, &route.room_tag);
             let sent: io::Result<()> = self.dht.0.send_opening(route.endpoint, &packet, hops);
             // Refused here: nothing is lost, ordinary punching follows.
             drop(sent);
         }
+    }
+
+    fn further(&self, now: u64, from: u64) -> u32 {
+        let own = self.dht.local_addr().port();
+        if own == 0 || self.observed.is_none_or(|seen| seen.port() == own) {
+            return if now.saturating_sub(from) >= SECOND_AT_HOME.0 { SECOND_AT_HOME.1 } else { 0 };
+        }
+        let Some(stored) = self.progress.first_ack_ms else { return 0 };
+        let since = now.saturating_sub(self.started.saturating_add(stored));
+        PROVIDER.iter().rev().find(|(after, _)| since >= *after).map_or(0, |(_, hops)| *hops)
     }
 }

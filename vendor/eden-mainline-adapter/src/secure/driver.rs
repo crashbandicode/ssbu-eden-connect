@@ -473,6 +473,8 @@ pub struct SecureRendezvous {
     /// Nominated members from the member lookup before the visit: every distinct filtered value, at most the room's
     /// other members (R1316 A, R1320, R37). The visit holds four at a time.
     admission_hints: Vec<(SocketAddrV4, u64)>,
+    /// Members of the room that nominations named to this joiner.
+    room_members: Vec<SocketAddrV4>,
     /// co11: the creator's room endpoints the current generation's room record gave, in its order
     /// (at most a pair's candidate count), for a carried seat's handoff. A new generation replaces them.
     creator_room: Option<(u64, Vec<SocketAddrV4>)>,
@@ -904,6 +906,7 @@ impl SecureRendezvous {
             hosts_eight: false,
             session_paths: false,
             admission_hints: Vec::new(),
+            room_members: Vec::new(),
             creator_room: None,
             seat_creator: None,
             admission_visit: None,
@@ -2661,6 +2664,7 @@ impl SecureRendezvous {
         self.lan_solicit = None;
         self.admission_visit = None;
         self.admission_hints.clear();
+        self.room_members.clear();
         if let Some((generation, endpoints)) = self.creator_room.take() {
             if self.handoff.is_some() && generation == self.generation {
                 self.seat_creator = endpoints.first().copied();
@@ -2961,6 +2965,9 @@ impl SecureRendezvous {
                 value != bound && Some(value) != observed
                     && (public(value) || bound.ip().is_loopback() && value.ip().is_loopback())
             }) {
+                if self.room_members.len() < MAX_ROOM_PEERS && !self.room_members.contains(&value) {
+                    self.room_members.push(value);
+                }
                 if let Some(visit) = self.admission_visit.as_mut().filter(|visit| visit.epoch == epoch) {
                     visit.offer(value);
                 } else if !self.admission_tried
@@ -3015,15 +3022,31 @@ impl SecureRendezvous {
 
     /// co11: keep the creator's room endpoint from the current generation's record, in the record's
     /// order, up to a pair's candidate count; a new generation replaces the list.
+    /// Behind a symmetric NAT this player's own other ports are in the record too: one of them gives its place to
+    /// another address when there is none left.
     fn remember_creator_room(&mut self, generation: u64, value: SocketAddrV4) {
+        let own = self.observed.map(|own| *own.ip());
         if self.creator_room.as_ref().is_none_or(|(held, _)| *held != generation) {
             self.creator_room = Some((generation, Vec::new()));
         }
         if let Some((_, endpoints)) = &mut self.creator_room {
+            let full = endpoints.len() == super::member_control::PAIR_CANDIDATES_MAX;
+            if full && own != Some(*value.ip()) && !endpoints.contains(&value) {
+                if let Some(mine) = endpoints.iter().position(|held| own == Some(*held.ip())) { endpoints.remove(mine); }
+            }
             if endpoints.len() < super::member_control::PAIR_CANDIDATES_MAX && !endpoints.contains(&value) {
                 endpoints.push(value);
             }
         }
+    }
+
+    /// The creator's endpoint as a volunteer is told it, to open its own router for the creator. Every player of the
+    /// room writes the same record: the first one in its order that is no nominated member and not at this player's
+    /// own address, when there is such a one.
+    pub(super) fn creator_named(&self) -> Option<SocketAddrV4> {
+        let (_, endpoints) = self.creator_room.as_ref().filter(|(generation, _)| *generation == self.generation)?;
+        let own = self.observed.map(|own| *own.ip());
+        endpoints.iter().copied().min_by_key(|at| (self.room_members.contains(at), Some(*at.ip()) == own))
     }
 
     /// co11: hand a carried seat the creator's room endpoints of the room it joined (this generation's).

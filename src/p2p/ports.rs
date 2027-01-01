@@ -18,9 +18,10 @@ pub const LAN_SEARCH: bool = false;
 /// never meet. A host can need four seconds to find the guest. Only with the short datagrams
 /// below: a socket that cannot send them speaks at once, as until 0.3.3.
 pub const HOST_FIRST_MS: u64 = 6_000;
-/// Meanwhile the guest opens its own router with datagrams that live this many hops, and two more
-/// every 1.5 s: past its own router and a provider's, as late as possible as far as the host's.
-pub const OPENING_HOPS: u32 = 4;
+/// Meanwhile the guest opens its own router with datagrams that live this many hops: just past it,
+/// since one that reaches a host near by does the very harm. The adapter adds some later, for a
+/// second router at home and for a provider's.
+pub const OPENING_HOPS: u32 = 2;
 
 /// A guest whose socket takes no hop limit speaks at once. When the host, whose address it knows,
 /// stays silent this long, it starts over once: on a new port, of which the host's router knows
@@ -80,7 +81,7 @@ mod tests {
     /// The next run on a console reads the answer from this line.
     #[test]
     fn the_log_says_whether_the_host_speaks_first_and_why_not() {
-        assert_eq!(order_line(Ok(())), "p2p order host_first=1 hops=4");
+        assert_eq!(order_line(Ok(())), "p2p order host_first=1 hops=2");
         for (why, line) in [
             (Refused::Get(42), "at=get errno=42"), (Refused::Set(22), "at=set errno=22"), (Refused::Value(0), "at=value value=0"),
             (Refused::Ignored, "at=readback"), (Refused::Stuck, "hop_limit stuck"),

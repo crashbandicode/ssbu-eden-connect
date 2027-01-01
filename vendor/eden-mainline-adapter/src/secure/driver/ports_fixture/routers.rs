@@ -140,7 +140,7 @@ enum Order {
     /// The socket takes the limit and does not keep it.
     LimitIgnored,
 }
-const SHIPPED: Order = Order::HostFirst(4);
+const SHIPPED: Order = Order::HostFirst(2);
 
 /// When a join of `layers` (host, joiner) is there. `sees`: when the host and the joiner find the other's record.
 fn joined(layers: [&[Nat]; 2], sees: [u64; 2], order: Order) -> Option<u64> {
@@ -155,6 +155,7 @@ fn joined(layers: [&[Nat]; 2], sees: [u64; 2], order: Order) -> Option<u64> {
     });
     rooms[0].dht.0.fixture_ack(rooms[0].routes.main.into(), rooms[0].generation);
     rooms[0].tick(UTC, 0, &mut entropy).unwrap();
+    rooms[1].dht.0.fixture_ack(rooms[1].routes.main.into(), rooms[1].generation);
     // The nodes of the DHT: what each side's record says, and whether its router gives every node another port.
     let mut record = [None; 2];
     for (seat, room) in rooms.iter_mut().enumerate() {
@@ -170,7 +171,7 @@ fn joined(layers: [&[Nat]; 2], sees: [u64; 2], order: Order) -> Option<u64> {
         Order::HostFirst(hops) => assert!(rooms[1].let_host_go_first(6_000, Some(hops))),
         Order::LimitIgnored => {
             net.lock().unwrap().limit_ignored = true;
-            assert!(rooms[1].let_host_go_first(6_000, Some(4)));
+            assert!(rooms[1].let_host_go_first(6_000, Some(2)));
         }
     }
     let epoch = rooms[1].current.epoch();
@@ -249,7 +250,7 @@ fn the_host_first_order_loses_no_join_that_speaking_at_once_makes() {
     for host in [ADDRESS, STRICT, OPEN, MOVING, VERY_FAR_CARRIER] {
         for guest in [STRICT, OPEN, MOVING, VERY_FAR_CARRIER] {
             if joined([host, guest], usual, Order::Joiner).is_none() { continue; }
-            for (sees, order) in [(usual, Order::HostFirst(2)), (usual, Order::HostFirst(30)), (usual, Order::LimitIgnored), (host_late, SHIPPED)] {
+            for (sees, order) in [(usual, Order::HostFirst(1)), (usual, Order::HostFirst(30)), (usual, Order::LimitIgnored), (host_late, SHIPPED)] {
                 assert!(joined([host, guest], sees, order).is_some(), "{order:?} {host:?} {guest:?} {sees:?}");
             }
         }

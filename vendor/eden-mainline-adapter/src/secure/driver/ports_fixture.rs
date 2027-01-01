@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 mod lan_move;
 #[path = "ports_fixture/routers.rs"]
 mod routers;
+#[path = "ports_fixture/two_routers.rs"]
+mod two_routers;
 
 const UTC: u64 = 37_800;
 const EGRESS: Ipv4Addr = Ipv4Addr::new(23, 1, 1, 1);
@@ -31,6 +33,10 @@ struct Wire {
     /// The guest's own router is open for the host.
     guest_open: bool,
     openings: Vec<(u64, SocketAddrV4, u32)>,
+    /// Routers from the guest to the last one of its own that translates (0: any opening passes it),
+    /// and to the host's router (0: too far for every opening).
+    own_routers_end: u32,
+    host_router_at: u32,
 }
 
 #[derive(Debug)]
@@ -78,7 +84,8 @@ impl DatagramSocket for Seat {
         let mut wire = self.wire.lock().unwrap();
         let now = wire.now;
         wire.openings.push((now, to, hops));
-        wire.guest_open = true;
+        wire.guest_open |= hops > wire.own_routers_end;
+        wire.guest_spoke |= wire.host_router_at != 0 && hops >= wire.host_router_at;
         Ok(())
     }
 
@@ -251,7 +258,7 @@ fn a_host_whose_router_the_guest_spoke_to_first_is_reached_only_when_it_goes_fir
         assert_eq!(joined.is_some(), expected.is_some(), "wait={wait} hops={hops:?} joined={joined:?}");
         assert!(joined.zip(expected).is_none_or(|(at, range)| range.contains(&at)), "wait={wait} hops={hops:?} joined={joined:?}");
         let openings = std::mem::take(&mut wire.lock().unwrap().openings);
-        assert!(openings.iter().all(|&(_, to, hops)| to == public[0] && hops == 4));
+        assert!(openings.iter().all(|&(_, to, hops)| to == public[0] && (4..=5).contains(&hops)));
         assert_eq!(openings.is_empty(), hops.is_none());
         assert!(openings.len() <= 6, "{openings:?}");
     }
