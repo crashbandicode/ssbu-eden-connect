@@ -1821,7 +1821,7 @@ impl Attempt {
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
         if self.host && self.leaving.is_none() { self.screen_gate(screen, now); }
         // Before the tick dispatches anything: publication, handshakes and grants.
-        if self.host { self.may_admit(); }
+        if self.host { self.may_admit(); self.new_code(now); }
         match self.tick(utc, now, routing, code_screen) {
             Ok(Some(done)) => Outcome::Connected(done),
             Ok(None) => {
@@ -1833,6 +1833,14 @@ impl Attempt {
             }
             Err(end) => self.failed(end, now_ms(), routing),
         }
+    }
+
+    /// The host pressed the button for a new code. The adapter brings its own renewal forward,
+    /// or refuses while one runs, somebody is joining or the code is only seconds old.
+    fn new_code(&mut self, now: u64) {
+        let asked = crate::game_integration::smash::new_code_input::NEW_CODE.take(now);
+        if !asked || !matches!(self.on_screen(), Some(Shown::Code(..))) { return; }
+        if self.room.as_mut().is_some_and(|room| room.request_new_code()) { event("p2p new_code requested"); }
     }
 
     /// Revoke the old revision before the next tick or any helper completion.

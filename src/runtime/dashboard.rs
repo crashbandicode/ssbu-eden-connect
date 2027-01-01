@@ -135,12 +135,14 @@ pub(super) fn b_down()->bool { (unsafe { buttons() }) & B != 0 }
 pub(super) unsafe fn buttons()->u64 {
     connected_buttons().unwrap_or(0)
 }
-unsafe fn connected_buttons() -> Option<u64> {
+unsafe fn connected_buttons() -> Option<u64> { connected_pad().map(|(held, _)| held) }
+/// The first connected pad's buttons, and whether it is a GameCube controller.
+unsafe fn connected_pad() -> Option<(u64, bool)> {
     for id in [0u32,0x20] {
         let style=hid::GetNpadStyleSet(&id).flags;
         if style==0 {continue;}
         if style & 32 != 0 {
-            let mut s=hid::NpadGcState::default();hid::GetNpadGcState(&mut s,&id);return Some(s.Buttons);
+            let mut s=hid::NpadGcState::default();hid::GetNpadGcState(&mut s,&id);return Some((s.Buttons,true));
         }
         let mut s=hid::NpadHandheldState::default();
         if style&2!=0 {hid::GetNpadHandheldState(&mut s,&id);}
@@ -148,7 +150,7 @@ unsafe fn connected_buttons() -> Option<u64> {
         else if style&8!=0 {hid::GetNpadJoyLeftState(&mut s,&id);}
         else if style&16!=0 {hid::GetNpadJoyRightState(&mut s,&id);}
         else {hid::GetNpadFullKeyState(&mut s,&id);}
-        return Some(s.Buttons);
+        return Some((s.Buttons,false));
     }
     None
 }
@@ -1177,12 +1179,21 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     if crate::p2p::handover::HOLD_HANDS_OVER && name==b"info_waiting" {
         crate::game_integration::smash::handover_input::HOLD.sample(safe && buttons() & crate::game_integration::smash::handover_input::BUTTON != 0, super::mode_provider::now_ms());
     }
+    // The host's button for a new code, on every frame of the two screens so that a button held
+    // from another moment is no press. No pad counts as every button held.
+    let press=|offered| {
+        let (held,gamecube)=connected_pad().unwrap_or((u64::MAX,false));
+        crate::game_integration::smash::new_code_input::NEW_CODE.sample(held,gamecube,offered,super::mode_provider::now_ms());
+    };
     let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};
-    if name==b"info_waiting" && !safe {show(pane,false);return;}
+    if name==b"info_waiting" && !safe {press(false);show(pane,false);return;}
     // The browser's line on the same reading as the permit, so the idle scan does not swap it
     // for the room's status line.
     let overlay = (name==b"local_top" && positive).then(super::v3_lobby::line).flatten();
-    let Some(line)=overlay.or_else(super::room_status::line) else{return;};
+    let shown=overlay.map(|line|(line,false)).or_else(super::room_status::screen_line);
+    // A frame that could not read the line keeps the last one on screen: no press is lost to it.
+    let Some((line,offered))=shown else{return;};
+    press(offered && positive);
     let n=line.iter().position(|b|*b==0).unwrap_or(line.len());
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
     if name==b"local_top" {lan_qr(pane,text);}

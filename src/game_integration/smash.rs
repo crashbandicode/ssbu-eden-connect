@@ -4,6 +4,7 @@ use crate::p2p::{addressing::Addressing, admission::AdmissionClock};
 use crate::proxy::{Profile, Route};
 
 pub(crate) mod handover_input;
+pub(crate) mod new_code_input;
 pub(crate) mod rooms_list;
 
 /// One second in Switch system ticks (`nn::os::GetSystemTick`, 19.2 MHz), the clock the

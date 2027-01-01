@@ -314,6 +314,9 @@ const LOCAL_LAYOUT:usize=126624;
 const LOCAL_LEN:usize=22064;
 const LOCAL_NEW:usize=LOCAL_ARCHIVE.next_multiple_of(16);
 const LOCAL_TEXT:usize=168+192;
+/// The room's status line on the Rooms List and in the waiting room: width and font x size.
+pub(crate) const LIST_LINE:(f32,f32)=(860.0,26.0);
+pub(crate) const WAITING_LINE:(f32,f32)=(910.0,28.0);
 // A solid Picture can cover one horizontal run. Version 3 has at most
 // fifteen disjoint runs per row. Hidden children belong to one native parent.
 pub(crate) const QR_RUNS: usize = 29 * 15;
@@ -368,8 +371,8 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     t[8] &= !1;
     t[12..36].fill(0);t[12..23].copy_from_slice(b"eden_status");
     t[44..48].copy_from_slice(&(-480f32).to_le_bytes());t[48..52].copy_from_slice(&362f32.to_le_bytes());
-    t[76..80].copy_from_slice(&860f32.to_le_bytes());t[80..84].copy_from_slice(&58f32.to_le_bytes());
-    t[112..116].copy_from_slice(&26f32.to_le_bytes());t[116..120].copy_from_slice(&38f32.to_le_bytes());
+    t[76..80].copy_from_slice(&LIST_LINE.0.to_le_bytes());t[80..84].copy_from_slice(&58f32.to_le_bytes());
+    t[112..116].copy_from_slice(&LIST_LINE.1.to_le_bytes());t[116..120].copy_from_slice(&38f32.to_le_bytes());
     reserve_text(t);
     // The status TextBox's native material already supplies the solid endpoints.
     let material = u16::from_le_bytes([t[88], t[89]]);
@@ -547,13 +550,13 @@ fn insert_status(archive: &mut [u8], edit: waiting::Edit, banner: Option<(f32, f
     if banner.is_some() { pane[10] = 255; }
     pane[12..36].fill(0);
     pane[12..23].copy_from_slice(b"eden_status");
-    let (x, y) = banner.unwrap_or((560.0, 425.0));
+    let (x, y) = banner.unwrap_or((480.0, 425.0));
     pane[44..48].copy_from_slice(&x.to_le_bytes());
     pane[48..52].copy_from_slice(&y.to_le_bytes());
     pane[68..72].copy_from_slice(&1f32.to_le_bytes());
     pane[72..76].copy_from_slice(&1f32.to_le_bytes());
     let (width, height, font_x, font_y): (f32, f32, f32, f32) =
-        if banner.is_some() { (300.0, 42.0, 21.0, 26.0) } else { (745.0, 58.0, 28.0, 34.0) };
+        if banner.is_some() { (300.0, 42.0, 21.0, 26.0) } else { (WAITING_LINE.0, 58.0, WAITING_LINE.1, 34.0) };
     pane[76..80].copy_from_slice(&width.to_le_bytes());
     pane[80..84].copy_from_slice(&height.to_le_bytes());
     pane[112..116].copy_from_slice(&font_x.to_le_bytes());
