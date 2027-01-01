@@ -10,6 +10,7 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
+use super::findable::Why;
 use crate::{mode_state::Buf, model::Occupancy};
 
 pub const NAME: &[u8] = b"ssc.p2p";
@@ -21,6 +22,11 @@ pub const INTERVAL_MS: u64 = 250;
 /// Ruling 1407 (operator, word for word, the same in Eden): the line while the core's volunteer
 /// search runs, after direct and members failed and the room was found.
 pub const LOOKING_FOR_VOLUNTEER: &str = "Looking for a volunteer…";
+
+/// The host's line while its code is of no use to anyone: the network is away, or the DHT does not
+/// answer or takes no record (`findable`).
+// restriction: HOST-NOT-FINDABLE
+const NOT_FINDABLE: &str = "Players can't find the room. Reconnecting…";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State { Idle, Deriving, Dht, Waiting, Punching, Connected, Failed }
@@ -102,7 +108,7 @@ pub fn unreachable(seeded: bool, lan: bool, worked: bool, cache_active: bool) ->
 
 /// The adapter's `code_display()` after a tick, in SSC's terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Display { Inactive, Refreshing, Current([u8; 8], u32) }
+pub enum Display { Inactive, Refreshing, Current([u8; 8], u32), Lost(Why) }
 
 /// One worker observation of the attempt, after a tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,7 +235,7 @@ impl Marks {
     /// SSC's mark: a code that was not on the host's screen is now, at `elapsed` since SSC
     /// accepted Create or Join, sampled when the status line the frame draws was stored.
     pub fn shown(&mut self, shown: Shown, elapsed: u64) -> Option<String> {
-        let code = match shown { Shown::Code(code, _, _) => Some(code), Shown::Refreshing => None };
+        let code = match shown { Shown::Code(code, _, _) => Some(code), Shown::Refreshing => None, Shown::Lost(_) => return None };
         let new = code.is_some() && code != self.code;
         self.code = code;
         new.then(|| format!("p2p code_shown ms={elapsed}"))
@@ -287,7 +293,7 @@ impl Taps {
     /// The host's code line: digits on screen and their whole seconds left, or none.
     pub fn shown(&self, shown: Shown) {
         let word = self.word.load(Relaxed);
-        let (present, seconds) = match shown { Shown::Code(_, _, seconds) => (true, seconds), Shown::Refreshing => (false, None) };
+        let (present, seconds) = match shown { Shown::Code(_, _, seconds) => (true, seconds), Shown::Refreshing | Shown::Lost(_) => (false, None) };
         self.code_s.store(seconds.map_or(0, |seconds| u32::from(seconds) + 1), Relaxed);
         self.word.store(word & !(1 << 12) | u32::from(present) << 12, Relaxed);
     }
@@ -393,6 +399,8 @@ pub enum Shown {
     Code([u8; 8], bool, Option<u16>),
     /// No acknowledged current code: there are no digits to pass on.
     Refreshing,
+    /// There is a code, and nobody can find the room with it now (`findable`).
+    Lost(Why),
 }
 
 impl Shown {
@@ -402,6 +410,7 @@ impl Shown {
         match display {
             Display::Current(code, seconds) => Shown::Code(code, true, Some(seconds.min(u32::from(u16::MAX)) as u16)),
             Display::Inactive | Display::Refreshing => Shown::Refreshing,
+            Display::Lost(why) => Shown::Lost(why),
         }
     }
 
@@ -422,6 +431,8 @@ impl Shown {
             }
             Shown::Refreshing if joined => format!("Refreshing code… · {room}"),
             Shown::Refreshing => "Refreshing code…".into(),
+            Shown::Lost(_) if joined => format!("{NOT_FINDABLE} · {room}"),
+            Shown::Lost(_) => NOT_FINDABLE.into(),
         }
     }
 
@@ -439,6 +450,8 @@ impl Shown {
             Shown::Code(_, false, _) => "Room code, publishing",
             Shown::Code(_, true, _) => "Room code",
             Shown::Refreshing => "Refreshing code",
+            Shown::Lost(Why::Silent) => "Room not findable, no answer",
+            Shown::Lost(Why::Unconfirmed) => "Room not findable, not confirmed",
         }
     }
 }
@@ -509,6 +522,43 @@ mod tests {
         for shown in [Shown::Code(code, false, Some(7)), Shown::Code(code, true, Some(7)), Shown::Refreshing] {
             assert!(!shown.fixed().bytes().any(|byte| byte.is_ascii_digit()), "{}", shown.fixed());
         }
+    }
+
+    /// A code nobody can find the room with is not shown, and the line says so. The longest is
+    /// no longer than the longest line of a code, which fits the game's own two screens.
+    #[test]
+    fn a_room_nobody_can_find_says_so_and_shows_no_digit() {
+        let (alone, two) = (Occupancy { members: 1, capacity: 4 }, Occupancy { members: 2, capacity: 4 });
+        let longest = Shown::Code(*b"12345678", true, Some(300)).line(alone).chars().count();
+        for (why, log) in [(Why::Silent, "Room not findable, no answer"), (Why::Unconfirmed, "Room not findable, not confirmed")] {
+            let shown = Shown::of(Display::Lost(why));
+            assert_eq!(shown.line(alone), "Players can't find the room. Reconnecting…");
+            assert_eq!(shown.line(two), "Players can't find the room. Reconnecting… · 2/4");
+            assert_eq!(shown.fixed(), log, "the reason's class only");
+            assert!(!shown.line(alone).bytes().any(|byte| byte.is_ascii_digit()));
+            assert!(shown.line(two).chars().count() <= longest);
+            // Nor the host's button, which would replace a code nobody sees.
+            assert_eq!(shown.button_line(two, "Press L3"), None);
+            // The Bridge reads it as no code.
+            let taps = Taps::new();
+            taps.begin(true, 0);
+            taps.shown(Shown::Code(*b"12345678", true, Some(60)));
+            taps.shown(shown);
+            assert!(!taps.snapshot().code && taps.snapshot().code_s == 0);
+        }
+    }
+
+    /// The code that comes back is the one that was there: no second `p2p code_shown`, so the
+    /// change stays one line in events.log.
+    #[test]
+    fn a_code_that_comes_back_is_not_a_new_one() {
+        let mut marks = Marks::default();
+        let code = |n: u8| Shown::Code([b'0' + n; 8], true, Some(200));
+        assert_eq!(marks.shown(code(1), 1_000).as_deref(), Some("p2p code_shown ms=1000"));
+        assert_eq!(marks.shown(Shown::Lost(Why::Silent), 20_000), None);
+        assert_eq!(marks.shown(code(1), 60_000), None);
+        assert_eq!(marks.shown(Shown::Lost(Why::Silent), 90_000), None);
+        assert_eq!(marks.shown(code(2), 95_000).as_deref(), Some("p2p code_shown ms=95000"), "a new one is");
     }
 
     #[test]

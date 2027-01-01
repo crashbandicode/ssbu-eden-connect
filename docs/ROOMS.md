@@ -23,6 +23,7 @@ To open the plugin's menu: at the main menu press **ZR**, highlight **Local Wire
 | How long does it last? | A new one appears every 5 minutes. The old one still works for 60 seconds. |
 | How do I get a new code at once? | As the host, press **L3** on the Rooms List or in the waiting room, without moving the stick (GameCube controller: hold **X + Y**). The line under the code names the button. To change it, or to turn it off, use **Refresh code button** under **Connect by: Room Code**. The code it replaces works for 60 more seconds, or until you ask for another one. |
 | What is **Refreshing code…**? | The next code is not ready yet. |
+| What is **Players can't find the room. Reconnecting…**? | Your network is away, or the public network behind room codes does not answer. The code comes back by itself when it works again. Players already in the room stay. |
 | Can I stop a search? | Press **B** while it reads **Searching for room**. That lasts up to 12 seconds, or up to 42 seconds when it needs a volunteer. You are back in the plugin's menu. **Join Room** starts with the code you typed. |
 | What if the join fails? | You are back in the plugin's menu too, and it says why. |
 
