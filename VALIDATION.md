@@ -2,16 +2,21 @@
 
 ## v0.3.4
 
-**The file to download** is `libsmash_switch_connect.nro`, 2,195,456 bytes, SHA-256 `ac310f23927936d29906cece01be7917c1ddf40c64b8dd9a16c98b61b50389e1`, built from `67eb16a2` with networking core `75be94b`. Its automated tests: 1,730 passed, 0 failed, 1 skipped.
+**The file to download** is `libsmash_switch_connect.nro`, 2,318,336 bytes, SHA-256 `5bad4fcfb70b3e30767ae5155909eeacc9eb66380142de52de8b2bcfb0a21779`, built from `ce10c58c` with networking core `c75cbce`. Its automated tests: 1,877 passed, 0 failed, 3 skipped.
 
 | Check | Result |
 | --- | --- |
-| On a Nintendo Switch, with this file | Not run yet. <!-- OPEN: Switch run --> |
-| In Eden: the creator leaves after Results and goes straight to the main menu; another player takes over, new lobby, match to Results | <!-- OPEN: SSC seats passed on 23cfb02d; Eden survivor --> |
-| In Eden: the host leaves during a match, an SSC player takes over, comes back through the main menu, a new player joins with the new code, match to Results | <!-- OPEN: passed on 23cfb02d, code of this file --> |
-| In Eden: a kept place ends after 60 seconds, and when **Online** is pressed | <!-- OPEN: passed on 23cfb02d --> |
-| A lost volunteer | On a simulated network, with Eden players: the game went on after at most 0.9 seconds. <!-- OPEN: live --> |
-| On a Nintendo Switch and in Eden, with an earlier test build: an option changed offline while a service was connected, and again after **Online** and back | Passed. The change was in the player's own save after a restart. |
+| On a Nintendo Switch, with this file | Passed on 2027-01-01, three players, one room: an Eden host left during a match and the Switch stayed; another host left and the Switch became the host; the Switch left and both others stayed; everybody who had left came back with the new code; then a match of three to Results on all three. |
+| On a Nintendo Switch, with an earlier 0.3.4 test build: an Eden host leaves during a match | Passed three times of three. Another player was the host within two seconds, twice the Switch. The room went on each time, and once the next match of three was played to Results. |
+| On a Nintendo Switch, same build: the Switch made the room and leaves | Passed after a match and from the Rooms List. Another player became the host; a further one joined with the new code. |
+| On a Nintendo Switch, same build: **L3** for a new code, a cancelled join, a wrong code | Passed. New code after about four seconds on both screens. After a cancelled join or a wrong code the menu of SSC was back; the reason was replaced too soon by another line, which was fixed afterwards. |
+| On a Nintendo Switch, same build: an option changed offline while OpenSmash was connected | Passed. The change was in the player's own save after a restart. |
+| On a Nintendo Switch, same build: matches of three | Two of six did not start: **A communication error has occurred.** The PCs in the room were busy. In Eden the same happened with 0.3.3 and 0.3.4 whenever one PC needed about 29 seconds longer to load than the first. |
+| In Eden, with a later test build: **Close** after a match that did not start | Passed. Everybody stayed in the room and the next lobby was played. |
+| On a Nintendo Switch: the first start with a later test build | Smash crashed once, two seconds after the title. The next ten starts with the same file reached the main menu. The cause is not proven. The report shows a single wrong bit in the game's memory; this console has had such crashes since 2024, before this plugin. |
+| A lost volunteer | On a simulated network, with Eden players: the game went on after at most 0.9 seconds. Not played live. |
+| Joins through more kinds of routers | On a simulated network only. [The cases](docs/CONNECTIONS.md#two-routers-in-a-row) |
+| The message for an OpenSmash update that is not tested | Automated tests only. |
 
 ## v0.3.3
 
