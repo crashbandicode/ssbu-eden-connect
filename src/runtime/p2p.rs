@@ -1082,9 +1082,6 @@ pub(super) struct Attempt {
     host: bool,
     /// A guest's typed code until the worker opens the room; a host draws its own there.
     typed: Option<Code>,
-    /// The same, kept for a second try on a new port, and the sockets this join has used.
-    again: Option<Code>,
-    tries: u8,
     lan: Option<LanConfig>,
     /// The guest broadcast to observe, only for the automatic LAN Online profile.
     watch: Option<Ipv4Addr>,
@@ -1222,7 +1219,7 @@ impl Attempt {
         // For this console's draws only: see `entropy::bound`.
         crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
         Ok(Box::new(Self {
-            visit, socket: Arc::new(socket), host, typed: code, again: code, tries: 1, lan, watch, look: Default::default(), port, room: None,
+            visit, socket: Arc::new(socket), host, typed: code, lan, watch, look: Default::default(), port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
@@ -1279,7 +1276,7 @@ impl Attempt {
         let mut showing = Showing::default();
         showing.set(Notice::Hosting, now);
         Ok(Box::new(Self {
-            visit, socket, host: true, typed: None, again: None, tries: 1, lan, watch: None, look: Default::default(), port: "kept", room: Some(room),
+            visit, socket, host: true, typed: None, lan, watch: None, look: Default::default(), port: "kept", room: Some(room),
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Some(Shown::Refreshing), phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, closed: false, hub, stopped: false, leaving: None,
@@ -1718,11 +1715,9 @@ impl Attempt {
             // A guest joins only a host that grants it a seat: before its first tick.
             SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill).map(|mut room| {
                 room.require_grant();
-                if self.tries == 1 {
-                    let short = self.socket.short(ports::OPENING_HOPS, || ());
-                    if short.is_ok() { room.let_host_go_first(ports::HOST_FIRST_MS, Some(ports::OPENING_HOPS)); }
-                    event(&ports::order_line(short));
-                }
+                let short = self.socket.short(ports::OPENING_HOPS, || ());
+                if short.is_ok() { room.let_host_go_first(ports::HOST_FIRST_MS, Some(ports::OPENING_HOPS)); }
+                event(&ports::order_line(short));
                 room
             })
         };
@@ -1863,11 +1858,6 @@ impl Attempt {
             return Outcome::Running;
         }
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
-        match self.retry(now) {
-            Ok(false) => (),
-            Ok(true) => return Outcome::Running,
-            Err(end) => return self.failed(end, now_ms(), routing),
-        }
         if self.host && self.leaving.is_none() { self.screen_gate(screen, now); }
         // Before the tick dispatches anything: publication, handshakes and grants.
         if self.host { self.may_admit(); }
@@ -1882,32 +1872,6 @@ impl Attempt {
             }
             Err(end) => self.failed(end, now_ms(), routing),
         }
-    }
-
-    /// A guest whose host is known and silent starts over on a new socket (`p2p::ports`): a
-    /// router that moved the first port to another knows nothing of the second, and there the
-    /// guest speaks first. The old room goes before the new one is built: one key workspace at a time.
-    /// Without a second socket the first try goes on.
-    #[inline(never)]
-    fn retry(&mut self, now: u64) -> Result<bool, End> {
-        let since = now.saturating_sub(self.accepted.saturating_add(self.marks.at(0)));
-        if self.host || !ports::retry_due(self.tries, ports::TRIES, self.view.peer_seen, self.marks.heard, since) { return Ok(false); }
-        // A carrier that is being asked keeps its flight: it knows this socket.
-        if self.room.as_ref().is_none_or(|room| room.asks_a_carrier()) { return Ok(false); }
-        self.tries += 1;
-        let Ok((socket, port)) = BoundUdp::bind_socket(0).map(|socket| (socket, "os")) else { return Ok(false) };
-        let contacts = self.room.as_mut().map(|room| { let contacts = room.contacts(); room.close(); contacts }).unwrap_or_default();
-        self.room = None;
-        let (lan, _) = lan_of(&socket);
-        crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
-        (self.socket, self.lan, self.port, self.typed, self.view) = (Arc::new(socket), lan, port, self.again, View::new());
-        self.open(now)?;
-        self.view.opened = true;
-        let Some(room) = self.room.as_mut() else { return Err(End::Stopped) };
-        let known = room.seed(&contacts).is_ok();
-        event(&format!("p2p retry try={} port={port} contacts={} ms={}", self.tries, if known { contacts.len() } else { 0 }, now.saturating_sub(self.accepted)));
-        Self::marks(room, &mut self.marks, &mut self.worked, &mut self.answered);
-        Ok(true)
     }
 
     /// Revoke the old revision before the next tick or any helper completion.
@@ -2031,7 +1995,6 @@ impl Attempt {
             // Any of these shows the DHT answered this attempt.
             *worked |= matches!(record.step, mark::MAIN_TOKEN | mark::MAIN_ACK | mark::PEER_SEEN);
             *answered |= matches!(record.step, mark::CHALLENGE_RECEIVED | mark::LAN_SOLICIT_CHALLENGE);
-            marks.heard |= matches!(record.step, mark::READY_RECEIVED | mark::PUNCH_RECEIVED | mark::CHALLENGE_RECEIVED | mark::LAN_SOLICIT_CHALLENGE);
             let step = match record.step {
                 mark::OVERFLOW => Step::Overflow,
                 mark::DERIVE => Step::Derive,
