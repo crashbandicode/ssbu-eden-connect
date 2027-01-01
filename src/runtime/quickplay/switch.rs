@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     dashboard_layout::BannerMode,
-    relay::quickplay::service::switching::{Cause, Deadline, Phase, Request, Restored, Step},
+    relay::quickplay::service::switching::{in_charge, Cause, Deadline, Phase, Request, Restored, Step},
 };
 use std::{
     io,
@@ -313,7 +313,7 @@ impl Change {
             // Pando's routes come only from its own fresh check, made before anything is parked.
             held = Self::pando_admitted(id)?;
         }
-        let in_charge = NATIVE.load(Acquire) != 0 || READY.load(Acquire) != 0 || SELECTED.load(Acquire) != 0;
+        let in_charge = in_charge(NATIVE.load(Acquire), READY.load(Acquire), SELECTED.load(Acquire));
         let target = match held {
             // Nothing private is in charge: Nintendo's row stays closed by the choice.
             Some(text) if from == ServiceId::Nintendo => return Err(text),

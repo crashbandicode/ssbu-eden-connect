@@ -9,7 +9,7 @@
 //! the join ends, on the same socket, with what is known and with new addresses first. Only a
 //! socket that takes no hop limit needs another port for it (`retry_due`).
 
-use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU16, Ordering::Relaxed};
 
 /// The old search on the home network: the fixed ports and the broadcasts to them.
 pub const LAN_SEARCH: bool = false;
@@ -33,6 +33,20 @@ pub const RETRY_AFTER_MS: u64 = 12_500;
 /// How long the host may speak first then. Its packet cannot get in yet; it opens the host's own
 /// router, and the guest's first one is answered.
 pub const SECOND_TURN_MS: u64 = 4_000;
+
+/// The port of a join that found nobody, for the next join. The DHT keeps what the first one wrote for
+/// half an hour or more. On another port the next join with the same code takes that for a host: it
+/// knocks at itself, asks volunteers and ends after 45 s with the wrong reason. Once somebody was seen
+/// the next join gets a new port, of which the host's router knows nothing.
+pub struct Unused(AtomicU16);
+
+impl Unused {
+    pub const fn new() -> Self { Self(AtomicU16::new(0)) }
+    /// A join ended. `seen`: some other player's record was there.
+    pub fn ended(&self, _port: u16, _tries: u8, _seen: bool) { self.0.store(0, Relaxed); }
+    /// For the next join, once; 0: none.
+    pub fn take(&self) -> u16 { self.0.swap(0, Relaxed) }
+}
 
 /// The hop limit of one socket: the usual one while it could not be set back, else 0. Left at a few
 /// hops, the socket would reach neither the DHT nor the other players.
@@ -112,6 +126,24 @@ mod tests {
         assert!(!retry_due(true, 1, true, false, 60_000));
         // Nobody to reach yet, or somebody who answers: a new port would lose the exchange.
         assert!(!retry_due(false, 1, false, false, 60_000) && !retry_due(false, 1, true, true, 60_000));
+    }
+
+    #[test]
+    fn a_join_after_one_that_found_nobody_keeps_the_port_and_any_other_gets_a_new_one() {
+        let port = Unused::new();
+        assert_eq!(port.take(), 0);
+        port.ended(50_001, 1, false);
+        assert_eq!((port.take(), port.take()), (50_001, 0), "once");
+        // A host was there: its router may know this port.
+        for (tries, seen) in [(1, true), (2, false), (2, true)] {
+            port.ended(50_001, 1, false);
+            port.ended(50_002, tries, seen);
+            assert_eq!(port.take(), 0, "{tries} {seen}");
+        }
+        let p2p = include_str!("../runtime/p2p.rs");
+        let part = |from: &str, to: &str| { let at = p2p.find(from).expect(from); &p2p[at..at + p2p[at..].find(to).unwrap()] };
+        assert!(part("impl Drop for Attempt {", "\n}\n").contains("UNUSED.ended("));
+        assert!(part("fn room_socket(", "\n}\n").contains("UNUSED.take()"));
     }
 
     /// A socket whose limit reads `value`; `refuse` of its next changes fail after `after` more went through.

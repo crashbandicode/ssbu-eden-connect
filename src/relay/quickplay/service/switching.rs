@@ -499,6 +499,10 @@ impl Request {
     }
 }
 
+/// Whether the route's service holds a visit, for a request toward that same service.
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub(crate) fn in_charge(native: u64, ready: u64, selected: u64) -> bool { native != 0 || ready != 0 || selected != 0 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1085,6 +1089,20 @@ mod tests {
             assert!(matches!(clock.banner(now), Some(BannerMode::Refused)));
             assert!(s.expire(now, &clock).is_none());
         }
+    }
+
+    /// The service went away while the player was in Online: the entry ended and the game came back to
+    /// Main, but the ended visit still holds native until a park. That is no service in charge: the
+    /// next take-up, by L3 or by itself, must park it, or "Closing: L3" stays for good.
+    #[test]
+    fn a_visit_that_ended_inside_online_is_not_in_charge() {
+        for (native, ready, selected, in_charge) in [
+            (0, 0, 0, false), (36, 0, 0, false), (0, 0, 36, true), (0, 36, 36, true), (36, 36, 36, true),
+        ] {
+            assert_eq!(super::in_charge(native, ready, selected), in_charge, "{native} {ready} {selected}");
+        }
+        let switch = include_str!("../../../runtime/quickplay/switch.rs");
+        assert!(switch.contains("let in_charge = in_charge(NATIVE.load(Acquire), READY.load(Acquire), SELECTED.load(Acquire));"));
     }
 
     /// Boot ssc032-int-sf1, finding A: Pando picked signed out is refused and latched. A pick of
