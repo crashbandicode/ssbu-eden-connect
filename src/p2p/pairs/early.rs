@@ -144,17 +144,17 @@ mod tests {
     #[test]
     fn a_flood_stays_within_the_bounds_and_within_its_senders_place() {
         let mut early = Early::default();
-        assert!(keep(&mut early, 9, &frame(1, 1, 100), 0));
+        assert!(keep(&mut early, 0, &frame(1, 1, 100), 0));
         for n in 1..10_000 { keep(&mut early, 1, &frame(7, n, 100), 0); }
         assert_eq!(early.waiting().0, 1 + FRAMES);
         for n in 1..10_000 { keep(&mut early, 2, &frame(7, n, 1_024), 0); }
         assert!(early.waiting().1 <= 3 * BYTES);
         // Pair numbers as they come, each the first packet: one place for each member.
-        for n in 0..10_000 { keep(&mut early, (n % 250) as u8 + 3, &frame((n % 251) as u8, 1, 1_024), 0); }
+        for n in 0..10_000 { keep(&mut early, (n % 250) as u8 + 1, &frame((n % 251) as u8, 1, 1_024), 0); }
         for member in 1..=250 { for n in 1..200 { keep(&mut early, member, &frame(member, n, 1_024), 0); } }
         assert!(early.0.len() <= LINKS && early.0.iter().map(|kept| kept.bytes.len()).sum::<usize>() <= ROOM_BYTES);
         assert!(early.waiting().1 <= ROOM_BYTES + LINKS * STEP);
-        assert!(early.holds(&[9; 16], &[1; 16]), "another member's packet is still there");
+        assert!(early.holds(&[0; 16], &[1; 16]), "another member's packet is still there");
     }
 
     #[test]

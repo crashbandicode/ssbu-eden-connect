@@ -568,7 +568,9 @@ impl Chain {
                 assert!(from.member.pairs.links.iter().any(|link| link.member == to.member.id && link.session.identity().pair == *pair) && count > first, "{what}");
                 let got: Vec<u32> = to.member.got.iter().filter_map(|packet| {
                     let (route, body) = Route::read(packet)?;
-                    (*route.from.ip() == from.member.room).then(|| u32::from_be_bytes(body.strip_prefix(b"match")?.try_into().ok()?).into())?
+                    // The payload is the end of a frame of its own.
+                    let number = body.get(body.len().checked_sub(9)?..)?.strip_prefix(b"match")?;
+                    (*route.from.ip() == from.member.room).then_some(u32::from_be_bytes(number.try_into().ok()?))
                 }).filter(|number| number >= first).collect();
                 assert_eq!((got.len(), got.first(), got.is_sorted_by(|a, b| a + 1 == *b)), ((count - first) as usize, Some(first), true),
                     "{what}: from {} to {}, {first} to {count}", from.person, to.person);
