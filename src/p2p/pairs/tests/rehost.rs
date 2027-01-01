@@ -560,8 +560,11 @@ impl Chain {
 fn changes(plays: [Plays; 4], moment: Moment, loss: u32, dice: u32) -> usize {
     let mut chain = Chain::open(plays, loss, dice);
     let mut hosts = vec![0];
-    while hosts.len() < 4 || !hosts[1..].contains(&0) {
-        assert!(hosts.len() < 16, "the first host never hosts again: {hosts:?}");
+    // Among players of both programs the first host, on SSC, never gets its turn again: Eden goes first. There it is the second.
+    let mixed = plays.iter().any(|play| *play != plays[0]);
+    let again = |hosts: &[usize]| if mixed { hosts.len() > 2 && hosts[2..].contains(&hosts[1]) } else { hosts[1..].contains(&0) };
+    while hosts.len() < 4 || !again(&hosts) {
+        assert!(hosts.len() < 16, "nobody hosts a second time: {hosts:?}");
         let left = chain.host.person;
         let next = chain.change(moment);
         // Eden goes first as long as one is there, at every change.

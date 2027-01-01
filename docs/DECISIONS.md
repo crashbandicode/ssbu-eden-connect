@@ -682,3 +682,11 @@ Since nothing is broadcast, a player in the same home finds the host only by the
 - On the public DHT, two machines at home without the game, a new code 22 s after the start and a join 11 s later: 27 s each time before (5 of 5), with the change above 3.5 to 17 s (8 of 9; one join in the ten minutes before the hour did not get in).
 - So one announce of each word now comes right after the first close copy of the code's key, before its other copies, and the last 100 requests of a minute are for announces alone. The host alone on the public DHT: all three words there 6.4 to 8.4 s after the new code in 16 of 16 runs, eight of them at minute 57. Before this last step, in three runs at minute 57, all three were at two nodes only after 38 s or later, and in one of them at none for 37 s.
 - In simulated homes at minute 57, a join 9 to 13 s after a new code: median 9.5 s before and 3.4 s now, slowest twentieth 12.9 and 4.2 s, 30 joins each.
+
+## Change of the host on a network that loses packets (0.3.4, 2027-01-01)
+
+Found by the chain of hosts in `pairs/tests/rehost.rs` with 1 % loss; the same rules are in Eden.
+
+- **The drain.** What went straight and is not acknowledged goes through the host once, 250 ms into the drain (`Link::send_rest`). Before, a lost last packet of a match was missing for good and the change was cancelled after twenty seconds.
+- **The vote.** A member follows only a request it voted for (`Elector::names`), and a majority is less than everybody. So the same sealed request goes again every 100 ms to whoever did not answer, and a majority alone closes the vote only after one second.
+- **Known, not repaired:** the introduction of two members goes on ENet channel 1, their frames through the host on channel 0. If loss delays the introduction to one of them while the other already plays, the first frames are dropped and the pair keeps a gap. Older than 0.3.4; it needs game traffic in the moment somebody joins.
