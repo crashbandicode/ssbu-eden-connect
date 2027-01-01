@@ -226,7 +226,7 @@ impl Untested {
     /// The next JOIN carries `simulation`; `tested` is this build's own, `told` the file's.
     pub(crate) fn used(&self, simulation: u32, tested: u32, told: u32) {
         let told = self.told.fetch_max(told, AcqRel).max(told);
-        self.due.store(if simulation > tested && simulation > told { 0 } else { 0 }, Release);
+        self.due.store(if simulation > tested && simulation > told { simulation } else { 0 }, Release);
     }
 
     /// Online waits for the panel.

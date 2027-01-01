@@ -285,6 +285,7 @@ pub(super) fn untested_waits() -> bool {
 pub(super) fn allow_online_decision(owns_input: bool) -> bool {
     // Not before the panel about an untested simulation number, which comes up on the next frames.
     // restriction: OPENSMASH-UNTESTED
+    if untested_waits() { return false; }
     let open = online_decision(owns_input);
     // R1319 a: a press that finds the chosen service not in charge is turned away (its texts as
     // before) and takes the choice up again. Never a fall back to Nintendo.

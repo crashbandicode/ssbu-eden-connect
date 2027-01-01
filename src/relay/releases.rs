@@ -365,7 +365,7 @@ fn set_to(root: &Path, key: &str, wanted: &str) -> bool {
 pub(crate) fn switched_off(root: &Path) -> bool { set_to(root, "version_check", "off") }
 
 /// Not `follow_simulation = off` (on by default: operator, 2026-12-31).
-pub(crate) fn follows_simulation(root: &Path) -> bool { set_to(root, "follow_simulation", "on") }
+pub(crate) fn follows_simulation(root: &Path) -> bool { !set_to(root, "follow_simulation", "off") }
 
 /// What a job has to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
